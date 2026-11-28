@@ -2,6 +2,7 @@
 shell belongs to a GLM session (model-routing rule: verdicts never on GLM)."""
 
 import json
+import importlib.util
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -29,7 +30,11 @@ def sv(tmp_path, monkeypatch):
     }))
     p.chmod(0o600)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
-    return SourceFileLoader("set_verdict_under_test", str(BIN)).load_module()
+    loader = SourceFileLoader("set_verdict_under_test", str(BIN))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
 
 
 GLM_SHELL = {
@@ -61,3 +66,17 @@ def test_model_flag_is_taken_not_passed_twice(sv):
 def test_usage_error_without_a_prompt(sv):
     with pytest.raises(ValueError):
         sv.build(["code-reviewer"], GLM_SHELL)
+
+
+def test_model_equals_form_is_taken_not_passed_twice(sv):
+    plan, _, argv = sv.build(["code-reviewer", "r", "--model=opus"], GLM_SHELL)
+    assert plan.model == "opus"
+    assert sum(1 for a in argv if a == "--model" or a.startswith("--model=")) == 1
+
+
+def test_main_without_a_prompt_exits_1_with_usage_and_starts_nothing(sv, monkeypatch, capsys):
+    started = []
+    monkeypatch.setattr(sv.os, "execvpe", lambda *a: started.append(a))
+    assert sv.main(["code-reviewer"]) == 1
+    assert "usage: set-verdict" in capsys.readouterr().err
+    assert started == []

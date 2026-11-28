@@ -7,3 +7,4 @@
 ## 2. Verification
 
 - [x] 2.1 Live, 2026-11-29: the GLM env was exported in a shell (`set-glm --print-env`, with a fake token). In it, `set-verdict code-reviewer 'Reply with exactly one word: OK…' --output-format json` returned `{"is_error":false,"result":"OK","models":["claude-sonnet-5-5"]}` [REQ: a-verdict-can-be-run-on-the-anthropic-provider-from-any-session]
+- [x] 2.2 `/opsx:verify`, run through `set-verdict openspec-verifier` (answered by claude-sonnet-5-5): `CRITICAL_COUNT: 0`, `VERIFY_RESULT: PASS`. Follow-ups: W1 (`--model=X` was passed twice) fixed, with a test. W2 (the usage error came after resolve) fixed: the arguments are checked first, and a `main()` test covers it. W4 (`--print-env` untraced) is now named in the spec. S1 (`load_module` deprecated) fixed. W3 (no design.md): none written, since the change is two small mechanisms and the archive does not require one [REQ: a-verdict-can-be-run-on-the-anthropic-provider-from-any-session]

@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A verdict can be run on the Anthropic provider from any session
-`set-verdict <agent> "<prompt>"` SHALL start `claude -p --agent <agent>` on the `anthropic` provider. Its child environment SHALL be built by the provider resolver, so a calling shell that belongs to a session on another provider SHALL NOT reach the child through an endpoint, a credential, an alias key or a launch parameter. The model SHALL be `sonnet` unless `--model` names another one, and `--model` SHALL appear once on the command line. The command SHALL print which provider and model the run uses.
+`set-verdict <agent> "<prompt>"` SHALL start `claude -p --agent <agent>` on the `anthropic` provider. Its child environment SHALL be built by the provider resolver, so a calling shell that belongs to a session on another provider SHALL NOT reach the child through an endpoint, a credential, an alias key or a launch parameter. The model SHALL be `sonnet` unless `--model` names another one, and `--model` SHALL appear once on the command line. The command SHALL print which provider and model the run uses. `--model` SHALL be accepted as `--model NAME` and as `--model=NAME`. `--print-env` SHALL show what would be set and unset, with credentials masked.
 
 #### Scenario: Started from a GLM session's shell
 - **WHEN** `set-verdict code-reviewer "<prompt>"` runs where `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_DEFAULT_SONNET_MODEL` and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` carry GLM values

@@ -56,12 +56,20 @@ def build(argv, environ):
     """Return (plan, child_env, claude_argv). Raises ProviderError, ValueError."""
     args = list(argv)
     model = DEFAULT_MODEL
-    if "--model" in args:
-        i = args.index("--model")
-        if i + 1 >= len(args):
-            raise ValueError("--model needs a value")
-        model = args[i + 1]
-        del args[i:i + 2]
+    for i, a in enumerate(args):
+        if a == "--model":
+            if i + 1 >= len(args):
+                raise ValueError("--model needs a value")
+            model = args[i + 1]
+            del args[i:i + 2]
+            break
+        if a.startswith("--model="):
+            model = a.split("=", 1)[1]
+            del args[i]
+            break
+    # Arguments first: a usage error must say so, not report a provider problem.
+    if len(args) < 2 or args[0].startswith("-"):
+        raise ValueError('usage: set-verdict <agent> "<prompt>" [claude args…]')
     cfg, notice = load_or_legacy()
     if notice:
         note(notice)
@@ -73,8 +81,6 @@ def build(argv, environ):
     lost = [k for k, v in plan.env.items() if child_env.get(k) != v]
     if lost:
         raise ValueError(f"the resolved environment did not survive: {', '.join(lost)}")
-    if len(args) < 2 or args[0].startswith("-"):
-        raise ValueError('usage: set-verdict <agent> "<prompt>" [claude args…]')
     agent, prompt, rest = args[0], args[1], args[2:]
     claude_argv = ["claude", "-p", prompt, "--agent", agent, *rest]
     claude_argv += list(plan.launch_args(claude_argv[1:]))
