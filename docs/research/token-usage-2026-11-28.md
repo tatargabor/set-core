@@ -67,23 +67,20 @@ run writes its whole baseline into the cache and reads it once or twice.
    Output is 12 % of the weighted week, so thinking on Opus is roughly 4 % directly; its
    indirect effect (more or fewer turns) is not measured.
 
-## Auto-clear — the real defect is that compaction comes first
+## Auto-clear — works; it wins against compaction since 2026-11-23
 
 - **59 clears** in the week (41 on size, 18 on warm idle). Each logs its own payback: a
   typical one costs ~150 k input-equivalents to write the handoff and saves ~680 k within
-  20 requests — **net ~+530 k each**. The mechanism is sound.
-- **Auto-compaction ran 116 times; on Opus 63 of 94 at 350–400 k** (`preTokens` ≈ 367 k).
-  Opus 5.5 reports `contextWindow: 1000000` (measured with `claude -p … --output-format json`),
-  and `~/.claude/settings.json` sets `autoCompactWindow: 550000` for `claude-opus-5-5` — the
-  compaction point is ≈ ⅔ of that. The watchers' size thresholds are 400 k / 550 k. So an
-  implementation session is compacted at ~367 k and **never reaches the size trigger**; the
-  clear only gets a chance at the warm-idle stop (B-256).
-- The ⅔ ratio is inferred from one setting and one cluster of values. It is the first thing
-  to verify: change the window, read the next `preTokens`.
-- **At a stop** the warm-idle trigger works as designed — 48 min idle, before the 1 h cache
-  TTL lapses, floor 300 k in set-core's unit (owner decision 2026-11-24). A resume after more
-  than an hour cold-writes the context: 148 such resumes this week, 28 M cache write — about
-  3 % weighted. That is what the warm-idle clear exists to prevent.
+  20 requests — **net ~+530 k each**.
+- **Compaction vs clear, split by day** — the week straddles the owner's 2026-11-23 evening
+  change of the Opus `autoCompactWindow` from 400 k to 550 k, and the two halves differ:
+  up to 11-23 Opus compacted at ~367 k (≈ 92 % of 400 k), below the clear; **from 11-24 to
+  11-28: 2 auto compactions (both 517 k) against 56 clears.** The current setting does what
+  it was set for. (A first version of this page read the whole week as one and blamed the
+  threshold — withdrawn, see B-256 and the revisions below.)
+- **At a stop** the warm-idle trigger fires at 48 min idle, before the 1 h cache TTL lapses,
+  floor 300 k. A resume after more than an hour cold-writes the context: 148 such resumes
+  this week, 28 M cache write — about 3 % weighted.
 - Smaller blockers seen in the log: presence `unknown` blocking a typed clear (238 passes), a
   nudge with no writer path (168), sessions excluded by `--started-after` (B-211).
 
@@ -110,16 +107,10 @@ run writes its whole baseline into the cache and reads it once or twice.
 
 1. **Make the gauge true (B-255).** `set-usage` dedupes by `requestId`, and gains a weighted
    view, so every later step is measured on the right number. *set-core, direct fix.*
-2. **Let compaction come AFTER the clear, not before (B-256).** Keep the room implementation
-   needs — the owner's figure is 400–500 k:
-   - raise `autoCompactWindow` for `claude-opus-5-5` so the compaction lands near 500–550 k
-     (≈ 750–800 k if the ⅔ ratio holds — verify on the next `preTokens`);
-   - the size trigger for the Opus/Fable seats goes to **450 k**, below that point;
-   - the warm-idle stop keeps its **300 k** floor.
-   Compaction stays as the last resort only. Expected gain is mostly quality (a handoff
-   instead of a lossy summary) plus each clear's measured net ~+530 k; the token saving is
-   modest and must be measured, not promised. *Settings are machine-wide — the owner's call;
-   the threshold lives in the handoff package — agree with its desk.*
+2. **Auto-clear: keep the settings, fix the blockers.** The 400 k size trigger, the 550 k
+   Opus window and the 300 k stop floor stay. What is left is the passes where a due clear
+   could not be typed — presence `unknown`, no writer path, `--started-after` exclusions —
+   counted in the log and owned by the handoff package.
 3. **Cut the baseline by ~30 k per session.** Simulated on the week's rows: −9..−16 % of
    main-session input, plus the same share of every subagent's and headless run's cache write.
    - Global `~/.claude/CLAUDE.md`: the email procedure and the superseded-rule history move
@@ -159,6 +150,10 @@ run writes its whole baseline into the cache and reads it once or twice.
   compaction runs at ~367 k, below it.
 - **Same day, second correction** (*„effort is mindig magas jelenleg, nics allitva"*): added
   the effort measurement and step 5.
+- **Same day, third correction, found by this session:** the 367 k compaction cluster was
+  pre-2026-11-23, from the old 400 k window. The "⅔ of the window" inference built on it was
+  wrong; the Opus window was raised to 800 000 on the owner's approval and reverted to 550 000
+  minutes later. Step 2 now keeps the settings as they are.
 - **Same day, found while revising:** the first version ranked by raw tokens. Weighted by
   price, cache write is 29 % of the week and headless runs are 13 %, not 4 %. Steps 4–5 follow
   from that.
