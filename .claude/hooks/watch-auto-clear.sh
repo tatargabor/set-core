@@ -64,7 +64,7 @@
 #   watch-auto-clear.sh --dir <projectRoot> [--interval SEC] [--threshold N] [--freshness SEC]
 #     [--background-work-blocks true|false] [--started-after ISO] [--gate PATH] [--dry-run]
 #     [--auto-continue PROMPT] [--continue-delay SEC] [--autopilot]
-#     [--compact-on-background true|false] [--compact-threshold N] [--log-max-kb KB]
+#     [--compact-on-background true|false] [--compact-threshold N] [--log-max-kb KB] [--helper-timeout SEC]
 #
 #   --started-after ISO|wired   drop sessions whose process started before this moment. Omitted:
 #                 no filter (the default since 2026-11-24, see above). `wired` = the tree's wiring
@@ -102,6 +102,11 @@
 #                 the rotation and the size. Measured 2026-11-23: one consumer log had grown to
 #                 47 MB / 236 385 lines.
 #
+#   --helper-timeout SEC   default 30, 0 = unbounded. Every node and python3 helper call is cut off
+#                 after SEC seconds (TERM, then KILL 5 s later) and logged as a `timeout` line; the round
+#                 goes on with that call failed. Measured 2026-11-28: one hung gate call stopped a watcher
+#                 for up to 69 h, silently.
+#
 #   --auto-continue default   use the package's own continue prompt (DEFAULT_CONTINUE below).
 #
 #   --autopilot   every automatic continuation first runs .claude/hooks/autopilot/drift-guard.mjs
@@ -115,6 +120,7 @@ set -u
 ARM_NUDGE="true"; NUDGE_RATIO=""; IDLE_MINUTES=""; IDLE_FLOOR=""
 WARM_MISSED=" "   # sessions whose missed warm window was logged (a string set: macOS bash 3.2 has no -A)
 DIR=""; INTERVAL=60; THRESHOLD=""; FRESHNESS=""; BG="false"; AFTER=""; AFTER_GIVEN=0; STAMP_MODE=0; WIRED_MS=""; GATE=""; DRY=0; LOG_MAX_KB=""
+HELPER_TIMEOUT=30
 CONTINUE_PROMPT=""; CONTINUE_DELAY=20; AUTOPILOT=0; COMPACT_BG="false"; COMPACT_THRESHOLD=""
 COMPACT_CONTINUE="Continue after an automatic /compact (compact-on-background): your background agents are still running and will notify you. Re-read your own handoff file in full, then continue its CURRENT next step - a later UPDATE section supersedes earlier next steps, and a step marked done is never redone. Write a fresh handoff before the context fills again."
 DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): read the reloaded handoff file in full - it is THIS session's own thread. Continue with its CURRENT next step - a later UPDATE section supersedes the original next-steps list, and a step marked done is never redone. A project-level goal or plan file is context, not a work queue: never take over a step or lane another session owns. Stop and wait only at a decision that the thread's recorded human direction does not already answer - ask it on its own line starting with NEED INPUT: so the keep-going hook lets the stop through."
@@ -143,11 +149,13 @@ while [ $# -gt 0 ]; do
     --idle-minutes) IDLE_MINUTES="$2"; shift 2;;
     --idle-floor) IDLE_FLOOR="$2"; shift 2;;
     --log-max-kb) LOG_MAX_KB="$2"; shift 2;;
+    --helper-timeout) HELPER_TIMEOUT="$2"; shift 2;;
     --dry-run) DRY=1; shift;;
     *) echo "unknown flag: $1" >&2; exit 2;;
   esac
 done
 [ -n "$DIR" ] || { echo "--dir is required" >&2; exit 2; }
+case "$HELPER_TIMEOUT" in ""|*[!0-9]*) echo "--helper-timeout: whole seconds expected, got '$HELPER_TIMEOUT'" >&2; exit 2;; esac
 DIR="$(cd "$DIR" && pwd)"
 GATE="${GATE:-$DIR/.claude/hooks/clear-gate.mjs}"
 [ -f "$GATE" ] || { echo "gate not found: $GATE" >&2; exit 2; }
@@ -171,6 +179,59 @@ fi
 
 LOG="$DIR/.set/handoff/auto-clear.log"
 mkdir -p "$(dirname "$LOG")"
+log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG"; }
+
+# HELPER TIMEOUT (measured 2026-11-28 by set-core: four watchers each stuck on ONE clear-gate.mjs call
+# for 21 h, 24 h, 69.5 h and 69.6 h, so no session of those trees was evaluated and one ran on to 518k
+# and was compacted natively. The hung node sat at 0 % CPU, every thread in futex_wait, no file open
+# — a hang at process exit, not in the gate's logic, cause not proven). Every node and python3 helper
+# the watcher runs therefore goes through `bounded`: past HELPER_TIMEOUT seconds it gets TERM, 5 s
+# later KILL, a `timeout` line is logged, and the caller sees a failure it already handles — a hang
+# costs one round, not a day. The two shell functions below shadow the commands for the whole script,
+# so a helper added later is bounded without anyone remembering to wrap it.
+# --helper-timeout SEC sets it (default 30; 0 = unbounded, the old behaviour, for a probe only).
+TIMEOUT_BIN=""
+if command -v timeout >/dev/null 2>&1; then TIMEOUT_BIN=timeout
+elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT_BIN=gtimeout; fi   # macOS + coreutils
+[ -n "${HANDOFF_TEST_NO_TIMEOUT_BIN:-}" ] && TIMEOUT_BIN=""             # the tests' way into the fallback
+bounded() { # $1 = program, $2.. = its arguments; returns the program's status (124/137/143 on a timeout)
+  local prog="$1"; shift
+  local rc what="${1:-}"
+  case "$what" in -*) ;; *) what="$(basename "$what")";; esac
+  if [ "$HELPER_TIMEOUT" = "0" ]; then command "$prog" "$@"; return; fi
+  if [ -n "$TIMEOUT_BIN" ]; then
+    # --foreground: a watcher run in a tmux pane keeps its helpers in its own process group, so none
+    # is stopped by SIGTTIN/SIGTTOU; the helper itself is still timed out.
+    "$TIMEOUT_BIN" --foreground -k 5 "$HELPER_TIMEOUT" "$prog" "$@"; rc=$?
+    case "$rc" in 124|137) log "timeout  $prog $what ran past ${HELPER_TIMEOUT}s — killed (rc $rc); this round treats it as failed";; esac
+    return "$rc"
+  fi
+  # No timeout(1) (macOS without coreutils): a watchdog subshell. The explicit <&0 keeps the caller's
+  # stdin — an async command without job control otherwise reads /dev/null, and presence.mjs reads a pipe.
+  # The watchdog is told "done" with USR1. A TERM is the watcher's own group being stopped (measured in
+  # the test harness: the group TERM ended the watchdog, a helper that ignores TERM lived on and held
+  # the command-substitution pipe, so the stopped watcher never exited), so then it KILLs the helper.
+  local cpid wpid mark="${NO_DEDUPE_DIR:-${TMPDIR:-/tmp}}/.helper-timed-out-$$-$RANDOM"
+  command "$prog" "$@" <&0 & cpid=$!
+  ( s=""
+    trap 'kill "$s" 2>/dev/null; exit 0' USR1
+    trap 'kill "$s" 2>/dev/null; kill -KILL "$cpid" 2>/dev/null; exit 0' TERM
+    sleep "$HELPER_TIMEOUT" & s=$!; wait "$s"
+    kill -TERM "$cpid" 2>/dev/null && : > "$mark"
+    sleep 5 & s=$!; wait "$s"
+    kill -KILL "$cpid" 2>/dev/null ) </dev/null >/dev/null 2>&1 & wpid=$!
+  wait "$cpid"; rc=$?
+  kill -USR1 "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
+  if [ -e "$mark" ]; then
+    rm -f "$mark"
+    log "timeout  $prog $what ran past ${HELPER_TIMEOUT}s — killed (rc $rc); this round treats it as failed"
+    [ "$rc" = "0" ] && rc=124
+  fi
+  return "$rc"
+}
+node() { bounded node "$@"; }
+python3() { bounded python3 "$@"; }
+
 # Parsed with node, not `date -d` (GNU-only): on macOS `date -d` fails, AFTER_MS came back EMPTY
 # and the --started-after filter silently turned off — the one filter that keeps a session which
 # cannot reload from being cleared. An unparseable value now refuses to start instead.
@@ -179,8 +240,6 @@ if [ -n "$AFTER" ]; then
   AFTER_MS=$(node -e 'const t = Date.parse(process.argv[1]); if (Number.isFinite(t)) process.stdout.write(String(t))' "$AFTER" 2>/dev/null)
   [ -n "$AFTER_MS" ] || { echo "--started-after: cannot parse '$AFTER' as a date" >&2; exit 2; }
 fi
-
-log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG"; }
 
 # Per-watcher memory for the "no" dedupe below: one small file per watched session, under a
 # per-watcher temp dir (a string set would need declare -A, which macOS bash 3.2 lacks).
@@ -845,7 +904,7 @@ is_descendant() {
 if [ "$AFTER_GIVEN" = "1" ]; then AFTER_LABEL="$AFTER"
 elif [ "$STAMP_MODE" = "1" ]; then AFTER_LABEL="wired${WIRED_MS:+ $(ms_to_iso "$WIRED_MS")}"
 else AFTER_LABEL="any"; fi
-log "watcher started dir=$DIR interval=${INTERVAL}s threshold=${THRESHOLD:-default} bg-blocks=$BG started-after=$AFTER_LABEL dry-run=$DRY auto-continue=$([ -n "$CONTINUE_PROMPT" ] && echo on || echo off) autopilot=$([ "$AUTOPILOT" = "1" ] && echo on || echo off) compact-on-background=$([ "$COMPACT_BG" = "true" ] && echo "on (≥ ${COMPACT_THRESHOLD:-default})" || echo off) arm-nudge=$([ "$ARM_NUDGE" = "true" ] && echo "on (ratio ${NUDGE_RATIO:-default})" || echo off) warm-idle=$([ "${IDLE_MINUTES:-48}" = "0" ] || [ "${IDLE_FLOOR:-200000}" = "0" ] && echo off || echo "on (${IDLE_MINUTES:-48} min, floor ${IDLE_FLOOR:-200000})")"
+log "watcher started dir=$DIR interval=${INTERVAL}s threshold=${THRESHOLD:-default} bg-blocks=$BG started-after=$AFTER_LABEL dry-run=$DRY auto-continue=$([ -n "$CONTINUE_PROMPT" ] && echo on || echo off) autopilot=$([ "$AUTOPILOT" = "1" ] && echo on || echo off) compact-on-background=$([ "$COMPACT_BG" = "true" ] && echo "on (≥ ${COMPACT_THRESHOLD:-default})" || echo off) arm-nudge=$([ "$ARM_NUDGE" = "true" ] && echo "on (ratio ${NUDGE_RATIO:-default})" || echo off) warm-idle=$([ "${IDLE_MINUTES:-48}" = "0" ] || [ "${IDLE_FLOOR:-200000}" = "0" ] && echo off || echo "on (${IDLE_MINUTES:-48} min, floor ${IDLE_FLOOR:-200000})") helper-timeout=$([ "$HELPER_TIMEOUT" = "0" ] && echo "OFF (unbounded)" || echo "${HELPER_TIMEOUT}s via ${TIMEOUT_BIN:-watchdog}")"
 # Heartbeat, every pass, in every watched tree that has a handoff dir (the main tree always). keep-going
 # reads it to know a watcher acts on its handoff demand when no per-repo watcher file exists. Only the
 # mtime counts; the body names who wrote it.
