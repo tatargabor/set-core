@@ -1,6 +1,6 @@
 ---
 description: Web route completeness — listing pages, detail/listing pairs, task-file correlation, admin coverage
-globs:
+paths:
   - "src/app/**/*.{ts,tsx}"
   - "app/**/*.{ts,tsx}"
   - "pages/**/*.{ts,tsx}"

@@ -1,6 +1,6 @@
 ---
 description: Web security patterns — authorization, input validation, session handling
-globs:
+paths:
   - "src/**/*.{ts,tsx,js,jsx}"
   - "app/**/*.{ts,tsx,js,jsx}"
   - "pages/**/*.{ts,tsx,js,jsx}"

@@ -1,6 +1,6 @@
 ---
 description: Next.js performance and data fetching patterns
-globs:
+paths:
   - "src/app/**/*.{ts,tsx}"
   - "app/**/*.{ts,tsx}"
   - "src/components/**/*.{ts,tsx}"

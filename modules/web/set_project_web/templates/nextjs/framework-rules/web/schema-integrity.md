@@ -1,6 +1,6 @@
 ---
 description: Database schema integrity — unique constraints, status modeling, FK cascades, JSON columns
-globs:
+paths:
   - "prisma/**/*.prisma"
   - "drizzle/**/*.ts"
   - "src/**/*.{ts,tsx,js,jsx}"

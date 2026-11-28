@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-261 — web rule templates scope themselves with `globs:`, which Claude Code ignores, so ~15 k tokens of web rules load into every web consumer session
+- **state:** fixed in set-core 2026-11-28 (this commit): the eight web templates use `paths:`. **Reaches a consumer only at its next `set-project init`.** The deployed `set-*` files are framework-owned and are updated when unedited. The rollout to the consumer trees waits on the owner's go, because it writes into their trees.
+- **reported:** 2026-11-28 by this session, while measuring session-start load at the owner's request (*„csökkenteni kell a tokenbeltöltést is a projektekben"*).
+- **measured:** `claude -p "Reply OK"` (Haiku, `--strict-mcp-config`) in this tree. Baseline 58 242. With the six `framework-rules/web/*.md` as shipped (`globs:` frontmatter) copied into `.claude/rules/`: **73 210** (+14 968). With the same files using `paths:`: **58 239**. A single 38.5 k-char rule: `globs:` +11 274, `paths:` +21, none +11 276. So `globs:` is ignored and the rule loads in full. A marker test showed that a `paths:` rule, brace patterns included (`openspec/**/*.{yaml,yml}`), is absent at start (A=no) and present after reading a matching file (B=yes).
+- **fail direction:** silent cost. Every session of every web consumer pays for the security, transaction, route, schema, auth and API rules, whatever it works on. Nothing errors.
+- **fixed when:** a web consumer re-initialised from this commit starts with the six rules absent, measured the same way. Not yet done for any consumer.
+- **note:** `templates/core/rules/cross-cutting-checklist.md` keeps `globs:` with no entries (all examples are commented out), so it loads always as before (869 chars). It is left as it is on purpose.
+
 ### B-260 — after `/clear` a session's bus seat keeps the OLD session id, so `set-fleet-ask` finds no seat and refuses (exit 3) unless given `--from`
 - **state:** fixed 2026-11-28. set-agent-comm added a top-level `self` to `sac agents --json` (owner pid first, so it holds across `/clear`; f33777f). `own_seat()` reads it first. Live check in this cleared session: `self = set-core#808a2d65`, and `own_seat(<new session id>)` returns `set-core#808a2d65`. `--fact` needs no seat at all. Tests: 4 in `tests/unit/test_fleet_ask_cli.py`.
 - **reported:** 2026-11-28 by this session, during the B-259 live check.

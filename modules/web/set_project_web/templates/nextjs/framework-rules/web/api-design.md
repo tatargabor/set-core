@@ -1,6 +1,6 @@
 ---
 description: Web API design patterns — error handling, response format, rate limiting
-globs:
+paths:
   - "app/api/**/*.{ts,tsx,js,jsx}"
   - "pages/api/**/*.{ts,tsx,js,jsx}"
   - "routes/**/*.{ts,tsx,js,jsx,py}"

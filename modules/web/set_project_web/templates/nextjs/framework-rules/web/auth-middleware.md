@@ -1,6 +1,6 @@
 ---
 description: Auth middleware patterns for web frameworks — route protection, redirect logic
-globs:
+paths:
   - "middleware.{ts,tsx,js,jsx}"
   - "src/middleware.{ts,tsx,js,jsx,py}"
   - "app/middleware.{ts,tsx,js,jsx,py}"

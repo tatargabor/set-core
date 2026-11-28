@@ -1,6 +1,6 @@
 ---
 description: Transaction safety patterns — payment ordering, price validation, atomic resources, rollback
-globs:
+paths:
   - "src/**/*.{ts,tsx,js,jsx}"
   - "app/**/*.{ts,tsx,js,jsx}"
   - "api/**/*.{ts,tsx,js,jsx,py}"
