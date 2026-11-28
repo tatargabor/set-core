@@ -364,7 +364,17 @@ def resolve(
         # declared (measured by review, 2026-08-29).
         unset=FOREIGN_KEYS
         + tuple(k for k in MODEL_ALIASES.values()
-                if k not in emitted and k not in declared.env),
+                if k not in emitted and k not in declared.env)
+        # A launch parameter ANOTHER provider declares (GLM's
+        # CLAUDE_CODE_MAX_CONTEXT_TOKENS) is removed too, for the same reason.
+        # Measured 2026-11-29: an Anthropic launch from a shell that a GLM
+        # session started inherited the GLM context cap, because only the
+        # credential and the alias keys were removed.
+        + tuple(sorted({k for n, other in cfg.providers.items() if n != chosen
+                        for k in other.env
+                        if k not in declared.env and k not in emitted
+                        and k not in FOREIGN_KEYS
+                        and k not in MODEL_ALIASES.values()})),
         args=declared.args,
         provenance=provenance,
         model_ids=declared.effective_model_ids(),

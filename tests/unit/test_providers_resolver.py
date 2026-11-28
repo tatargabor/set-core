@@ -685,3 +685,24 @@ def test_a_pre_change_config_launches_exactly_as_before(tmp_path):
     assert res.resolve(
         provider="glm", model="glm-5.3-flash", config=cfg
     ).launch_args()[-1] == "glm-5.3-flash"
+
+
+# --------------------------------------------------------------------------- #
+# Another provider's launch parameter is unset too (2026-11-29)
+# --------------------------------------------------------------------------- #
+
+def test_another_providers_env_key_is_unset_on_a_launch_elsewhere(tmp_path):
+    """An Anthropic launch from inside a GLM session must not inherit the GLM
+    context cap. Before this, only credentials and alias keys were stripped, and
+    `CLAUDE_CODE_MAX_CONTEXT_TOKENS` rode along into the Anthropic child."""
+    cfg = make(tmp_path)
+    plan = res.resolve(provider="anthropic", model="sonnet", config=cfg)
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" in plan.unset
+
+
+def test_a_providers_own_env_key_is_not_unset(tmp_path):
+    """The other direction: GLM's own declared key is env, never unset."""
+    cfg = make(tmp_path)
+    plan = res.resolve(provider="glm", model="glm-5.3", config=cfg)
+    assert plan.env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "900000"
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in plan.unset

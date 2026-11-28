@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""set-verdict — run a verdict (spec verify, code review) on an Anthropic model,
+even from inside a session that runs on another provider.
+
+Usage:
+    set-verdict <agent> "<prompt>" [claude args…]   headless: claude -p --agent <agent>
+    set-verdict --print-env                         what would be set and unset (no secrets)
+
+The model is `sonnet` unless `--model NAME` is passed. Everything else is passed
+through to `claude` untouched.
+
+WHY THIS EXISTS
+    Measured 2026-11-28 in set-core's four-model benchmark: both GLM models
+    returned VERIFY_RESULT PASS / CRITICAL 0 on a change that could not be
+    archived, where Sonnet and Opus said FAIL. A verdict that fails open is the
+    pass direction, the worst one for a gate. The approved routing rule is that
+    a verdict is never produced on GLM (`templates/core/rules/model-routing.md`).
+
+    A GLM session cannot get that verdict from a subagent. The provider maps
+    every alias, so `model: sonnet` IS GLM there. A plain `claude -p` started from
+    the same shell inherits the GLM endpoint and token and runs on GLM as well.
+    This command builds the child's environment with the provider resolver, the
+    same operation `set-glm` and the fleet's agent owner use. On the `anthropic`
+    provider, every other provider's endpoint, credential, alias keys and launch
+    parameters are removed. The run therefore uses the CLI's own login.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from set_orch.providers import is_secret_env_key, resolve  # noqa: E402
+from set_orch.providers.config import load_or_legacy  # noqa: E402
+from set_orch.providers.errors import ProviderError  # noqa: E402
+
+logger = logging.getLogger("set-verdict")
+
+PROVIDER = "anthropic"
+DEFAULT_MODEL = "sonnet"
+DIM, RED, RESET = "\033[2m", "\033[31m", "\033[0m"
+
+
+def note(message: str) -> None:
+    print(f"{DIM}set-verdict: {message}{RESET}", file=sys.stderr)
+
+
+def die(message: str) -> int:
+    print(f"{RED}set-verdict: {message}{RESET}", file=sys.stderr)
+    return 1
+
+
+def build(argv, environ):
+    """Return (plan, child_env, claude_argv). Raises ProviderError, ValueError."""
+    args = list(argv)
+    model = DEFAULT_MODEL
+    if "--model" in args:
+        i = args.index("--model")
+        if i + 1 >= len(args):
+            raise ValueError("--model needs a value")
+        model = args[i + 1]
+        del args[i:i + 2]
+    cfg, notice = load_or_legacy()
+    if notice:
+        note(notice)
+    plan = resolve(provider=PROVIDER, model=model, config=cfg)
+    child_env = dict(environ)
+    for key in plan.unset:
+        child_env.pop(key, None)
+    child_env.update(plan.env)
+    lost = [k for k, v in plan.env.items() if child_env.get(k) != v]
+    if lost:
+        raise ValueError(f"the resolved environment did not survive: {', '.join(lost)}")
+    if len(args) < 2 or args[0].startswith("-"):
+        raise ValueError('usage: set-verdict <agent> "<prompt>" [claude args…]')
+    agent, prompt, rest = args[0], args[1], args[2:]
+    claude_argv = ["claude", "-p", prompt, "--agent", agent, *rest]
+    claude_argv += list(plan.launch_args(claude_argv[1:]))
+    return plan, child_env, claude_argv
+
+
+def main(argv) -> int:
+    if argv in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    want_env = "--print-env" in argv
+    argv = [a for a in argv if a != "--print-env"]
+    try:
+        if want_env:
+            cfg, _ = load_or_legacy()
+            plan = resolve(provider=PROVIDER, model=DEFAULT_MODEL, config=cfg)
+            for key in sorted(plan.env):
+                v = plan.env[key]
+                print(f"{key}={'<masked>' if is_secret_env_key(key) else v}")
+            print(f"# unset: {', '.join(plan.unset)}")
+            print(f"# {plan.describe()}")
+            return 0
+        plan, child_env, claude_argv = build(argv, os.environ)
+    except (ProviderError, ValueError) as exc:
+        return die(str(exc))
+    # Visible on purpose: a verdict whose model is not on the screen cannot be
+    # weighed by the reader.
+    note(plan.describe())
+    logger.info("set-verdict: exec agent=%s %s", claude_argv[4], plan.describe())
+    os.execvpe("claude", claude_argv, child_env)
+    return 0  # not reached
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -15,7 +15,9 @@ choose the model for the WORK, not by habit:
 - **GLM-5.3-flash is not for code or investigation**: no better than GLM-5.3, at 2.6× the
   tokens and 3.8× the wall time.
 - **In a session that runs on GLM, `model: "sonnet"` is GLM too** — the provider maps every
-  alias. A verdict needed there comes from an Anthropic session, not from a subagent.
+  alias. A verdict needed there comes from an Anthropic session, not from a subagent:
+  `set-verdict <agent> "<prompt>"` (e.g. `openspec-verifier`, `code-reviewer`) runs it
+  headless on `sonnet`, with the GLM endpoint, token and alias keys removed.
 - **GLM out of credit** (`[1113]`, `[1302]`) → use `sonnet`; do not wait for it to come back.
 - **A project whose own rules forbid GLM on its customer data** — those rules win, always.
 - Without `model`, a subagent takes its definition's model or inherits yours; an agent
