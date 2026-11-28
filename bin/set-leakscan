@@ -5,6 +5,7 @@ Usage:
     set-leakscan [--range <rev-range>] [--staged] [--tree] [--json] [--quiet]
     set-leakscan --message <file>     # scan a commit message (commit-msg hook)
     set-leakscan --install-hooks      # write pre-commit / commit-msg / pre-push
+    set-leakscan --install-claude-gate  # write the fail-closed Claude PreToolUse gate (B-270)
     set-leakscan --list-patterns      # show WHAT is searched for, not the values
 
 Exit status: 0 = clean, 1 = findings, 2 = the scan itself could not run.
@@ -933,6 +934,123 @@ def install_hooks():
     return 0
 
 
+# ─── the Claude-side gate installer (B-270) ──────────────────────────
+# Claude Code still runs a tool call whose hook FAILS (a missing binary, a
+# crash, a timeout) unless the hook entry says `"onFailure": "block"`. Measured
+# 2026-11-28 on 2.1.332: a PreToolUse Bash hook pointing at a missing binary let
+# `touch marker.txt` run, and with `onFailure: "block"` it did not. That is the
+# pass direction, the worst one for a gate.
+#
+# The bare `set-hook-leakscan` cannot simply get the flag in another tree: the
+# matcher is `Bash`, so on a machine without set-core EVERY Bash call would be
+# refused. The shim is committed with the tree and is always present. It fails
+# closed only for the commands the gate exists for (commit, push) when the
+# scanner is out of reach. `onFailure: "block"` then fires only on a real crash.
+
+CLAUDE_GATE_REL = os.path.join(".claude", "hooks", "set-leakscan-gate")
+CLAUDE_GATE_MARKER = "# Installed by set-leakscan --install-claude-gate."
+CLAUDE_GATE_COMMAND = 'sh "$CLAUDE_PROJECT_DIR/.claude/hooks/set-leakscan-gate"'
+CLAUDE_GATE_BODY = """#!/bin/sh
+""" + CLAUDE_GATE_MARKER + """ Rewritten by a re-run.
+#
+# Claude Code PreToolUse (Bash) leak gate, wired with "onFailure": "block".
+# With set-hook-leakscan on this machine: run it and return its verdict.
+# Without it: refuse a git commit or push (it cannot be scanned), allow the rest,
+# so a clone on a machine without set-core still works.
+in=$(cat)
+g=$(command -v set-hook-leakscan 2>/dev/null)
+[ -n "$g" ] || { [ -x "$HOME/.local/bin/set-hook-leakscan" ] && g="$HOME/.local/bin/set-hook-leakscan"; }
+if [ -n "$g" ]; then
+  printf '%s' "$in" | "$g"
+  exit $?
+fi
+cmd=$(printf '%s' "$in" | jq -r '.tool_input.command // empty' 2>/dev/null) || cmd=$in
+case "$cmd" in
+  *git*commit*|*git*push*)
+    echo "leak gate: set-hook-leakscan is not installed on this machine, so this git commit/push cannot be scanned." >&2
+    echo "Install set-core (it provides set-hook-leakscan), or ask the repository owner." >&2
+    exit 2 ;;
+esac
+exit 0
+"""
+
+
+def _is_bare_leak_cmd(cmd):
+    return cmd.strip().strip('"') in ("set-hook-leakscan",)
+
+
+def install_claude_gate():
+    """Write the shim and wire it into .claude/settings.json, idempotently."""
+    root = sh(["git", "rev-parse", "--show-toplevel"]).strip()
+    if not root:
+        print("set-leakscan --install-claude-gate: not inside a git repository",
+              file=sys.stderr)
+        return 2
+    gate = os.path.join(root, CLAUDE_GATE_REL)
+    if os.path.exists(gate):
+        try:
+            content = open(gate, encoding="utf-8", errors="replace").read()
+        except OSError:
+            content = ""
+        if CLAUDE_GATE_MARKER not in "\n".join(content.splitlines()[:3]):
+            print(f"  LEFT UNTOUCHED {CLAUDE_GATE_REL} — no installer marker; "
+                  f"settings.json not rewired")
+            return 1
+        shim_state = "in place" if content == CLAUDE_GATE_BODY else "wrote"
+    else:
+        shim_state = "wrote"
+    if shim_state == "wrote":
+        os.makedirs(os.path.dirname(gate), exist_ok=True)
+        with open(gate, "w", encoding="utf-8") as fh:
+            fh.write(CLAUDE_GATE_BODY)
+    os.chmod(gate, 0o755)
+
+    settings_path = os.path.join(root, ".claude", "settings.json")
+    if os.path.exists(settings_path):
+        with open(settings_path, encoding="utf-8") as fh:
+            raw = fh.read()
+        try:
+            doc = json.loads(raw) if raw.strip() else {}
+        except ValueError as e:
+            print(f"  {CLAUDE_GATE_REL}: {shim_state}; .claude/settings.json is not "
+                  f"valid JSON ({e}) — not rewired", file=sys.stderr)
+            return 1
+    else:
+        raw, doc = "", {}
+    wanted = {"type": "command", "command": CLAUDE_GATE_COMMAND,
+              "timeout": 30, "onFailure": "block"}
+    pre = doc.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    found = False
+    for entry in pre:
+        hooks = entry.get("hooks") or []
+        for i, h in enumerate(hooks):
+            c = h.get("command", "")
+            if _is_bare_leak_cmd(c) or c == CLAUDE_GATE_COMMAND:
+                merged = dict(h)
+                merged.update(wanted)
+                hooks[i] = merged
+                found = True
+    if not found:
+        bash = next((e for e in pre if e.get("matcher") == "Bash"), None)
+        if bash is None:
+            bash = {"matcher": "Bash", "hooks": []}
+            pre.append(bash)
+        bash.setdefault("hooks", []).insert(0, dict(wanted))
+    new_raw = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+    if raw.strip() and json.loads(raw) == doc:
+        settings_state = "in place"
+    else:
+        os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+        with open(settings_path, "w", encoding="utf-8") as fh:
+            fh.write(new_raw)
+        settings_state = "wired"
+    print(f"  {shim_state:8} {CLAUDE_GATE_REL}")
+    print(f"  {settings_state:8} .claude/settings.json (PreToolUse Bash, onFailure: block)")
+    if "wrote" in shim_state or settings_state == "wired":
+        print("  commit both files so every clone gets the gate")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--range", dest="rev_range", default=None)
@@ -942,6 +1060,8 @@ def main():
     ap.add_argument("--message", dest="message_file", default=None, metavar="FILE",
                     help="scan one commit-message file (commit-msg hook)")
     ap.add_argument("--install-hooks", dest="install_hooks", action="store_true")
+    ap.add_argument("--install-claude-gate", dest="install_claude_gate",
+                    action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--list-patterns", action="store_true")
@@ -954,6 +1074,8 @@ def main():
 
     if args.install_hooks:
         return install_hooks()
+    if args.install_claude_gate:
+        return install_claude_gate()
 
     slugs, skip_note = private_slugs()
 

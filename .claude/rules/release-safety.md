@@ -20,6 +20,7 @@ set-leakscan                 # the unpushed range — what a push would publish
 set-leakscan --staged        # the COMMIT gate — staged added lines, blocks always
 set-leakscan --message <file>  # a commit message (the commit-msg hook calls this)
 set-leakscan --install-hooks # write/update pre-commit, commit-msg, pre-push
+set-leakscan --install-claude-gate # the fail-closed agent gate for another tree (B-270)
 set-leakscan --tree          # the whole tracked tree, for an audit
 set-leakscan --list-patterns # what it looks for, without printing the values
 ```
@@ -37,6 +38,14 @@ Three gates run it, and they bind **different actors** — none is redundant:
 | `.git/hooks/pre-commit` + `commit-msg` | a human, at COMMIT time | `set-leakscan --install-hooks` (marker-guarded, idempotent) |
 | `.git/hooks/pre-push` | a human, at push time | `set-leakscan --install-hooks`, or by hand |
 | `set-hook-leakscan` (`PreToolUse`, matcher `Bash`) | an agent, on `git commit` and `git push` | `.claude/settings.json` |
+
+**The agent gate must fail CLOSED** (B-270). Claude Code still runs a tool call whose hook
+crashes or is missing, unless the entry sets `"onFailure": "block"`. In any tree other than
+set-core's own, run `set-leakscan --install-claude-gate` and commit both files it writes. It
+installs `.claude/hooks/set-leakscan-gate`, which runs the scanner when it is installed. Without
+the scanner, it refuses only `git commit` / `git push` and lets every other Bash call run, so a
+clone without set-core still works. The flag also rewires the bare `set-hook-leakscan` entry to
+the shim, with `onFailure: "block"`.
 
 An agent can pass `-c core.hooksPath=` without meaning any harm, because **an instruction is
 not a constraint — what an agent cannot do is decided by the tools it holds.** A human can
