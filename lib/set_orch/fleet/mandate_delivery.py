@@ -145,6 +145,8 @@ def render_context(record: Mapping[str, Any]) -> str:
             "- Do what it asks, inside this project.",
             "- Answer on the bus with a reply LINKED to the request (its timestamp in `re:`). "
             "An unlinked reply does not close the request.",
+            "- A request that only reports or thanks and asks for nothing gets a one-line linked "
+            "answer and no further message: every reply wakes the sender again.",
             "- When nothing addressed to you is open, stop. The fleet closes a quiet desk on its own.",
         ]
         takeover = record.get("takeover")
@@ -174,8 +176,11 @@ def render_context(record: Mapping[str, Any]) -> str:
         ]
     lines += [
         "",
-        f"To reach another project yourself: `{ASK_COMMAND} <project> \"<request>\"`. It finds or "
-        "starts that project's desk and records the request.",
+        f"To reach another project yourself: `{ASK_COMMAND} <project> \"<request>\"` when it has to "
+        "do or answer something. It finds or starts that project's desk and records the request.",
+        f"A report, a thank-you or a notice that asks for nothing goes as `{ASK_COMMAND} <project> "
+        "\"<text>\" --fact` (add `--re <ts>` to close a request): it starts nothing and records "
+        "nothing. A plain request starts a whole agent just to answer \"nothing to do\".",
     ]
     return "\n".join(lines)
 

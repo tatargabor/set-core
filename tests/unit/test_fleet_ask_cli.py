@@ -229,3 +229,67 @@ def test_no_room_of_two_still_fails_the_engagement():
     code, out, err = _ask(api, SharedRoomsBus(dm_ok=False))
     assert code == 1 and "room` is required" in err
     assert ("POST", "/api/fleet/engagements/e-1/failed", {"reason": "send-failed"}) in api.calls
+
+
+# ── fleet-ask-fact: a message that asks for nothing starts nothing (B-259) ──────────────────
+
+class NoApi:
+    """Any dashboard call is the defect: resolution is what starts a desk."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, method, path, body, timeout):
+        self.calls.append((method, path, body))
+        raise AssertionError(f"--fact reached the dashboard: {method} {path}")
+
+
+def _tell(bus, **over):
+    out, err = io.StringIO(), io.StringIO()
+    args = dict(seat=SEAT, run=bus, out=out, err=err)
+    args.update(over)
+    code = ask_cli.tell("beta", f"done {MARKER}, thanks", **args)
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_a_fact_is_sent_as_a_fact_to_the_project_by_name_and_reports_where():
+    bus = Bus()
+    code, out, err = _tell(bus)
+    assert code == 0, err
+    assert bus.calls == [["sac", "send", "FACT", f"done {MARKER}, thanks", "--to", "beta"]]
+    assert "dm-alpha--beta" in out and "no desk was started" in out
+
+
+def test_a_fact_carries_the_link_it_closes():
+    bus = Bus()
+    code, _out, err = _tell(bus, re_ts="2026-11-28T19:04:29.000+01:00")
+    assert code == 0, err
+    assert bus.calls[0][-2:] == ["--re", "2026-11-28T19:04:29.000+01:00"]
+
+
+def test_a_refused_fact_fails_with_the_bus_reason():
+    code, _out, err = _tell(Bus(send_ok=False))
+    assert code == 1 and "no such seat" in err
+
+
+def test_main_fact_never_calls_the_dashboard(monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SESSION)
+    api, bus = NoApi(), Bus()
+    assert ask_cli.main(["beta", "done, thanks", "--fact"], http=api, run=bus) == 0
+    assert api.calls == []
+    assert [c[1:3] for c in bus.calls if c[1] == "send"] == [["send", "FACT"]]
+
+
+@pytest.mark.parametrize("extra", [["--question"], ["--subject", "x"]])
+def test_fact_refuses_the_asking_flags_and_sends_nothing(monkeypatch, extra, capsys):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SESSION)
+    api, bus = NoApi(), Bus()
+    assert ask_cli.main(["beta", "done", "--fact", *extra], http=api, run=bus) == 2
+    assert bus.calls == [] and api.calls == []
+
+
+def test_re_without_fact_is_a_usage_error(monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SESSION)
+    api, bus = NoApi(), Bus()
+    assert ask_cli.main(["beta", "x", "--re", "2026-11-28T19:04:29.000+01:00"], http=api, run=bus) == 2
+    assert bus.calls == [] and api.calls == []

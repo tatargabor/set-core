@@ -109,6 +109,23 @@ def test_a_desk_mandate_is_told_to_answer_with_a_linked_reply(store):
     assert "decline it once" not in text
 
 
+@pytest.mark.parametrize("kind", ["work", "desk"])
+def test_every_mandate_names_the_fact_route_and_that_it_starts_nothing(store, kind):
+    """fleet-ask-fact (B-259): the only route an agent was told about started a desk."""
+    text = mandate_delivery.render_context(_work(store, kind=kind, label=f"proj-a-{kind}"))
+    assert 'set-fleet-ask <project> "<request>"' in text
+    assert 'set-fleet-ask <project> "<text>" --fact' in text
+    assert "it starts nothing" in text and "--re <ts>" in text
+
+
+def test_a_desk_answers_a_bare_report_in_one_line(store):
+    text = mandate_delivery.render_context(
+        _work(store, kind="desk", goal="Answer requests addressed to proj-a", label="proj-a-desk"))
+    assert "only reports or thanks" in text and "one-line linked answer" in text
+    work = mandate_delivery.render_context(_work(store))
+    assert "one-line linked answer" not in work
+
+
 def test_absent_optional_fields_leave_no_empty_lines(store):
     text = mandate_delivery.render_context(_work(store, scope=None, done_when=None))
     assert "Scope:" not in text and "Change:" not in text and "Done when:" not in text

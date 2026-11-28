@@ -1,6 +1,7 @@
 """`set-fleet-ask` — ask another project for something, in one command.
 
     set-fleet-ask <project> "<request>" [--subject "…"] [--question]
+    set-fleet-ask <project> "<text>" --fact [--re <ts>]
     set-fleet-ask --list
 
 What it replaces: opening the other project by hand, telling that session to wait on the
@@ -15,6 +16,12 @@ bus, and then talking. What it does, in order:
 
 The request text goes to the bus and nowhere else. The dashboard is told only a short
 subject, and only if one is given.
+
+`--fact` is the other route, for a message that asks for nothing — a report, a thank-you, a
+notice. It sends a FACT addressed to the project by name and does none of the above: no
+resolution, no engagement, and so no desk is ever started for it (B-259, fleet-ask-fact).
+Measured 2026-11-28: a "done, thanks" report sent as a request cold-started two desks to
+answer "nothing to do", and a fleet-wide notice sent as 30 requests started about a dozen.
 
 Exit codes: 0 sent · 1 not sent (the reason is printed) · 2 usage · 3 this session has no
 bus seat.
@@ -167,6 +174,36 @@ def ask(project: str, text: str, *, seat: str, kind: str = "REQUEST", subject: O
     return 0
 
 
+def tell(project: str, text: str, *, seat: str, re_ts: Optional[str] = None,
+         run: Run = subprocess.run, out=None, err=None) -> int:
+    """Send a FACT to `project`, as this session. Never resolves, records or starts anything.
+
+    Addressed to the project by NAME, not to a desk seat: finding the seat is resolution, and
+    resolution is what starts a desk. The bus routes a project-addressed entry into the
+    relation room (opening it if needed), where the project's next session reads it.
+    """
+    out = sys.stdout if out is None else out
+    err = sys.stderr if err is None else err
+    argv = [SAC, "send", "FACT", text, "--to", project]
+    if re_ts:
+        argv += ["--re", re_ts]
+    try:
+        done = run(argv, capture_output=True, text=True, timeout=60)
+        sent = json.loads(done.stdout or "{}") if getattr(done, "returncode", 1) == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.warning("set-fleet-ask --fact: the bus send raised %s", type(exc).__name__)
+        done, sent = None, None
+    if not isinstance(sent, dict) or not sent.get("room") or not sent.get("ts"):
+        why = (getattr(done, "stderr", "") or "").strip().splitlines()[-1:] if done is not None else []
+        print(f"not sent — the bus refused the fact to {project}" + (f": {why[0]}" if why else ""),
+              file=err)
+        return 1
+    logger.info("set-fleet-ask --fact: %s -> %s in %s", seat, project, sent["room"])
+    print(f"fact sent to {project} in {sent['room']} at {sent['ts']} — no desk was started, "
+          "nothing waits for an answer.", file=out)
+    return 0
+
+
 def list_own(seat: str, *, http: Http = _http, out=None, err=None, as_json: bool = False) -> int:
     from urllib.parse import quote
 
@@ -201,10 +238,22 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
     parser.add_argument("request", nargs="?")
     parser.add_argument("--subject", help="a short label for the map (never the request itself)")
     parser.add_argument("--question", action="store_true", help="send a QUESTION instead of a REQUEST")
+    parser.add_argument("--fact", action="store_true",
+                        help="a report, thanks or notice that asks for nothing: sent as a FACT, "
+                             "starts no desk, records nothing")
+    parser.add_argument("--re", help="with --fact: the timestamp of the entry this one closes")
     parser.add_argument("--list", action="store_true", help="this session's engagements")
     parser.add_argument("--json", action="store_true", help="with --list: machine-readable")
     parser.add_argument("--from", dest="seat", help="this session's bus seat (default: looked up)")
     args = parser.parse_args(argv)
+    if args.fact and (args.question or args.subject):
+        print("--fact asks for nothing, so it takes neither --question nor --subject", file=sys.stderr)
+        parser.print_usage(sys.stderr)
+        return 2
+    if args.re and not args.fact:
+        print("--re goes with --fact", file=sys.stderr)
+        parser.print_usage(sys.stderr)
+        return 2
 
     seat = args.seat or own_seat(os.environ.get("CLAUDE_CODE_SESSION_ID"), run=run)
     if not seat:
@@ -216,6 +265,8 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
     if not args.project or not (args.request or "").strip():
         parser.print_usage(sys.stderr)
         return 2
+    if args.fact:
+        return tell(args.project, args.request, seat=seat, re_ts=args.re, run=run)
     return ask(args.project, args.request, seat=seat,
                kind="QUESTION" if args.question else "REQUEST", subject=args.subject,
                http=http, run=run)
