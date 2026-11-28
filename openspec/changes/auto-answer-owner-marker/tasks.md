@@ -6,5 +6,5 @@
 
 ## 2. Rollout
 
-- [ ] 2.1 Ask the owner's channel project over the bus to route `auto_answer.status == "owner"` to a separate channel or with a mention (its choice) [REQ: every-forwarded-question-says-first-who-decides-it]
+- [x] 2.1 Ask the owner's channel project over the bus to route `auto_answer.status == "owner"` to a separate channel or with a mention (its choice) [REQ: every-forwarded-question-says-first-who-decides-it] — sent 2026-11-28 as engagement `e-447bfcc70e2f` to the channel project's desk; its routing change is its own
 - [ ] 2.2 Live: the next relayed question that the decider cannot answer arrives on the channel with `🔴 YOU DECIDE` as its first line [REQ: every-forwarded-question-says-first-who-decides-it]
