@@ -176,14 +176,18 @@ Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk
    his call, item by item. The set-core part (historic paragraphs of `CLAUDE.md` into the docs
    they cite, `sentinel-autonomy.md` of the retired engine, `MEMORY.md` entries about the
    retired engine's runs) is prepared, not done.
-6. ▶ **Make provider failure visible (B-257)** — a watchdog finding on `429 [1113]/[1302]` in
-   recent transcripts. Narrowed in review: the usage poller already reads the GLM credit
-   window live; what is missing is the finding and a history.
+6. ✅ **Make provider failure visible (B-257)** — `3e3883f8`: watchdog probe `provider-refusal`
+   (every 10 min, last hour; `[1113]` is a fail at once). Run over the past week it finds the
+   GLM outage of 11-24..27. Still open: a stored history of the GLM credit window, and logging
+   an Anthropic fallback at GLM call sites.
 7. ⏸ **Route bounded work to GLM, with a fallback** — read-only search subagents to Sonnet or
    GLM, a GLM pre-pass before an auto-answer fork. The review adds a precondition: GLM ran out
    of credit for three days this week, so a call site moves only together with a fallback that
    reads the credit window the poller already measures.
-8. ▶ **Refuse obvious outward-step questions before the auto-answer fork** (~35 forks a week).
+8. ✗ **Dropped: refusing outward-step questions before the auto-answer fork.** The exclusion
+   reads the CHOSEN answer (owner's decision 2026-11-24: block only when the chosen answer is
+   itself the outward step), and the choice exists only after the fork. A pre-fork filter would
+   either override that decision or save ~35 forks ≈ 7 M tokens a week (~0.4 %).
 9. **Re-measure in one week** with the same method, weighted, and append the result here.
 
 What the review removed: an auto-answer pre-check at a lower effort ON THE FORK (it would
