@@ -18,8 +18,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set-hook-leakscan",
-            "timeout": 30
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-leakscan\"",
+            "timeout": 30,
+            "onFailure": "block"
           },
           {
             "type": "command",

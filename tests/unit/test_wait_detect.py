@@ -270,3 +270,45 @@ def test_a_dead_capture_pid_does_not_silence_the_detector(tmp_path):
     data = _dictation(tmp_path, proc.pid)
     out = wd.decide(data, get=config(), classifier=lambda m: "WAITING")
     assert out == {"decision": "block", "reason": wd.REASON}
+
+
+def _with_tasks(message, tasks):
+    data = stop_input(message)
+    data["background_tasks"] = tasks
+    return data
+
+
+INBOX_WATCH = {"id": "b1", "type": "shell", "status": "running",
+               "command": "SET_AGENT_NAME=set-core node /x/set-agent-comm/bin/sac.mjs wait --once"}
+
+
+def test_own_background_work_is_a_self_wait_without_the_classifier_b220(tmp_path):
+    """B-220, measured 2026-11-28: "the workers run; when they finish I continue" was read
+    WAITING while a background shell and a subagent were live. The Stop payload's
+    `background_tasks` decides it deterministically: SELF, no classifier call, no re-ask."""
+    spy = Spy("WAITING")
+    hook = _with_tasks("A workerek futnak. Ha végeztek, folytatom.",
+                       [{"id": "b2", "type": "shell", "status": "running", "command": "./run.sh A docs/A"},
+                        {"id": "a3", "type": "subagent", "status": "running", "agent_type": "Explore"}])
+    assert wd.decide(hook, get=config(), classifier=spy, env={}, base=tmp_path) is None
+    assert spy.calls == []
+    assert wd.read_verdict(hook["session_id"], tmp_path)["verdict"] == "SELF"
+
+
+def test_the_standing_inbox_watch_does_not_count_as_own_work(tmp_path):
+    """The bus inbox watch runs in every enrolled session; counting it would silence the
+    detector everywhere. A real wait with only the watch live is still re-asked."""
+    spy = Spy("WAITING")
+    hook = _with_tasks(WAIT, [INBOX_WATCH])
+    assert wd.decide(hook, get=config(), classifier=spy, env={}, base=tmp_path)["decision"] == "block"
+    assert spy.calls == [WAIT]
+
+
+@pytest.mark.parametrize("field", [None, [], "garbage", [None, 3]])
+def test_missing_or_malformed_background_tasks_falls_back_to_the_classifier(tmp_path, field):
+    spy = Spy("WAITING")
+    hook = stop_input()
+    if field is not None:
+        hook["background_tasks"] = field
+    assert wd.decide(hook, get=config(), classifier=spy, env={}, base=tmp_path)["decision"] == "block"
+    assert spy.calls == [WAIT]

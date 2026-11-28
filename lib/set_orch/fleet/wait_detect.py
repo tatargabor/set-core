@@ -24,6 +24,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -182,6 +183,35 @@ def classify(message: str, get=local_config.get) -> Optional[str]:
     return word
 
 
+#: A background task that is ALWAYS running in a bus-enrolled session — the inbox watch
+#: (`sac … wait --once`, started by the SessionStart hook's instruction). It wakes the
+#: session only for mail, so it is not work the turn waits for; counting it would silence
+#: the detector in every enrolled session.
+STANDING_WATCH = re.compile(r"\bsac(?:\.mjs)?\b.*\bwait\b")
+
+
+def own_background_work(hook_input: Dict[str, Any]) -> list:
+    """The in-flight tasks of this session that its own notification will wake it for.
+
+    B-220: Claude Code's Stop payload carries `background_tasks` "to distinguish 'session is
+    done' from 'session is paused waiting for background work to wake it back up'" (hooks
+    reference, Stop input). A turn that ends while one of these runs is not waiting on the
+    user: the task's completion starts the next turn, and that turn's end is judged again.
+    Missing or malformed field → [] (the classifier decides, as before).
+    """
+    tasks = hook_input.get("background_tasks")
+    if not isinstance(tasks, list):
+        return []
+    own = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        if STANDING_WATCH.search(str(task.get("command") or "")):
+            continue
+        own.append(task)
+    return own
+
+
 def dictation_live(hook_input: Dict[str, Any]) -> bool:
     """True while a dictation capture scoped to this session runs (its PID file names a live pid).
 
@@ -252,6 +282,15 @@ def decide(hook_input: Dict[str, Any], *, get=local_config.get,
     if dictation_live(hook_input):
         logger.info("wait detect [%s]: a dictation runs in this session; the user is at the terminal", sid)
         _record(hook_input, "SKIPPED", base)
+        return None
+    own = own_background_work(hook_input)
+    if own:
+        # Deterministic SELF: no classifier call. Measured 2026-11-28: a short status line
+        # ("the workers run; when they finish I continue") was read WAITING by the classifier
+        # while a background shell and a subagent were live.
+        logger.info("wait detect [%s]: %d background task(s) of its own running (%s); not a wait on the user",
+                    sid, len(own), ",".join(sorted({str(t.get("type") or "?") for t in own})))
+        _record(hook_input, "SELF", base)
         return None
     verdict = (classifier or (lambda m: classify(m, get)))(message)
     _record(hook_input, verdict if verdict in VERDICTS else "UNKNOWN", base)
