@@ -62,6 +62,16 @@ def test_detail_of_an_abstained_question(world):
     assert d["teach"]["allowed"] is True
 
 
+def test_detail_carries_the_multi_flag_and_defaults_it_false(world):
+    """B-273 (relay-board-multi-select): the board collects instead of one-click sending."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world)
+    pending(world, multi=True)
+    assert api.question_relay_detail(CID)["decider"]["questions"][0]["multi"] is True
+    pending(world)  # a record written before the flag existed: absent reads as single-choice
+    assert api.question_relay_detail(CID)["decider"]["questions"][0]["multi"] is False
+
+
 def test_detail_without_a_decider_record_is_outline_only_and_not_teachable(world):
     """AC-2."""
     from set_orch.api import fleet_relay_teach as api

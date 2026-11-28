@@ -68,29 +68,32 @@ consumer's name, path, or content.
 
 ## Open
 
-### B-273 — a multi-select question on the Now card is answered by the FIRST option tap: the card has no select-then-send for multi, and the `multi` flag never reaches it
+### B-273 — a multi-select question is answered by the FIRST option tap on the relay board: a single-question call is sent by the click itself, so one question that allows several choices goes out on the first one
 - **state:** open
 - **reported:** 2026-11-29 by the user, in chat: *„ha multiple choice választó van, akkor is, amint az elsőt megnyomom, már küldi is vissza a terminálnak. pedig multiple esetén külön küldés gomb kellene"*.
-- **measured:** the flag EXISTS at the relay and is dropped on the way to the card.
-  `question_relay.build_envelope` carries `"multi": bool(q.get("multiSelect"))` per question
-  (`lib/set_orch/fleet/question_relay.py:488`). The owner-queue contract has no field for it
-  (`OPTIONAL_FIELDS`, `lib/set_orch/fleet/owner_queue.py:50` — options are `{id,label}` only), the
-  publisher's item builder drops it (the publisher project's `scripts/owner-queue.mjs`, `validItem`
-  — no `multi` anywhere in the item shape), and the card answers on tap:
-  `web/src/pages/Now.tsx:447` `onClick={() => keep({ action: 'answer', option: o.id })}` — one tap,
-  one `POST /api/fleet/now/act` `answer`, and `deliver_answer`
-  (`lib/set_orch/api/now.py:492`) writes the single question's answer at once, so the carrier
-  returns it to the terminal immediately. The Discord route is NOT affected: `relay_discord.decide`
+- **measured:** the failing surface is the RELAY BOARD, found after a first, partly unmeasured
+  diagnosis was corrected by the publisher project's desk (their measurement: no relay envelope
+  ever reaches the owner queue — a relayed question arrives there only as a framework line with
+  no options, so the earlier "the publisher's item builder drops it" link was wrong; it is kept
+  here because a correction that is not recorded is not a correction).
+  `web/src/lib/fleetRelayBoard.ts:42` `oneClick()` returns true for any non-permission call with
+  exactly one question — a multiSelect question IS one question — and the board's own header
+  documents the rule (`FleetRelayBoard.tsx:16`): *„A single-question call is sent by the option
+  click itself"*. The detail API does not carry the envelope's per-question `multi` flag
+  (`question_relay.build_envelope` sends it, `lib/set_orch/api/fleet_relay_teach.py:63` drops it),
+  so the board cannot know to collect. The Discord route is NOT affected: `relay_discord.decide`
   collects numbers and only ✅ closes on a multi question.
 - **fail direction:** premature, silently lossy answer. The agent receives ONE selected option for
   a question that allowed several; the owner's remaining choices are dropped with no indication
   that anything was cut.
-- **fixed when:** a multi question on the card offers option toggles plus a separate Send button;
-  the answer is delivered only on Send and carries every selected label (the AskUserQuestion
-  multi-select shape); a single-tap answer still works unchanged for non-multi questions. That
-  needs the contract to carry the flag (`owner-queue-contract`), the card to render it, and the
-  publisher project to pass it from the relay envelope through its item. Red→green: a card
-  test drives a multi item, taps two options, asserts nothing was sent until Send.
+- **fixed when:** the board's detail carries `multi` per question; on a multi question the option
+  clicks select (click again to unselect) and a separate Send posts the answer only when used,
+  carrying every selected label (the AskUserQuestion multi-select shape); non-multi questions keep
+  the one-click answer and several-question calls keep send-all. Red→green: a board test drives a
+  one-question multi call, taps two options, asserts nothing was sent until Send.
+- **beside it, kept:** the owner-queue contract half (`optionsMulti` + `options` answer payload)
+  and the publisher project's matching side (their commit 8139d31, self-test 125/125) — for
+  ranker-made multi decisions on the Now card, not the relay path. Change `now-card-multi-select`.
 
 
 - **state:** open. Reported 2026-11-29 by set-core#0cd8097e, after the owner pointed out that the model routing had changed.

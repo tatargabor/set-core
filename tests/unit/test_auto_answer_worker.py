@@ -44,8 +44,8 @@ def cfg(**over):
     return lambda key, project=None, default=None: store.get(key, default)
 
 
-def envelope(base: Path, text=SECRET, options=("TEAL", "ORANGE"), keys=("Q1",)):
-    return {"questions": [{"id": CID, "key": k, "question": text, "optionsList": list(options), "multi": False,
+def envelope(base: Path, text=SECRET, options=("TEAL", "ORANGE"), keys=("Q1",), multi=False):
+    return {"questions": [{"id": CID, "key": k, "question": text, "optionsList": list(options), "multi": multi,
                            "audience": "DEV", "source": "proj · 47f1763f", "valasz_tar": str(base / "answers")}
                           for k in keys]}
 
@@ -375,6 +375,16 @@ def test_the_pending_record_shows_the_proposal_while_it_waits(tmp_path):
     p = seen["p"][0]
     assert p["state"] == "proposed" and p["write_at"] == pytest.approx(r.start + 60, abs=1)
     assert p["questions"][0]["choice"] == "TEAL" and p["questions"][0]["tier"] == "decided"
+    assert p["questions"][0]["multi"] is False
+
+
+def test_the_pending_record_carries_the_multi_flag(tmp_path):
+    """B-273: the board learns a question is multi-select from the pending record — the same
+    chain that carries the options."""
+    seen = {}
+    r = Relay(tmp_path, decided(), events={5: lambda rl: seen.update(p=aw.list_pending(rl.base))})
+    r.work(payload=json.dumps(envelope(tmp_path, multi=True)))
+    assert seen["p"][0]["questions"][0]["multi"] is True
 
 
 def test_an_excluded_proposal_sent_by_the_operator_is_logged_as_their_answer(tmp_path):

@@ -18,6 +18,8 @@ export interface DetailQuestion {
   key: string | null
   question: string
   options: string[]
+  /** B-273: several of `options` may be chosen together — collected, sent by Send, never by a click. */
+  multi: boolean
   outcome: string | null
   reason: string
   choice: string | null
@@ -73,6 +75,7 @@ export function parseDetail(d: unknown): RelayDetail | null {
         key: strOrNull(q.key),
         question: str(q.question),
         options: Array.isArray(q.options) ? q.options.filter((x): x is string => typeof x === 'string') : [],
+        multi: q.multi === true,
         outcome: strOrNull(q.outcome),
         reason: str(q.reason),
         choice: strOrNull(q.choice),

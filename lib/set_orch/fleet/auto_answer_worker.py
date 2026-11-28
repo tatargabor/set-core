@@ -524,7 +524,8 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
         "write_at": write_at, "state": "proposed" if allowed else "forwarded", "cancelled": False,
         "method": decision.method,
         "questions": [{
-            "key": q.key, "question": q.text, "options": q.options, "outcome": outcome[q.key],
+            "key": q.key, "question": q.text, "options": q.options, "multi": q.multi,
+            "outcome": outcome[q.key],
             "reason": reasons[q.key],
             **({"choice": decision.answers[q.key].choice, "tier": decision.answers[q.key].tier,
                 "confidence": decision.answers[q.key].confidence,

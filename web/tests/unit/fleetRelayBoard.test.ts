@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  answerable, boardChoices, composeAnswer, oneClick, PERMISSION_ANSWERS, permissionButtons, readyToSend, rowStatus, statusCounts, taughtLine, verdictSentence,
+  answerable, boardChoices, composeAnswer, composeMulti, oneClick, PERMISSION_ANSWERS, permissionButtons, readyToSend, rowStatus, statusCounts, taughtLine, verdictSentence,
 } from '../../src/lib/fleetRelayBoard'
 import type { WaitingQuestion } from '../../src/lib/fleetRelay'
 import { parseDetail, type DetailQuestion } from '../../src/lib/fleetRelayTeach'
@@ -163,5 +163,36 @@ describe('fleet-relay-board row status', () => {
       rowStatus(w({ auto_on: false, auto_off: 'off' }), null, false, 120),
     ])
     expect(c.map(x => [x.key, x.n])).toEqual([['yours', 2], ['reading', 1]])
+  })
+})
+
+describe('fleet-relay-board: a multi-select question is collected, not sent by the first pick (B-273)', () => {
+  it('a multi question is never one-click, a single-choice one still is', () => {
+    expect(oneClick(detail([q({ multi: true })]))).toBe(false)
+    expect(oneClick(detail([q()]))).toBe(true)
+    expect(oneClick(detail([q({ multi: true }), q({ key: 'Q2', multi: true })]))).toBe(false)
+  })
+
+  it('an absent or false multi flag reads as single-choice', () => {
+    expect(oneClick(detail([q({ multi: false })]))).toBe(true)
+  })
+
+  it('the multi answer joins every pick in option order, comma-separated, with the note after', () => {
+    const order = ['Alpha', 'Beta', 'Gamma']
+    expect(composeMulti(['Gamma', 'Alpha'], order, undefined)).toBe('Alpha, Gamma')
+    expect(composeMulti(['Beta', 'Alpha'], order, 'only these two')).toBe('Alpha, Beta — only these two')
+    expect(composeMulti([], order, 'saját válasz')).toBe('saját válasz')
+    expect(composeMulti([], order, '')).toBe('')
+    expect(composeMulti(undefined, order, undefined)).toBe('')
+  })
+
+  it('a pick outside the option order still travels, after the ordered ones', () => {
+    expect(composeMulti(['Do B instead', 'Alpha'], ['Alpha', 'Beta'], undefined)).toBe('Alpha, Do B instead')
+  })
+
+  it('a one-question multi call is ready only with a pick or a note', () => {
+    expect(readyToSend([composeMulti([], ['A'], '')], 1)).toBe(false)
+    expect(readyToSend([composeMulti(['A'], ['A'], '')], 1)).toBe(true)
+    expect(readyToSend([composeMulti([], ['A'], 'note')], 1)).toBe(true)
   })
 })

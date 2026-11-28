@@ -38,9 +38,10 @@ export function boardChoices(q: DetailQuestion): BoardChoice[] {
   return out
 }
 
-/** Whether a choice on this call answers the agent at once. */
+/** Whether a choice on this call answers the agent at once. A multi question never does (B-273). */
 export function oneClick(d: RelayDetail): boolean {
-  return d.kind !== 'permission' && !d.release_requested && (d.decider?.questions.length ?? 0) === 1
+  const qs = d.decider?.questions ?? []
+  return d.kind !== 'permission' && !d.release_requested && qs.length === 1 && qs[0].multi !== true
 }
 
 /** The two fixed answers of a permission prompt — the hook allows only the literal first one. */
@@ -100,6 +101,21 @@ export function composeAnswer(pick: string | undefined, note: string | undefined
   const n = (note ?? '').trim()
   if (p && n) return `${p} — ${n}`
   return p || n
+}
+
+/**
+ * The answer a multi question sends (B-273): every picked option, in the question's own option
+ * order, comma-joined — the multi-select answer shape the agent's own terminal submits — with a
+ * written note travelling after the picks as it does beside a single pick.
+ */
+export function composeMulti(picked: readonly string[] | undefined, order: readonly string[], note: string | undefined): string {
+  const set = new Set((picked ?? []).map(p => p.trim()).filter(Boolean))
+  const picks = order.filter(o => set.has(o.trim()) || set.has(o))
+  if (set.size > picks.length) picks.push(...[...set].filter(p => !picks.includes(p)))
+  const n = (note ?? '').trim()
+  const joined = picks.join(', ')
+  if (joined && n) return `${joined} — ${n}`
+  return joined || n
 }
 
 export interface TaughtResult {

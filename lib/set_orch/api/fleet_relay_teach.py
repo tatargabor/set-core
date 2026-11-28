@@ -61,6 +61,7 @@ def _detail(call_id: str) -> Dict[str, Any]:
                              and isinstance(pending.get("write_at"), (int, float)) else None),
             "questions": [{
                 "key": q.get("key"), "question": q.get("question") or "", "options": q.get("options") or [],
+                "multi": q.get("multi") is True,
                 "outcome": q.get("outcome"), "reason": q.get("reason") or "",
                 "choice": q.get("choice"), "tier": q.get("tier"), "confidence": q.get("confidence"),
                 "references": [{"kind": r.get("kind"), "quote": r.get("quote"),
