@@ -181,6 +181,20 @@ def test_classify_runs_headless_without_hooks_and_with_the_guard(tmp_path, monke
     assert guard == "1"
 
 
+def test_classify_starts_lean_and_at_low_effort(tmp_path, monkeypatch):
+    """The default start loads the global instructions and was wrong 6 of 20 (2026-11-28)."""
+    seen = tmp_path / "seen"
+    body = f'printf "%s\\n" "$@" > {seen}; cat >/dev/null; echo DONE\n'
+    monkeypatch.setenv("PATH", _fake_claude(tmp_path, body) + os.pathsep + os.environ["PATH"])
+    assert wd.classify("x", get=config()) == "DONE"
+    argv = seen.read_text().split("\n")
+    for flag in ("--strict-mcp-config", "--tools", "--setting-sources", "--system-prompt"):
+        assert flag in argv, flag
+    assert argv[argv.index("--setting-sources") + 1] == ""
+    assert argv[argv.index("--tools") + 1] == ""
+    assert argv[argv.index("--effort") + 1] == "low"
+
+
 def test_logs_carry_no_message_text(tmp_path, monkeypatch, caplog):
     caplog.set_level("DEBUG", logger="set_orch.fleet.wait_detect")
     monkeypatch.setenv("PATH", _fake_claude(tmp_path, "cat >/dev/null; echo 'Multi-Output weird'\n")

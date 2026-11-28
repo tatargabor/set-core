@@ -3,6 +3,7 @@ name: gui-tester
 description: Run GUI tests and report results. Use after GUI changes to verify nothing is broken.
 tools: Bash, Read, Grep, Glob
 model: haiku
+effort: low
 maxTurns: 5
 ---
 

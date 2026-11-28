@@ -3,6 +3,7 @@ name: code-reviewer
 description: Review code changes for quality, patterns, and security. Use after implementing features or before committing.
 tools: Read, Grep, Glob
 model: sonnet
+effort: medium
 ---
 
 You are a code reviewer for the set-core project. Review the code changes focusing on:

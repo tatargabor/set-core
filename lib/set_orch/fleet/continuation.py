@@ -194,7 +194,7 @@ def suggest(message: str, get: qr.Getter = local_config.get,
     prompt = SUGGEST_PROMPT + message[-wd.MAX_CHARS:]
     if opening:
         prompt += GOAL_PROMPT + opening[:OPENING_MAX]
-    out = wd.run_headless(prompt, get, SUGGEST_TIMEOUT_S, label="suggester")
+    out = wd.run_headless(prompt, get, SUGGEST_TIMEOUT_S, label="suggester", effort="medium")
     if out is None:
         return None
     parsed = parse_suggestions(out)

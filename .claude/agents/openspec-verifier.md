@@ -3,6 +3,7 @@ name: openspec-verifier
 description: Verify that implementation matches OpenSpec change artifacts. Use before archiving a change.
 tools: Read, Grep, Glob, Bash
 model: sonnet
+effort: medium
 ---
 
 You verify that an OpenSpec change's implementation matches its artifacts.

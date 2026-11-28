@@ -40,6 +40,18 @@ DEFAULT_MODEL = "haiku"
 CLASSIFY_TIMEOUT_S = 25          # inside the hook entry's 60 s
 MAX_CHARS = 4000                 # the end of the message is where a wait lives
 GUARD_ENV = "SET_WAIT_DETECT_CLASSIFIER"
+#: A one-decision headless call starts LEAN: no settings files (so no CLAUDE.md, rules, memory
+#: index or skill list), no tools, no MCP, a one-line system prompt. The prompt it is sent is
+#: self-contained. Measured 2026-11-28 on haiku with this module's PROMPT, 5 real-shaped
+#: messages x 4 runs each: the default start read ~40 000 context tokens per call and was WRONG
+#: 6 of 20 times (a SELF wait read as WAITING 4 of 4, so the agent would have been told to ask
+#: the user a question it did not have; a status report read as WAITING once) — the global
+#: instructions it loaded pulled the verdict. The lean start read ~920 tokens and was right
+#: 20 of 20; a single call cost 0.00012 USD against 0.0054.
+LEAN_HEADLESS_ARGS = ("--strict-mcp-config", "--tools", "", "--setting-sources", "",
+                      "--system-prompt", "You are a classifier inside a tool. Follow the user message exactly.")
+#: Effort per purpose: one word out of three needs no deliberation; the suggester composes.
+CLASSIFY_EFFORT = "low"
 #: A set-copilot dictation scoped to the session (`/ds` sets SET_COPILOT_DIR to this folder
 #: under the session's cwd) keeps its capture PID here. While it lives, the user is at the
 #: microphone and ends it with `/dd` typed in this terminal — not on a phone.
@@ -117,7 +129,7 @@ def _record(hook_input: Dict[str, Any], verdict: str, base: Optional[Path]) -> N
 
 
 def run_headless(prompt: str, get=local_config.get, timeout: float = CLASSIFY_TIMEOUT_S,
-                 label: str = "classifier") -> Optional[str]:
+                 label: str = "classifier", effort: str = CLASSIFY_EFFORT) -> Optional[str]:
     """One headless model call: hooks disabled, no session persisted, `cwd=/`, the guard env
     set. Returns stdout, or None on any failure (logged with the outcome and the latency,
     never the text)."""
@@ -127,7 +139,7 @@ def run_headless(prompt: str, get=local_config.get, timeout: float = CLASSIFY_TI
         return None
     model = qr._text(get(KEY_MODEL)) or DEFAULT_MODEL
     cmd = [exe, "-p", "--model", model, "--settings", json.dumps({"disableAllHooks": True}),
-           "--no-session-persistence"]
+           "--no-session-persistence", *LEAN_HEADLESS_ARGS, "--effort", effort]
     env = {**os.environ, GUARD_ENV: "1"}
     t0 = time.monotonic()
     try:

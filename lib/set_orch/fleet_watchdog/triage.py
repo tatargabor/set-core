@@ -92,8 +92,11 @@ def run_glm(prompt: str, timeout: float = TIMEOUT_S) -> Optional[str]:
     if not exe:
         logger.warning("watchdog triage: no set-glm on PATH; findings stay untriaged")
         return None
+    # Lean start, as the wait-detect classifier (its LEAN_HEADLESS_ARGS carries the measurement):
+    # the triage prompt is self-contained, and GLM's credit window is spent on the baseline otherwise.
+    from ..fleet.wait_detect import LEAN_HEADLESS_ARGS
     cmd = [exe, "-p", "--output-format", "json", "--settings", json.dumps({"disableAllHooks": True}),
-           "--no-session-persistence"]
+           "--no-session-persistence", *LEAN_HEADLESS_ARGS]
     t0 = time.monotonic()
     try:
         res = subprocess.run(cmd, input=prompt, text=True, capture_output=True, timeout=timeout,
