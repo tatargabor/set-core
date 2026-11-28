@@ -501,8 +501,97 @@ def probe_doctor_delta(ctx: Context, fetch=_doctor_records) -> List[Finding]:
     return out
 
 
+# ---------------------------------------------------------------------------------------
+# provider-refusal (B-257)
+# ---------------------------------------------------------------------------------------
+
+#: A provider that refuses requests writes a `<synthetic>` assistant record into the
+#: transcript, e.g. `API Error: Request rejected (429) · [1113][Insufficient balance or no
+#: resource package…]`. Measured 2026-11-24..27: GLM refused with [1113] for three days, then
+#: [1302] (rate limit), and the work routed to it simply stopped — nothing reported it.
+PROVIDER_WINDOW_S = 3600
+PROVIDER_COUNT = 3
+PROVIDER_TAIL = 256 << 10
+#: Codes that mean the account cannot serve at all until somebody acts (balance, package).
+PROVIDER_BLOCKING_CODES = {"1113"}
+_REFUSAL = re.compile(r"API Error:[^\n]{0,40}?\b429\b(?:[^\n\[]{0,8}\[(\d{3,5})\])?")
+
+
+def _record_text(rec: Dict[str, Any]) -> str:
+    content = (rec.get("message") or {}).get("content")
+    if isinstance(content, list):
+        return " ".join(str(b.get("text", "")) for b in content if isinstance(b, dict))[:400]
+    return str(content or "")[:400]
+
+
+def scan_refusals(records: List[Dict[str, Any]], now: float, window_s: float) -> List[Tuple[str, str, float]]:
+    """`(provider, code, ts)` for each provider refusal in the window. The provider is read from
+    the last real model that answered before the refusal (`glm-*` → glm, `claude-*` → anthropic)."""
+    out: List[Tuple[str, str, float]] = []
+    provider = "unknown"
+    for rec in records:
+        if rec.get("type") != "assistant":
+            continue
+        model = str((rec.get("message") or {}).get("model") or "")
+        if model and model != "<synthetic>":
+            provider = "glm" if model.startswith("glm") else "anthropic" if model.startswith("claude") else model.split("-")[0]
+            continue
+        if model != "<synthetic>":
+            continue
+        ts = _parse_ts(rec.get("timestamp"))
+        if ts is None or now - ts > window_s:
+            continue
+        m = _REFUSAL.search(_record_text(rec))
+        if not (m or (rec.get("isApiErrorMessage") and rec.get("apiErrorStatus") == 429)):
+            continue
+        who = provider
+        if who == "unknown":
+            # A run refused on its FIRST request has no answering model to read. The request id
+            # tells the two apart (measured 2026-11-28): Anthropic's start `req_`, the GLM
+            # gateway's are a bare date-prefixed hex string.
+            rid = str(rec.get("requestId") or "")
+            who = "anthropic" if rid.startswith("req_") else "non-anthropic" if rid else "unknown"
+        out.append((who, (m.group(1) if m else None) or "429", ts))
+    return out
+
+
+def probe_provider_refusal(ctx: Context) -> List[Finding]:
+    window = _int(ctx.get, "watchdog.provider_refusal.window_s", PROVIDER_WINDOW_S)
+    limit = _int(ctx.get, "watchdog.provider_refusal.count", PROVIDER_COUNT)
+    root = Path(os.path.expanduser("~")) / ".claude" / "projects"
+    if not root.is_dir():
+        return [unmeasured("provider-refusal", "transcripts", "no ~/.claude/projects")]
+    groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    scanned = 0
+    for path in root.rglob("*.jsonl"):
+        try:
+            if ctx.now - path.stat().st_mtime > window:
+                continue
+            scanned += 1
+            hits = scan_refusals(read_tail(path, PROVIDER_TAIL), ctx.now, window)
+        except OSError:
+            continue
+        for provider, code, ts in hits:
+            g = groups.setdefault((provider, code), {"count": 0, "files": set(), "last": 0.0})
+            g["count"] += 1
+            g["files"].add(path.name)
+            g["last"] = max(g["last"], ts)
+    logger.debug("provider-refusal: %d transcripts in the window, %d refusal groups", scanned, len(groups))
+    out: List[Finding] = []
+    for (provider, code), g in sorted(groups.items()):
+        if g["count"] < limit and code not in PROVIDER_BLOCKING_CODES:
+            continue
+        severity = "fail" if code in PROVIDER_BLOCKING_CODES else "warn"
+        out.append(Finding("provider-refusal", severity, f"provider:{provider}:{code}",
+                           f"{provider} refused {g['count']} request(s) in {int(window // 60)} min (429 [{code}])",
+                           {"provider": provider, "code": code, "count": g["count"], "sessions": len(g["files"]),
+                            "last_age_min": int((ctx.now - g["last"]) // 60)}, owner_hint="set-core"))
+    return out
+
+
 register(Probe("wake-storm", 600, probe_wake_storm, "idle sessions woken by the bus without a human prompt"))
 register(Probe("auto-clear-miss", 300, probe_auto_clear_miss, "sessions above the auto-clear threshold that never clear"))
 register(Probe("relay-hold", 300, probe_relay_hold, "relayed questions held past a bound"))
 register(Probe("service-health", 300, probe_service_health, "set-web, the owner, the bus, failed and inactive units"))
+register(Probe("provider-refusal", 600, probe_provider_refusal, "a model provider refusing requests (balance, rate limit)"))
 register(Probe("doctor-delta", 1800, probe_doctor_delta, "new fail records in set-doctor --json, module doctors included"))

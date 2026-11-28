@@ -648,3 +648,63 @@ def test_a_measured_owner_hint_outranks_the_model():
     assert wd_dispatch.owner_of({"owner_hint": "some-module", "triage": {"owner": "set-core"}}) == "set-core"
     # the model naming no registered project is no owner at all
     assert wd_dispatch.owner_of({"triage": {"owner": "made-up"}}) is None
+
+
+# --- provider-refusal (B-257) ------------------------------------------------------------
+
+def _iso(ts):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _answer(model, ts):
+    return {"type": "assistant", "timestamp": _iso(ts), "message": {"model": model, "content": [{"type": "text", "text": "ok"}]}}
+
+
+def _refusal(ts, code="1113"):
+    text = f"API Error: Request rejected (429) · [{code}][Insufficient balance or no resource package. Please recharge.]"
+    return {"type": "assistant", "timestamp": _iso(ts), "message": {"model": "<synthetic>", "content": [{"type": "text", "text": text}]}}
+
+
+def _transcript(home, recs, name="s1.jsonl"):
+    d = home / ".claude" / "projects" / "-some-tree"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / name
+    p.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+    os.utime(p, (NOW - 60, NOW - 60))
+    return p
+
+
+def test_provider_refusal_reports_a_glm_balance_refusal_at_once(tmp_path, monkeypatch):
+    """Measured 2026-11-24..27: one [1113] already means the account cannot serve."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _transcript(tmp_path, [_answer("glm-5.3-flash", NOW - 900), _refusal(NOW - 300)])
+    out = P.probe_provider_refusal(Context(now=NOW, get=cfg()))
+    assert [(f.severity, f.subject) for f in out] == [("fail", "provider:glm:1113")]
+    assert out[0].evidence["count"] == 1 and out[0].evidence["sessions"] == 1
+
+
+def test_provider_refusal_counts_rate_limits_and_ignores_old_ones(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    recs = [_answer("glm-5.3-flash", NOW - 9000), _refusal(NOW - 8000, "1302")]  # outside the hour
+    recs += [_refusal(NOW - 60 * i, "1302") for i in (5, 4, 3)]
+    _transcript(tmp_path, recs)
+    out = P.probe_provider_refusal(Context(now=NOW, get=cfg()))
+    assert [(f.severity, f.subject, f.evidence["count"]) for f in out] == [("warn", "provider:glm:1302", 3)]
+
+
+def test_provider_refusal_quiet_below_the_count_and_on_other_synthetic_records(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    other = {"type": "assistant", "timestamp": _iso(NOW - 100),
+             "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "No response requested."}]}}
+    _transcript(tmp_path, [_answer("claude-opus-5-5", NOW - 900), _refusal(NOW - 200, "1302"), other])
+    assert P.probe_provider_refusal(Context(now=NOW, get=cfg())) == []
+
+
+def test_provider_refusal_names_the_provider_of_a_run_refused_on_its_first_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    rec = _refusal(NOW - 120)
+    rec.update({"requestId": "20261126041746504e01f69f644d84", "isApiErrorMessage": True, "apiErrorStatus": 429})
+    _transcript(tmp_path, [rec])
+    out = P.probe_provider_refusal(Context(now=NOW, get=cfg()))
+    assert [f.subject for f in out] == ["provider:non-anthropic:1113"]
