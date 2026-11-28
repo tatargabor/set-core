@@ -76,13 +76,24 @@ def _http(method: str, path: str, body: Optional[Dict[str, Any]], timeout: float
 
 
 def own_seat(session_id: Optional[str], *, run: Run = subprocess.run) -> Optional[str]:
-    """This session's seat on the bus, from the bus's own machine-readable list."""
-    if not session_id:
-        return None
+    """This session's seat on the bus, from the bus's own machine-readable list.
+
+    The bus's `self` field wins when it is there: the bus names the caller's seat by the
+    owning window, which survives a `/clear`, while the session id does not (B-260, measured
+    2026-11-28: after a clear the id was new and the seat still carried the old one, so the
+    id match found nothing). Without `self` the session id is matched, as before.
+    """
     try:
         done = run([SAC, "agents", "--json"], capture_output=True, text=True, timeout=20)
         data = json.loads(done.stdout or "{}") if getattr(done, "returncode", 1) == 0 else {}
     except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    self_seat = data.get("self")
+    if isinstance(self_seat, str) and "#" in self_seat:
+        return self_seat
+    if not session_id:
         return None
     for agent in data.get("agents") or []:
         for seat in agent.get("seats") or []:
@@ -255,6 +266,11 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
         parser.print_usage(sys.stderr)
         return 2
 
+    if args.fact and args.project and (args.request or "").strip():
+        # A fact needs no seat of ours: the bus names the sender itself, and nothing here
+        # records who sent it (B-260 — a cleared session must still be able to report).
+        return tell(args.project, args.request, seat=args.seat or "(the bus decides)",
+                    re_ts=args.re, run=run)
     seat = args.seat or own_seat(os.environ.get("CLAUDE_CODE_SESSION_ID"), run=run)
     if not seat:
         print("this session has no seat on the bus, so it cannot be answered. Enrol the project "
@@ -265,8 +281,6 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
     if not args.project or not (args.request or "").strip():
         parser.print_usage(sys.stderr)
         return 2
-    if args.fact:
-        return tell(args.project, args.request, seat=seat, re_ts=args.re, run=run)
     return ask(args.project, args.request, seat=seat,
                kind="QUESTION" if args.question else "REQUEST", subject=args.subject,
                http=http, run=run)

@@ -293,3 +293,38 @@ def test_re_without_fact_is_a_usage_error(monkeypatch, capsys):
     api, bus = NoApi(), Bus()
     assert ask_cli.main(["beta", "x", "--re", "2026-11-28T19:04:29.000+01:00"], http=api, run=bus) == 2
     assert bus.calls == [] and api.calls == []
+
+
+# ── B-260: a cleared session keeps its seat, under a new session id ─────────────────────────
+
+class SelfBus(Bus):
+    """The bus names the caller's seat itself (`self`), as it does by the owning window."""
+
+    def __call__(self, argv, **kw):
+        if argv[1] == "agents":
+            self.calls.append(list(argv))
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
+                "self": SEAT, "agents": [{"agent": "alpha", "seats": [{"seat": SEAT, "session": SESSION}]}]}))
+        return super().__call__(argv, **kw)
+
+
+def test_the_bus_s_own_answer_names_the_seat_after_a_clear():
+    assert ask_cli.own_seat("cleared-0000-new-session-id", run=SelfBus()) == SEAT
+
+
+def test_without_self_a_different_session_id_finds_no_seat():
+    assert ask_cli.own_seat("cleared-0000-new-session-id", run=Bus()) is None
+
+
+def test_a_fact_from_a_session_with_no_seat_still_goes_out(monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "cleared-0000-new-session-id")
+    api, bus = NoApi(), Bus()
+    assert ask_cli.main(["beta", "done, thanks", "--fact"], http=api, run=bus) == 0
+    assert [c[1] for c in bus.calls] == ["send"] and api.calls == []
+
+
+def test_a_request_from_a_cleared_session_uses_the_bus_s_self(monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "cleared-0000-new-session-id")
+    api, bus = Api(), SelfBus()
+    assert ask_cli.main(["beta", "please do it"], http=api, run=bus) == 0
+    assert api.calls[0][2]["requested_by"] == SEAT
