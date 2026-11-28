@@ -45,7 +45,9 @@ set-core's own, run `set-leakscan --install-claude-gate` and commit both files i
 installs `.claude/hooks/set-leakscan-gate`, which runs the scanner when it is installed. Without
 the scanner, it refuses only `git commit` / `git push` and lets every other Bash call run, so a
 clone without set-core still works. The flag also rewires the bare `set-hook-leakscan` entry to
-the shim, with `onFailure: "block"`.
+the shim, with `onFailure: "block"`. A tree whose own gate is a bare `*hook-leakscan` keeps that gate as the
+shim's argument (`--gate-hook <name>` names it explicitly). When that gate is missing, the shim refuses
+commit and push. It never runs a different gate in its place.
 
 An agent can pass `-c core.hooksPath=` without meaning any harm, because **an instruction is
 not a constraint — what an agent cannot do is decided by the tools it holds.** A human can

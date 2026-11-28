@@ -32,8 +32,8 @@ def repo(tmp_path):
     return r
 
 
-def install(repo):
-    return subprocess.run([sys.executable, str(SCANNER), "--install-claude-gate"],
+def install(repo, *extra):
+    return subprocess.run([sys.executable, str(SCANNER), "--install-claude-gate", *extra],
                           cwd=repo, capture_output=True, text=True,
                           env={**os.environ, "HOME": str(repo.parent / "home")})
 
@@ -47,12 +47,12 @@ def read_settings(repo):
     return json.loads((repo / ".claude" / "settings.json").read_text())
 
 
-def run_shim(repo, command, path_dirs, home):
+def run_shim(repo, command, path_dirs, home, args=()):
     """Run the installed shim the way Claude Code would, with a controlled PATH."""
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
     env = {"PATH": os.pathsep.join(str(d) for d in path_dirs), "HOME": str(home)}
     sh = shutil.which("sh")
-    return subprocess.run([sh, str(repo / GATE_REL)], input=payload,
+    return subprocess.run([sh, str(repo / GATE_REL), *args], input=payload,
                           capture_output=True, text=True, env=env)
 
 
@@ -158,3 +158,73 @@ def test_scanner_in_local_bin_is_found_without_path(repo, tmp_path):
     s.chmod(0o755)
     r = run_shim(repo, "ls", [minimal_path(tmp_path)], home)
     assert r.returncode == 7          # the stub's verdict, not the shim's own "ls → 0"
+
+
+# ─── a tree that wires its OWN leak gate (a family wrapper with its own policy) ──
+OWN = "acme-hook-leakscan"          # fictional: stands in for a tree's own gate
+
+
+def stub_hook(d, name, status, seen=None):
+    d.mkdir(exist_ok=True)
+    body = f"cat > '{seen}'" if seen else "cat >/dev/null"
+    (d / name).write_text(f"#!/bin/sh\n{body}\nexit {status}\n")
+    (d / name).chmod(0o755)
+
+
+def test_own_gate_is_kept_as_the_shim_argument(repo):
+    write_settings(repo, {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": OWN, "timeout": 45}]}]}})
+    assert install(repo).returncode == 0
+    hooks = read_settings(repo)["hooks"]["PreToolUse"][0]["hooks"]
+    assert len(hooks) == 1                       # replaced, never a second gate in front
+    assert hooks[0]["command"] == f"{GATE_CMD} {OWN}"
+    assert hooks[0]["onFailure"] == "block" and hooks[0]["timeout"] == 45
+    r = install(repo)
+    assert r.stdout.count("in place") == 2, r.stdout
+
+
+def test_gate_hook_option_when_nothing_is_wired(repo):
+    assert install(repo, "--gate-hook", OWN).returncode == 0
+    bash = read_settings(repo)["hooks"]["PreToolUse"][0]
+    assert bash["hooks"][0]["command"] == f"{GATE_CMD} {OWN}"
+
+
+def test_gate_hook_option_rejects_a_non_name(repo):
+    r = install(repo, "--gate-hook", "x; rm -rf ~")
+    assert r.returncode == 2
+    assert "is not a command name" in r.stderr  # the installer's refusal, not argparse's
+    assert not (repo / ".claude" / "settings.json").exists()
+
+
+def test_a_path_command_is_not_rewired(repo):
+    own = '"$CLAUDE_PROJECT_DIR/bin/set-hook-leakscan"'
+    write_settings(repo, {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": own, "onFailure": "block"}]}]}})
+    assert install(repo).returncode == 0
+    hooks = read_settings(repo)["hooks"]["PreToolUse"][0]["hooks"]
+    assert hooks[1]["command"] == own            # left alone; the shim entry was added before it
+
+
+def test_shim_runs_the_named_gate(repo, tmp_path):
+    assert install(repo, "--gate-hook", OWN).returncode == 0
+    d = tmp_path / "bin2"
+    seen = tmp_path / "seen2.json"
+    stub_hook(d, OWN, 7, seen)
+    stub_hook(d, "set-hook-leakscan", 0)
+    r = run_shim(repo, "git push", [d, minimal_path(tmp_path)], tmp_path, args=(OWN,))
+    assert r.returncode == 7
+    assert json.loads(seen.read_text())["tool_input"]["command"] == "git push"
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="jq extracts the command")
+def test_missing_named_gate_is_never_substituted(repo, tmp_path):
+    assert install(repo, "--gate-hook", OWN).returncode == 0
+    d = tmp_path / "bin3"
+    seen = tmp_path / "seen3.json"
+    stub_hook(d, "set-hook-leakscan", 0, seen)   # a different gate, with a different policy
+    r = run_shim(repo, "git commit -m x", [d, minimal_path(tmp_path)], tmp_path, args=(OWN,))
+    assert r.returncode == 2
+    assert OWN in r.stderr
+    assert not seen.exists()                     # the other gate was not run in its place
+    r = run_shim(repo, "ls", [d, minimal_path(tmp_path)], tmp_path, args=(OWN,))
+    assert r.returncode == 0
