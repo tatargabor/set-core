@@ -1,3 +1,13 @@
+---
+# Loaded only when a matching file is read (measured 2026-11-28: a path-scoped rule
+# costs ~20 tokens at session start instead of its full size; it loads on the first
+# matching Read). Scope: the layered code.
+paths:
+  - "lib/**"
+  - "modules/**"
+  - "templates/**"
+---
+
 # Modular Architecture
 
 set-core is a **framework** with a plugin system. The architecture has three layers:

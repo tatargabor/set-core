@@ -1,3 +1,13 @@
+---
+# Loaded only when a matching file is read (measured 2026-11-28: a path-scoped rule
+# costs ~20 tokens at session start instead of its full size; it loads on the first
+# matching Read). Scope: the web UI.
+paths:
+  - "web/**"
+  - "**/*.tsx"
+  - "**/*.css"
+---
+
 # UI Quality — the dashboard is a product, not a debug view
 
 Stated by the user on 2026-07-24: the web UI must meet **modern standards — legible,

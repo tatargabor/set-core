@@ -1,3 +1,14 @@
+---
+# Loaded only when a matching file is read (measured 2026-11-28: a path-scoped rule
+# costs ~20 tokens at session start instead of its full size; it loads on the first
+# matching Read). Scope: the framework-managed layout.
+paths:
+  - ".claude/**"
+  - "set/**"
+  - "openspec/**"
+  - "CLAUDE.md"
+---
+
 # Project Guide — set-core Managed Project
 
 This project was initialized with [set-core](https://github.com/ASetCoding/set-core), an orchestration framework for Claude Code. This guide explains the project structure so you can work effectively.

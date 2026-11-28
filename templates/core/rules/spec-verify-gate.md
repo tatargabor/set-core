@@ -1,3 +1,11 @@
+---
+# Loaded only when a matching file is read (measured 2026-11-28: a path-scoped rule
+# costs ~20 tokens at session start instead of its full size; it loads on the first
+# matching Read). The verify gate reads this file by path, so the gate is unaffected.
+paths:
+  - "openspec/**"
+---
+
 # Spec-Verify Gate — what `/opsx:verify` must do beyond the stock skill
 
 **Read this whenever you run `/opsx:verify`.** The orchestrator's spec-verify gate parses
