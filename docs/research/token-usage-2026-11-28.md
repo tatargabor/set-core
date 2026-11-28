@@ -223,6 +223,75 @@ measures compliance as well as cost.
   the owner's answer in the asking session's transcript before installing. The 24 h window starts
   at each session's next start or clear, so measure from 2026-11-29 ~00:00.
 
+## Four models on real set-core work (measured 2026-11-28, night)
+
+The owner's ask: *„opus 5.5 nagyon jó mindenben csak sokat eszik... ezért kellene arra használni
+amiben tényleg jó"*, *„GLM előnyben sonnet-vel szemben de mérd le"*, *„valós feladatokon amit
+szoktunk is végeztetni"*, *„meg metrikák alapján a modellekhez"*. Published benchmarks did not
+settle it: Anthropic's own Terminal-Bench 4.0 puts Sonnet 5.5 (70.6 %) above Opus 5.5 (66.4 %),
+and GLM-5.3's published figures are on other benchmark versions, so not comparable. So the work
+we actually hand out was replayed. Models: Opus 5.5, Sonnet 5.5 (both `claude -p`),
+GLM-5.3-flash (`set-glm -p`), GLM-5.3 (`set-glm -p --model glm-5.3`; its runs also logged some
+glm-5.3-flash calls, the provider's own small-model slot). One run per model per task, no
+repetition. The scripts, raw results and diffs are kept locally in `.set/model-bench-2026-11-28/`
+(gitignored, not committed).
+
+**Code: five real fixes** (B-255 `a8b8f91b`, B-260 `3df648ee`, B-254 `e3ceeddc`, B-251
+`aa3b28bc`, B-220 `b1b8542d`). Each model got the fix's parent commit, the bug-register entry
+without its `state:` line, and the fix commit's test file. It was told to make the tests pass
+without editing them. Graded first by those tests (`code_bench.py`, `code_results.jsonl`):
+
+| model | green | wall median / total s | turns median | weighted tokens median | output median |
+|---|---|---|---|---|---|
+| Opus 5.5 | 5/5 | 87 / 717 | 13 | 110 996 | 5 080 |
+| Sonnet 5.5 | 5/5 | 109 / 636 | 7 | 94 045 | 3 636 |
+| GLM-5.3-flash | 5/5 | 159 / 1 446 | 15 | 173 769 | 12 320 |
+| GLM-5.3 | 5/5 | 86 / 378 | 10 | 66 489 | 3 680 |
+
+All 20 runs left the test file untouched (checked per run). Then **a blind judge** (`judge.py
+code`: Opus, the four patches under shuffled letters with the injected test file stripped, the
+shipped fix as reference, a read-only checkout at the parent commit) scored what the tests
+cannot show:
+
+| model | mean rank (1 = best) | correct, mean of 5 (min) | minimal, mean | root cause = shipped fix |
+|---|---|---|---|---|
+| Opus 5.5 | **1.6** | **8.6** (7) | 7.6 | 5/5 |
+| Sonnet 5.5 | 2.6 | 8.0 (7) | 7.4 | 5/5 |
+| GLM-5.3-flash | 2.8 | 7.4 (6) | 7.4 | 4/5 |
+| GLM-5.3 | 3.0 | 7.4 (5) | **8.4** | 4/5 |
+
+What the judge found that the tests did not:
+- **GLM-5.3, B-255:** dedupes within one file only. A request repeated in another transcript
+  (a resumed session, a subagent file) is still counted twice: a real miss behind a green
+  test.
+- **GLM-5.3-flash, B-260:** the session-id match wins over the bus's own `self`, the reverse of
+  the rule the register's "fixed when" names.
+- **Sonnet, B-251:** an all-answered rule instead of any-answered. Different behaviour for
+  partly answered multi-question calls.
+  (These two and the GLM-5.3 one were checked by hand in the patches: `seen_requests = set()`
+  sits inside the per-file loop; the pending check is `all(...)`.)
+- **Opus:** largest diffs on B-255 (87+/40−, a refactor into three helpers), but the most
+  robust handling on B-220 and B-255.
+
+Caveats, all binding on how far this goes: one run each, five tasks. The judge is Opus, and a
+blinded judge can still recognise its own style, so Opus's lead in quality is the least trusted
+number here. The weighting prices GLM like Anthropic, which says nothing about GLM's actual
+cost (a package with a credit window, see B-257).
+
+**Investigation: four real read-only subagent tasks** taken from this repo's transcripts (three
+`openspec-verifier` runs, one codebase survey). Each was replayed at the commit it originally ran
+on, read-only tools only (`inv_bench.py`). No run changed a file and none timed out:
+
+| model | wall median / total s | turns median | weighted tokens median | output median |
+|---|---|---|---|---|
+| Opus 5.5 | 185 / 844 | 22 | 248 603 | 13 711 |
+| Sonnet 5.5 | 135 / 500 | 20.5 | 244 180 | 14 933 |
+| GLM-5.3-flash | 249 / 983 | 39.5 | 223 909 | 11 640 |
+| GLM-5.3 | 183 / 731 | 32.5 | 172 430 | 9 228 |
+
+Quality: a blind judge over the four model reports plus the original report as a fifth
+candidate (`judge.py inv`). Result: see below once it has run.
+
 ## The plan, in order — reviewed 2026-11-28
 
 Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk.
