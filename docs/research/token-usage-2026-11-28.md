@@ -150,14 +150,14 @@ run writes its whole baseline into the cache and reads it once or twice.
 
 ## Revisions
 
-- **2026-11-28, first correction by the owner** (*„szerinted van értelme 250 ezernek? főleg ha
-  60-120k az init? … implementációsoknál kellene a 400-500k mint most. a gond akkor van ha
-  megáll. gondold újra."*). The first version proposed a 250 k size trigger from a crude
+- **2026-11-28, first correction by the owner** (*„szerinted van ertelme 250 ezernek? főleg ha
+  60-120k az init? nem hiszem. 300k már jobban hangzik de implementációsoknál kellene a
+  400-500k mint most. a gond akkor van ha megall. gondold ujra."*). The first version proposed a 250 k size trigger from a crude
   replay. Withdrawn: with a 60–120 k baseline it leaves an implementation session ~150 k of
   room, and the replay assumed clears land mid-work, which is exactly what must not happen.
   The defect underneath was mis-located: it is not that the threshold is too high but that
   compaction runs at ~367 k, below it.
-- **Same day, second correction** (*„effort is mindig magas jelenleg, nincs állítva"*): added
+- **Same day, second correction** (*„effort is mindig magas jelenleg, nics allitva"*): added
   the effort measurement and step 5.
 - **Same day, found while revising:** the first version ranked by raw tokens. Weighted by
   price, cache write is 29 % of the week and headless runs are 13 %, not 4 %. Steps 4–5 follow
