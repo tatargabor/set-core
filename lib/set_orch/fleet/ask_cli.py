@@ -212,8 +212,15 @@ def batch(project: str, text: str, *, seat: str, mode: str = "daily", kind: str 
         print(f"not sent — {refusal.get('reason') or 'refused'}: {refusal.get('detail')}", file=err)
         return 1
     engagement_id = payload["engagement_id"]
+    # A held request must wake nobody until it is released. Sent as a REQUEST it woke a live,
+    # mandate-bound session of the project, which declined it (measured 2026-11-28, 20:2x). So
+    # it travels as a quiet FACT carrying a marker line; the engagement stays a REQUEST and the
+    # desk it is released to is pointed at this entry.
+    body_text = (f"[held {kind} for {project}'s desk — engagement {engagement_id}; the fleet hands "
+                 f"it over once a day or when the desk is live. Not for any other session.]\n{text}")
     try:
-        done = run([SAC, "send", kind, text, "--to", project], capture_output=True, text=True, timeout=60)
+        done = run([SAC, "send", "FACT", body_text, "--to", project, "--quiet"],
+                   capture_output=True, text=True, timeout=60)
         sent = json.loads(done.stdout or "{}") if getattr(done, "returncode", 1) == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.warning("set-fleet-ask --batch: the bus send raised %s", type(exc).__name__)

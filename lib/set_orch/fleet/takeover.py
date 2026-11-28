@@ -535,7 +535,10 @@ class TakeoverWatch:
             return {**result, "decision": NONE, "why": "unclaimed-grace"}
         seats = [r["seat"] for r in self.rows
                  if r.get("seat") and engagement_mod.project_of(r["seat"]) == record.get("project")]
-        reader = self.seen(record.get("room"), record.get("ts"), record.get("asker"), seats)
+        # A released hold always gets a desk: a live session that read the quiet entry may be
+        # bound to other work (measured 2026-11-28: a mandate-bound session declined one).
+        reader = None if record.get("hold_mode") else self.seen(
+            record.get("room"), record.get("ts"), record.get("asker"), seats)
         if reader:
             logger.debug("fleet takeover: %s unclaimed but read by live %s; no desk", record["id"], reader)
             return {**result, "decision": NONE, "why": "read-by-a-live-session", "desk": None}

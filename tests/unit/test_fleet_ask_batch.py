@@ -221,7 +221,9 @@ def test_batch_holds_sends_to_the_project_and_never_resolves():
     assert code == 0
     assert [c[1] for c in api.calls] == ["/api/fleet/engagements/hold", "/api/fleet/engagements/e-9/sent"]
     assert api.calls[0][2] == {"project": "beta", "requested_by": SEAT, "kind": "REQUEST", "mode": "daily"}
-    assert run.calls == [["sac", "send", "REQUEST", "update the page", "--to", "beta"]]
+    argv = run.calls[0]
+    assert argv[:3] == ["sac", "send", "FACT"] and argv[-3:] == ["--to", "beta", "--quiet"]
+    assert argv[3].endswith("\nupdate the page") and "engagement e-9" in argv[3]
     assert "No desk was started" in out.getvalue()
 
 
@@ -240,3 +242,20 @@ def test_batch_and_fact_together_is_a_usage_error(monkeypatch, capsys):
     api, run = Api(), bus()
     assert ask_cli.main(["beta", "x", "--fact", "--batch"], http=api, run=run) == 2
     assert api.calls == [] and run.calls == []
+
+
+def test_a_released_hold_gets_a_desk_even_if_a_live_session_read_it(tmp_path):
+    """A mandate-bound session that read the quiet entry is not taken for the request's owner."""
+    r = Round(tmp_path, NOW)
+    rec = hold(r.engagements, room="dm-alpha--beta", ts=iso(3000))
+    r.engagements.flush("beta")
+    r.now = NOW + 1
+    tk.release_held(r.engagements, [], now=r.now)
+    watch = tk.TakeoverWatch(
+        engagements=r.engagements, mandates=r.mandates, rows=[],
+        cpu=lambda unit, pid: None, interrupt=lambda label, line: None, stop=lambda label: None,
+        start_desk=lambda project, *, requested_by, takeover: Desk(
+            project=project, label="beta-desk", seat="beta#0000eeee", mandate_id="m-x", started=True),
+        b=B, clock=lambda: r.now, seen=lambda *a: "beta#0000aaaa")
+    out = watch.run()
+    assert out[0]["decision"] == tk.START and r.engagements.get(rec["id"])["desk_seat"] == "beta#0000eeee"
