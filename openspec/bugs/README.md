@@ -69,7 +69,7 @@ consumer's name, path, or content.
 ## Open
 
 ### B-273 — a multi-select question is answered by the FIRST option tap on the relay board: a single-question call is sent by the click itself, so one question that allows several choices goes out on the first one
-- **state:** open
+- **state:** closed (`287c6095` relay board, `ccecfd1e` Now-card contract half; the publisher project's side, their `8139d31`, was already done and tested). Both changes archived: `2026-11-29-relay-board-multi-select`, `2026-11-29-now-card-multi-select`.
 - **reported:** 2026-11-29 by the user, in chat: *„ha multiple choice választó van, akkor is, amint az elsőt megnyomom, már küldi is vissza a terminálnak. pedig multiple esetén külön küldés gomb kellene"*.
 - **measured:** the failing surface is the RELAY BOARD, found after a first, partly unmeasured
   diagnosis was corrected by the publisher project's desk (their measurement: no relay envelope
