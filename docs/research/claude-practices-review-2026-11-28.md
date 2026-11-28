@@ -222,3 +222,23 @@ Every source is in the list above, by URL. The digests and the doc copies lived 
 scratchpad. To re-run, fetch `https://code.claude.com/docs/llms.txt`, curl the `.md` pages, and
 grep the quoted sentences. A quote that no longer greps means the guidance moved, and this page
 is stale on that point.
+
+## Follow-up check — GLM desks, due 2026-12-05
+
+Recorded at the owner's request (*„vedd fel hogy ellenorizni kell majd hogy teljesit"*). The
+set-* desks moved to GLM on 2026-11-28 evening. Whether GLM *performs* there is not known yet,
+only that the routing resolves. Check it after one week, against the set-* desks' own Opus
+week before (2026-11-21..28):
+
+| question | how to measure | passes when |
+|---|---|---|
+| Did the desks actually run on GLM? | the transcripts of the three trees, unique `requestId`, `message.model` | GLM is the large majority of those trees' desk requests |
+| Did they finish their requests? | `~/.local/state/set-core/fleet-engagements.json` joined with the bus replies: answered, escalated, abandoned | the answered share is not lower than the Opus week |
+| Was the work right? | commits from GLM desks later reverted or fixed by another session; gate failures (leak scan, tests) in their runs; owner corrections on the channel | no more than the Opus week, and no leak-scan or test regression shipped |
+| Did GLM fail quietly? | watchdog `provider-refusal` findings; `[1113]`/`[1302]` in the transcripts | every outage was reported within the probe's 10 minutes |
+| What did it save? | the weighted Opus share of the three trees, before vs after (same method as the token page) | a measurable drop |
+
+If a row fails, the remedy is narrower than a revert. Keep GLM for the request kinds that
+passed (facts, docs, bounded fixes) and send the rest back to Opus. The per-project override is
+in `~/.config/set-core/providers.json`, and its backup is `providers.json.bak-20261128-glmdesks`.
+Append the result here, dated.
