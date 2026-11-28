@@ -164,18 +164,27 @@ Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk
    (`--strict-mcp-config --tools "" --setting-sources "" --system-prompt …`) read ~920 and was
    **right 20 of 20**, at 1/45 of the price. set-core's classifier, suggester and GLM triage
    ship it (`e69509fe`; the triage call fell from 17 233 to 2 821 input tokens).
-   set-agent-comm's two hook classifiers (~1000 runs a week), the owner's copilot project's runs (~8 % of the
+   set-agent-comm's two hook classifiers (~1000 runs a week; done in `41dce9c`, 42/42 on a new
+   corpus either way, ~35x cheaper), the owner's copilot project's runs (~8 % of the
    weighted week, the largest starting at ~188 k), aiplus-platform's kit and the handoff
    package's autopilot judge are asked over the bus. Each desk measures its own corpus before
    trusting the lean start — the accuracy gain is set-core's measurement, not theirs.
 4. ✅ (set-core) **Effort per purpose** — per the section above. Interactive seats are not
    lowered without a before/after measurement of output per request and turn count.
-5. ⏸ **Cut the interactive baseline by ~30 k per session** (−9..−16 % of main-session input).
-   The review moved this down. It is real, but it edits the owner's own instruction files (the
-   global `~/.claude/CLAUDE.md` loads in ~3000 sessions a week), and moving text out of them is
-   his call, item by item. The set-core part (historic paragraphs of `CLAUDE.md` into the docs
-   they cite, `sentinel-autonomy.md` of the retired engine, `MEMORY.md` entries about the
-   retired engine's runs) is prepared, not done.
+5. ✅ **Cut the interactive baseline** — done 2026-11-28 on the owner's approval („mehet mind de
+   csak ha ellenorizted duplán tényleg nem kell"), each part checked first. Moved, verbatim: the
+   global file's email procedure into a user-level email skill and its superseded-rule
+   history into `~/.claude/CLAUDE-history.md`; six historic blocks of set-core's `CLAUDE.md` into
+   `docs/history/claude-md-moved-2026-11-28.md`; 31 `MEMORY.md` pointers about the dormant engine
+   into an archive index. Deleted: `.claude/rules/sentinel-autonomy.md` (retired from every
+   consumer on 2026-11-23, `6f617c3f`; its one live line is in `capability-guide.md`).
+   **Measured start context** (`claude -p` on Opus 5.5, "Reply OK"): set-core **75 757 → 69 086**
+   (−8.8 %); an empty directory 42 233 → 40 541. The ~30 k estimate was too high: most of the
+   remaining baseline is the harness, not the instruction files. Decomposed in an empty
+   directory: MCP servers **~8.1 k** (`--strict-mcp-config` → 32 458), the skill list **~6.3 k**
+   (`--disable-slash-commands` → 34 274), both off 26 191, no settings files at all 18 655.
+   ⏸ The next ~14 k per session is the claude.ai connectors and the ~45 user skills (about 20 of
+   them Cloudflare's) — account and machine settings, the owner's call.
 6. ✅ **Make provider failure visible (B-257)** — `3e3883f8`: watchdog probe `provider-refusal`
    (every 10 min, last hour; `[1113]` is a fail at once). Run over the past week it finds the
    GLM outage of 11-24..27. Still open: a stored history of the GLM credit window, and logging
