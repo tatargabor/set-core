@@ -206,6 +206,8 @@ def test_a_rule_lists_its_flows_both_ways_and_the_command(fleet):
     assert "- the legacy export format → ask `old`" in asker   # no `how`, no empty brackets
     assert "()" not in asker
     assert 'set-fleet-ask <project> "<request>"' in asker
+    # fleet-ask-fact: the no-ask route is named next to the asking one, in every project.
+    assert 'set-fleet-ask <project>\n"<text>" --fact' in asker and "starts no session" in asker
     # The side that is asked sees the same flow from the other end — when it may name the asker.
     asked = rule(reg, "old")
     assert "- the legacy export format ← comes from `privdep`" in asked

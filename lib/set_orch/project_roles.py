@@ -267,6 +267,11 @@ def _reaching(name: str, roles: dict, registry: dict, self_public: bool, vis: Vi
         "over the bus, and records it so the answer can be tracked. Do not open a session in the other",
         "project by hand, and do not address a bare project name on the bus: that wakes whichever",
         "session happens to be open there.",
+        "",
+        f"A report, a thank-you or a notice that asks for nothing goes as `{ASK_COMMAND} <project>",
+        "\"<text>\" --fact` (add `--re <ts>` when it closes a request). It starts no session, waits",
+        "for no answer, and wakes at most one session already open there. Sent as a request, it",
+        "starts a whole agent just to reply \"nothing to do\".",
     ]
     return lines
 
