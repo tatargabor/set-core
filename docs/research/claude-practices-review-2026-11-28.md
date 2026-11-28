@@ -186,6 +186,17 @@ is the measured way to test that line. It is an owner rule (2026-09-21), so the 
     already run on GLM in the AI+ family. The precondition from the token page stands: a call
     site moves only together with a fallback, because GLM ran out of credit for three days
     this week.
+    **Done for desks, 2026-11-28 evening** (owner: *„set-* repók desk-jei GLM-re"*). The
+    measurement behind it, weighted, from 12:00: Opus 71.8 %, Sonnet 20.3 %, Haiku 4.5 %, GLM
+    3.4 %. Interactive Opus main sessions were 58 % of that. The two heaviest AI+ trees handle
+    customer content, where the family rule forbids GLM, so their plan reviewers ran on Opus by
+    design, not by misrouting. `~/.config/set-core/providers.json` → `projects` now sends
+    set-core, set-agent-comm and set-claude-handoff to `glm` (backup
+    `providers.json.bak-20261128-glmdesks`). `resolve(project=…)` and the running dashboard's
+    `/api/fleet/providers?project=set-core` both answer `glm / glm-5.3-flash`, and an AI+ tree
+    still answers `anthropic / opus`. It takes effect for fleet-started desks
+    (`ownerd.py`, the start path resolves with `project`). A resumed agent keeps the provider it
+    was recorded on. The fallback is the watchdog's `provider-refusal` probe (B-257).
 
 ## What the guidance says NOT to do, which applies to us
 
