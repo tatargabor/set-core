@@ -2,6 +2,8 @@
 
     set-fleet-ask <project> "<request>" [--subject "…"] [--question]
     set-fleet-ask <project> "<text>" --fact [--re <ts>]
+    set-fleet-ask <project> "<request>" --batch [daily|release]
+    set-fleet-ask --flush <project>
     set-fleet-ask --list
 
 What it replaces: opening the other project by hand, telling that session to wait on the
@@ -22,6 +24,14 @@ notice. It sends a FACT addressed to the project by name and does none of the ab
 resolution, no engagement, and so no desk is ever started for it (B-259, fleet-ask-fact).
 Measured 2026-11-28: a "done, thanks" report sent as a request cold-started two desks to
 answer "nothing to do", and a fleet-wide notice sent as 30 requests started about a dozen.
+
+`--batch` is for a request that can wait (fleet-ask-batch): an update of another project's page,
+registry or docs after each change, say. It goes on the bus at once, addressed to the project,
+and is recorded as `held` — no desk is started for it. The fleet hands it to the project's desk
+the moment one is live, and otherwise at the daily flush time (`fleet_batch_flush_at`), all of
+that project's held requests to ONE desk. `--batch release` waits for `--flush <project>`, which
+a sender runs at its release (7 days at most). Measured 2026-11-28: 110 cold desk starts in
+five days would have been at most 61 with one start per project per day.
 
 Exit codes: 0 sent · 1 not sent (the reason is printed) · 2 usage · 3 this session has no
 bus seat.
@@ -185,6 +195,66 @@ def ask(project: str, text: str, *, seat: str, kind: str = "REQUEST", subject: O
     return 0
 
 
+def batch(project: str, text: str, *, seat: str, mode: str = "daily", kind: str = "REQUEST",
+          subject: Optional[str] = None, http: Http = _http, run: Run = subprocess.run,
+          out=None, err=None) -> int:
+    """Send the request now, record it as held. Resolves nothing, starts nothing."""
+    import datetime as _dt
+
+    out = sys.stdout if out is None else out
+    err = sys.stderr if err is None else err
+    body: Dict[str, Any] = {"project": project, "requested_by": seat, "kind": kind, "mode": mode}
+    if subject:
+        body["subject"] = " ".join(subject.split())[:SUBJECT_MAX]
+    status, payload = http("POST", "/api/fleet/engagements/hold", body, 30)
+    if status != 200:
+        refusal = _detail(payload)
+        print(f"not sent — {refusal.get('reason') or 'refused'}: {refusal.get('detail')}", file=err)
+        return 1
+    engagement_id = payload["engagement_id"]
+    try:
+        done = run([SAC, "send", kind, text, "--to", project], capture_output=True, text=True, timeout=60)
+        sent = json.loads(done.stdout or "{}") if getattr(done, "returncode", 1) == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.warning("set-fleet-ask --batch: the bus send raised %s", type(exc).__name__)
+        done, sent = None, None
+    if not isinstance(sent, dict) or not sent.get("room") or not sent.get("ts"):
+        http("POST", f"/api/fleet/engagements/{engagement_id}/withdraw", None, 20)
+        why = (getattr(done, "stderr", "") or "").strip().splitlines()[-1:] if done is not None else []
+        print(f"not sent — the bus refused the request to {project}" + (f": {why[0]}" if why else ""),
+              file=err)
+        return 1
+    status, _ = http("POST", f"/api/fleet/engagements/{engagement_id}/sent",
+                     {"room": sent["room"], "ts": sent["ts"]}, 20)
+    if status != 200:
+        print(f"sent, but the engagement {engagement_id} did not record where (the dashboard "
+              f"answered {status})", file=err)
+    until = (payload.get("engagement") or {}).get("hold_until")
+    when = (_dt.datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M")
+            if isinstance(until, (int, float)) else "its release")
+    how = ("until you run `set-fleet-ask --flush " + project + "`" if mode == "release"
+           else f"until {when}")
+    print(f"{engagement_id}: on the bus for {project}, held {how} — or until its desk is live. "
+          "No desk was started for it.", file=out)
+    return 0
+
+
+def flush(project: str, *, http: Http = _http, out=None, err=None) -> int:
+    out = sys.stdout if out is None else out
+    err = sys.stderr if err is None else err
+    status, payload = http("POST", "/api/fleet/engagements/flush", {"project": project}, 30)
+    if status != 200:
+        print(f"could not flush {project}: {_detail(payload).get('detail')}", file=err)
+        return 1
+    ids = payload.get("released") or []
+    if not ids:
+        print(f"nothing is held for {project}; nothing was started.", file=out)
+    else:
+        print(f"{len(ids)} held request(s) for {project} are due now; the fleet hands them to one "
+              "desk within a minute.", file=out)
+    return 0
+
+
 def tell(project: str, text: str, *, seat: str, re_ts: Optional[str] = None,
          run: Run = subprocess.run, out=None, err=None) -> int:
     """Send a FACT to `project`, as this session. Never resolves, records or starts anything.
@@ -233,6 +303,9 @@ def list_own(seat: str, *, http: Http = _http, out=None, err=None, as_json: bool
         print("(no engagements)", file=out)
     for row in rows:
         mark = " ⚠ waiting" if row.get("waiting") else ""
+        if row.get("state") == "held" and isinstance(row.get("hold_until"), (int, float)):
+            import datetime as _dt
+            mark = f" (until {_dt.datetime.fromtimestamp(row['hold_until']).strftime('%m-%d %H:%M')})"
         age = int(row.get("age_seconds") or 0)
         print(f"{row.get('id')}  {row.get('state'):<10} {row.get('project'):<24} {age:>6} s"
               f"{mark}  {row.get('subject') or ''}", file=out)
@@ -253,10 +326,25 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
                         help="a report, thanks or notice that asks for nothing: sent as a FACT, "
                              "starts no desk, records nothing")
     parser.add_argument("--re", help="with --fact: the timestamp of the entry this one closes")
+    parser.add_argument("--batch", nargs="?", const="daily", choices=("daily", "release"),
+                        help="a request that can wait: sent now, handed to the desk at the daily "
+                             "flush or when the desk is live; starts nothing now")
+    parser.add_argument("--flush", metavar="PROJECT",
+                        help="hand every held request for PROJECT to its desk now")
     parser.add_argument("--list", action="store_true", help="this session's engagements")
     parser.add_argument("--json", action="store_true", help="with --list: machine-readable")
     parser.add_argument("--from", dest="seat", help="this session's bus seat (default: looked up)")
     args = parser.parse_args(argv)
+    if args.flush:
+        if args.project or args.request or args.fact or args.batch:
+            print("--flush takes only the project", file=sys.stderr)
+            parser.print_usage(sys.stderr)
+            return 2
+        return flush(args.flush, http=http)
+    if args.batch and args.fact:
+        print("--batch is a request held for later; --fact asks for nothing — pick one", file=sys.stderr)
+        parser.print_usage(sys.stderr)
+        return 2
     if args.fact and (args.question or args.subject):
         print("--fact asks for nothing, so it takes neither --question nor --subject", file=sys.stderr)
         parser.print_usage(sys.stderr)
@@ -281,6 +369,10 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
     if not args.project or not (args.request or "").strip():
         parser.print_usage(sys.stderr)
         return 2
+    if args.batch:
+        return batch(args.project, args.request, seat=seat, mode=args.batch,
+                     kind="QUESTION" if args.question else "REQUEST", subject=args.subject,
+                     http=http, run=run)
     return ask(args.project, args.request, seat=seat,
                kind="QUESTION" if args.question else "REQUEST", subject=args.subject,
                http=http, run=run)

@@ -181,6 +181,10 @@ def render_context(record: Mapping[str, Any]) -> str:
         f"A report, a thank-you or a notice that asks for nothing goes as `{ASK_COMMAND} <project> "
         "\"<text>\" --fact` (add `--re <ts>` to close a request): it starts nothing and records "
         "nothing. A plain request starts a whole agent just to answer \"nothing to do\".",
+        "A request that can wait (an update of another project's page, registry or docs after "
+        f"your change) goes as `{ASK_COMMAND} <project> \"<request>\" --batch`: it is handed to "
+        "that project's desk together with the others, once a day or when its desk is live. Use "
+        f"`--batch release` and `{ASK_COMMAND} --flush <project>` at your release.",
     ]
     return "\n".join(lines)
 

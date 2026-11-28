@@ -295,6 +295,43 @@ def fleet_engagement_failed(engagement_id: str, body: Optional[FailedBody] = Non
     return fleet_engagement.view(_known(record, engagement_id))
 
 
+class HoldBody(BaseModel):
+    """fleet-ask-batch: a batched request. Like `ResolveBody`, never the request's text."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project: str
+    requested_by: Optional[str] = None
+    kind: str = "REQUEST"
+    subject: Optional[str] = None
+    mode: str = "daily"
+
+
+class FlushBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project: str
+
+
+@router.post("/api/fleet/engagements/hold")
+def fleet_engagement_hold(body: HoldBody) -> Dict[str, Any]:
+    """Record a batched request as `held`. Resolves nothing and starts nothing."""
+    store = fleet_engagement.EngagementStore()
+    try:
+        record = store.hold(asker=body.requested_by, project=body.project, kind=body.kind,
+                            subject=body.subject, mode=body.mode)
+    except fleet_engagement.EngagementError as exc:
+        raise HTTPException(status_code=400, detail={"reason": exc.kind, "detail": str(exc)}) from exc
+    return {"engagement_id": record["id"], "engagement": fleet_engagement.view(record)}
+
+
+@router.post("/api/fleet/engagements/flush")
+def fleet_engagement_flush(body: FlushBody) -> Dict[str, Any]:
+    """Make every held request for a project due now; the next round releases them."""
+    ids = fleet_engagement.EngagementStore().flush(body.project)
+    return {"project": body.project, "released": ids}
+
+
 @router.post("/api/fleet/engagements/{engagement_id}/withdraw")
 def fleet_engagement_withdraw(engagement_id: str) -> Dict[str, Any]:
     store = fleet_engagement.EngagementStore()
@@ -452,15 +489,24 @@ def takeover_round() -> Dict[str, Any]:
     if adopted:
         logger.info("fleet takeover: adopted %d request(s) posted straight into a room", len(adopted))
     refreshed: Dict[str, Any] = {"measured": True}
-    if engagements.list(state="open"):
+    if engagements.list(state="open") or engagements.list(state="held"):
         refreshed = fleet_engagement.refresh(engagements)
+    # fleet-ask-batch: a held request goes to a live desk at once, and to a started one when due.
+    released: List[str] = []
+    rows_for_hold = None
+    if engagements.list(state="held"):
+        rows_for_hold = _live_rows()
+        if rows_for_hold is None:
+            logger.warning("fleet takeover: the inventory could not be read; held requests kept")
+        else:
+            released = fleet_takeover.release_held(engagements, rows_for_hold, now=time.time())
     open_now = engagements.list(state="open")
     # fleet-reply-wake: an answered request wakes its idle asker once. Checked before the
     # early return, so a round with nothing open still wakes.
     unwoken = engagements.answered_unwoken()
     if not open_now and not unwoken:
         return {"measured": True, "open": 0, "actions": []}
-    rows = _live_rows()
+    rows = rows_for_hold if rows_for_hold is not None else _live_rows()
     if rows is None:
         logger.warning("fleet takeover: the inventory could not be read; nothing decided")
         return {"measured": False, "actions": []}
@@ -474,7 +520,8 @@ def takeover_round() -> Dict[str, Any]:
         b=fleet_takeover.bounds(),
     )
     actions = watch.run()
-    return {"measured": refreshed.get("measured", True), "actions": actions, "wakes": wakes}
+    return {"measured": refreshed.get("measured", True), "actions": actions, "wakes": wakes,
+            "released": released}
 
 
 async def takeover_loop(interval: float = TAKEOVER_INTERVAL_SECONDS) -> None:
@@ -613,7 +660,7 @@ def fleet_map() -> Dict[str, Any]:
         sources["bus"] = False
     shown = [
         e for e in engaged["engagements"]
-        if e["state"] in ("resolving", "open", "unmeasured")
+        if e["state"] in ("resolving", "open", "unmeasured", "held")
         or (e["state"] == "failed" and (e["age_seconds"] or 0) <= FAILED_VISIBLE_SECONDS)
     ]
     engaged_projects = {e["project"] for e in shown}
@@ -655,8 +702,9 @@ def fleet_map() -> Dict[str, Any]:
         })
 
     relations: List[Dict[str, Any]] = []
-    waiting = failed = 0
+    waiting = failed = held = 0
     for e in shown:
+        held += 1 if e["state"] == "held" else 0
         waiting += 1 if e["waiting"] else 0
         failed += 1 if e["state"] == "failed" else 0
         relations.append({
@@ -666,6 +714,8 @@ def fleet_map() -> Dict[str, Any]:
             "to_pid": (by_seat.get(e["desk_seat"] or "") or {}).get("pid"),
             "kind": e["kind"], "subject": e["subject"], "state": e["state"],
             "reason": e["reason"], "age_seconds": e["age_seconds"], "waiting": e["waiting"],
+            # fleet-ask-batch: a held request says when it goes out.
+            "hold_mode": e.get("hold_mode"), "hold_until": e.get("hold_until"),
         })
     for group in listing.get("projects") or []:
         for row in group.get("agents") or []:
@@ -684,7 +734,7 @@ def fleet_map() -> Dict[str, Any]:
     return {
         "projects": projects,
         "relations": relations,
-        "counts": {"no_mandate": no_mandate, "waiting": waiting, "failed": failed},
+        "counts": {"no_mandate": no_mandate, "waiting": waiting, "failed": failed, "held": held},
         "sources": sources,
         "generated_at": time.time(),
     }

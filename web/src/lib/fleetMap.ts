@@ -72,6 +72,9 @@ export interface EngagementRelation {
   reason: string | null
   age_seconds: number | null
   waiting: boolean
+  /** fleet-ask-batch: a held request — why it is held and when it goes out (epoch seconds). */
+  hold_mode?: string | null
+  hold_until?: number | null
 }
 
 export interface StartedRelation {
@@ -382,6 +385,12 @@ function engagementEdge(rel: EngagementRelation, source: string, target: string)
     `age: ${ageText}`,
   ]
   if (marker === 'waiting') detail.push('No linked reply has arrived within the waiting bound.')
+  if (rel.state === 'held') {
+    const when = typeof rel.hold_until === 'number'
+      ? new Date(rel.hold_until * 1000).toLocaleString() : 'an unknown time'
+    detail.push(`Held (${rel.hold_mode ?? 'batch'}): it goes to the project's desk at ${when}, ` +
+      'or at once when that desk is live. `set-fleet-ask --flush <project>` sends it now.')
+  }
   if (marker === 'unmeasured') {
     detail.push('The bus could not be read, so nobody checked for a reply. This is not “open”.')
   }

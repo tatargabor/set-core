@@ -81,7 +81,7 @@ SUBMIT_PAUSE_SECONDS = 0.8
 
 __all__ = [
     "NONE", "INTERRUPT", "REPLACE", "BOUND", "PENDING", "Bounds", "bounds", "decide", "CpuSampler",
-    "interrupt_line", "TakeoverWatch", "owner_interrupt",
+    "interrupt_line", "TakeoverWatch", "owner_interrupt", "release_held",
 ]
 
 
@@ -423,9 +423,29 @@ def _project_desk_row(project: Optional[str], rows: List[Dict[str, Any]]) -> Opt
 
 
 def _unclaimed(record: Dict[str, Any]) -> bool:
-    """An adopted engagement nobody holds yet (fleet-room-request-adoption D4)."""
-    return (record.get("source") == "room" and not record.get("desk_seat")
-            and not record.get("desk_label") and not record.get("desk_mandate"))
+    """An engagement nobody holds yet: adopted from a room (fleet-room-request-adoption D4), or
+    a batched `ask` released from its hold (fleet-ask-batch) — the only `ask` with no desk."""
+    return (not record.get("desk_seat") and not record.get("desk_label")
+            and not record.get("desk_mandate"))
+
+
+def release_held(engagements: Any, rows: List[Dict[str, Any]], *, now: float) -> List[str]:
+    """fleet-ask-batch: release held requests whose project has a live desk, and due ones.
+
+    Released means `held` → an unclaimed `open`; the claim pass that follows in the same round
+    gives each a desk — the live one, or one started desk per project (resolution finds the
+    desk the first release started).
+    """
+    released: List[str] = []
+    for record in engagements.list(state="held"):
+        live = _project_desk_row(record.get("project"), rows) is not None
+        due = (record.get("hold_until") or 0) <= now
+        if live or due:
+            engagements.release(record["id"])
+            released.append(record["id"])
+            logger.info("fleet takeover: %s released from hold (%s; project %s)", record["id"],
+                        "live desk" if live else "due", record.get("project"))
+    return released
 
 
 class TakeoverWatch:
@@ -453,6 +473,10 @@ class TakeoverWatch:
         self.clock = clock
         # fleet-room-request-adoption: which live seat of the project has read a request.
         self.seen = seen or engagement_mod.seen_by
+        # fleet-ask-batch: the desk this round already started per project, so a batch of
+        # released requests for one project is served by ONE start, whatever the inventory
+        # (read before the start) says.
+        self._started: Dict[str, Any] = {}
 
     def run(self) -> List[Dict[str, Any]]:
         out = []
@@ -505,7 +529,8 @@ class TakeoverWatch:
             return {**result, "decision": ASSIGN, "why": "live-desk", "desk": row.get("terminal_label")}
         now = self.clock()
         started = _number(record.get("sent_at")) or _number(record.get("opened_at")) or now
-        if now - started < self.b.stall_seconds:
+        # A request released from a hold has waited already (fleet-ask-batch): no second grace.
+        if not record.get("hold_mode") and now - started < self.b.stall_seconds:
             logger.debug("fleet takeover: %s unclaimed, within the grace (%.0f s)", record["id"], now - started)
             return {**result, "decision": NONE, "why": "unclaimed-grace"}
         seats = [r["seat"] for r in self.rows
@@ -520,7 +545,14 @@ class TakeoverWatch:
         }
         logger.info("fleet takeover: %s -> start (unclaimed for %.0f s; project %s has no live desk)",
                     record["id"], now - started, record.get("project"))
+        already = self._started.get(record["project"])
+        if already is not None:
+            self.engagements.assign_desk(record["id"], label=already.label, seat=already.seat,
+                                         mandate_id=already.mandate_id)
+            logger.info("fleet takeover: %s -> assign (desk %s started this round)", record["id"], already.label)
+            return {**result, "decision": ASSIGN, "why": "started-this-round", "desk": already.label}
         desk = self.start_desk(record["project"], requested_by=record.get("asker"), takeover=takeover)
+        self._started[record["project"]] = desk
         self.engagements.assign_desk(record["id"], label=desk.label, seat=desk.seat,
                                      mandate_id=desk.mandate_id)
         return {**result, "decision": START, "why": "unclaimed", "desk": desk.label, "new_desk": desk.seat}

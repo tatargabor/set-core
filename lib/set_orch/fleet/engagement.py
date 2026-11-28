@@ -46,11 +46,25 @@ from .mandate import atomic_write_json, file_lock
 
 logger = logging.getLogger(__name__)
 
-STATES = ("resolving", "open", "answered", "failed", "withdrawn")
+STATES = ("resolving", "open", "answered", "failed", "withdrawn", "held")
 #: States that count against an asker's bound and keep a desk alive.
 LIVE_STATES = ("resolving", "open")
 KINDS = ("REQUEST", "QUESTION")
 SOURCES = ("ask", "room")
+#: fleet-ask-batch: why a request is held. `daily` and `fanout` are due at the next flush time,
+#: `release` when its sender flushes it (or after the safety bound).
+HOLD_MODES = ("daily", "release", "fanout")
+CONFIG_FLUSH_AT = "fleet_batch_flush_at"
+DEFAULT_FLUSH_AT = "09:00"
+#: A `release` hold nobody flushes is released after this long anyway: a request is never parked
+#: forever because its sender forgot.
+RELEASE_HOLD_MAX_SECONDS = 7 * 24 * 3600.0
+#: A raw fan-out: one asker posting requests into this many distinct relation rooms within the
+#: window. Replayed on 2026-11-22..28 (fleet-ask-batch design): 5 rooms / 300 s held exactly the
+#: 12 notice-started desks of 18:33-18:48 and no request that did real work; 4 rooms would also
+#: have held a 4-room fan-out whose every request did real work.
+FANOUT_MIN_ROOMS = 5
+FANOUT_WINDOW_SECONDS = 300.0
 
 #: Why an engagement failed — classes, never prose, so a caller does not grep a sentence.
 FAIL_CLASSES = (
@@ -84,7 +98,7 @@ __all__ = [
     "STATES", "LIVE_STATES", "KINDS", "WAKE_OUTCOMES", "FAIL_CLASSES", "EngagementError", "BusUnreadable",
     "EngagementStore", "default_store_path", "project_of", "linked_reply", "refresh",
     "unlinked_answer", "room_requests", "adopt_room_requests", "adoption_since", "relation_projects",
-    "seen_by",
+    "seen_by", "HOLD_MODES", "next_flush", "fanout_keys",
     "waiting_seconds", "max_open", "view",
 ]
 
@@ -128,6 +142,31 @@ def waiting_seconds() -> float:
 
 def max_open() -> int:
     return int(_number(CONFIG_MAX_OPEN, DEFAULT_MAX_OPEN))
+
+
+def next_flush(now: Optional[float] = None) -> float:
+    """The next daily flush time after `now`, from local config `fleet_batch_flush_at` (HH:MM)."""
+    import datetime as _dt
+
+    now = time.time() if now is None else now
+    raw = local_config.get(CONFIG_FLUSH_AT) or DEFAULT_FLUSH_AT
+    try:
+        hour, minute = (int(x) for x in str(raw).split(":", 1))
+        if not (0 <= hour < 24 and 0 <= minute < 60):
+            raise ValueError
+    except ValueError:
+        raise ValueError(f"local config {CONFIG_FLUSH_AT}={raw!r} is not HH:MM")
+    here = _dt.datetime.fromtimestamp(now)
+    at = here.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if at.timestamp() <= now:
+        at = at + _dt.timedelta(days=1)
+    return at.timestamp()
+
+
+def hold_until(mode: str, now: float) -> float:
+    if mode == "release":
+        return now + RELEASE_HOLD_MAX_SECONDS
+    return next_flush(now)
 
 
 def project_of(seat: str) -> str:
@@ -175,6 +214,10 @@ def _normalise(raw: Any) -> Optional[Dict[str, Any]]:
         # fleet-reply-wake: whether the asker was woken when the reply arrived, and when.
         "asker_wake": raw.get("asker_wake") if raw.get("asker_wake") in WAKE_OUTCOMES else None,
         "asker_wake_at": raw.get("asker_wake_at") if isinstance(raw.get("asker_wake_at"), (int, float)) else None,
+        # fleet-ask-batch: why it is (or was) held and when it is due.
+        "hold_mode": raw.get("hold_mode") if raw.get("hold_mode") in HOLD_MODES else None,
+        "hold_until": raw.get("hold_until") if isinstance(raw.get("hold_until"), (int, float))
+        and not isinstance(raw.get("hold_until"), bool) else None,
     }
 
 
@@ -281,6 +324,70 @@ class EngagementStore:
         logger.info("fleet engagement: %s opened (kind=%s state=resolving)", record["id"], kind)
         return record
 
+    def hold(self, *, asker: Optional[str], project: str, kind: str = "REQUEST",
+             subject: Optional[str] = None, mode: str = "daily",
+             asker_mandate: Optional[str] = None) -> Dict[str, Any]:
+        """Record a batched request in `held` (fleet-ask-batch). Not bound by the open limit:
+        a held request keeps no desk busy and waits on nothing yet."""
+        if kind not in KINDS:
+            raise EngagementError(f"unknown engagement kind: {kind!r}", "unknown-kind")
+        if mode not in HOLD_MODES:
+            raise EngagementError(f"unknown hold mode: {mode!r}", "unknown-mode")
+        if not _text(project):
+            raise EngagementError("an engagement needs a project", "no-project")
+        now = self._clock()
+        with file_lock(self.path):
+            records = self._load()
+            record = _normalise({
+                "id": "e-" + secrets.token_hex(6), "asker": asker, "asker_mandate": asker_mandate,
+                "project": project, "kind": kind, "subject": subject, "state": "held",
+                "opened_at": now, "hold_mode": mode, "hold_until": hold_until(mode, now),
+            })
+            assert record is not None
+            records[record["id"]] = record
+            self._save(records)
+        logger.info("fleet engagement: %s held (kind=%s mode=%s project=%s until=%.0f)",
+                    record["id"], kind, mode, project, record["hold_until"])
+        return record
+
+    def hold_unclaimed(self, keys: set) -> List[str]:
+        """Hold already-adopted requests that turned out to be part of a fan-out, as long as no
+        desk has them yet. Returns their ids."""
+        now = self._clock()
+        ids: List[str] = []
+        with file_lock(self.path):
+            records = self._load()
+            for record in records.values():
+                if (record["state"] == "open" and record["source"] == "room"
+                        and (record["room"], record["ts"]) in keys
+                        and not (record["desk_seat"] or record["desk_label"] or record["desk_mandate"])):
+                    record.update(state="held", hold_mode="fanout", hold_until=hold_until("fanout", now))
+                    ids.append(record["id"])
+            if ids:
+                self._save(records)
+        if ids:
+            logger.info("fleet engagement: %d adopted request(s) held as part of a fan-out", len(ids))
+        return ids
+
+    def release(self, engagement_id: str) -> Optional[Dict[str, Any]]:
+        """`held` → an unclaimed `open`: the round's claim pass gives it a desk."""
+        return self._transition(engagement_id, ("held",), state="open")
+
+    def flush(self, project: str) -> List[str]:
+        """Make every held request for `project` due now. Returns their ids."""
+        now = self._clock()
+        ids: List[str] = []
+        with file_lock(self.path):
+            records = self._load()
+            for record in records.values():
+                if record["state"] == "held" and record["project"] == project:
+                    record["hold_until"] = now
+                    ids.append(record["id"])
+            if ids:
+                self._save(records)
+        logger.info("fleet engagement: flush %s -> %d held request(s) due now", project, len(ids))
+        return ids
+
     def _transition(self, engagement_id: str, allowed_from: tuple, **fields: Any) -> Optional[Dict[str, Any]]:
         with file_lock(self.path):
             records = self._load()
@@ -308,7 +415,10 @@ class EngagementStore:
     def mark_sent(self, engagement_id: str, *, room: str, ts: str) -> Optional[Dict[str, Any]]:
         if not _text(room) or not _text(ts):
             raise EngagementError("a sent engagement needs the entry's room and timestamp", "no-pointer")
-        return self._transition(engagement_id, ("resolving",), state="open",
+        record = self.get(engagement_id)
+        # fleet-ask-batch: a held request stays held once it is on the bus.
+        state = "held" if record is not None and record["state"] == "held" else "open"
+        return self._transition(engagement_id, ("resolving", "held"), state=state,
                                 room=_text(room), ts=_text(ts), sent_at=self._clock())
 
     def mark_failed(self, engagement_id: str, reason: str) -> Optional[Dict[str, Any]]:
@@ -318,7 +428,7 @@ class EngagementStore:
                                 reason=reason, closed_at=self._clock())
 
     def withdraw(self, engagement_id: str) -> Optional[Dict[str, Any]]:
-        return self._transition(engagement_id, LIVE_STATES, state="withdrawn",
+        return self._transition(engagement_id, LIVE_STATES + ("held",), state="withdrawn",
                                 closed_at=self._clock())
 
     def mark_nudged(self, engagement_id: str) -> Optional[Dict[str, Any]]:
@@ -361,7 +471,8 @@ class EngagementStore:
         return dict(record)
 
     def adopt(self, *, room: str, ts: str, asker: Optional[str], project: str,
-              kind: str = "REQUEST", sent_at: Optional[float] = None) -> Optional[Dict[str, Any]]:
+              kind: str = "REQUEST", sent_at: Optional[float] = None,
+              hold: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Record a request found posted straight into a relation room. Idempotent on room+ts.
 
         Returns the new record, or None when that entry already has an engagement. Not bound by
@@ -379,14 +490,15 @@ class EngagementStore:
             now = self._clock()
             record = _normalise({
                 "id": "e-" + secrets.token_hex(6), "asker": asker, "project": project, "kind": kind,
-                "source": "room", "state": "open", "room": room, "ts": ts,
+                "source": "room", "state": "held" if hold else "open", "room": room, "ts": ts,
                 "opened_at": now, "sent_at": sent_at if sent_at is not None else now,
+                "hold_mode": hold, "hold_until": hold_until(hold, now) if hold else None,
             })
             assert record is not None
             records[record["id"]] = record
             self._save(records)
-        logger.info("fleet engagement: %s adopted from room %s (kind=%s project=%s)",
-                    record["id"], room, kind, project)
+        logger.info("fleet engagement: %s adopted from room %s (kind=%s project=%s%s)",
+                    record["id"], room, kind, project, f" held={hold}" if hold else "")
         return record
 
     def assign_desk(self, engagement_id: str, *, label: Optional[str], seat: Optional[str],
@@ -411,7 +523,7 @@ class EngagementStore:
         return dict(record)
 
     def mark_answered(self, engagement_id: str, answer_ts: str) -> Optional[Dict[str, Any]]:
-        return self._transition(engagement_id, ("open",), state="answered",
+        return self._transition(engagement_id, ("open", "held"), state="answered",
                                 answer_ts=_text(answer_ts), closed_at=self._clock())
 
 
@@ -542,8 +654,8 @@ def relation_projects(room: str) -> Optional[Tuple[str, str]]:
     return (a, b) if a and b and a != b else None
 
 
-def room_requests(*, since: float, now: float,
-                  store_root: Optional[Path] = None) -> List[Dict[str, Any]]:
+def room_requests(*, since: float, now: float, store_root: Optional[Path] = None,
+                  min_age: float = ADOPT_MIN_AGE_SECONDS) -> List[Dict[str, Any]]:
     """Cross-project requests in relation rooms that adoption may record. Headings only.
 
     A REQUEST or QUESTION by a seat of one project of the room, unaddressed or addressed to the
@@ -581,7 +693,7 @@ def room_requests(*, since: float, now: float,
                     if to and to != addressed:
                         continue
                     when = _epoch(match.group("ts"))
-                    if when is None or when < floor or now - when < ADOPT_MIN_AGE_SECONDS:
+                    if when is None or when < floor or now - when < min_age:
                         continue
                     out.append({"room": room_dir.name, "ts": match.group("ts"), "asker": path.stem,
                                 "project": addressed, "kind": match.group("type"), "sent_at": when})
@@ -627,6 +739,28 @@ def seen_by(room: str, ts: str, asker: Optional[str], seats: List[str],
     return None
 
 
+def fanout_keys(found: List[Dict[str, Any]], *, min_rooms: int = FANOUT_MIN_ROOMS,
+                window: float = FANOUT_WINDOW_SECONDS) -> set:
+    """(room, ts) of every request that is part of a raw fan-out (fleet-ask-batch).
+
+    A fan-out is one asker's requests reaching `min_rooms` or more distinct relation rooms within
+    `window` seconds of each other. Judged by shape only: the text is never read for it.
+    """
+    by_asker: Dict[str, List[Dict[str, Any]]] = {}
+    for item in found:
+        by_asker.setdefault(item.get("asker") or "", []).append(item)
+    keys: set = set()
+    for items in by_asker.values():
+        items = sorted(items, key=lambda i: i["sent_at"])
+        for i, first in enumerate(items):
+            group = [x for x in items[i:] if x["sent_at"] - first["sent_at"] <= window]
+            if len({x["room"] for x in group}) >= min_rooms:
+                keys.update((x["room"], x["ts"]) for x in group)
+    if keys:
+        logger.info("fleet engagement: %d request(s) form a raw fan-out; they are held", len(keys))
+    return keys
+
+
 def adopt_room_requests(store: EngagementStore, *, store_root: Optional[Path] = None,
                         since: Optional[float] = None, now: Optional[float] = None) -> List[str]:
     """Adopt every untracked cross-project request in a relation room. Returns the new ids."""
@@ -636,10 +770,18 @@ def adopt_room_requests(store: EngagementStore, *, store_root: Optional[Path] = 
                                                  "fleet-engagement-adopt.json"), now=now)
     known = {(r["room"], r["ts"]) for r in store.all().values() if r["room"] and r["ts"]}
     adopted: List[str] = []
-    for found in room_requests(since=since, now=now, store_root=store_root):
+    # The fan-out is judged on every request already posted, young ones included: a broadcast
+    # loop can straddle the adoption age, and judging only the adoptable part would see it short.
+    seen_all = room_requests(since=since, now=now, store_root=store_root, min_age=0.0)
+    fanout = fanout_keys(seen_all)
+    if fanout:
+        store.hold_unclaimed(fanout)
+    found_all = [f for f in seen_all if now - f["sent_at"] >= ADOPT_MIN_AGE_SECONDS]
+    for found in found_all:
         if (found["room"], found["ts"]) in known:
             continue
-        record = store.adopt(**found)
+        hold = "fanout" if (found["room"], found["ts"]) in fanout else None
+        record = store.adopt(**found, hold=hold)
         if record is not None:
             adopted.append(record["id"])
     return adopted
@@ -654,7 +796,7 @@ def refresh(store: EngagementStore, *, store_root: Optional[Path] = None) -> Dic
     """
     answered: List[str] = []
     unreadable: List[str] = []
-    for record in store.list(state="open"):
+    for record in store.list(state="open") + store.list(state="held"):
         if not record["room"] or not record["ts"]:
             continue
         try:
@@ -698,4 +840,6 @@ def view(record: Dict[str, Any], *, now: Optional[float] = None,
         "waiting": bool(state == "open" and not unmeasured and age is not None and age > waiting_after),
         "handovers": record.get("handovers", 0),
         "nudged": record.get("nudged_at") is not None,
+        "hold_mode": record.get("hold_mode"),
+        "hold_until": record.get("hold_until"),
     }

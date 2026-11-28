@@ -116,6 +116,8 @@ def test_every_mandate_names_the_fact_route_and_that_it_starts_nothing(store, ki
     assert 'set-fleet-ask <project> "<request>"' in text
     assert 'set-fleet-ask <project> "<text>" --fact' in text
     assert "it starts nothing" in text and "--re <ts>" in text
+    # fleet-ask-batch: the waiting route is named too.
+    assert '"<request>" --batch' in text and "--flush <project>" in text
 
 
 def test_a_desk_answers_a_bare_report_in_one_line(store):

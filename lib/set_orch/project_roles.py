@@ -272,6 +272,11 @@ def _reaching(name: str, roles: dict, registry: dict, self_public: bool, vis: Vi
         "\"<text>\" --fact` (add `--re <ts>` when it closes a request). It starts no session, waits",
         "for no answer, and wakes at most one session already open there. Sent as a request, it",
         "starts a whole agent just to reply \"nothing to do\".",
+        "",
+        "A request that can wait — an update of another project's page, registry or docs after your",
+        f"change — goes with `--batch`: the fleet hands it to that project's desk together with the",
+        "others, once a day or as soon as its desk is live, instead of starting a session for each.",
+        f"`--batch release` waits for `{ASK_COMMAND} --flush <project>`, which you run at your release.",
     ]
     return lines
 
