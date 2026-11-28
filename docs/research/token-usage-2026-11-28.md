@@ -185,6 +185,22 @@ Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk
    (`--disable-slash-commands` → 34 274), both off 26 191, no settings files at all 18 655.
    ⏸ The next ~14 k per session is the claude.ai connectors and the ~45 user skills (about 20 of
    them Cloudflare's) — account and machine settings, the owner's call.
+   **What the ~14 k is used for — measured over 30 days of transcripts (14 188 files), tool calls
+   and Skill calls counted, nothing changed:**
+   - MCP servers by call count: claude-in-chrome 12 076 (29 trees), agent-comm 301, Exa 157,
+     Google Drive 104, Gmail 27, devauth 22, rackforest 17, Claude Docs 10 (3 trees), Google
+     Calendar 10 (1 tree, last 11-18), the website-studio connector 6 (1 tree, last 11-06), the
+     WPC test connector **0**. The two single-tree connectors and the unused one load their
+     instructions and tool names into every session on the machine.
+   - User skills: the ~19 Cloudflare skills are already `off` in `skillOverrides` and do not load.
+     Of the listed plugin skills, the synced `anthropic-skills` set was used for chrome-browser
+     (32), docs (3) and built-in-browser (2); docx, pptx, xlsx, pdf, deep-research, morning,
+     import-memory, skill-creator and computer-use **0** in 30 days. The `aiplus:check` /
+     `aiplus:meeting` plugin skills: 0. Four dated `.bak` folders under `~/.claude/skills` hold
+     only `SKILL.md.bak` and do not load.
+   - What can be turned off is account-level (claude.ai connectors) or a plugin choice — the
+     owner's call; whether Claude Code can scope a claude.ai connector to one tree is not
+     verified here.
 6. ✅ **Make provider failure visible (B-257)** — `3e3883f8`: watchdog probe `provider-refusal`
    (every 10 min, last hour; `[1113]` is a fail at once). Run over the past week it finds the
    GLM outage of 11-24..27. Still open: a stored history of the GLM credit window, and logging
