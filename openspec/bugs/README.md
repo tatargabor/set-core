@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-268 — `set-project init` appends `.set/` to `.gitignore` again on every run when a file under `.set/` is tracked
+- **state:** open
+- **reported:** 2026-11-28 by this session, in the post-init diff check of a fleet-wide `set-project init`.
+- **measured:** in one consumer, `.gitignore` already had `.set/` (line 150, the committed version too) and init added a second one at line 152. `_deploy_kb` (`lib/project/deploy.sh`, the `check-ignore -q .set/` guard) decides whether the path is already ignored with `git check-ignore -q .set/`. That tree tracks one file under `.set/` (`git ls-files .set` → 1), and `git check-ignore` reports a path holding tracked content as NOT ignored, so the guard falls through to the append. `git check-ignore -v .set/x` matches the existing rule, so the ignore rule is in place. Only the guard's question is wrong. The duplicate was reverted by hand.
+- **fail direction:** noise, every run. Each init in such a tree adds one more `.set/` line and leaves a hand-authored file dirty, which fails the "empty diff on hand-authored files" pass condition of a deploy.
+- **fixed when:** the guard asks whether the RULE exists, e.g. `git check-ignore -q --no-index .set/probe` or an exact-line match on `.set/` / `/.set/`, and two inits in a row in a tree with a tracked `.set/` file leave `.gitignore` unchanged. A test holds it.
+
 ### B-266 — the watchdog re-dispatches a finding whose owner is not on the bus on every tick, and each attempt leaves a new failed engagement
 - **state:** open
 - **reported:** 2026-11-28 by the user (asked why set-watchdog was "failing 12 times"), measured by this session.
