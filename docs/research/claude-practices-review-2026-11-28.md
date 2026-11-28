@@ -45,7 +45,7 @@ These are not suggestions. They are confirmation that the existing shape is righ
 
 ## Findings measured in our setup
 
-### F1 — the gates fail open (B-262, new)
+### F1 — the gates fail open (B-270, new)
 
 The hooks reference: *"On most events, when a hook fails or times out, Claude Code still carries
 out the action. A policy hook with a wrong path or a crashing script then lets everything
@@ -146,10 +146,10 @@ is the measured way to test that line. It is an owner rule (2026-09-21), so the 
 ✅ ready to do · 📏 measure first · ⏸ owner's call
 
 1. ✅ **`onFailure: "block"` on every policy hook we deploy**: leak scan, checkout guard, and the
-   devkit guards that block. Relay, heartbeat and board hooks stay unset. B-262 has the test.
+   devkit guards that block. Relay, heartbeat and board hooks stay unset. B-270 has the test.
    **Done in set-core's own tree (`b1b8542d`).** Other trees first need a shim that fails
    closed only for commit/push. Otherwise a clone with no set-core installed would have every
-   Bash call refused (B-262).
+   Bash call refused (B-270).
 2. ✅ **The wait detector reads `background_tasks`** from the Stop payload (B-220). **Done
    (`b1b8542d`).** The test fails on HEAD and passes with the fix, and the live payload was
    checked on 2.1.332.
