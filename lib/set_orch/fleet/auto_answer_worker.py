@@ -336,6 +336,23 @@ def proposal_text(answer: aa.Answer, cwd: str, *, write_at: Optional[float], rea
     return f"\n\n🤖 Recommendation (not written automatically — {reason}): «{answer.choice}» — {tier}; {src}."
 
 
+#: Who decides a forwarded question (auto-answer-owner-marker): carried as
+#: `auto_answer.status` on each envelope entry.
+STATUS_AUTO = "auto"
+STATUS_OWNER = "owner"
+HEADLINE_REASON_CHARS = 140
+
+
+def headline(mine: bool, write_at: Optional[float], reason: str, answer: Optional[aa.Answer]) -> str:
+    """The first line of a forwarded question: whether the operator must decide it."""
+    if mine and write_at is not None and answer is not None:
+        when = datetime.fromtimestamp(write_at).strftime("%H:%M")
+        return f"🤖 AUTO — «{answer.choice}» will be answered at {when} unless you answer first\n\n"
+    why = aa.normalise(reason or "no decision")
+    why = why if len(why) <= HEADLINE_REASON_CHARS else why[:HEADLINE_REASON_CHARS - 1] + "…"
+    return f"🔴 YOU DECIDE — the auto-answer will not answer this ({why})\n\n"
+
+
 # --------------------------------------------------------------------------- #
 # the outbound entry point (task 3.1)
 # --------------------------------------------------------------------------- #
@@ -520,12 +537,19 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
     # Forward the question, with the proposal or the recommendation attached (D4).
     shown = json.loads(payload)
     for entry in shown.get("questions") or []:
-        a = decision.answers.get(str(entry.get("key")))
-        if a is None:
-            continue
         key = str(entry.get("key"))
-        entry["question"] = str(entry.get("question") or "") + proposal_text(
-            a, cwd, write_at=write_at if key in allowed else None, reason=reasons.get(key, ""))
+        a = decision.answers.get(key)
+        mine = key in allowed
+        reason = "" if mine else reasons.get(key, "")
+        # auto-answer-owner-marker: who decides is the FIRST line (a phone notification shows
+        # only the start of a post) and a field a poster can route on (a separate channel, a
+        # mention). Before, a question the decider could not answer carried no mark at all.
+        entry["auto_answer"] = {"status": STATUS_AUTO if mine else STATUS_OWNER,
+                                "write_at": write_at if mine else None, "reason": reason}
+        body = str(entry.get("question") or "")
+        if a is not None:
+            body += proposal_text(a, cwd, write_at=write_at if mine else None, reason=reason)
+        entry["question"] = headline(mine, write_at, reason, a) + body
     if kind == aa.KIND_CONTINUATION and questions and all(
             reasons.get(q.key, "").startswith(aa.DONE_PREFIX) for q in questions):
         # Nothing worth doing: close quietly — no post on the channel, no wake, no tokens.

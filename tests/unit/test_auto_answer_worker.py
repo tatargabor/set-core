@@ -183,7 +183,11 @@ def test_nobody_answers_so_it_is_written_after_the_window(tmp_path):
     out = r.work()
     assert out == {"Q1": "written"} and r.answer_text() == "TEAL"
     shown = r.forwarded[0]["questions"][0]["question"]
-    assert shown.startswith(SECRET) and "Auto-answer: «TEAL» — decided" in shown and "Written at" in shown
+    head, _, body = shown.partition("\n\n")
+    assert head.startswith("🤖 AUTO — «TEAL» will be answered at ") and head.endswith("unless you answer first")
+    assert body.startswith(SECRET) and "Auto-answer: «TEAL» — decided" in shown and "Written at" in shown
+    entry = r.forwarded[0]["questions"][0]["auto_answer"]
+    assert entry["status"] == "auto" and entry["write_at"] is not None and entry["reason"] == ""
     assert "your words: “the release colour is TEAL”" in shown
     assert r.forward_env[0] == {qr.ENV_KIND: "ask", qr.ENV_SESSION: SID, qr.ENV_CWD: str(tmp_path)}
     assert 60 <= r.t - r.start < 63, "written only once the 60 s window was over"
@@ -300,12 +304,19 @@ def test_likely_at_the_bar_is_written(tmp_path):
     (aa.Decision({}, {"Q1": "choice outside the options"}, "fork"), "choice outside the options"),
     (aa.Decision({}, {"Q1": "timed out after 120 s"}, "fork"), "timed out after 120 s"),
 ])
-def test_no_decision_forwards_unchanged(tmp_path, decision, reason):
-    """AC-5, AC-6: the operator gets the envelope exactly as the relay built it."""
+def test_no_decision_forwards_with_the_owner_mark(tmp_path, decision, reason):
+    """AC-5, AC-6, as changed by auto-answer-owner-marker: no proposal is attached and nothing is
+    written, but the FIRST line says the operator decides it, with the reason, and the entry
+    carries the same as a field a poster can route on. Every other field is as the relay built it."""
     r = Relay(tmp_path, decision, events={30: lambda rl: qr.waiting_path(SID, rl.base).unlink()})
     payload = json.dumps(envelope(tmp_path), ensure_ascii=False)
     assert r.work(payload=payload) == {"Q1": "no-decision"} and r.answer_text() is None
-    assert r.forwarded == [json.loads(payload)]
+    built = json.loads(payload)["questions"][0]
+    shown = r.forwarded[0]["questions"][0]
+    assert shown["question"] == f"🔴 YOU DECIDE — the auto-answer will not answer this ({reason})\n\n" + built["question"]
+    assert shown["auto_answer"] == {"status": "owner", "write_at": None, "reason": reason}
+    assert {k: v for k, v in shown.items() if k not in ("question", "auto_answer")} == \
+        {k: v for k, v in built.items() if k != "question"}
     assert r.records()[0]["reason"] == reason
 
 
@@ -564,7 +575,10 @@ def test_the_project_never_rule_outranks_a_taught_rule(tmp_path):
     payload = json.dumps(envelope(tmp_path, text="Élesben feltöltöm a köteget? (Mehet élesbe a weboldal)",
                                   options=("Igen, mehet", "Még ne")))
     assert r.work(payload=payload) == {"Q1": "excluded"} and r.answer_text() is None
-    assert r.forwarded and r.forwarded[0]["questions"][0]["question"].startswith("Élesben feltöltöm")
+    shown = r.forwarded[0]["questions"][0]
+    head, _, body = shown["question"].partition("\n\n")
+    assert head == "🔴 YOU DECIDE — the auto-answer will not answer this (never auto-answered: .claude/auto-answer-never.txt:3)"
+    assert body.startswith("Élesben feltöltöm") and shown["auto_answer"]["status"] == "owner"
     rec = r.records()[0]
     assert rec["outcome"] == "excluded" and rec["reason"] == "never auto-answered: .claude/auto-answer-never.txt:3"
 
@@ -580,3 +594,21 @@ def test_a_call_with_no_never_hit_is_decided_as_before(tmp_path):
     _never_repo(tmp_path, "elesben feltolt\n")
     r = Relay(tmp_path, decided())
     assert r.work() == {"Q1": "written"} and r.answer_text() == "TEAL"
+
+
+def test_an_excluded_outward_step_is_marked_for_the_owner_with_the_recommendation(tmp_path):
+    """auto-answer-owner-marker: an outward step the decider chose is excluded; the first line says
+    the operator decides, names the exclusion, and the recommendation still follows the question."""
+    d = aa.Decision({"Q1": answer(choice="Allow")}, {}, "fork")
+    r = Relay(tmp_path, d, events={30: lambda rl: qr.waiting_path(SID, rl.base).unlink()})
+    payload = json.dumps(envelope(tmp_path, options=("Allow", "Deny")))
+    assert r.work(kind="permission", payload=payload) == {"Q1": "excluded"} and r.answer_text() is None
+    shown = r.forwarded[0]["questions"][0]
+    assert shown["question"].startswith("🔴 YOU DECIDE — the auto-answer will not answer this (")
+    assert "Recommendation (not written automatically" in shown["question"]
+    assert shown["auto_answer"]["status"] == "owner" and shown["auto_answer"]["reason"]
+
+
+def test_a_long_reason_is_cut_in_the_headline():
+    line = aw.headline(False, None, "x" * 500, None)
+    assert line.startswith("🔴 YOU DECIDE") and len(line.split("(", 1)[1]) <= aw.HEADLINE_REASON_CHARS + 4
