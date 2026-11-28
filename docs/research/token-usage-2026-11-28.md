@@ -289,8 +289,46 @@ on, read-only tools only (`inv_bench.py`). No run changed a file and none timed 
 | GLM-5.3-flash | 249 / 983 | 39.5 | 223 909 | 11 640 |
 | GLM-5.3 | 183 / 731 | 32.5 | 172 430 | 9 228 |
 
-Quality: a blind judge over the four model reports plus the original report as a fifth
-candidate (`judge.py inv`). Result: see below once it has run.
+Quality: a blind judge (`judge.py inv`: Opus, the four model reports plus the original report as a
+fifth candidate, shuffled letters, a read-only checkout at the task's commit, at least three
+claims spot-checked per report):
+
+| candidate | mean rank (1 = best) | correct | complete | actionable | false claims found |
+|---|---|---|---|---|---|
+| Sonnet 5.5 | **1.25** | **8.75** | **9.0** | **9.0** | **2** |
+| Opus 5.5 | 2.0 | 7.75 | 7.5 | 8.0 | 7 |
+| the original report | 3.75 | 5.5 | 5.25 | 5.25 | 11 |
+| GLM-5.3 | 4.0 | 6.75 | 5.5 | 6.0 | 6 |
+| GLM-5.3-flash | 4.0 | 6.25 | 6.25 | 6.25 | 9 |
+
+- **The GLM failure is in the PASS direction.** On the one verify task where the change could
+  not be archived, both GLMs reported `VERIFY_RESULT: PASS`, `CRITICAL_COUNT: 0`; Opus and Sonnet
+  reported FAIL with one critical. GLM-5.3-flash also claimed the web tests ran in a checkout
+  with no `node_modules`. (The verdict lines were checked by hand in the reports.)
+- **Opus invents line numbers more than Sonnet:** e.g. `cache_heat.py:273` in a 261-line file
+  (checked: `git show <rev>:…cache_heat.py | wc -l` → 261). Sonnet found the two real gaps
+  nobody else did on two of the four tasks.
+- The original reports (whatever model ran them at the time) came last but one. Re-running a
+  verifier is cheap compared with trusting a weak one.
+
+### What follows: which model for what (proposal, 2026-11-28 night — the owner's decision)
+
+| work | model | why (rows above) |
+|---|---|---|
+| read-only verify, review, codebase survey subagents | **Sonnet** | best in all four tasks' ranking (1.25), fewest false claims, 40 % less wall time than Opus at the same token volume |
+| gates that return PASS/FAIL (spec verify, review verdicts) | **Sonnet or Opus — never GLM** | GLM failed open: PASS on an unarchivable change |
+| bounded fix with a test that defines "done" | **GLM-5.3**, then a Sonnet diff review | cheapest (66 k weighted, 378 s total) and 5/5 green, but 1/5 a partial fix behind a green test (B-255) — the review is what catches that |
+| hard, cross-cutting fix; design; the interactive controller | **Opus** | best fix quality (8.6, rank 1.6), most robust on the hardest task (B-220) |
+| GLM-5.3-flash | not for code or investigation | dominated by GLM-5.3: 2.6× the tokens and 3.8× the wall time on code, no better quality |
+| GLM out of credit (B-257) | fall back to **Sonnet** | the credit window is already measured; a call site moves to GLM only with this fallback (plan step 7) |
+| AI+ family customer content | **never GLM** | that family's own rule |
+
+The owner's preference was GLM over Sonnet, *if the measurement allows*. It allows it for
+bounded implementation with a test and a reviewer. It does not allow it for anything that
+returns a verdict. Limits on the GLM side: GLM-5.3 (non-flash) runs ~4 in parallel per the
+owner, so it suits the per-task lane, not a fan-out. The set-* desks moved to GLM-5.3-flash
+this evening belong to another session's lane (check due 2026-12-05); these numbers were sent
+there.
 
 ## The plan, in order — reviewed 2026-11-28
 
