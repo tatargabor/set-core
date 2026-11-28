@@ -473,6 +473,8 @@ def check_project(ctx: Context, name: str, entry: dict, claude_projects, sac_by_
         out.append(role_rule(ctx, name, path))
         from set_doctor import auto_clear
         out.append(auto_clear.check(name, entry, path, registry, ctx.home, ctx.env))
+        from set_doctor import start_load
+        out.append(start_load.check(name, path))
     if module_skip:
         out.append(Check("project", "kb", "skip", module_skip, module="set-kb"))
     else:

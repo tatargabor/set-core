@@ -225,6 +225,13 @@ Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk
    rules cost +15 k tokens per web-consumer session). set-core 62 k → 58 k. The consumer side
    lands at each tree's next `set-project init` (waits on the owner's go). The AI+ family rules
    (~14 k tokens in 14 repos) and studio's own rules were asked of their desks (batched).
+7d. ✅ **Guard against regrowth** (owner, same evening: the clean-up must not grow back):
+   `set-doctor` reports a `start-load` line for every project. It warns on a rule scoped with
+   `globs:`, and on always-loaded instructions over `doctor_start_load_budget_chars` (default
+   80 000 chars). The first run flagged 15 projects over budget, mostly the AI+ family (its
+   rules are on that desk's board) and one client tree with an edited `globs:` rule.
+   `rule-hygiene` (path-scoped, deployed at init) teaches the habits when an agent edits
+   instructions. The fix for a warning is the source, never a higher budget.
 9. **Re-measure in one week** with the same method, weighted, and append the result here.
 
 What the review removed: an auto-answer pre-check at a lower effort ON THE FORK (it would
