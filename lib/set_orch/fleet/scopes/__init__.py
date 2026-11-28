@@ -79,6 +79,7 @@ __all__ = [
     "adopt",
     "assert_survivable",
     "child_exec",
+    "prepare_start",
     "await_unit",
     "get",
     "is_gone",

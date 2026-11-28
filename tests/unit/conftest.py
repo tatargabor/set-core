@@ -41,6 +41,19 @@ def _no_real_agent_sessions(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_agent_slice(monkeypatch):
+    """No unit test may write the machine's agent slice unit or reload systemd (B-258).
+
+    Measured 2026-11-28: the owner tests reached `scopes.prepare_start()`, which wrote
+    `~/.config/systemd/user/app-setagents.slice` and ran `systemctl --user daemon-reload`.
+    Tests of the slice itself re-enable it against their own XDG_CONFIG_HOME.
+    """
+    from set_orch import local_config
+    monkeypatch.setenv(local_config.env_key("fleet.agent_slice.enabled"), "false")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_real_relay_backfill(monkeypatch):
     """No unit test may pull in, or type into, the machine's real open questions.
 

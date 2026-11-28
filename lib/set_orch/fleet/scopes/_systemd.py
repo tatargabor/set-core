@@ -55,6 +55,99 @@ logger = logging.getLogger(__name__)
 #: `systemd-run --user` places transient scopes here.
 EXPECTED_SLICE = "app.slice"
 
+#: The agents' shared slice (B-258). Nested under `app.slice` by systemd's naming rule
+#: (`app-setagents.slice` is `app.slice/app-setagents.slice`), so the sibling check above
+#: still holds. Its unit file bounds ALL agents together — every child a session starts
+#: (tests, ffmpeg, builds) inherits it — so a burst across sessions cannot take the whole
+#: machine. Measured 2026-11-28: load 67, 32 cores at 100 %, 25 GiB swap, with nothing
+#: bounding the scopes. The owner chose the figures (24 of 32 cores, 22 GiB): agents are
+#: not held to a few threads, they share most of the machine and leave the desktop room.
+AGENT_SLICE = "app-setagents.slice"
+SLICE_DEFAULTS = (("CPUQuota", "fleet.agent_slice.cpu_quota", "2400%"),
+                  ("CPUWeight", "fleet.agent_slice.cpu_weight", "50"),
+                  ("IOWeight", "fleet.agent_slice.io_weight", "50"),
+                  ("MemoryHigh", "fleet.agent_slice.memory_high", "22G"))
+KEY_SLICE_ENABLED = "fleet.agent_slice.enabled"
+
+
+def _cfg(key: str, default: str) -> str:
+    try:
+        from ... import local_config
+        value = local_config.get(key, default=default)
+    except Exception:  # noqa: BLE001 — a config read must never stop an agent start
+        return default
+    return str(value).strip() or default
+
+
+def slice_unit_text() -> str:
+    lines = ["# Written by set-core (fleet scopes, B-258). Edit the values with",
+             "#   set-config set fleet.agent_slice.<cpu_quota|cpu_weight|io_weight|memory_high> <value>",
+             "[Unit]", "Description=set-core fleet agents (shared CPU and memory bound)", "", "[Slice]"]
+    lines += [f"{prop}={_cfg(key, default)}" for prop, key, default in SLICE_DEFAULTS]
+    return "\n".join(lines) + "\n"
+
+
+def slice_unit_path() -> str:
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "systemd", "user", AGENT_SLICE)
+
+
+def ensure_agent_slice() -> Optional[str]:
+    """The slice to start agents in, with its unit file current — or None to start without one.
+
+    Idempotent and cheap when nothing changed: the file is rewritten, and systemd reloaded,
+    only when its text differs. Any failure returns None, so an agent still starts (in
+    `app.slice`, as before) rather than not at all.
+    """
+    if _cfg(KEY_SLICE_ENABLED, "true").lower() in ("0", "false", "no", "off"):
+        return None
+    path = slice_unit_path()
+    text = slice_unit_text()
+    try:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                current = fh.read()
+        except FileNotFoundError:
+            current = None
+        if current != text:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, path)
+            reload = _systemctl("daemon-reload", timeout=30)
+            if reload.returncode != 0:
+                logger.warning("fleet scopes: daemon-reload after writing %s exited %s", path, reload.returncode)
+                return None
+            logger.info("fleet scopes: agent slice %s written (%s)", AGENT_SLICE,
+                        ", ".join(l for l in text.splitlines() if "=" in l and not l.startswith("#")))
+    except OSError as exc:
+        logger.warning("fleet scopes: agent slice unit not written (%s); starting without it", type(exc).__name__)
+        return None
+    return AGENT_SLICE
+
+
+def prepare_start() -> None:
+    """Called by the owner BEFORE it forks the agent's pty child: writes the slice unit.
+
+    The child must not do it — a log line from a forked child lands in the agent's terminal.
+    """
+    ensure_agent_slice()
+
+
+def _slice_args(write: bool = True) -> List[str]:
+    """`--slice=…` when the agents' slice is enabled and its unit file exists.
+
+    `write=False` is the forked child's form: it only reads (no file write, no reload, no
+    log line), relying on `prepare_start()` in the parent.
+    """
+    if not write:
+        if _cfg(KEY_SLICE_ENABLED, "true").lower() in ("0", "false", "no", "off"):
+            return []
+        return [f"--slice={AGENT_SLICE}"] if os.path.exists(slice_unit_path()) else []
+    name = ensure_agent_slice()
+    return [f"--slice={name}"] if name else []
+
 
 def _systemctl(*args: str, check: bool = False, timeout: float = 20) -> subprocess.CompletedProcess:
     """Run systemctl, and never let it become this process's problem.
@@ -128,7 +221,7 @@ def start(
 
     cmd = [
         "systemd-run", "--user", "--scope", "--collect", "--quiet",
-        f"--unit={unit}",
+        f"--unit={unit}", *_slice_args(),
         f"--working-directory={cwd}",
     ]
     for key, value in (env or {}).items():
@@ -169,7 +262,7 @@ def child_exec(unit: str, argv: Sequence[str], cwd: str, env: Dict[str, str]) ->
     os.execvpe(
         "systemd-run",
         ["systemd-run", "--user", "--scope", "--collect", "--quiet",
-         f"--unit={unit}", *argv],
+         f"--unit={unit}", *_slice_args(write=False), *argv],
         env,
     )
 

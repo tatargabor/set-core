@@ -369,6 +369,13 @@ class AgentOwner:
                 f"not found on PATH={child_env.get('PATH', '')!r}"
             )
 
+        # The agents' shared CPU/memory slice (B-258) is written here, in the parent: the
+        # forked child only reads whether it exists.
+        try:
+            scopes.prepare_start()
+        except Exception as exc:  # noqa: BLE001 — a missing bound must not stop the start
+            logger.warning("fleet owner: agent slice not prepared: %s", type(exc).__name__)
+
         pid, master_fd = pty.fork()
         if pid == 0:  # pragma: no cover - executed in the forked child
             try:

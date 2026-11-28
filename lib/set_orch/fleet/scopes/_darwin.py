@@ -189,6 +189,11 @@ def _alive(pid: Optional[int], started_at: Optional[str]) -> bool:
 # the contract
 # --------------------------------------------------------------------------- #
 
+def prepare_start() -> None:
+    """No shared resource slice on this platform (B-258 is a systemd mechanism)."""
+    return None
+
+
 def child_exec(unit: str, argv: Sequence[str], cwd: str, env: Dict[str, str]) -> None:
     """Become the agent. Runs INSIDE the caller's forked pty child; never returns.
 
