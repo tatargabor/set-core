@@ -213,6 +213,18 @@ Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk
    reads the CHOSEN answer (owner's decision 2026-11-24: block only when the chosen answer is
    itself the outward step), and the choice exists only after the fork. A pre-fork filter would
    either override that decision or save ~35 forks ≈ 7 M tokens a week (~0.4 %).
+7b. ✅ **Wakes and desks** (evening, change `fleet-ask-fact` + `fleet-ask-batch`): a report
+   or a notice now goes as a FACT that starts nothing, and a closer goes as `--quiet` (wakes
+   nobody; set-agent-comm f33777f). Requests that can wait are batched (`--batch`, one desk per
+   project per batch). A raw notice fan-out of 5+ rooms is held. Measured effect on the past 7
+   days: the fan-out hold catches the 12 broadcast desk starts, and batching saves ~11 % of cold
+   starts (`openspec/changes/fleet-ask-fact/measurements.md` M8–M10). Desks are ~8 % of the
+   week, and 88 of 108 cold starts did real work.
+7c. ✅ (set-core) / ⏸ (consumer rollout, other desks) **Start load: lazy rules.** `paths:`
+   frontmatter loads a rule only on a matching Read. `globs:` is ignored (B-261: the six web
+   rules cost +15 k tokens per web-consumer session). set-core 62 k → 58 k. The consumer side
+   lands at each tree's next `set-project init` (waits on the owner's go). The AI+ family rules
+   (~14 k tokens in 14 repos) and studio's own rules were asked of their desks (batched).
 9. **Re-measure in one week** with the same method, weighted, and append the result here.
 
 What the review removed: an auto-answer pre-check at a lower effort ON THE FORK (it would

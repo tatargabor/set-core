@@ -59,3 +59,38 @@ It was reported to it on 2026-11-28.
 ## M7 — a cleared session has no seat for `set-fleet-ask`
 
 After `/clear` the session id is new, while the bus seat keeps the old one (B-260).
+
+## M8 — what the cold-started desks actually did (GLM classification, 178 of 180 engagements)
+
+Each request and its reply were classified by GLM (`glm-5.3-flash`, four batches, lean
+`set-glm -p`). Of 108 cold starts: **action 60, answer 28** — real work — and broadcast 12, report
+4, duplicate 1, unknown 3. The 12 broadcasts are all the 18:33/18:43 notices. Before 2026-11-28 only
+3 cold starts were waste. So most desk starts earn their cost. The waste concentrates in fan-outs
+and closers, which is what the `--fact`, `--quiet` and fan-out hold address. This corrects M3:
+"74 served one engagement or none" is not a count of waste.
+
+## M9 — batching, replayed
+
+GLM judged 78 of 180 requests deferrable (could have waited a day), 47 of 110 cold starts among them.
+If every deferrable request had been batched per target and day: **109 → 97 cold starts (−11 %)**.
+The upper bound that assumed every request deferrable (110 → 61) is not the expected effect. The
+fan-out hold alone (≥ 5 rooms / 300 s) would have held exactly the 12 broadcast desks and no
+real-work request. At 4 rooms it would have held 3 real ones.
+
+## M10 — where Opus spend goes (7 days, price-weighted, deduplicated by request)
+
+Opus 77 % of the weighted total (GLM 6.5 %). Within Opus: cache read 75 %, cache write 14 %, output
+11 %. By the context size at the call: < 100 k 4.8 %, 100–200 k 28 %, **200–400 k 61 %**, > 400 k 6 %.
+Desks are ~8 % of the week (cache read 0.94 B of 10.7 B). Text tool results of 20 k chars or more are
+only 7 % of all tool-result text. The context is built from many small steps, so routing big
+reads to GLM is a small lever. Desk model routing would reach at most the 9–16 simple desk starts
+(< 1.5 % of the total). It was not built.
+
+## M11 — session-start load
+
+Median first-request context of an Opus session, 7 days: set-core 84 k, studio 99 k, a meeting
+engine 108 k, the owner's copilot 53 k. One studio start: instructions ~126 k chars, skill listing
+37 k, SessionStart hook output 26 k (mostly `watchPaths`, not context), deferred tools 17 k, agent
+listing 10 k. Rules with `paths:` frontmatter load lazily (marker test). `globs:` is ignored (B-261).
+Path-scoping three of set-core's own rules: 62 016 → 58 363. The six web rules: +14 968 with
+`globs:`, 0 with `paths:`.

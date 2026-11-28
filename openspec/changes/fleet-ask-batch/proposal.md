@@ -2,7 +2,7 @@
 
 Every cross-project request is delivered the moment it is sent, so a project that sends another one several non-urgent updates in a day (a page, a registry, a changelog to refresh after each change) starts or wakes that project's desk once per update. A fleet-wide notice posted straight into many rooms starts one desk per room at once.
 
-Measured on 2026-11-28 (`fleet-ask-fact/measurements.md`, M8–M9): in five days, 49 (asker, target, day) groups held two or more requests: 130 requests, 70 of them cold desk starts. If every target got at most one cold start per day, 110 cold starts would have been 61. The 18:33/18:43 notice fan-outs started 12 desks. A replay showed that a rule holding raw room fan-outs of 5 or more relation rooms within 5 minutes would have held exactly those 12 and no request that did real work. At 3 or 4 rooms it would also have held 3–4 real requests.
+Measured on 2026-11-28 (`fleet-ask-fact/measurements.md`, M8–M9): in five days, 49 (asker, target, day) groups held two or more requests: 130 requests, 70 of them cold desk starts. If every target got at most one cold start per day, 110 cold starts would have been 61. That is an upper bound. Replaying only the requests GLM judged deferrable gives **109 → 97 (−11 %)** (measurements M9). The 18:33/18:43 notice fan-outs started 12 desks. A replay showed that a rule holding raw room fan-outs of 5 or more relation rooms within 5 minutes would have held exactly those 12 and no request that did real work. At 3 or 4 rooms it would also have held 3–4 real requests.
 
 ## What Changes
 
