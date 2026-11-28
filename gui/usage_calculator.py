@@ -11,6 +11,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["UsageCalculator", "UsageData", "MODEL_PRICES"]
 
@@ -217,12 +220,18 @@ class UsageCalculator:
         if since is None and window_hours is not None:
             since = datetime.now(timezone.utc) - timedelta(hours=window_hours)
 
-        total = UsageData()
+        # One API request is written as one transcript line PER CONTENT BLOCK (thinking, text,
+        # each tool_use), and every one of those lines carries the request's full `usage`.
+        # Summing lines counted a request two to three times (B-255: 19.6 B cache read for a
+        # week whose unique requests read 10.0 B). So usage is keyed on the request and the
+        # last line seen for it wins; a line with no request id stands alone.
+        per_request: Dict[str, UsageData] = {}
+        lines_with_usage = 0
 
         for jsonl_file in self.iter_jsonl_files():
             try:
                 with open(jsonl_file, encoding="utf-8") as f:
-                    for line in f:
+                    for n, line in enumerate(f):
                         line = line.strip()
                         if not line:
                             continue
@@ -242,12 +251,34 @@ class UsageCalculator:
                             if cmp_ts < cmp_since:
                                 continue
 
-                        total = total + usage
+                        lines_with_usage += 1
+                        per_request[self.request_key(line) or f"{jsonl_file}:{n}"] = usage
 
-            except (IOError, OSError):
-                continue  # Skip files we can't read
+            except (IOError, OSError) as exc:
+                logger.warning("usage: cannot read %s: %s", jsonl_file, exc)
+                continue
 
+        total = UsageData()
+        for usage in per_request.values():
+            total = total + usage
+        logger.debug("usage: %d lines with usage, %d unique requests", lines_with_usage, len(per_request))
         return total
+
+    @staticmethod
+    def request_key(line: str) -> Optional[str]:
+        """The id of the API request a transcript line belongs to, or None.
+
+        `requestId` first; `message.id` covers records written without one.
+        """
+        try:
+            data = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        rid = data.get("requestId")
+        if rid:
+            return str(rid)
+        mid = (data.get("message") or {}).get("id")
+        return f"msg:{mid}" if mid else None
 
     def calculate_5h_usage(self) -> UsageData:
         """Calculate usage in the last 5 hours"""

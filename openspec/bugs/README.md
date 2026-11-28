@@ -69,7 +69,7 @@ consumer's name, path, or content.
 ## Open
 
 ### B-255 — `set-usage` sums every transcript line that carries `usage`, so it reports about twice the tokens actually used
-- **state:** open
+- **state:** closed 2026-11-28 (this commit). `UsageCalculator.calculate_usage` keys usage on the request (`requestId`, else `message.id`; a line with neither stands alone) and the last line wins, so `set-usage` and the GUI usage worker both count a request once. Tests: `tests/unit/test_usage_calculator_dedupe.py` — the three-lines-one-request test fails on the old module (file stashed, `.pyc` removed) and passes on the fix; the no-id control passes either way. Live: `set-usage --week` → `cache_read_tokens` 10 075 067 630, against 10.01 B counted by hand an hour earlier (was 19 584 377 507).
 - **reported:** 2026-11-28 by this session, during the owner's token-usage review.
 - **measured:** `set-usage --week --format json` → `cache_read_tokens` 19 584 377 507. The same 7 days counted once per unique `requestId` → 10.01 B. One set-core transcript: 64 unique requests over 132 assistant lines, each duplicate carrying the identical `usage` (`[27965, 27965, 27965]`). `gui/usage_calculator.py` (~line 181) adds `usage` per line and never keys on `requestId` / `message.id`.
 - **fail direction:** loud and misleading — the gauge every saving is measured against is ~2× too high, so a real saving reads smaller than it is and a budget alarm fires early.
