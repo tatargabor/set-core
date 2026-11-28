@@ -13,7 +13,7 @@
 
 ## 3. Record and roll out
 
-- [ ] 3.1 Bug register B-259: state → fixed with the commit, the tests, and the measurement that will show the effect (desk mandates whose only engagement drew a "nothing to do" answer, per day, before and after) [REQ: a-fact-reaches-a-project-without-starting-anything]
+- [x] 3.1 Bug register B-259: state → fixed with the commit, the tests, and the measurement that will show the effect (desk mandates whose only engagement drew a "nothing to do" answer, per day, before and after) [REQ: a-fact-reaches-a-project-without-starting-anything]
 - [x] 3.2 Live check: `set-fleet-ask <project> "<text>" --fact` from this session to a project with no live session → the mandate and engagement stores are unchanged (counts before and after) and the entry is in the relation room [REQ: a-fact-reaches-a-project-without-starting-anything] — done 2026-11-28 19:46: a FACT to the owner's own agent landed in its relation room; mandates 144 → 144, engagements 200 → 200. Needed `--from <seat>`, see B-260.
 
 ## Acceptance Criteria (from spec scenarios)

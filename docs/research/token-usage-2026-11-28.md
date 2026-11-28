@@ -218,7 +218,7 @@ Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk
    nobody; set-agent-comm f33777f). Requests that can wait are batched (`--batch`, one desk per
    project per batch). A raw notice fan-out of 5+ rooms is held. Measured effect on the past 7
    days: the fan-out hold catches the 12 broadcast desk starts, and batching saves ~11 % of cold
-   starts (`openspec/changes/fleet-ask-fact/measurements.md` M8–M10). Desks are ~8 % of the
+   starts (`openspec/changes/archive/2026-11-28-fleet-ask-fact/measurements.md` M8–M10). Desks are ~8 % of the
    week, and 88 of 108 cold starts did real work.
 7c. ✅ (set-core) / ⏸ (consumer rollout, other desks) **Start load: lazy rules.** `paths:`
    frontmatter loads a rule only on a matching Read. `globs:` is ignored (B-261: the six web

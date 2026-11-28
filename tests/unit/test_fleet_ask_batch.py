@@ -1,6 +1,6 @@
 """fleet-ask-batch: a request that can wait is sent now and handed to a desk later, together.
 
-Measured 2026-11-28 (openspec/changes/fleet-ask-fact/measurements.md, and fleet-ask-batch's
+Measured 2026-11-28 (openspec/changes/archive/2026-11-28-fleet-ask-fact/measurements.md, and fleet-ask-batch's
 proposal): 110 cold desk starts in five days would have been at most 61 with one start per
 project per day, and one notice fan-out into 14 rooms started 12 desks. Each test holds one
 property the batch relies on; the fake bus directory uses the bus's own heading shapes.
