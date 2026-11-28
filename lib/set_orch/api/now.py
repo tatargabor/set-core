@@ -144,6 +144,7 @@ def _framework_item(raw: Dict[str, Any], relay: Dict[str, Dict[str, Any]]) -> Di
         "agent": raw.get("agent"),
         "room": raw.get("room"),
         "options": [],
+        "optionsMulti": False,
         "delegable": False,
         # A relayed single question can be answered with text from the card.
         "acceptsText": bool(waiting and int(waiting.get("questions") or 0) == 1
@@ -332,6 +333,8 @@ class ActBody(BaseModel):
     source: str
     action: str
     option: Optional[str] = None
+    #: The multi-choice answer of an `optionsMulti` item: every selected option id (B-273).
+    options: Optional[List[str]] = None
     text: Optional[str] = None
     reasons: Optional[List[str]] = None
     laterSeconds: Optional[float] = None
@@ -452,9 +455,22 @@ def post_act(body: ActBody) -> Dict[str, Any]:
         if item is None:
             raise HTTPException(409, "that item is no longer in the owner queue")
         if body.action == "answer":
-            if body.option is None and not (body.text or "").strip():
+            offered = {o["id"] for o in item["options"]}
+            multi = item.get("optionsMulti") is True
+            # B-273: a list is a multi answer — refused loudly everywhere it does not fit,
+            # never repaired into a guess. The fail direction this guards is a silent
+            # partial answer.
+            if body.options is not None:
+                if not multi:
+                    raise HTTPException(400, "this item takes one choice, not a list of them")
+                if not body.options:
+                    raise HTTPException(400, "a multi answer needs at least one selected option")
+                foreign = [i for i in body.options if i not in offered]
+                if foreign:
+                    raise HTTPException(400, f"an option is not offered on this item: {foreign[0]}")
+            if body.options is None and body.option is None and not (body.text or "").strip():
                 raise HTTPException(400, "an answer needs an option or text")
-            if body.option is not None and body.option not in {o["id"] for o in item["options"]}:
+            if body.option is not None and body.option not in offered:
                 raise HTTPException(400, "that option is not offered on this item")
         # "Not needed: <why>" already is the reason for not handing it over.
         not_needed = body.action == "done" and bool((body.text or "").strip())
@@ -469,6 +485,7 @@ def post_act(body: ActBody) -> Dict[str, Any]:
                                      text=((body.text or "").strip() or None), until=until)
         else:
             payload = oq.act_payload(body.id, body.action, option=body.option,
+                                     options=body.options,
                                      text=(body.text or None), reasons=reasons or None)
         act = _send(publisher, payload)
         return _finish(body, act, now, closes=body.action in CLOSING_ACTIONS,

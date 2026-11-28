@@ -48,7 +48,7 @@ CHECK_STATES = ("running", "stands", "rewritten", "stale", "failed")
 
 REQUIRED_FIELDS = ("id", "project", "sentence", "why")
 OPTIONAL_FIELDS = ("estimateMinutes", "deadline", "unblocks", "options", "acceptsText",
-                   "delegable", "link", "references")
+                   "delegable", "link", "references", "optionsMulti")
 
 #: Failure classes that a write can only produce AFTER the command exited 0: the
 #: project recorded the action and printed something that is not an envelope. The
@@ -187,6 +187,10 @@ def parse_item(raw: Any) -> Optional[Dict[str, Any]]:
         "options": _clean_options(raw.get("options")),
         "acceptsText": raw.get("acceptsText") is True,
         "delegable": raw.get("delegable") is True,
+        # B-273 (now-card-multi-select): several options may be chosen together; the card
+        # then collects and sends with a Send, never on the first tap. Anything but a real
+        # true reads as false, so every existing publisher keeps the one-tap answer.
+        "optionsMulti": raw.get("optionsMulti") is True,
     }
     est = raw.get("estimateMinutes")
     if isinstance(est, (int, float)) and not isinstance(est, bool):
@@ -264,15 +268,20 @@ def parse_queue(result: StatusResult, now: float) -> QueueRead:
 
 
 def act_payload(item_id: str, action: str, *, option: Optional[str] = None,
+                options: Optional[List[str]] = None,
                 text: Optional[str] = None, reasons: Optional[List[str]] = None,
                 until: Optional[str] = None,
                 projects: Optional[List[str]] = None) -> Dict[str, Any]:
-    """`{ id, action, option?, text?, reasons?, until?, projects? }` — absent keys are left out."""
+    """`{ id, action, option?, options?, text?, reasons?, until?, projects? }` — absent keys are
+    left out. `options` is the multi-choice answer of an `optionsMulti` item; `option` stays the
+    single choice, and the write side refuses whichever does not fit the item."""
     if action not in ACTIONS:
         raise ValueError(f"not an owner-queue action: {action!r}")
     payload: Dict[str, Any] = {"id": item_id, "action": action}
     if option is not None:
         payload["option"] = option
+    if options is not None:
+        payload["options"] = list(options)
     if text is not None:
         payload["text"] = text
     if reasons:

@@ -141,6 +141,8 @@ const en = {
   'card.fromLastNight': 'From last night: {note}',
   'card.resume': 'Resume: {note}',
   'card.optionTitle': 'Answer with this — it goes back to where the question came from',
+  'card.optionMultiTitle': 'Select — you can pick several; Send posts them together',
+  'card.multiSendTitle': 'Send the selected choices — a tap alone never answers a multi question',
   'card.answerPlaceholder': '…or type your answer (Enter sends and closes)',
   'card.answerLabel': 'Answer',
   'card.sendLabel': 'Send answer',

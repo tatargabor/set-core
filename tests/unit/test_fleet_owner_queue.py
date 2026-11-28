@@ -188,3 +188,27 @@ def test_exit_zero_without_an_envelope_counts_as_delivered_with_no_outcome():
 def test_an_unknown_action_is_refused_before_anything_runs():
     with pytest.raises(ValueError):
         oq.act_payload("i", "launch-missiles")
+
+
+# --------------------------------------------------------------------------- #
+# B-273 (now-card-multi-select): the multi flag and the list answer
+# --------------------------------------------------------------------------- #
+
+def test_options_multi_survives_cleaning_and_reads_false_when_absent_or_broken(tmp_path):
+    queue = {"complete": True, "items": [
+        {"id": "1", "project": "p", "sentence": "Pick one", "why": "w",
+         "options": [{"id": "a", "label": "A"}]},
+        {"id": "2", "project": "p", "sentence": "Pick any", "why": "w",
+         "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}], "optionsMulti": True},
+        {"id": "3", "project": "p", "sentence": "Broken", "why": "w",
+         "options": [{"id": "a", "label": "A"}], "optionsMulti": "yes"},
+    ]}
+    read = oq.parse_queue(query(make_project(tmp_path, "a", queue=queue), "owner-queue"), NOW)
+    one, multi, broken = read.items
+    assert one["optionsMulti"] is False and multi["optionsMulti"] is True and broken["optionsMulti"] is False
+
+
+def test_act_payload_carries_the_options_list_beside_the_single_option():
+    assert oq.act_payload("i", "answer", options=["a", "b"]) == {"id": "i", "action": "answer",
+                                                                 "options": ["a", "b"]}
+    assert "options" not in oq.act_payload("i", "answer", option="a")

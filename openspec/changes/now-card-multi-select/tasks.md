@@ -1,24 +1,24 @@
 ## 1. Contract and API (Layer 1)
 
-- [ ] 1.1 `owner_queue.py`: carry `optionsMulti` as an optional boolean on the item (`OPTIONAL_FIELDS`, cleaned like `acceptsText`; anything not true reads as false) [REQ: the-answer-payload-carries-a-list-of-choices]
-- [ ] 1.2 `act_payload`: accept `options` (a list of ids) and include it in the payload beside `option` [REQ: the-answer-payload-carries-a-list-of-choices]
-- [ ] 1.3 `api/now.py` act endpoint: accept `options` on the body; for an `answer` refuse a list on a non-multi item, refuse an empty list, refuse ids the item does not offer, and require at least one option or text on a multi item [REQ: the-answer-payload-carries-a-list-of-choices]
-- [ ] 1.4 Pass the item's `optionsMulti` through to the card's item payloads (framework and queue items alike) [REQ: the-answer-payload-carries-a-list-of-choices]
+- [x] 1.1 `owner_queue.py`: carry `optionsMulti` as an optional boolean on the item (`OPTIONAL_FIELDS`, cleaned like `acceptsText`; anything not true reads as false) [REQ: the-answer-payload-carries-a-list-of-choices]
+- [x] 1.2 `act_payload`: accept `options` (a list of ids) and include it in the payload beside `option` [REQ: the-answer-payload-carries-a-list-of-choices]
+- [x] 1.3 `api/now.py` act endpoint: accept `options` on the body; for an `answer` refuse a list on a non-multi item, refuse an empty list, refuse ids the item does not offer, and require at least one option or text on a multi item [REQ: the-answer-payload-carries-a-list-of-choices]
+- [x] 1.4 Pass the item's `optionsMulti` through to the card's item payloads (framework and queue items alike) [REQ: the-answer-payload-carries-a-list-of-choices]
 
 ## 2. The card (web)
 
-- [ ] 2.1 Item types: `optionsMulti?: boolean` [REQ: the-answer-payload-carries-a-list-of-choices]
-- [ ] 2.2 Now card: on an `optionsMulti` item render options as toggles with a visible selected state, and a Send control disabled while nothing is selected and no text is entered; Send posts one answer carrying every selected id in `options` [REQ: a-question-is-answered-with-one-tap]
-- [ ] 2.3 Non-multi items keep the one-tap answer, byte-identical behaviour [REQ: a-question-is-answered-with-one-tap]
-- [ ] 2.4 hu catalogue: the Send label and the toggle hint [REQ: a-question-is-answered-with-one-tap]
-- [ ] 2.5 `pnpm build` in `web/` passes [REQ: a-question-is-answered-with-one-tap]
+- [x] 2.1 Item types: `optionsMulti?: boolean` [REQ: the-answer-payload-carries-a-list-of-choices]
+- [x] 2.2 Now card: on an `optionsMulti` item render options as toggles with a visible selected state, and a Send control disabled while nothing is selected and no text is entered; Send posts one answer carrying every selected id in `options` [REQ: a-question-is-answered-with-one-tap]
+- [x] 2.3 Non-multi items keep the one-tap answer, byte-identical behaviour [REQ: a-question-is-answered-with-one-tap]
+- [x] 2.4 hu catalogue: the Send label and the toggle hint [REQ: a-question-is-answered-with-one-tap]
+- [x] 2.5 `pnpm build` in `web/` passes [REQ: a-question-is-answered-with-one-tap]
 
 ## 3. Tests
 
-- [ ] 3.1 Unit: `optionsMulti` survives item cleaning, false on absent/broken values [REQ: the-answer-payload-carries-a-list-of-choices]
-- [ ] 3.2 Unit: `act_payload` includes `options` when given, omits it when not [REQ: the-answer-payload-carries-a-list-of-choices]
-- [ ] 3.3 Unit (API): multi answer with two ids reaches the write command; list on non-multi, empty list, foreign id each refused with a reason and nothing written [REQ: the-answer-payload-carries-a-list-of-choices]
-- [ ] 3.4 E2E (card): a multi item, two option taps, nothing sent until Send; then Send posts one answer with both ids; a non-multi item still answers on first tap [REQ: a-question-is-answered-with-one-tap]
+- [x] 3.1 Unit: `optionsMulti` survives item cleaning, false on absent/broken values [REQ: the-answer-payload-carries-a-list-of-choices]
+- [x] 3.2 Unit: `act_payload` includes `options` when given, omits it when not [REQ: the-answer-payload-carries-a-list-of-choices]
+- [x] 3.3 Unit (API): multi answer with two ids reaches the write command; list on non-multi, empty list, foreign id each refused with a reason and nothing written [REQ: the-answer-payload-carries-a-list-of-choices]
+- [x] 3.4 E2E (card): a multi item, two option taps, nothing sent until Send; then Send posts one answer with both ids; a non-multi item still answers on first tap [REQ: a-question-is-answered-with-one-tap]
 
 ## Acceptance Criteria (from spec scenarios)
 

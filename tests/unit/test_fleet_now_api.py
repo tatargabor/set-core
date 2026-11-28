@@ -512,3 +512,41 @@ def test_an_unknown_check_state_and_a_bad_first_seen_are_dropped(env):
     env.queue([item("1", firstSeen="yesterday", check={"state": "maybe"})])
     got = env.get()["item"]
     assert "firstSeen" not in got and "check" not in got
+
+
+# --------------------------------------------------------------------------- #
+# B-273 (now-card-multi-select): the multi answer and its refusals
+# --------------------------------------------------------------------------- #
+
+def test_a_multi_answer_reaches_the_write_command_with_every_id(env):
+    env.queue([item("1", options=[{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+                    optionsMulti=True), item("2")])
+    resp = env.act(id="1", source="owner-queue", action="answer", options=["b", "a"]).json()
+    assert resp["delivered"] is True
+    sent = json.loads(env.calls("owner-queue-act")[-1][2])
+    assert sent == {"id": "1", "action": "answer", "options": ["b", "a"]}
+
+
+def test_a_list_on_a_single_choice_item_is_refused(env):
+    env.queue([item("1", options=[{"id": "a", "label": "A"}])])
+    assert env.act(id="1", source="owner-queue", action="answer", options=["a"]).status_code == 400
+    assert env.calls("owner-queue-act") == []
+
+
+def test_an_empty_multi_list_is_refused(env):
+    env.queue([item("1", options=[{"id": "a", "label": "A"}], optionsMulti=True)])
+    assert env.act(id="1", source="owner-queue", action="answer", options=[]).status_code == 400
+    assert env.calls("owner-queue-act") == []
+
+
+def test_a_foreign_id_in_a_multi_answer_is_refused(env):
+    env.queue([item("1", options=[{"id": "a", "label": "A"}], optionsMulti=True)])
+    assert env.act(id="1", source="owner-queue", action="answer", options=["a", "zz"]).status_code == 400
+    assert env.calls("owner-queue-act") == []
+
+
+def test_the_card_item_carries_options_multi(env):
+    env.queue([item("1", options=[{"id": "a", "label": "A"}], optionsMulti=True)])
+    assert env.get()["item"]["optionsMulti"] is True
+    env.queue([item("2", options=[{"id": "a", "label": "A"}])])
+    assert env.get()["item"]["optionsMulti"] is False

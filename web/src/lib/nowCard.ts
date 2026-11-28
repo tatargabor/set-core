@@ -24,6 +24,8 @@ export interface NowItem {
   deadline?: string
   unblocks?: string
   options: NowOption[]
+  /** B-273: several options may be chosen together — collected, sent by Send, never on tap. */
+  optionsMulti?: boolean
   acceptsText: boolean
   delegable: boolean
   link?: string
@@ -104,6 +106,8 @@ export interface ActBody {
   source: string
   action: string
   option?: string
+  /** The multi-choice answer of an `optionsMulti` item: every selected option id (B-273). */
+  options?: string[]
   text?: string
   reasons?: string[]
   laterSeconds?: number

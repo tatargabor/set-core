@@ -121,6 +121,8 @@ export const hu: Record<MsgKey, Msg> = {
   'card.fromLastNight': 'Tegnap estéről: {note}',
   'card.resume': 'Folytatás: {note}',
   'card.optionTitle': 'Ezzel válaszolok — oda megy vissza, ahonnan a kérdés jött',
+  'card.optionMultiTitle': 'Kijelölöm — több is jelölhető; a Küldés küldi együtt',
+  'card.multiSendTitle': 'A kijelöltek küldése — önmagában egy koppintás sosem válaszol többválasztós kérdésre',
   'card.answerPlaceholder': '…vagy írd be a válaszod (Enter küldi és lezárja)',
   'card.answerLabel': 'Válasz',
   'card.sendLabel': 'Válasz küldése',

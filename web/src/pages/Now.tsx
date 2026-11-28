@@ -44,7 +44,7 @@ type Tab = 'now' | 'goals' | 'calls'
 
 type Overlay = null | 'later' | 'reasons' | 'focus' | 'idea' | 'tomorrow' | 'help' | 'notneeded' | 'inprogress' | 'pages'
 interface Feedback { ok: boolean; text: string }
-interface PendingKeep { action: 'done' | 'answer'; option?: string; text?: string }
+interface PendingKeep { action: 'done' | 'answer'; option?: string; options?: string[]; text?: string }
 
 function sinceSeconds(since: NowItem['since']): number | null {
   if (since == null) return null
@@ -90,6 +90,8 @@ export default function Now() {
   const [pendingKeep, setPendingKeep] = useState<PendingKeep | null>(null)
   const [reasons, setReasons] = useState<[string, string]>(['', ''])
   const [text, setText] = useState('')
+  /** The multi item's selected option ids (B-273) — collected, sent only by the Send button. */
+  const [multiSel, setMultiSel] = useState<string[]>([])
   const [progressNote, setProgressNote] = useState('')
   const [pages, setPages] = useState<PagesAnswer | null>(null)
   const [pagesError, setPagesError] = useState<string | null>(null)
@@ -191,6 +193,8 @@ export default function Now() {
   }, [])
 
   const item = data?.item ?? null
+  const itemId = item?.id
+  useEffect(() => { setMultiSel([]) }, [itemId])
   // English until a payload says otherwise; either payload carries the same setting.
   const locale: Locale = asLocale(data?.locale ?? goals?.locale ?? calls?.locale)
   const t = useMemo(() => makeT(locale), [locale])
@@ -265,7 +269,7 @@ export default function Now() {
       setOverlay('reasons')
       return
     }
-    void send({ action: k.action, option: k.option, text: k.text })
+    void send({ action: k.action, option: k.option, options: k.options, text: k.text })
   }
 
   const closeOverlay = () => { setOverlay(null); setOverlayText('') }
@@ -442,13 +446,34 @@ export default function Now() {
                 <div className="sticky bottom-0 -mx-3 mt-1 flex flex-col gap-2 border-t border-surface-strong bg-surface-page px-3 pb-1 pt-2" data-answer-bar>
                 {has('answer') && item.options.length > 0 && (
                   <div className="flex flex-wrap gap-2" data-options>
-                    {item.options.map(o => (
-                      <button key={o.id} className={btnPrimary} disabled={busy} title={t('card.optionTitle')}
-                        onClick={() => keep({ action: 'answer', option: o.id })}>
-                        {o.label}
-                      </button>
-                    ))}
+                    {item.options.map(o => {
+                      const sel = item.optionsMulti && multiSel.includes(o.id)
+                      return (
+                        <button key={o.id} disabled={busy}
+                                aria-pressed={item.optionsMulti ? sel : undefined}
+                                className={item.optionsMulti
+                                  ? (sel
+                                      ? 'rounded-md border border-amber-400 bg-amber-400/15 px-3 py-1.5 text-base font-semibold text-amber-200'
+                                      : 'rounded-md border border-surface-strong bg-surface-panel px-3 py-1.5 text-base font-semibold text-fg-strong hover:bg-surface-strong/40')
+                                  : btnPrimary}
+                                title={t(item.optionsMulti ? 'card.optionMultiTitle' : 'card.optionTitle')}
+                                onClick={() => {
+                                  if (!item.optionsMulti) { keep({ action: 'answer', option: o.id }); return }
+                                  setMultiSel(m => m.includes(o.id) ? m.filter(x => x !== o.id) : [...m, o.id])
+                                }}>
+                          {o.label}
+                        </button>
+                      )
+                    })}
                   </div>
+                )}
+                {item.optionsMulti && has('answer') && item.options.length > 0 && (
+                  <button className="rounded-md border border-amber-400/60 px-3 py-1.5 text-base font-semibold text-amber-300 hover:bg-amber-400/10 disabled:opacity-40"
+                          disabled={busy || (multiSel.length === 0 && !text.trim())}
+                          title={t('card.multiSendTitle')} data-now-multi-send
+                          onClick={() => keep({ action: 'answer', options: multiSel, text: text.trim() || undefined })}>
+                    {t('card.sendLabel')}
+                  </button>
                 )}
 
                 {has('text') && (
@@ -459,7 +484,12 @@ export default function Now() {
                       aria-label={t('card.answerLabel')}
                       value={text}
                       onChange={e => setText(e.target.value)}
-                      onKeyDown={e => { if (e.key === 'Enter' && text.trim()) keep({ action: 'answer', text: text.trim() }) }}
+                      onKeyDown={e => {
+                        if (e.key !== 'Enter' || !text.trim()) return
+                        keep(item.optionsMulti
+                          ? { action: 'answer', options: multiSel, text: text.trim() }
+                          : { action: 'answer', text: text.trim() })
+                      }}
                     />
                     {voice && (
                       <span data-dictate>
@@ -600,7 +630,7 @@ export default function Now() {
                     onClick={() => {
                       const rs = reasons.map(r => r.trim()).filter(Boolean)
                       closeOverlay()
-                      void send({ action: pendingKeep.action, option: pendingKeep.option, text: pendingKeep.text, reasons: rs })
+                      void send({ action: pendingKeep.action, option: pendingKeep.option, options: pendingKeep.options, text: pendingKeep.text, reasons: rs })
                     }}>
                     {t('reasons.keep')}
                   </button>
