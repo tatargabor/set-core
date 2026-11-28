@@ -147,9 +147,21 @@ is the measured way to test that line. It is an owner rule (2026-09-21), so the 
 
 1. ✅ **`onFailure: "block"` on every policy hook we deploy**: leak scan, checkout guard, and the
    devkit guards that block. Relay, heartbeat and board hooks stay unset. B-262 has the test.
-2. ✅ **The wait detector reads `background_tasks`** from the Stop payload (B-220).
+   **Done in set-core's own tree (`b1b8542d`).** Other trees first need a shim that fails
+   closed only for commit/push. Otherwise a clone with no set-core installed would have every
+   Bash call refused (B-262).
+2. ✅ **The wait detector reads `background_tasks`** from the Stop payload (B-220). **Done
+   (`b1b8542d`).** The test fails on HEAD and passes with the fix, and the live payload was
+   checked on 2.1.332.
 3. ✅ **Close or archive the 22 near-done changes**: finish the last box, or move it to the bug
-   register and archive. A sweep, not new work.
+   register and archive. A sweep, not new work. **Started 2026-11-28:** `fleet-watchdog` is
+   archived (`fc2910a1`). `fleet-relay-teach` is not archivable yet: its MODIFIED block would
+   drop three scenarios that the main spec gained since. `fleet-tab-cache-heat` is not
+   archivable either: it MODIFIES a spec that does not exist yet. In the 19 changes with one or
+   two boxes left, nearly every open box is a live or owner acceptance step that was
+   deliberately left unticked ("NOT EXERCISED, and left open rather than ticked"). Ticking them
+   would be a false claim. Each one needs its step run, or its item moved to the register, by
+   the session that owns the line of work.
 4. ⏸ **The AI+ family rules get `paths:`** where a rule is about part of the tree. This is
    `migrate-rule-scope`'s job, done by the family's desks. The context-window page warns that a
    rule which must survive compaction should stay unscoped.
