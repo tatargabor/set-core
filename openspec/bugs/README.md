@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-265 — an auto-clear unit whose `ExecStart` names a deleted script is noticed only after systemd gives up on it
+- **state:** open. The live case is repaired by hand. The set-doctor half (a package-route tree read as not installed) is B-253, closed 2026-11-27.
+- **reported:** 2026-11-28 by the user (asked why set-watchdog kept failing), measured by this session.
+- **measured:** one project's commit (2026-11-24, "run the handoff hooks from the package, drop the repo copies") deleted `.claude/hooks/watch-auto-clear.sh` and said the machine-local unit now runs the package watcher. The unit was never changed: its header says `init never rewrites this file once it exists`. At the next boot it exited `status=127` (`watch-auto-clear.sh: No such file or directory`), systemd stopped after 5 restarts (`Start request repeated too quickly`), and only then did the watchdog's service-health probe see `not active`. Its dispatch failed too (`not-on-bus`, see B-266), so the dead watcher went unreported for hours. Hand repair: `ExecStart` now runs the package's `templates/watch-auto-clear.sh --gate templates/clear-gate.mjs --dir <tree>`, and the unit is active.
+- **fail direction:** silent until it is too late. Removing the copy is the step that breaks the unit, and nothing checks the unit at that step. The first signal comes at the next restart, as a symptom ("not active") rather than the cause ("runs a file that does not exist").
+- **fixed when:** set-doctor (or the service-health probe) reports a watcher unit whose `ExecStart` script is missing as its own finding, naming the missing path and the package-route command to use instead. `set-project init` on a package-route tree rewrites or flags a unit that still points at the removed copy. A test holds each.
+
 ### B-264 — set-doctor measures the fleet/watchdog check but its text renderer can never show it, so a fleet FAIL exits non-zero with no FAIL line anywhere
 - **state:** closed 2026-11-28 (this commit)
 - **reported:** 2026-11-28 by set-watchdog over the agent bus (doctor-delta probe: `fleet/watchdog is fail`, fingerprint 8778c637446aa2e0); the render defect was found while reproducing it.
