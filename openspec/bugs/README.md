@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-272 — in a GLM session, a subagent is recorded as `claude-sonnet-5-5` while the GLM endpoint answers it, because the machine-wide `CLAUDE_CODE_SUBAGENT_MODEL` outranks the provider's alias map
+- **state:** open. Reported 2026-11-29 by set-core#0cd8097e, after the owner pointed out that the model routing had changed.
+- **measured:** `~/.claude/settings.json` gained `"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "claude-sonnet-5-5"}` on 2026-11-28 23:56. Run: `set-glm -p 'Call the Agent tool once with subagent_type "general-purpose" … PONG'` with `--output-format json`. Result: `PONG`, and `modelUsage` keys `["claude-sonnet-5-5","glm-5.3-flash"]`. The session's `ANTHROPIC_BASE_URL` is the GLM endpoint, so the subagent request carrying the Anthropic id went there. **Assumption, not measured:** that the GLM endpoint then answered with one of its own models. The alternative would be a second endpoint, and nothing configures one.
+- **fail direction:** **false value.**
+  1. A GLM desk's transcripts and usage say "Sonnet" for GLM work. A measurement by model name over-counts Anthropic, and it would also count a GLM verdict as a Sonnet one, which is the exact case the routing rule forbids.
+  2. The provider's alias map is bypassed. `ANTHROPIC_DEFAULT_SONNET_MODEL` no longer decides what a GLM subagent asks for.
+- **fixed when:** a GLM launch either (a) unsets `CLAUDE_CODE_SUBAGENT_MODEL`, or (b) sets it to the provider's own alias target. The same run then shows no Anthropic id in `modelUsage`, and the 2026-12-05 check measures by `set-verdict`'s describe line, not by model name. Decide (a) or (b) with the session that set the variable. The settings file is machine-wide, so the fix belongs in the resolver's launch plan, not in the owner's settings.
+
 ### B-271 — push-mode visibility aggregates over every remote, so a push to a verified-private origin is blocked by an unrelated remote's unknown verdict
 - **state:** OPEN — fix in progress (change `leakscan-push-target-visibility`).
 - **reported:** 2026-11-28 23:57 by the aiplus-platform desk over the bus (REQUEST, measured on a family tree), asking set-core to judge the pushed remote in push mode.

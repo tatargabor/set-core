@@ -260,6 +260,7 @@ work") came in before this check was due. It changed two things on the desks:
   Live from a GLM-env shell: answered by `claude-sonnet-5-5`.
 
 Add one row to the 2026-12-05 check: **did the desks' verdicts come from `set-verdict`?** Measure
-it by `set-verdict` runs (an `Anthropic sonnet` describe line, or Sonnet `requestId`s in those trees'
-transcripts) against the `openspec-verifier` / `code-reviewer` subagent runs inside GLM desk
+it by `set-verdict` runs (its `anthropic: sonnet` describe line). **Not** by Sonnet `requestId`s or
+`message.model` in those trees' transcripts: since 2026-11-28 23:56, a GLM desk's subagents are
+*recorded* as `claude-sonnet-5-5` while the GLM endpoint answers them (B-272) against the `openspec-verifier` / `code-reviewer` subagent runs inside GLM desk
 transcripts. It passes when no verdict that led to an archive or a merge came from a GLM model.
