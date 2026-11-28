@@ -716,6 +716,8 @@ Commands:
   unarchive <name>...     Undo archive for the named projects
   roles [<name>...]       Write the machine-local project role rule from
                           ~/.config/set-core/project-roles.yaml (--dry-run)
+  migrate-rule-scope <name|path>...  Rename globs: to paths: in rules set-core shipped
+                          and nobody edited (B-261; --dry-run). init runs it too
   default <name>          Set default project
 
 Options:
@@ -1070,6 +1072,10 @@ cmd_init() {
     # Runs unconditionally — no-op if no project-type.yaml exists
     _write_generated_file_patterns "$git_root"
 
+    # B-261: rules set-core shipped with `globs:` (ignored by Claude Code, so they load into
+    # every session) get `paths:` — only where the file is byte-identical to a shipped version.
+    _migrate_rule_scope "$git_root"
+
     # If called from a worktree, also deploy to the worktree's own .claude/ dir
     # and register MCP for the worktree path scope
     if $in_worktree; then
@@ -1277,6 +1283,31 @@ cmd_roles() {
 
 # Regenerate the role rule for named projects after init/archive. Quiet when there is no
 # role file — the role rule is opt-in through that file. Never fails the caller.
+_migrate_rule_scope() {
+    local py out flag=()
+    py=$(_set_python)
+    [[ "$DRY_RUN" == "true" ]] && flag=(--dry-run)
+    out=$(env "PYTHONPATH=$SET_TOOLS_ROOT/lib:${PYTHONPATH:-}" "SET_TOOLS_ROOT=$SET_TOOLS_ROOT" \
+        "$py" -m set_orch.rule_scope_migrate "${flag[@]}" "$@" 2>&1) || {
+        warn "  rule scope migration failed — run 'set-project migrate-rule-scope $*'"
+        return 0
+    }
+    info "  ${out//$'\n'/$'\n'  }"
+    return 0
+}
+
+cmd_migrate_rule_scope() {
+    local roots=() name path
+    for name in "$@"; do
+        [[ "$name" == "--dry-run" ]] && { DRY_RUN=true; continue; }
+        path=$(jq -r --arg n "$name" '.projects[$n].path // empty' "$CONFIG_FILE" 2>/dev/null)
+        [[ -n "$path" ]] || path="$name"
+        roots+=("$path")
+    done
+    [[ ${#roots[@]} -gt 0 ]] || { error "usage: set-project migrate-rule-scope <name|path>... [--dry-run]"; return 2; }
+    _migrate_rule_scope "${roots[@]}"
+}
+
 _regenerate_roles() {
     [[ $# -gt 0 ]] || return 0
     local py out
@@ -1680,6 +1711,10 @@ case "$1" in
     roles)
         shift
         cmd_roles "$@"
+        ;;
+    migrate-rule-scope)
+        shift
+        cmd_migrate_rule_scope "$@"
         ;;
     default)
         shift
