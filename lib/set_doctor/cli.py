@@ -15,8 +15,8 @@ from set_doctor.checks import RANK, Context, head_label, run_all
 logger = logging.getLogger(__name__)
 
 SECTIONS = [("install", "INSTALL"), ("checkout", "CHECKOUT"), ("tools", "TOOLS"), ("mcp", "MCP SERVER"),
-            ("bus", "AGENT BUS"), ("project", "PROJECTS"), ("modules", "MODULES"), ("providers", "PROVIDERS"),
-            ("github", "GITHUB")]
+            ("bus", "AGENT BUS"), ("fleet", "FLEET"), ("project", "PROJECTS"), ("modules", "MODULES"),
+            ("providers", "PROVIDERS"), ("github", "GITHUB")]
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -62,3 +62,25 @@ def test_inactive_timer_is_fail(tmp_path, monkeypatch):
     monkeypatch.setattr(ck, "run", lambda cmd, **k: (3, "inactive\n", ""))
     c = ck.check_watchdog(ctx_at(tmp_path), now=NOW)
     assert c.status == "fail" and "enable --now" in c.fix
+
+
+def test_a_fleet_fail_renders_under_a_fleet_header_b264(tmp_path, active):
+    """B-264: render_text drops any section absent from SECTIONS — the fleet check was
+    measured and counted but a FAIL could never appear in the text a human reads."""
+    from set_doctor.cli import render_text
+
+    install_timer(tmp_path)
+    write_tick(tmp_path, NOW - 7200)
+    c = ck.check_watchdog(ctx_at(tmp_path), now=NOW)
+    out = render_text(ctx_at(tmp_path), [c], show_all=False)
+    assert "FLEET" in out and "FAIL" in out and "120 min ago" in out
+
+
+def test_a_fleet_ok_renders_too_b264(tmp_path, active):
+    from set_doctor.cli import render_text
+
+    install_timer(tmp_path)
+    write_tick(tmp_path, NOW - 120)
+    c = ck.check_watchdog(ctx_at(tmp_path), now=NOW)
+    out = render_text(ctx_at(tmp_path), [c], show_all=False)
+    assert "ok" in out and "watchdog" in out

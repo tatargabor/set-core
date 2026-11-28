@@ -68,6 +68,15 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-264 — set-doctor measures the fleet/watchdog check but its text renderer can never show it, so a fleet FAIL exits non-zero with no FAIL line anywhere
+- **state:** closed 2026-11-28 (this commit)
+- **reported:** 2026-11-28 by set-watchdog over the agent bus (doctor-delta probe: `fleet/watchdog is fail`, fingerprint 8778c637446aa2e0); the render defect was found while reproducing it.
+- **measured:** `lib/set_doctor/checks.py:750` appends `check_watchdog(ctx)` — a `Check("fleet", "watchdog", …)` — unconditionally, and `set-doctor --json` carries it (verified: `[{'section': 'fleet', 'name': 'watchdog', 'status': 'ok', …}]`). But `lib/set_doctor/cli.py:17-19` `SECTIONS` has no `fleet` entry, and `render_text` (`cli.py:52-55`) prints only the sections it lists and silently drops the rest — verified: a full text run has ZERO lines matching `fleet` (283-line output grepped) while the summary counts the check (153 ok). So when the check fails, `render_text` shows nothing and the exit code still goes non-zero: a human sees a failing doctor with no failing line. The watchdog's own probe only saw the fail because it reads the JSON, not the text.
+- **the reported fail itself was real and transient:** ticks.jsonl shows last tick 2026-11-27 18:17:37 (shutdown), boot 11:31:29, first tick 11:33:13. The probe ran inside that boot window and measured the yesterday tick as ~17 h stale → `checks.py:624-627` fail. Honest behaviour — the watchdog genuinely was not ticking; kept as fail, not weakened to warn. NOT caused by the sibling finding fp:28c64d9ffda3ae59 (a project's auto-clear unit inactive) — different subsystem entirely.
+- **fail direction:** false absence — the measurement runs, its result is counted, and the one output a human reads cannot carry it; a fail renders identically to a healthy run.
+- **fixed when:** a text run whose fleet/watchdog check fails shows the FAIL line under a FLEET section header, and a healthy one shows the ok line; a test that fails without the fix.
+- **fixed by:** `("fleet", "FLEET")` added to `SECTIONS` (`lib/set_doctor/cli.py`). Tests: `test_a_fleet_fail_renders_under_a_fleet_header_b252` and its ok-side control (both failed with the fix stashed, pass with it); verified live — a full `set-doctor` text run now prints `FLEET / ok watchdog last tick …`. The transient boot-window fail itself is unchanged and deliberately still a fail.
+
 ### B-263 — an auto-clear watcher can freeze for days on one gate call, and nothing notices: sessions run past 400 k into native compaction
 - **state:** open. Unstuck by hand 2026-11-28; the fix (a timeout in the watcher loop) is requested from set-claude-handoff (engagement `e-015a807beacf`); set-core's part is a watchdog probe (below).
 - **reported:** 2026-11-28 by the owner, from a screenshot: a set-core session at 518 k (52 % of 1 M) being auto-compacted, *„ez meg sem történhetett volna mert auto-clean ki kellett volna hogy nyomja 400k-nál"*.
