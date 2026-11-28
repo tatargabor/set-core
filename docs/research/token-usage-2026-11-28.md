@@ -216,6 +216,12 @@ measures compliance as well as cost.
   read-only runs, subagent cost, context, and resets. It passes if the run share falls clearly and
   main + subagent cost per call falls. It fails if spawns stay near zero (the rule is not followed)
   or the controller re-runs the checks itself after a verdict.
+- **Installed 2026-11-28 21:46** (that project's commit `c39a7437`, pushed; no deploy trigger).
+  The project first declined it: its standing decision says every agent starts through the
+  fleet, never with the Agent tool. The owner then chose an exception for the read-only
+  check-runner only, for this pilot; the project recorded it as its own decision row and checked
+  the owner's answer in the asking session's transcript before installing. The 24 h window starts
+  at each session's next start or clear, so measure from 2026-11-29 ~00:00.
 
 ## The plan, in order — reviewed 2026-11-28
 
