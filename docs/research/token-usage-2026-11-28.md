@@ -103,41 +103,92 @@ run writes its whole baseline into the cache and reads it once or twice.
   Nothing reported it (B-257).
 - Latency: `set-glm --check` time-to-first-token 10.5 s on a one-line prompt.
 
-## The plan, in order
+## How an agent gets the right effort — the mechanism, and what is set today
 
-1. **Make the gauge true (B-255).** `set-usage` dedupes by `requestId`, and gains a weighted
-   view, so every later step is measured on the right number. *set-core, direct fix.*
-2. **Auto-clear: keep the settings, fix the blockers.** The 400 k size trigger, the 550 k
-   Opus window and the 300 k stop floor stay. What is left is the passes where a due clear
-   could not be typed — presence `unknown`, no writer path, `--started-after` exclusions —
-   counted in the log and owned by the handoff package.
-3. **Cut the baseline by ~30 k per session.** Simulated on the week's rows: −9..−16 % of
-   main-session input, plus the same share of every subagent's and headless run's cache write.
-   - Global `~/.claude/CLAUDE.md`: the email procedure and the superseded-rule history move
-     into a skill — they load in ~3000 sessions a week and are used in a handful.
-   - set-core `CLAUDE.md` (36 KB): the historic "why" paragraphs move to the docs they cite;
-     the file keeps the rule lines. `sentinel-autonomy.md` belongs to the retired engine.
-   - `MEMORY.md` 10 KB: prune the entries about the retired engine's E2E runs.
-   - The same pass in the two largest consumer trees, by their own desks.
-   - Check what the claude.ai connectors add to every session and turn off the unused ones.
-4. **Headless runs get a lean start.** No project `CLAUDE.md`, no skill list, no MCP
-   (`--strict-mcp-config`, an explicit `--system-prompt`, `--setting-sources` as narrow as the
-   run allows). The 188 k digest run first. Expected: most of the 13 % weighted, whose two
-   thirds is baseline cache write.
-5. **Effort per purpose, not one global `high`.**
-   - hook classifiers and other one-decision runs: `low`;
-   - headless digests, briefs, subagent searches, auto-answer pre-checks: `medium`;
-   - interactive implementation and planning: `high` stays.
-   Measure output per request and the turn count before/after on the interactive seats before
-   lowering anything there.
-6. **Route bounded work to GLM, with a fallback.**
-   - read-only search subagents (`Explore` and kin) default to Sonnet or GLM — subagents are
-     13 % weighted, half of it Opus;
-   - a GLM pre-pass decides whether an auto-answer question needs an Opus fork at all;
-   - every GLM call site falls back to Anthropic on a 429 and logs it.
-7. **Make provider failure visible (B-257)** — a watchdog probe on `429 [1113]/[1302]`.
-8. **Refuse obvious outward-step questions before the auto-answer fork.**
+Documented by Claude Code (`model-config`, `settings`, `env-vars`, `sub-agents`, `skills` pages
+on code.claude.com, read 2026-11-28); the precedence, highest first:
+
+| level | where | scope |
+|---|---|---|
+| `CLAUDE_CODE_EFFORT_LEVEL` env | the process | everything in it — beats every flag below, so it must never be exported globally |
+| `/effort` in the session | the session | until changed |
+| `--effort <level>` | the command line | one session or one headless run |
+| a **project's** settings `effortLevel` / `modelSettings` | `.claude/settings.json` of the tree | outranks the **user** file's `modelSettings` |
+| the user's `modelSettings.<model>.effortLevel` | `~/.claude/settings.json` | the machine default per model |
+| subagent frontmatter `effort:` | `.claude/agents/*.md` | that subagent (not the env) |
+| skill frontmatter `effort:` | `SKILL.md` | the rest of the current turn |
+| `CLAUDE_CODE_SUBAGENT_EFFORT` | env | subagents with no `effort:` of their own |
+
+⚠ **Changing effort invalidates the prompt cache** (documented). Inside a 300 k session a switch
+re-writes the whole context at the 2× price, which costs far more than the thinking it saves.
+So the rule is: **effort is chosen when a context STARTS — a session, a subagent, a headless run
+— and is never switched inside a large one.** Two consequences: skill-level `effort:` is for
+`context: fork` skills, not for skills that run inline in a big session; and the auto-answer's
+`--resume` fork keeps the session's effort, because a different one would re-write the cache it
+forks from.
+
+**What is set today (measured 2026-11-28 over the 46 non-archived registered trees):**
+- **No tree sets `effortLevel`** in its own settings. Every tree inherits the machine file:
+  `effortLevel: medium` at the top, overridden to `high` for Opus 5 / 5.5, Fable 5 / 5.1 / 5.2
+  and GLM-5.3-flash. Sonnet and Haiku run `medium`. GLM is not in Claude Code's effort table,
+  so its `high` is most likely a no-op.
+- **Subagents:** the three agents set-core deploys into ~40 trees carried no `effort:` — now
+  they do (code-reviewer and openspec-verifier `medium`, as before; gui-tester `low`). The
+  AI+ family's devkit agents already carry `effort: high` on their reviewers — the shape
+  set-core adopted.
+- **Headless:** no call site in set-core, set-agent-comm, the owner's copilot project, aiplus-platform or
+  set-claude-handoff passed `--effort` (grep, 2026-11-28). set-core's now do; the others are
+  asked over the bus.
+
+**The decision this leads to, per caller:**
+- **Interactive seats:** the machine `high` for Opus/Fable stays — that is where the work is
+  done. A tree whose work is mechanical may set its own `effortLevel` (it outranks the machine
+  file); none is set without its desk measuring first.
+- **Subagents:** every agent a framework deploys names its `effort:`; read-only searchers
+  `low`/`medium`, reviewers `medium`/`high`.
+- **Headless runs:** every call site passes `--effort` explicitly and starts LEAN (next
+  section) — the machine default would otherwise give an Opus run `high`.
+
+## The plan, in order — reviewed 2026-11-28
+
+Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk.
+
+1. ✅ **Make the gauge true (B-255)** — `a8b8f91b`. Still open: a price-weighted view in
+   `set-usage`, so the weekly re-measure is one command.
+2. ⏸ **Auto-clear: keep the settings, fix the blockers.** 400 k trigger, 550 k Opus window,
+   300 k stop floor stay. The blocked passes (presence `unknown`, no writer path,
+   `--started-after`) belong to the handoff package — handed to its desk.
+3. ✅ (set-core) / ⏸ (the rest) **Headless runs start lean** — moved up from 4th: it is the
+   biggest measured lever per call. Measured on set-core's haiku wait classifier, 5 messages ×
+   4 runs: the default start read ~40 000 tokens and was **wrong 6 of 20**; the lean start
+   (`--strict-mcp-config --tools "" --setting-sources "" --system-prompt …`) read ~920 and was
+   **right 20 of 20**, at 1/45 of the price. set-core's classifier, suggester and GLM triage
+   ship it (`e69509fe`; the triage call fell from 17 233 to 2 821 input tokens).
+   set-agent-comm's two hook classifiers (~1000 runs a week), the owner's copilot project's runs (~8 % of the
+   weighted week, the largest starting at ~188 k), aiplus-platform's kit and the handoff
+   package's autopilot judge are asked over the bus. Each desk measures its own corpus before
+   trusting the lean start — the accuracy gain is set-core's measurement, not theirs.
+4. ✅ (set-core) **Effort per purpose** — per the section above. Interactive seats are not
+   lowered without a before/after measurement of output per request and turn count.
+5. ⏸ **Cut the interactive baseline by ~30 k per session** (−9..−16 % of main-session input).
+   The review moved this down. It is real, but it edits the owner's own instruction files (the
+   global `~/.claude/CLAUDE.md` loads in ~3000 sessions a week), and moving text out of them is
+   his call, item by item. The set-core part (historic paragraphs of `CLAUDE.md` into the docs
+   they cite, `sentinel-autonomy.md` of the retired engine, `MEMORY.md` entries about the
+   retired engine's runs) is prepared, not done.
+6. ▶ **Make provider failure visible (B-257)** — a watchdog finding on `429 [1113]/[1302]` in
+   recent transcripts. Narrowed in review: the usage poller already reads the GLM credit
+   window live; what is missing is the finding and a history.
+7. ⏸ **Route bounded work to GLM, with a fallback** — read-only search subagents to Sonnet or
+   GLM, a GLM pre-pass before an auto-answer fork. The review adds a precondition: GLM ran out
+   of credit for three days this week, so a call site moves only together with a fallback that
+   reads the credit window the poller already measures.
+8. ▶ **Refuse obvious outward-step questions before the auto-answer fork** (~35 forks a week).
 9. **Re-measure in one week** with the same method, weighted, and append the result here.
+
+What the review removed: an auto-answer pre-check at a lower effort ON THE FORK (it would
+re-write the forked cache), and any global env export of an effort level (it would beat every
+per-run flag).
 
 ## Revisions
 
