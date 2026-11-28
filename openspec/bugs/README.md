@@ -68,6 +68,27 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-255 — `set-usage` sums every transcript line that carries `usage`, so it reports about twice the tokens actually used
+- **state:** open
+- **reported:** 2026-11-28 by this session, during the owner's token-usage review.
+- **measured:** `set-usage --week --format json` → `cache_read_tokens` 19 584 377 507. The same 7 days counted once per unique `requestId` → 10.01 B. One set-core transcript: 64 unique requests over 132 assistant lines, each duplicate carrying the identical `usage` (`[27965, 27965, 27965]`). `gui/usage_calculator.py` (~line 181) adds `usage` per line and never keys on `requestId` / `message.id`.
+- **fail direction:** loud and misleading — the gauge every saving is measured against is ~2× too high, so a real saving reads smaller than it is and a budget alarm fires early.
+- **fixed when:** a test feeds a transcript with three lines of one `requestId` and gets that request's usage once; `set-usage --week` lands within a few % of the deduped count.
+
+### B-256 — the auto-clear's size threshold sits above the point where the runtime auto-compacts, so compaction wins and the clear rarely fires
+- **state:** open — the threshold lives in the handoff package; to be agreed with its desk.
+- **reported:** 2026-11-28 by this session, during the owner's token-usage review (*„az automata clear, szerintem még ott is voltak hibák"*).
+- **measured:** 7 days of `compact_boundary` records: **116** `trigger:auto` compactions, **64** of them with `preTokens` in 350–400 k. The 41 watcher logs over the same days: thresholds logged `< 400000` and `< 550000`, and **59** `FIRE` lines (41 size, 18 warm-idle). Each FIRE's own `payback` line is net positive (~+530 k input-equivalents after 20 requests), so the act works — it just loses the race.
+- **fail direction:** quiet and expensive — sessions keep running at 300–400 k, then compact (lossy, and itself a full-context read) instead of clearing to a ~100 k handoff.
+- **fixed when:** the size threshold for the large-window seats is below the measured compaction point (proposal: 250 k, warm-idle floor 200 k), and a week's re-count shows FIRE above and `compact_boundary trigger:auto` below today's figures.
+
+### B-257 — a GLM provider failure (no balance, rate limit) is reported nowhere, so GLM work silently stops for days
+- **state:** open
+- **reported:** 2026-11-28 by this session, during the owner's token-usage review.
+- **measured:** `<synthetic>` assistant records in 7 days of transcripts: `API Error: Request rejected (429) · [1113][Insufficient balance or no resource package…]` on 2026-11-24, 25 (9×), 26 (6×), 27 (3×), then 11 × `[1302][Rate limit reached for requests]` on 2026-11-27. GLM requests per day: 876 on 11-23, then 12, 0, 1, then 853 on 11-27. `lib/set_orch/fleet_watchdog/probes.py` has no probe that reads provider errors (grep for `1113`, `balance`, `429` over the watchdog, `providers.py` and `bin/set-glm`: no hit).
+- **fail direction:** silent — the work routed to GLM just stops, and the owner learns it from a session that did not answer.
+- **fixed when:** a watchdog probe raises one finding naming the provider when recent transcripts carry provider 429 errors, with a test on a sample `<synthetic>` record; and the GLM call sites that have an Anthropic fallback log when they use it.
+
 ### B-242 — the question relay posts a question to Discord from a PreToolUse hook, so a call another hook REJECTS still posts, and the answer given on Discord reaches nobody
 - **state:** open
 - **reported:** 2026-11-25 by a peer project's agent over the agent bus (an AskUserQuestion rejected by that project's family-kb "search first" PreToolUse hook was still posted to Discord; the owner answered there and got "🔒 Closed — … An answer written here would reach nobody").
