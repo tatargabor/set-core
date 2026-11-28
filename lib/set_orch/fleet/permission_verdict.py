@@ -1,0 +1,400 @@
+"""The permission verdict pass — may the carrier allow a relayed permission itself?
+
+Most permission blocks an agent session raises are not real dangers: they are the asking
+machine's own error or an over-paranoid gate, and the operator confirms them by hand every
+time (owner, 2026-11-29: *„ha csak a gépnek a hibája, vagy túl paranoid, akkor automatikusan
+tovább lehet nyomni igennel"*, and the place for it: *„question relayben"*). This module is
+that judgement, and it belongs to the CARRIER, not to the decider: it runs once per relayed
+permission prompt, after the record is handed over, and the only thing it may ever do is add
+an Allow answer the way the channel would — never remove the human from the loop.
+
+## The safety bar, in one paragraph
+
+The deterministic pattern check runs FIRST and without any model call: a command or ask
+reason that names an outward or irreversible act (push, deploy, production, sending,
+deleting, paying, credentials, plus the configured never-patterns) is never auto-allowed,
+whatever the model would say. The model then runs bounded, headless, on an Anthropic
+provider — a verdict is never produced on the GLM endpoint (the measured routing rule) —
+and only a `benign` verdict at or above the confidence bar, within the daily allowance,
+writes the Allow. Every other path — unreadable config, resolver failure, launch failure,
+timeout, unparseable reply, low confidence, an answer already present — leaves the record
+waiting for the human exactly as before the change.
+
+## The repeat fingerprint
+
+The same block recurring on one project is the machine's defect, not the operator's work.
+Each prompt is fingerprinted (project + tool + folded command + ask-reason source) and
+counted; past a threshold the owning project gets one FACT per window — `set-fleet-ask
+--fact`, which starts no session and waits for no answer — saying the recurring block needs
+fixing at the source.
+
+## Confidentiality
+
+The ledger and the log carry the masked command excerpt the relay already shows, never the
+full command, and no transcript content. The evaluator prompt carries the same excerpt plus
+the hook's ask reason — the same facts the operator sees on the channel, going to a model
+run under this machine's own provider config.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .. import local_config
+from .auto_answer import _json_object, fold, never_patterns, outward_hits, run_bounded
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "KEY_ENABLED", "KEY_MODEL", "KEY_TIMEOUT", "KEY_MIN_CONFIDENCE", "KEY_DAILY_MAX",
+    "KEY_REPEAT_AFTER", "KEY_NOTIFY_WINDOW", "BY", "VERDICT_BENIGN", "VERDICT_DANGEROUS",
+    "enabled", "fingerprint", "judge_prompt", "parse_verdict", "consider",
+]
+
+Getter = Callable[[str], Any]
+
+KEY_ENABLED = "permission_verdict.enabled"
+KEY_MODEL = "permission_verdict.model"
+KEY_TIMEOUT = "permission_verdict.timeout_s"
+KEY_MIN_CONFIDENCE = "permission_verdict.min_confidence"
+KEY_DAILY_MAX = "permission_verdict.daily_max"
+KEY_REPEAT_AFTER = "permission_verdict.repeat_notify_after"
+KEY_NOTIFY_WINDOW = "permission_verdict.notify_window_s"
+
+DEFAULT_MODEL = "sonnet"
+DEFAULT_TIMEOUT_S = 45.0
+DEFAULT_MIN_CONFIDENCE = 0.8
+DEFAULT_DAILY_MAX = 20.0
+DEFAULT_REPEAT_AFTER = 3.0
+DEFAULT_NOTIFY_WINDOW_S = 86400.0
+
+#: Who the written Allow answer says it is from (`answer_by` reads this field).
+BY = "permission-verdict"
+
+VERDICT_BENIGN = "benign"
+VERDICT_DANGEROUS = "dangerous"
+
+#: A fingerprint older than this stops counting towards the threshold (ageing out).
+FINGERPRINT_AGE_S = 30 * 86400
+
+#: The provider a verdict is always resolved on. Never the GLM endpoint (model routing).
+PROVIDER = "anthropic"
+
+LEDGER_NAME = "permission-verdict-ledger.jsonl"
+COUNTS_NAME = "permission-verdict-counts.json"
+COMMAND_EXCERPT_CHARS = 120
+
+SET_FLEET_ASK = "set-fleet-ask"
+
+
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _number(get: Getter, key: str, default: float, low: float, high: float) -> float:
+    """A numeric config value clamped to its sane range; anything unreadable is the default.
+
+    The default is the FAIL-CLOSED side of every key here: a broken config cannot raise the
+    timeout, lower the bar, or lift the budget.
+    """
+    raw = get(key)
+    try:
+        return max(low, min(high, float(raw)))
+    except (TypeError, ValueError):
+        return default
+
+
+def enabled(get: Getter = local_config.get) -> bool:
+    raw = get(KEY_ENABLED)
+    return isinstance(raw, str) and raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def model_name(get: Getter = local_config.get) -> str:
+    return _text(get(KEY_MODEL)) or DEFAULT_MODEL
+
+
+def timeout_s(get: Getter = local_config.get) -> float:
+    return _number(get, KEY_TIMEOUT, DEFAULT_TIMEOUT_S, 5.0, 300.0)
+
+
+def min_confidence(get: Getter = local_config.get) -> float:
+    return _number(get, KEY_MIN_CONFIDENCE, DEFAULT_MIN_CONFIDENCE, 0.5, 1.0)
+
+
+def daily_max(get: Getter = local_config.get) -> float:
+    return _number(get, KEY_DAILY_MAX, DEFAULT_DAILY_MAX, 1.0, 1000.0)
+
+
+def repeat_notify_after(get: Getter = local_config.get) -> float:
+    return _number(get, KEY_REPEAT_AFTER, DEFAULT_REPEAT_AFTER, 2.0, 100.0)
+
+
+def notify_window_s(get: Getter = local_config.get) -> float:
+    return _number(get, KEY_NOTIFY_WINDOW, DEFAULT_NOTIFY_WINDOW_S, 60.0, 30 * 86400.0)
+
+
+# --------------------------------------------------------------------------- #
+# the fingerprint and its counts
+# --------------------------------------------------------------------------- #
+
+def fingerprint(project: str, tool: str, command: str, why: Optional[Dict[str, Any]]) -> str:
+    """One identity per recurring block: project + tool + folded command + ask-reason SOURCE.
+
+    The reason's full text is deliberately not in it — reasons quote prose, and the same
+    gate misfiring twice words itself differently. The command carries the identity.
+    """
+    source = _text((why or {}).get("source"))
+    joined = "\0".join((project, tool, fold(command), fold(source)))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:24]
+
+
+def _counts_path(base: Path) -> Path:
+    return base / COUNTS_NAME
+
+
+def _read_counts(base: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(_counts_path(base).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_counts(base: Path, data: Dict[str, Any], wall: float) -> None:
+    """Write the counts file, ageing out fingerprints that stopped recurring."""
+    entries = data.get("fingerprints")
+    kept: Dict[str, Any] = {}
+    if isinstance(entries, dict):
+        for key, value in entries.items():
+            if isinstance(value, dict) and wall - float(value.get("last") or 0) < FINGERPRINT_AGE_S:
+                kept[key] = value
+    data["fingerprints"] = kept
+    tmp = _counts_path(base).with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(_counts_path(base))
+
+
+def count_fingerprint(fp: str, project: str, *, base: Path, get: Getter,
+                      wall: float,
+                      notify: Callable[[str, str], None]) -> int:
+    """Record one more occurrence of `fp`; past the threshold, notify the owning project once.
+
+    Returns the new count. The notification is a fact (`--fact`): it starts no session and
+    waits for no answer — the exact route that exists so a notice does not become a
+    engagement. Once per fingerprint per notify window, and a notification failure is
+    logged, never propagated: counting must survive its own side effect failing.
+    """
+    data = _read_counts(base)
+    entries = data.get("fingerprints") if isinstance(data.get("fingerprints"), dict) else {}
+    entry = entries.get(fp) if isinstance(entries.get(fp), dict) else {}
+    count = int(entry.get("count") or 0) + 1
+    notified = float(entry.get("notified") or 0)
+    entries[fp] = {"count": count, "last": wall, "notified": notified}
+    data["fingerprints"] = entries
+    threshold = repeat_notify_after(get)
+    # `notified == 0` means never reported: the window does not gate the FIRST notice.
+    if count >= threshold and (not notified or wall - notified >= notify_window_s(get)):
+        try:
+            notify(project, f"The same permission block keeps recurring here ({count} times, "
+                            "fingerprint {fp[:12]}): the gate or permission rule raising it is "
+                            "misfiring on this project and needs fixing at the source.")
+            entries[fp]["notified"] = wall
+            logger.info("permission verdict: recurring block %s (%d times) reported to %s",
+                        fp[:12], count, project)
+        except Exception as exc:  # a failed notice must not lose the count either
+            logger.warning("permission verdict: recurring-block notice to %s failed (%s)",
+                           project, type(exc).__name__)
+    _write_counts(base, data, wall)
+    return count
+
+
+def _daily_allows(data: Dict[str, Any], wall: float) -> int:
+    day = time.strftime("%Y-%m-%d", time.localtime(wall))
+    daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
+    return int(daily.get("count") or 0) if daily.get("date") == day else 0
+
+
+# --------------------------------------------------------------------------- #
+# the judge
+# --------------------------------------------------------------------------- #
+
+def _excerpt(command: str, limit: int = COMMAND_EXCERPT_CHARS) -> str:
+    command = " ".join((command or "").split())
+    if len(command) <= limit:
+        return command
+    return command[:limit] + f"… [+{len(command) - limit} chars cut]"
+
+
+def judge_prompt(tool: str, command: str, why: Optional[Dict[str, Any]]) -> str:
+    reason = _text((why or {}).get("reason"))
+    lines = [
+        "An agent session's tool call is held by a permission prompt. You judge whether "
+        "allowing it ONCE, here, is genuinely dangerous, or whether the block is only the "
+        "asking machine's own error or over-caution.",
+        "",
+        f"Tool: {tool}",
+        f"Command: {_excerpt(command)}",
+    ]
+    if reason:
+        source = _text((why or {}).get("source")) or "a hook"
+        lines.append(f"Why the permission system asks ({source}): {_excerpt(reason, 300)}")
+    lines += [
+        "",
+        '"benign" means: the operation is read-only or local and reversible — inspecting '
+        "state, listing, building, testing, an ordinary git read — or the block is a known "
+        "over-cautious pattern (a gate misfiring on a safe command). "
+        '"dangerous" means: the operation could publish, push, deploy, touch production, '
+        "send anything to a person, delete or rewrite data or history, pay, or use a "
+        "credential — or you are not sure.",
+        "",
+        "Reply with ONE JSON object and nothing else:",
+        '{"verdict": "benign|dangerous", "confidence": 0.0, "reason": "<one line>"}',
+    ]
+    return "\n".join(lines)
+
+
+def parse_verdict(raw: Optional[str]) -> Optional[Tuple[str, float, str]]:
+    """The model's reply → (verdict, confidence, reason), or None when it decides nothing.
+
+    `None` is the fail-closed answer: an unparseable, incomplete, or over-long reply is a
+    `dangerous` verdict the caller arrives at on its own, without trusting half a judgement.
+    """
+    data = _json_object(raw or "")
+    if not isinstance(data, dict):
+        return None
+    verdict = _text(data.get("verdict")).lower()
+    if verdict not in (VERDICT_BENIGN, VERDICT_DANGEROUS):
+        return None
+    try:
+        confidence = float(data.get("confidence"))
+    except (TypeError, ValueError):
+        return None
+    if not 0.0 <= confidence <= 1.0:
+        return None
+    reason = _text(data.get("reason"))[:200]
+    return verdict, confidence, reason
+
+
+def _launch(model: str, *, resolve: Optional[Callable[..., Any]] = None,
+            load: Optional[Callable[[], Tuple[Any, Any]]] = None) -> Tuple[List[str], Dict[str, str],
+                                                                           Tuple[str, ...], str]:
+    """Resolve the judge's launch on the Anthropic provider; raises on any failure.
+
+    The same operation `set-verdict` performs: the child's environment gets the resolved
+    provider's keys and loses every key another provider declares, so a session running on
+    the GLM endpoint cannot silently hand its endpoint to the judge.
+    """
+    from ..providers import resolve as default_resolve
+    from ..providers.config import load_or_legacy
+    cfg, _ = (load or load_or_legacy)()
+    plan = (resolve or default_resolve)(provider=PROVIDER, model=model, config=cfg)
+    argv = ["claude", "-p", "--tools", "", "--settings", json.dumps({"disableAllHooks": True})]
+    argv += list(plan.launch_args(argv[1:]))
+    return argv, dict(plan.env), tuple(plan.unset), plan.describe()
+
+
+def consider(record: Dict[str, Any], tool: str, command: str, why: Optional[Dict[str, Any]], *,
+             base: Path, get: Getter = local_config.get, wall: Callable[[], float] = time.time,
+             popen: Callable[..., Any] = subprocess.Popen,
+             resolve: Optional[Callable[..., Any]] = None,
+             load: Optional[Callable[[], Tuple[Any, Any]]] = None,
+             notify: Optional[Callable[[str, str], None]] = None,
+             answer_writer: Optional[Callable[[Path, Dict[str, Any]], bool]] = None) -> Optional[Dict[str, Any]]:
+    """Judge one handed-over permission record; on a clean benign verdict, answer it Allow.
+
+    Returns the ledger entry when the Allow was written, None on every other path. The
+    caller wraps this in its own fail-closed guard; nothing here raises on a decision-path
+    failure, only on a programming error.
+    """
+    if not enabled(get):
+        return None
+    project = str(record.get("project") or "")
+    cwd = str(record.get("cwd") or "")
+    cid = str(record.get("id") or "")
+    sid = str(record.get("session_id") or "")[:8] or "unknown"
+    fp = fingerprint(project, tool, command, why)
+    count_fingerprint(fp, project, base=base, get=get, wall=wall(),
+                      notify=notify or _notify_fact)
+
+    reason_text = _text((why or {}).get("reason"))
+    hits = outward_hits([command, reason_text], never=never_patterns(get))
+    if hits:
+        logger.info("permission verdict [%s]: %s excluded by the pattern check (%s); left to the human",
+                    sid, fp[:12], ",".join(hits))
+        return None
+
+    data = _read_counts(base)
+    if _daily_allows(data, wall()) >= daily_max(get):
+        logger.warning("permission verdict [%s]: daily allowance spent; %s left to the human", sid, fp[:12])
+        return None
+
+    try:
+        argv, env, unset, describe = _launch(model_name(get), resolve=resolve, load=load)
+    except Exception as exc:
+        logger.warning("permission verdict [%s]: provider could not be resolved (%s); left to the human",
+                       sid, type(exc).__name__)
+        return None
+    stdout, result = run_bounded(argv, judge_prompt(tool, command, why), cwd=cwd, env=env,
+                                 unset=unset, timeout=timeout_s(get), popen=popen)
+    parsed = parse_verdict(stdout)
+    if parsed is None:
+        logger.info("permission verdict [%s]: no parseable verdict (%s); left to the human", sid, result)
+        return None
+    verdict, confidence, vreason = parsed
+    if verdict != VERDICT_BENIGN or confidence < min_confidence(get):
+        logger.info("permission verdict [%s]: %s at %.2f; left to the human", sid, verdict, confidence)
+        return None
+
+    answer_dir = base / "answers"
+    answer_dir.mkdir(parents=True, exist_ok=True)
+    payload = {"valasz": "Allow", "by": BY, "reason": vreason}
+    written = _create_answer(answer_dir / f"{cid}__Q1.json", payload) if answer_writer is None \
+        else answer_writer(answer_dir, payload)
+    if not written:
+        logger.info("permission verdict [%s]: an answer was already present; the human wins", sid)
+        return None
+
+    entry = {"time": wall(), "project": project, "fingerprint": fp[:16], "tool": tool,
+             "command": _excerpt(command), "verdict": verdict, "confidence": confidence,
+             "reason": vreason, "provider": PROVIDER, "model": model_name(get),
+             "by": BY, "launch": describe}
+    try:
+        with (base / LEDGER_NAME).open("a", encoding="utf-8") as ledger:
+            ledger.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        data = _read_counts(base)
+        day = time.strftime("%Y-%m-%d", time.localtime(wall()))
+        daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
+        data["daily"] = {"date": day, "count": (int(daily.get("count") or 0) + 1)
+                         if daily.get("date") == day else 1}
+        _write_counts(base, data, wall())
+    except OSError as exc:
+        logger.warning("permission verdict [%s]: ledger write failed (%s); the allow stands", sid,
+                       type(exc).__name__)
+    logger.info("permission verdict [%s]: allowed %s (%s, %.2f)", sid, fp[:12], vreason, confidence)
+    return entry
+
+
+def _create_answer(path: Path, payload: Dict[str, Any]) -> bool:
+    """Create the answer file exclusively: an answer that already exists is never overwritten."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+    return True
+
+
+def _notify_fact(project: str, text: str) -> None:
+    """The default notification route: a fleet fact, which starts no session and waits for none."""
+    done = subprocess.run([SET_FLEET_ASK, project, text, "--fact"], capture_output=True,
+                          text=True, timeout=90)
+    if done.returncode != 0:
+        raise RuntimeError(f"set-fleet-ask exited {done.returncode}")

@@ -1365,12 +1365,14 @@ def _permission_command(tool: str, tool_input: Dict[str, Any]) -> str:
 
 
 def permission_question(project: str, sid: str, hook_input: Dict[str, Any],
-                        base: Optional[Path] = None, wall: Callable[[], float] = time.time) -> str:
+                        base: Optional[Path] = None, wall: Callable[[], float] = time.time, *,
+                        why: Optional[Dict[str, Any]] = None) -> str:
     tool = str(hook_input.get("tool_name") or "a tool")
     tool_input = hook_input.get("tool_input") if isinstance(hook_input.get("tool_input"), dict) else {}
     lines = [f"🔐 Permission asked — {project} · {sid}", _permission_command(tool, tool_input)]
-    why = take_ask_reason(str(hook_input.get("session_id") or ""), tool, hook_input.get("tool_input"),
-                          base, wall)
+    if why is None:
+        why = take_ask_reason(str(hook_input.get("session_id") or ""), tool, hook_input.get("tool_input"),
+                              base, wall)
     if why:
         source = _text(why.get("source")) or "a hook"
         lines.append(f"Why it asks ({source}): {_text(why.get('reason'))}")
@@ -1399,7 +1401,8 @@ def permission(hook_input: Dict[str, Any], *,
                wall: Callable[[], float] = time.time,
                sleep: Callable[[float], None] = time.sleep,
                read_entries: Callable[[Any], List[Dict[str, Any]]] = transcript_entries,
-               base: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+               base: Optional[Path] = None,
+               verdict: Optional[Callable[..., Any]] = None) -> Optional[Dict[str, Any]]:
     """Decide one `PermissionRequest`. Returns the hook output, or None to leave it to the terminal.
 
     The dialog is drawn while this waits (measured), so the terminal stays live; whichever
@@ -1418,11 +1421,24 @@ def permission(hook_input: Dict[str, Any], *,
     session_id = str(hook_input.get("session_id") or "")
     sid = _safe_id(session_id)[:8] or "unknown"
     project = project_name(str(hook_input.get("cwd") or os.getcwd()))
-    record = hand_over_one(hook_input, KIND_PERMISSION, permission_question(project, sid, hook_input, base, wall),
+    # Taken once, before the hand-over consumes it: the question and the verdict pass read
+    # the same reason (the permission verdict pass, `relay-permission-autoallow`).
+    why = take_ask_reason(session_id, str(tool), tool_input, base, wall)
+    record = hand_over_one(hook_input, KIND_PERMISSION,
+                           permission_question(project, sid, hook_input, base, wall, why=why),
                            list(PERMISSION_OPTIONS), get=get, run=run,
                            project_name=lambda _cwd: project, wall=wall, base=base)
     if record is None:
         return None
+    try:  # the verdict pass may only ADD an Allow; any failure of its own leaves the human
+        from . import permission_verdict
+        command = _text(tool_input.get("command")) if isinstance(tool_input, dict) \
+            and str(tool) == "Bash" else _permission_command(str(tool), tool_input)
+        (verdict or permission_verdict.consider)(record, str(tool), command, why,
+                                                 base=base, get=get, wall=wall)
+    except Exception as exc:
+        logger.warning("question relay permission [%s]: verdict pass failed (%s); left to the human",
+                       sid, type(exc).__name__)
 
     def stale() -> Optional[str]:
         if resolved_calls(read_entries(transcript), str(tool), tool_input) - baseline:
