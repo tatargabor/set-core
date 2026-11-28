@@ -184,8 +184,8 @@ is the measured way to test that line. It is an owner rule (2026-09-21), so the 
 11. 📏 **GLM for bounded reading and digest work, as done here.** Five runs read about 2.4 MB of
     documentation for one review, and a 20-of-20 grep-back found no invented claim. Plan reviews
     already run on GLM in the AI+ family. The precondition from the token page stands: a call
-    site moves only together with a fallback, because GLM ran out of credit for three days
-    this week.
+    site moves only together with a fallback. *(Corrected the same evening: the "three days out
+    of credit" claim was one tree's own stale credential, not the GLM account. See B-257.)*
     **Done for desks, 2026-11-28 evening** (owner: *„set-* repók desk-jei GLM-re"*). The
     measurement behind it, weighted, from 12:00: Opus 71.8 %, Sonnet 20.3 %, Haiku 4.5 %, GLM
     3.4 %. Interactive Opus main sessions were 58 % of that. The two heaviest AI+ trees handle
