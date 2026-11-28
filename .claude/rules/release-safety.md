@@ -80,6 +80,13 @@ These categories **block only when the remote is not private** — in `--staged`
 `--message` too, where visibility is consulted lazily, only when one of them fired. A private
 repo that coordinates its clients must be able to name them.
 
+**In push mode the remote judged is the one the push targets** (B-271, measured 2026-11-28:
+a private GitHub origin plus one non-GitHub remote cached "unknown" made the aggregate
+"unknown" and blocked a push to the private origin). The pre-push hook passes the URL git
+itself reports; the agent gate parses `git push <remote>` out of the command. A bare run or
+an unresolvable target keeps the all-remotes aggregate — announced, never silently — and one
+public verdict among all remotes still blocks.
+
 **A reference to one of the owner's OWN private repositories may leave — a client's name may not**
 (owner, 2026-11-24: *„leakscan kivihet hivatkozást privat repora ha az a fejleztséshez kell és nem
 ügyfél név hanem ami saját reponk. ezzel nem megy ki privatból adat csak hogy kapcsolat”*). A repo

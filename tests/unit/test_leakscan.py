@@ -12,6 +12,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1403,3 +1404,99 @@ class TestANonUtf8StagedFileIsScannedNotCrashedOn:
         r = run(repo, registry, "--staged")
         assert "Traceback" not in r.stderr, r.stderr
         assert r.returncode == 0, r.stdout + r.stderr
+
+
+class TestPushModeJudgesTheRemoteThePushTargets:
+    """B-271, measured 2026-11-28 by a peer project's desk: a repository with a
+    GitHub origin the gate knows is PRIVATE plus one non-GitHub remote whose
+    verdict is "unknown" aggregated to "unknown" (= public), so `git push
+    origin main` was refused on consumer-name findings. A push publishes to the
+    remote it names; the other remotes are not the readers of that push. The
+    aggregate stays the answer for a bare run and for a target that cannot be
+    resolved — there, one public verdict still blocks, the audit-safe
+    direction.
+
+    `gh` never runs in these tests: the per-URL cache is pre-seeded with fresh
+    timestamps, which is also what keeps the verdicts deterministic.
+    """
+
+    ORIGIN = "ssh://git@github.com/acme/private-target.git"
+    OTHER = "ssh://git@git.example.dev/acme/mirror.git"
+
+    @pytest.fixture
+    def push_repo(self, tmp_path, registry):
+        home = registry.parent.parent
+        cfg = home / ".config" / "set-core"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "projects.json").write_text(registry.read_text())
+        cache_dir = home / ".cache" / "set-core"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "leakscan-visibility.json").write_text(json.dumps(
+            {self.ORIGIN: {"v": "private", "t": time.time()},
+             self.OTHER: {"v": "unknown", "t": time.time()}}))
+
+        r = tmp_path / "push-repo"
+        r.mkdir()
+        git("init", "-q", cwd=r)
+        git("config", "user.email", "t@example.com", cwd=r)
+        git("config", "user.name", "t", cwd=r)
+        (r / "README.md").write_text("clean\n")
+        git("add", "-A", cwd=r)
+        git("commit", "-q", "-m", "init", cwd=r)
+        base = git("rev-parse", "HEAD", cwd=r).stdout.strip()
+        (r / "notes.md").write_text(f"lesson from the {CONSUMER} project\n")
+        git("add", "-A", cwd=r)
+        git("commit", "-q", "-m", "lesson", cwd=r)
+        git("remote", "add", "origin", self.ORIGIN, cwd=r)
+        git("remote", "add", "mirror", self.OTHER, cwd=r)
+        return r, home, base, registry
+
+    def test_the_bare_aggregate_still_blocks_the_leak(self, push_repo):
+        r, home, base, registry = push_repo
+        out = run(r, registry, "--range", f"{base}..HEAD")
+        assert out.returncode == 1, out.stdout + out.stderr
+        assert "all remotes" in out.stderr, out.stderr
+
+    def test_a_push_to_the_private_origin_is_judged_by_it_alone(self, push_repo):
+        r, home, base, registry = push_repo
+        out = run(r, registry, "--range", f"{base}..HEAD",
+                  "--push-url", self.ORIGIN)
+        assert out.returncode == 0, out.stdout + out.stderr
+        assert "push target" in out.stderr, out.stderr
+
+    def test_a_push_to_the_unknown_mirror_still_blocks(self, push_repo):
+        r, home, base, registry = push_repo
+        out = run(r, registry, "--range", f"{base}..HEAD",
+                  "--push-url", self.OTHER)
+        assert out.returncode == 1, out.stdout + out.stderr
+
+    def test_a_named_remote_is_resolved_through_the_repository(self, push_repo):
+        r, home, base, registry = push_repo
+        ok = run(r, registry, "--range", f"{base}..HEAD", "--push-remote", "origin")
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+        blocked = run(r, registry, "--range", f"{base}..HEAD", "--push-remote", "mirror")
+        assert blocked.returncode == 1, blocked.stdout + blocked.stderr
+
+    def test_an_unresolvable_remote_name_falls_back_and_says_so(self, push_repo):
+        r, home, base, registry = push_repo
+        out = run(r, registry, "--range", f"{base}..HEAD", "--push-remote", "nope")
+        assert out.returncode == 1, out.stdout + out.stderr
+        assert "did not resolve" in out.stderr, out.stderr
+
+    def test_the_gate_judges_the_remote_its_command_names(self, push_repo):
+        r, home, base, registry = push_repo
+        allowed = _hook(r, "git push origin main", home)
+        assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+        blocked = _hook(r, "git push mirror main", home)
+        assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+
+    def test_the_gate_falls_back_on_a_bare_push_without_upstream(self, push_repo):
+        r, home, base, registry = push_repo
+        blocked = _hook(r, "git push", home)
+        assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+
+    def test_the_gate_falls_back_on_an_unknown_remote_name(self, push_repo):
+        r, home, base, registry = push_repo
+        blocked = _hook(r, "git push ghost main", home)
+        assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+        assert "did not resolve" in blocked.stderr, blocked.stderr

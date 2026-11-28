@@ -40,7 +40,10 @@ THE PRIVATE DENY-LIST, AND WHAT BLOCKS ONLY ON A PUBLIC REMOTE (2026-10-18)
     These categories block only when the remote is not private — in the commit
     modes too, where visibility is consulted lazily and only when one of them
     fired. A private repository that coordinates its clients must be able to
-    name them; a public one must not.
+    name them; a public one must not. In PUSH mode the remote judged is the
+    one the push targets (B-271): the pre-push hook passes its `$2` URL,
+    `--push-remote` names one for the agent gate, and a bare run or an
+    unresolvable target keeps the all-remotes aggregate, announced.
 
     PRECEDENCE: a deny-list term is NOT silenced by a plain entry of the allow
     file. Plain allow entries are registry slugs (the owner's own company names
@@ -632,7 +635,33 @@ VIS_CACHE = os.path.join(HOME, ".cache", "set-core", "leakscan-visibility.json")
 VIS_TTL = 86400               # a cached remote verdict is asked again after a day
 
 
-def remote_visibility(cwd):
+def _url_verdict(url, cache, now):
+    """One URL's visibility verdict, through the cache. Returns
+    (verdict, cache_dirty); a measured verdict writes the cache.
+
+    A verdict is a measurement with a timestamp, re-asked after VIS_TTL. It used to be
+    cached for ever, and the expensive direction is private → public: measured
+    2026-11-23, a repository made public after its first scan was still "private" here,
+    so the gate let private names through on every push to it. A legacy entry (a bare
+    string, no timestamp) counts as expired. A re-ask that fails yields "unknown", which
+    the caller treats as public — the direction that blocks.
+    """
+    ent = cache.get(url)
+    if isinstance(ent, dict) and now - float(ent.get("t", 0)) < VIS_TTL \
+            and ent.get("v") in ("public", "private", "unknown"):
+        return ent["v"], False
+    v = "unknown"
+    if "github.com" in url:
+        slug = url.split("github.com")[-1].lstrip(":/").removesuffix(".git")
+        out = sh(["gh", "repo", "view", slug, "--json", "visibility",
+                  "-q", ".visibility"]).strip().lower()
+        if out in ("public", "private", "internal"):
+            v = "public" if out == "public" else "private"
+    cache[url] = {"v": v, "t": now}
+    return v, True
+
+
+def remote_visibility(cwd, url=None):
     """Is anything this repository pushes to publicly readable?
 
     Returns "public", "private", or "unknown". UNKNOWN IS TREATED AS PUBLIC by
@@ -648,11 +677,17 @@ def remote_visibility(cwd):
     Not consulted in commit mode: a commit is history whoever can see the
     remote, and skipping the `gh` subprocesses is part of what keeps a
     pre-commit call fast.
+
+    With `url`, judge THAT remote alone — the one a push targets (B-271). A
+    push publishes to the remote it names; the other remotes are not the
+    readers of that push, and one unverifiable remote among them must not
+    block it. Measured 2026-11-28: origin GitHub-private plus one non-GitHub
+    remote (verdict "unknown") made the aggregate "unknown" and blocked a
+    `git push origin main` on consumer-name findings. The all-remotes
+    aggregate stays the answer for a bare run and for a target that could not
+    be resolved — there, one public verdict still blocks, which is the safe
+    direction for an audit.
     """
-    urls = sorted({u for u in sh(["git", "remote", "-v"], cwd=cwd).split()
-                   if "://" in u or "@" in u})
-    if not urls:
-        return "unknown"
     import time
     try:
         cache = json.load(open(VIS_CACHE, encoding="utf-8"))
@@ -661,30 +696,21 @@ def remote_visibility(cwd):
     except (OSError, ValueError):
         cache = {}
 
-    # A verdict is a measurement with a timestamp, re-asked after VIS_TTL. It used to be
-    # cached for ever, and the expensive direction is private → public: measured
-    # 2026-11-23, a repository made public after its first scan was still "private" here,
-    # so the gate let private names through on every push to it. A legacy entry (a bare
-    # string, no timestamp) counts as expired. A re-ask that fails yields "unknown", which
-    # the caller treats as public — the direction that blocks.
     now = time.time()
-    verdicts, dirty = [], False
-    for url in urls:
-        ent = cache.get(url)
-        if isinstance(ent, dict) and now - float(ent.get("t", 0)) < VIS_TTL \
-                and ent.get("v") in ("public", "private", "unknown"):
-            verdicts.append(ent["v"])
-            continue
-        v = "unknown"
-        if "github.com" in url:
-            slug = url.split("github.com")[-1].lstrip(":/").removesuffix(".git")
-            out = sh(["gh", "repo", "view", slug, "--json", "visibility",
-                      "-q", ".visibility"]).strip().lower()
-            if out in ("public", "private", "internal"):
-                v = "public" if out == "public" else "private"
-        cache[url] = {"v": v, "t": now}
-        verdicts.append(v)
+    dirty = False
+    if url:
+        verdicts = [_url_verdict(url, cache, now)[0]]
         dirty = True
+    else:
+        urls = sorted({u for u in sh(["git", "remote", "-v"], cwd=cwd).split()
+                       if "://" in u or "@" in u})
+        if not urls:
+            return "unknown"
+        verdicts = []
+        for u in urls:
+            v, d = _url_verdict(u, cache, now)
+            verdicts.append(v)
+            dirty = dirty or d
 
     if dirty:
         try:
@@ -849,6 +875,11 @@ HOOK_TEMPLATES = {
 # not from @{u}: the upstream is unset exactly on the FIRST push of a branch —
 # the push that carries every commit — and the old derivation scanned nothing
 # there (measured 2026-09-08, a leaking HEAD pushed clean).
+# $1/$2 are the remote name and URL git itself reports; they decide which
+# remote's visibility the findings are judged against (B-271) — a push to a
+# private origin is not blocked by an unrelated remote's unknown verdict.
+remote_name="${1:-}"
+remote_url="${2:-}"
 ranges=""
 saw_any=0
 while read -r lref lsha rref rsha; do
@@ -882,9 +913,9 @@ if [ -z "$ranges" ]; then
 fi
 for r in $ranges; do
   if [ "$r" = "ALL" ]; then
-    set-leakscan || rc=1
+    set-leakscan --push-remote "$remote_name" --push-url "$remote_url" || rc=1
   else
-    set-leakscan --range "$r" || rc=1
+    set-leakscan --range "$r" --push-remote "$remote_name" --push-url "$remote_url" || rc=1
   fi
 done
 exit $rc
@@ -1106,6 +1137,13 @@ def main():
     ap.add_argument("--install-claude-gate", dest="install_claude_gate",
                     action="store_true")
     ap.add_argument("--gate-hook", dest="gate_hook", default=None, metavar="NAME")
+    ap.add_argument("--push-url", dest="push_url", default=None, metavar="URL",
+                    help="push mode: judge visibility of THIS remote only — the "
+                         "target the pre-push hook reports ($2)")
+    ap.add_argument("--push-remote", dest="push_remote", default=None, metavar="NAME",
+                    help="push mode: resolve this named remote's URL and judge it "
+                         "(agent gate parsing `git push <remote>`); a miss falls "
+                         "back to all remotes, announced")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--list-patterns", action="store_true")
@@ -1161,6 +1199,28 @@ def main():
     if not cwd:
         print("set-leakscan: not inside a git repository", file=sys.stderr)
         return 2
+
+    # B-271: the remote a push targets decides push-mode visibility. Resolved
+    # from the pre-push hook's $2 (the URL git itself reports) or from the
+    # remote name the agent gate parsed out of the command. A miss is
+    # announced and falls back to the all-remotes aggregate — never a silent
+    # change of subject.
+    push_url = None
+    push_note = None
+    if mode == "range" and (getattr(args, "push_url", None)
+                            or getattr(args, "push_remote", None)):
+        u = (getattr(args, "push_url", None) or "").strip()
+        if not u and getattr(args, "push_remote", None):
+            u = sh(["git", "remote", "get-url", args.push_remote],
+                   cwd=cwd).strip()
+            if not (u and ("://" in u or "@" in u)):
+                push_note = (f"push remote '{args.push_remote}' did not resolve "
+                             "to a URL; judging ALL remotes")
+                u = ""
+        if u and ("://" in u or "@" in u):
+            push_url = u
+        elif not push_note:
+            push_note = "push target URL not usable; judging ALL remotes"
 
     self_paths = {"bin/set-leakscan", ".claude/rules/release-safety.md"}
 
@@ -1421,7 +1481,8 @@ def main():
         else:
             blocking = enforceable
     else:
-        visibility = remote_visibility(cwd)
+        visibility = remote_visibility(cwd, url=push_url)
+        vis_scope = "push target" if push_url else "all remotes"
         if visibility == "private":
             blocking = [f for f in enforceable
                         if f["category"].startswith(ALWAYS_ENFORCED)]
@@ -1478,11 +1539,18 @@ def main():
     # --- report --------------------------------------------------------------
     if args.json:
         print(json.dumps({"findings": findings_out, "blocking": blocking_out,
-                          "visibility": visibility, "skipped": skip_note,
-                          "gate_notes": gate_notes,
+                          "visibility": visibility,
+                          "visibility_scope": ("push target" if push_url
+                                               else "not consulted (commit gate)"
+                                               if mode in ("staged", "message")
+                                               else "all remotes"),
+                          "skipped": skip_note,
+                          "gate_notes": gate_notes + ([push_note] if push_note else []),
                           "env_marker_sources_missing": env_missing,
                           "mode": mode, "scanned_files": len(files)}, indent=2))
     elif not args.quiet or findings or skip_note or gate_notes:
+        if push_note:
+            print(f"⚠ set-leakscan: {push_note}", file=sys.stderr)
         if skip_note:
             print(f"⚠ set-leakscan: {skip_note}", file=sys.stderr)
         for note in env_missing:
@@ -1499,7 +1567,7 @@ def main():
             all_advisory = not enforceable
             why = "findings are advisory" if all_advisory else "remote is private"
             head = (f"{mark} set-leakscan: {len(findings)} finding(s) — "
-                    f"{('COMMIT REFUSED' if blocking else f'commit allowed, {why}') if mode == 'staged' else ('commit message REFUSED' if blocking else f'message allowed, {why}') if mode == 'message' else f'{len(files)} scanned file(s), remote is {visibility}'}")
+                    f"{('COMMIT REFUSED' if blocking else f'commit allowed, {why}') if mode == 'staged' else ('commit message REFUSED' if blocking else f'message allowed, {why}') if mode == 'message' else f'{len(files)} scanned file(s), remote is {visibility} ({vis_scope})'}")
             print(head, file=sys.stderr)
             print("", file=sys.stderr)
             by_cat = {}

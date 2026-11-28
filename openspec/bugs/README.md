@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-271 — push-mode visibility aggregates over every remote, so a push to a verified-private origin is blocked by an unrelated remote's unknown verdict
+- **state:** OPEN — fix in progress (change `leakscan-push-target-visibility`).
+- **reported:** 2026-11-28 23:57 by the aiplus-platform desk over the bus (REQUEST, measured on a family tree), asking set-core to judge the pushed remote in push mode.
+- **measured:** `remote_visibility(cwd)` collects every remote URL and aggregates: any non-private verdict among them makes the whole repo "unknown", which the caller treats as public. On the reporting tree: `origin` = GitHub **private** (gh: PRIVATE), `setcode` = a non-GitHub remote (verdict "unknown", cached) → aggregate "unknown" → `git push origin main` refused on consumer-name findings, although nothing about that push touches `setcode`.
+- **fail direction:** false block, and in the dangerous place — a gate that blocks legitimate pushes in the trees somebody actually works in trains the very `--no-verify` habit the release-safety rule forbids, which would take the public-repo protection down with it. The opposite miss (a public remote judged by an unrelated private one) does NOT open: a bare run still aggregates, and any public verdict among all remotes blocks.
+- **fixed when:** in push mode the visibility judged is the remote the push names — the pre-push hook passes its `$2` URL, the PreToolUse gate parses `git push <remote>` and resolves the URL, and a target that cannot be resolved falls back to the all-remotes aggregate ANNOUNCED, not silently; a bare run keeps the aggregate. A unit test drives the reported shape (private github origin + unknown non-GitHub remote) both ways: targeted push of a consumer-name range passes, bare run of the same range still blocks.
+
 ### B-269 — an owner's Discord reply to a relayed question never reached the session; the relay released it after 3300 s and later closed it as unanswered
 - **state:** open
 - **reported:** 2026-11-28 by a peer project's agent over the bus (FACT, 20:48), relaying the owner's statement that they typed a long answer to that question. Verified here in the logs. The owner's text itself was not seen.
