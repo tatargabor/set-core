@@ -68,7 +68,31 @@ consumer's name, path, or content.
 
 ## Open
 
-### B-272 — in a GLM session, a subagent is recorded as `claude-sonnet-5-5` while the GLM endpoint answers it, because the machine-wide `CLAUDE_CODE_SUBAGENT_MODEL` outranks the provider's alias map
+### B-273 — a multi-select question on the Now card is answered by the FIRST option tap: the card has no select-then-send for multi, and the `multi` flag never reaches it
+- **state:** open
+- **reported:** 2026-11-29 by the user, in chat: *„ha multiple choice választó van, akkor is, amint az elsőt megnyomom, már küldi is vissza a terminálnak. pedig multiple esetén külön küldés gomb kellene"*.
+- **measured:** the flag EXISTS at the relay and is dropped on the way to the card.
+  `question_relay.build_envelope` carries `"multi": bool(q.get("multiSelect"))` per question
+  (`lib/set_orch/fleet/question_relay.py:488`). The owner-queue contract has no field for it
+  (`OPTIONAL_FIELDS`, `lib/set_orch/fleet/owner_queue.py:50` — options are `{id,label}` only), the
+  publisher's item builder drops it (the publisher project's `scripts/owner-queue.mjs`, `validItem`
+  — no `multi` anywhere in the item shape), and the card answers on tap:
+  `web/src/pages/Now.tsx:447` `onClick={() => keep({ action: 'answer', option: o.id })}` — one tap,
+  one `POST /api/fleet/now/act` `answer`, and `deliver_answer`
+  (`lib/set_orch/api/now.py:492`) writes the single question's answer at once, so the carrier
+  returns it to the terminal immediately. The Discord route is NOT affected: `relay_discord.decide`
+  collects numbers and only ✅ closes on a multi question.
+- **fail direction:** premature, silently lossy answer. The agent receives ONE selected option for
+  a question that allowed several; the owner's remaining choices are dropped with no indication
+  that anything was cut.
+- **fixed when:** a multi question on the card offers option toggles plus a separate Send button;
+  the answer is delivered only on Send and carries every selected label (the AskUserQuestion
+  multi-select shape); a single-tap answer still works unchanged for non-multi questions. That
+  needs the contract to carry the flag (`owner-queue-contract`), the card to render it, and the
+  publisher project to pass it from the relay envelope through its item. Red→green: a card
+  test drives a multi item, taps two options, asserts nothing was sent until Send.
+
+
 - **state:** open. Reported 2026-11-29 by set-core#0cd8097e, after the owner pointed out that the model routing had changed.
 - **measured:** `~/.claude/settings.json` gained `"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "claude-sonnet-5-5"}` on 2026-11-28 23:56. Run: `set-glm -p 'Call the Agent tool once with subagent_type "general-purpose" … PONG'` with `--output-format json`. Result: `PONG`, and `modelUsage` keys `["claude-sonnet-5-5","glm-5.3-flash"]`. The session's `ANTHROPIC_BASE_URL` is the GLM endpoint, so the subagent request carrying the Anthropic id went there. **Assumption, not measured:** that the GLM endpoint then answered with one of its own models. The alternative would be a second endpoint, and nothing configures one.
 - **fail direction:** **false value.**
