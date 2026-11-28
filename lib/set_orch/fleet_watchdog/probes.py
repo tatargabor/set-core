@@ -243,6 +243,56 @@ def threshold_for(tree: str, home: str, registry: Dict[str, Any]) -> Tuple[Optio
     return (value, "package") if value else (None, "unreadable")
 
 
+#: A watcher child older than this is stuck: the loop runs short helpers every `--interval` (60 s).
+WATCHER_STALL_S = 10 * 60
+#: Children that are the loop itself, not a step of it.
+_LOOP_COMMS = {"bash", "sh", "sleep", "systemd"}
+
+
+def unit_processes(unit: str) -> List[Tuple[int, str, float, str]]:
+    """`(pid, comm, age seconds, command line)` for every process in a user unit's cgroup.
+
+    Read from the cgroup, not from `ps`, so a stuck step is found whatever program it is
+    (B-263: a `node clear-gate.mjs` call hung for 24 h with 0 % CPU and nothing logged)."""
+    done = _systemctl("show", "-p", "ControlGroup", "--value", unit)
+    cgroup = (done.stdout or "").strip()
+    if done.returncode != 0 or not cgroup:
+        return []
+    try:
+        pids = [int(x) for x in Path("/sys/fs/cgroup", cgroup.lstrip("/"), "cgroup.procs").read_text().split()]
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError) as exc:
+        logger.warning("watchdog: cgroup of %s unreadable (%s)", unit, type(exc).__name__)
+        return []
+    tick = os.sysconf("SC_CLK_TCK")
+    out = []
+    for pid in pids:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            start = int(stat.rsplit(")", 1)[1].split()[19]) / tick
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except (OSError, ValueError, IndexError):
+            continue                       # the process ended while we looked
+        out.append((pid, comm, uptime - start, cmd))
+    return out
+
+
+def watcher_stall(units: List[str], stall_s: float, procs=None) -> Optional[Dict[str, Any]]:
+    """The oldest step of a watcher loop that has run longer than `stall_s`, or None."""
+    procs = procs or unit_processes
+    worst = None
+    for unit in units:
+        for pid, comm, age, cmd in procs(unit):
+            if comm in _LOOP_COMMS or age < stall_s:
+                continue
+            if worst is None or age > worst["age_s"]:
+                step = next((os.path.basename(w) for w in cmd.split()[1:] if w.endswith((".mjs", ".js", ".py", ".sh"))),
+                            comm)
+                worst = {"unit": unit, "pid": pid, "program": comm, "step": step, "age_s": int(age)}
+    return worst
+
+
 def probe_auto_clear_miss(ctx: Context) -> List[Finding]:
     ok, payload = fleet_payload(ctx)
     if not ok:
@@ -255,6 +305,8 @@ def probe_auto_clear_miss(ctx: Context) -> List[Finding]:
     live = set()
     out: List[Finding] = []
     thresholds: Dict[str, Tuple[Optional[int], str]] = {}
+    stalls: Dict[str, Optional[Dict[str, Any]]] = {}
+    stall_s = _int(ctx.get, "watchdog.auto_clear.stall_s", WATCHER_STALL_S)
     for agent in live_agents(payload):
         tree = str(agent.get("project_root") or agent.get("cwd") or "")
         sid = str(agent["session_id"])
@@ -266,6 +318,17 @@ def probe_auto_clear_miss(ctx: Context) -> List[Finding]:
         threshold, source = thresholds[tree]
         if source == "no-unit":
             continue                       # not armed here: service-health owns a missing unit
+        if tree not in stalls:
+            from set_doctor import auto_clear as ac
+            units = [name for name, _ in ac.watcher_units(home, tree)]
+            stalls[tree] = watcher_stall(units, stall_s)
+            if stalls[tree]:
+                st = stalls[tree]
+                out.append(Finding("auto-clear-miss", "fail", f"watcher:{agent.get('project')}",
+                                   f"auto-clear watcher stuck: {st['step']} (pid {st['pid']}) has run "
+                                   f"{st['age_s'] // 60} min in {st['unit']}, so no session here is checked",
+                                   {"project": agent.get("project"), **st, "stall_s": int(stall_s)},
+                                   owner_hint="set-claude-handoff"))
         if threshold is None:
             out.append(Finding("auto-clear-miss", "warn", f"threshold:{agent.get('project')}",
                                "auto-clear threshold unreadable", {"project": agent.get("project")},
@@ -284,7 +347,10 @@ def probe_auto_clear_miss(ctx: Context) -> List[Finding]:
                                f"{int(tokens)} tokens >= {threshold} for {int(minutes)} min without a clear",
                                {"project": agent.get("project"), "tokens": int(tokens), "threshold": threshold,
                                 "threshold_source": source, "minutes_above": int(minutes),
-                                "runtime_status": agent.get("runtime_status")}, owner_hint="set-claude-handoff"))
+                                "runtime_status": agent.get("runtime_status"),
+                                # B-263: the triage called 15 of these "busy, the clear is deferred"
+                                # while the watcher was frozen; this says which one it is.
+                                "watcher_stalled": bool(stalls.get(tree))}, owner_hint="set-claude-handoff"))
     # A session id that left the fleet was cleared or ended: its crossing is history.
     for sid in [s for s in crossed if s not in live]:
         crossed.pop(sid, None)

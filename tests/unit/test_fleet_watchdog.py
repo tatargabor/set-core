@@ -708,3 +708,33 @@ def test_provider_refusal_names_the_provider_of_a_run_refused_on_its_first_reque
     _transcript(tmp_path, [rec])
     out = P.probe_provider_refusal(Context(now=NOW, get=cfg()))
     assert [f.subject for f in out] == ["provider:non-anthropic:1113"]
+
+
+def test_a_stuck_watcher_step_is_its_own_finding_and_marks_the_misses(tmp_path, monkeypatch):
+    """B-263: a gate call hung for 24 h; the watchdog saw only "over the threshold", and the
+    triage read that as a busy session. The stuck step must be a finding of its own."""
+    from set_doctor import auto_clear as ac
+    monkeypatch.setattr(P, "threshold_for", lambda tree, home, reg: (400_000, "package"))
+    monkeypatch.setattr(P, "_registry", lambda get: {})
+    monkeypatch.setattr(ac, "watcher_units", lambda home, tree: [("t-auto-clear.service", "/bin/bash w.sh")])
+    monkeypatch.setattr(P, "unit_processes", lambda unit: [
+        (10, "bash", 400_000.0, "/bin/bash w.sh --dir /t"),
+        (11, "bash", 86_000.0, "/bin/bash w.sh --dir /t"),
+        (12, "node", 86_000.0, "node /t/.claude/hooks/clear-gate.mjs --session abc"),
+        (13, "sleep", 30.0, "sleep 60")])
+    payload = _payload(tmp_path, [], context={"tokens": 460_000})
+    states = {}
+    first = P.probe_auto_clear_miss(Context(now=NOW, get=cfg(), cache={"fleet": (True, payload)}, states=states))
+    [stuck] = [f for f in first if f.subject.startswith("watcher:")]
+    assert stuck.severity == "fail" and stuck.evidence["step"] == "clear-gate.mjs"
+    assert stuck.evidence["pid"] == 12 and stuck.evidence["age_s"] == 86_000
+    later = P.probe_auto_clear_miss(Context(now=NOW + 20 * 60, get=cfg(), cache={"fleet": (True, payload)},
+                                            states=states))
+    [miss] = [f for f in later if f.subject.startswith("session:")]
+    assert miss.evidence["watcher_stalled"] is True
+
+
+def test_a_healthy_watcher_is_not_a_stall():
+    procs = lambda unit: [(10, "bash", 400_000.0, "bash w.sh"), (13, "sleep", 30.0, "sleep 60"),
+                          (14, "node", 2.0, "node clear-gate.mjs")]
+    assert P.watcher_stall(["u.service"], 600, procs=procs) is None
