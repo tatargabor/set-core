@@ -149,6 +149,57 @@ forks from.
 - **Headless runs:** every call site passes `--effort` explicitly and starts LEAN (next
   section) — the machine default would otherwise give an Opus run `high`.
 
+## Controller sessions — what actually fills them, and which lever works (measured 2026-11-28, evening)
+
+The owner's question: long-lived controller threads get something new every ~10 minutes and
+climb to 300–400 k before their first handoff — how should they be messaged better? Then:
+*„mérjük le melyik működne jobban"*. Measured over the last 7 days of transcripts, on the 28
+main-thread sessions that the bus woke 10 or more times: 14 706 API calls, **467 M
+price-weighted tokens** (cache read 0.1, cache write 1.25, output 5; deduplicated by
+`requestId`). A call is attributed to the last delivery before it.
+
+**Counting a delivery once is not the default.** A notification appears in a transcript up to
+four times: the `user` turn or the `queued_command` attachment (the real one), plus copies in
+`queue-operation`, `api-request-blob`, `api-request-shape` and `prompt_snapshot`. A first pass
+that matched the text counted ~3× too many subagent and Stop-hook deliveries and put the bus at
+5 % of the busiest session's cost; the table below counts only `user` string turns,
+`queued_command` attachments and Stop `hook_blocking_error` attachments.
+
+| what came in before the call | deliveries | context growth | weighted cost |
+|---|---:|---:|---:|
+| the owner typing | 525 | 35 % | 35 % |
+| a background command finishing | 336 | 23 % | 26 % |
+| a subagent's result (median ~7–9 k chars) | 373 | 23 % | 19 % |
+| the bus (watch exit, Stop-hook notice) | 267 | 15 % | 16 % |
+| a Monitor event | 159 | 2 % | 3 % |
+
+- **The prompt cache is not the problem.** 0 of 104 Stop-hook wakes and ~6 % of watch exits found a
+  cold cache, the cold ones after 1.5 h+ of idle. A wake costs a re-read at cache price.
+- **What the bus wakes a controller with** (94 parsed Stop-hook notices): REQUEST 44, ANSWER 23, FACT 19,
+  QUESTION 8; 72 % from another project; 74 carried a single entry.
+- **The controllers do their own checking at full context.** 4 822 of 14 706 calls (33 %) sit in runs of
+  three or more read-only calls (Bash without a write pattern, Read, Grep, Glob); median run 4 calls,
+  at a median context of **229 k**. Their direct cost is ~112 M (24 %).
+- **Resets.** 85 compactions in these files, 83 of them on or before 2026-11-23 (auto, mostly at
+  350–400 k), and a post-compaction start of ~146 k. A session started by auto-clear begins at a median
+  83 k (226 files). The growth over the first 15 calls after a reset is ~22 k (re-orientation).
+
+**Counterfactual replay of each lever** on the same calls (`sim.py` in the session scratchpad; the
+model only removes or shrinks calls, it cannot see what a change would make the agent do instead):
+
+| lever | saves (gross) | what it costs or assumes |
+|---|---:|---|
+| A — cap a subagent's returned result at 1.5 k chars, details to a file | **0.6–0.8 %** | the result is read ~once and the session resets soon after |
+| E — FACT/ANSWER bus entries wait for the next natural turn | **0.3 %** | a bus wake is a short turn at a warm cache |
+| B — a run of ≥3 read-only checks goes to a subagent, one verdict comes back | **30 %** | the subagent's own work is 59–90 M at Opus price (net **11–18 %**); with GLM doing it, the Opus saving is the full 30 %. Assumes the controller does not need the raw output; at ≥6-call runs only: 19.5 % |
+| C — controller seats clear + hand off at 250 k (restart 83 k + 22 k re-orientation) | **21 %** | +110 resets in the week over 28 sessions; the precision a handoff loses is not measurable here. At 300 k: 15 %, +88. At 200 k: 26 %, +204 |
+| B + C (250 k) | **41 %** | both of the above |
+
+So the two levers that look like "messaging" (A, E) are worth under 1 % each. What works is keeping
+the controller's own context small: not reading at 229 k what a fresh subagent can read at 30 k (B),
+and resetting a controller sooner than an implementation session (C). The replay overstates B to the
+extent the controller does need the raw output; only a live pilot measures that.
+
 ## The plan, in order — reviewed 2026-11-28
 
 Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk.
