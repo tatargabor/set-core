@@ -200,6 +200,23 @@ the controller's own context small: not reading at 229 k what a fresh subagent c
 and resetting a controller sooner than an implementation session (C). The replay overstates B to the
 extent the controller does need the raw output; only a live pilot measures that.
 
+**Pilot B, started 2026-11-28 ~21:25 on the owner's choice ("B on one controller").** In the
+project of the busiest controller, a `check-runner` subagent (`model: sonnet`, `effort: low`,
+tools Bash/Read/Grep/Glob, a ≤1 500-char verdict, never changes anything) and a short always-loaded
+rule: three or more read-only commands to find something out go to it; run them yourself only when
+you need the raw text. The project's own desk installs both (engagement `e-4488c2b77949`); they take
+effect at each session's next start or clear. **An instruction is not a constraint**, so the pilot
+measures compliance as well as cost.
+
+- **Baseline** (that project, 24 h to 2026-11-28 21:25, main threads): 55.0 M weighted, 1 822 calls,
+  **44 %** of them in read-only runs of 3+ at a median context of ~200–300 k, subagents 0.2 M,
+  0 check-runner spawns.
+- **Measure after 24 h** with `python3 docs/research/scripts/controller_pilot_measure.py
+  ~/.claude/projects/<slug> <from> <to>`. It counts check-runner spawns, the share of calls still in
+  read-only runs, subagent cost, context, and resets. It passes if the run share falls clearly and
+  main + subagent cost per call falls. It fails if spawns stay near zero (the rule is not followed)
+  or the controller re-runs the checks itself after a verdict.
+
 ## The plan, in order — reviewed 2026-11-28
 
 Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk.
