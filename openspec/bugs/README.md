@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-266 — the watchdog re-dispatches a finding whose owner is not on the bus on every tick, and each attempt leaves a new failed engagement
+- **state:** open
+- **reported:** 2026-11-28 by the user (asked why set-watchdog was "failing 12 times"), measured by this session.
+- **measured:** `GET /api/fleet/engagements` held **21** `failed` engagements, asker `set-watchdog`, project `set-claude-handoff`, reason `not-on-bus`, spaced ~5 min apart (age 34883 s … 28818 s): one per tick, all for ONE finding (fp `28c64d9ffda3ae59`, see B-265). `lib/set_orch/fleet_watchdog/dispatch.py:139-165` `dispatch_ready` skips a record only when `holdback()` says `already dispatched`. A dispatch in state `failed` is not that, so `send()` runs again on the next tick, and a reason that cannot change by itself (`not-on-bus`) is retried as if it might.
+- **fail direction:** noise that hides signal. One defect reads as 21 failures in the engagement ledger, and what the owner can act on (enrol the project, or fix the finding by hand) is buried under copies.
+- **fixed when:** a finding whose dispatch failed for a reason the next tick cannot change is held with that reason (`held: not-on-bus`) and not re-sent until the reason changes (owner enrolled) or the finding changes. A test runs two ticks against an unenrolled owner and asserts one engagement, not two.
+
+### B-267 — a cross-project request stays `open` and `waiting` for days after it was answered and acknowledged, because the answer came from a later seat of the same desk
+- **state:** open
+- **reported:** 2026-11-28 by this session, while checking for held-back work at the user's request.
+- **measured:** engagement `e-24f9b395029c` (REQUEST, `source: ask`, `handovers: 2`, desk seat now an empty file) showed `state: open`, `waiting: true`, age 302649 s (~3.5 days). The bus DM channel for that pair shows the work was done and closed on both sides on 2026-11-25. The first desk seat answered with the release, a successor seat confirmed it after a takeover, and the asker replied `ANSWER … this umbrella side is done` at 09:40:09. The engagement ledger never moved, so the fleet's `waiting` count includes finished work.
+- **fail direction:** a false value, in the alarm direction. It looks like a peer is blocked, and anyone triaging "what is waiting" spends time on a closed item. Over time it trains the reader to ignore the waiting count.
+- **fixed when:** an ANSWER linked to the request (`re:` its timestamp) from ANY seat of the engaged desk, or the asker's own closing ANSWER, moves the engagement to `answered`. A test covers the handover case (answer from seat 2 after seat 1 stopped). Then `e-24f9b395029c` reads `answered`, or is closed by hand with this entry as the reason.
+
 ### B-265 — an auto-clear unit whose `ExecStart` names a deleted script is noticed only after systemd gives up on it
 - **state:** open. The live case is repaired by hand. The set-doctor half (a package-route tree read as not installed) is B-253, closed 2026-11-27.
 - **reported:** 2026-11-28 by the user (asked why set-watchdog kept failing), measured by this session.
