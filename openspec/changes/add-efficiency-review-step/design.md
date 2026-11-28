@@ -50,10 +50,13 @@ design — the `glm` skill's measured rule).
   re-run on the next model and recorded, never silent — the `glm` skill's measured rule.
 - **Trigger lives in `templates/core/rules/efficiency.md`, not in the generated OpenSpec
   skills.** The `/opsx:*` skills are rewritten by every CLI upgrade; the rule file is
-  framework-owned and already loads in every consumer tree. The no-`cd` habit rides in the
-  same file: both are Bash-economy habits, and the measured stop (compound `cd` + `git`
-  stopped the operator's phone although every hook allowed the command) has no other
-  framework-owned carrier.
+  framework-owned and already loads in every consumer tree.
+- **Retracted before archive: the no-`cd` habit.** The first commit carried it, on a
+  reported permission stop read as Claude Code's own Bash check on a compound `cd`-prefixed
+  command. An exact replay by the reporting desk re-measured the stop to a devkit
+  bash-guard bug (a shell variable holding a value ending in `-publish`); the rule taught
+  the wrong cause and was taken back out. The lesson stays: replay the EXACT command before
+  writing a rule about its cause — a trimmed replay dropped the variable that fired.
 - **Output in `docs/efficiency/`, not in the archived change.** Appending to an archived
   change rewrites history; a dated findings file stays append-only and is findable by
   `set-kb`.

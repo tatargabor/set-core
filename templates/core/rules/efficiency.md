@@ -46,10 +46,6 @@ Reserve Bash for commands that genuinely need shell execution: git, npm/pnpm, bu
 
 When you need multiple independent pieces of information, make all calls in a single message. For example, if you need to read 3 files, send 3 Read calls in parallel — not sequentially.
 
-## Never prefix a Bash command with `cd`
-
-A compound `cd <dir>; <cmd> …` can trigger Claude Code's own Bash permission check even when every configured hook allows the command — measured 2026-11-28: it stopped the operator's phone with a permission card although permissions were bypassed, and replaying the command through every PreToolUse hook let it pass. The session starts at the project root; address another tree with `git -C <path>` or absolute paths.
-
 ## The efficiency review — after archiving a change
 
 After archiving a change (or every third archived change on a fix-heavy run), and at a wave close, run the `set:efficiency-review` skill: build the measured packet of the finished work, hand it to a no-tools reviewer on the cheapest allowed model, and write ONE framework/process proposal with the number behind it to `docs/efficiency/`. Advisory — a skipped archive is covered by the next review. A proposal owned by another project (the family baseline, or the set-* framework) leaves the tree as a batched bus request, recorded in the findings file.

@@ -23,6 +23,11 @@
 - Any deployment execution or production action the proposal might imply — the framework
   never ships; it proposes.
 - Blocking gates: the review is advisory; nothing may merge-block on its output.
+- A no-`cd` command habit. A reported permission stop was first read as Claude Code's own
+  Bash check on a compound `cd`-prefixed command; an exact replay re-measured it to a devkit
+  bash-guard bug (a shell variable holding a value ending in `-publish`). The retracted rule
+  would have taught the wrong cause; the correction reached set-core minutes after the first
+  commit and the line was taken back out.
 
 ## ADDED Requirements
 
@@ -113,18 +118,3 @@ tree, never an open loop in a chat.
 - **WHEN** the review concludes the cost lives in framework machinery another project owns
 - **THEN** the session sends the proposal to that owner's desk over the bus (batched) and
   the findings file names the bus entry
-
-### Requirement: The no-cd habit is written where every tree reads it
-
-Because a compound `cd <dir>; <cmd>` can trip Claude Code's own Bash permission check even
-when every configured hook allows the command — measured to stop an operator's phone while
-permissions were bypassed — the deployed efficiency rule SHALL carry the habit: start at the
-project root, address another tree with `git -C <path>` or absolute paths, and never prefix
-a command with `cd`.
-
-#### Scenario: An agent composes a command for another tree
-
-- **WHEN** the loaded rule is in effect and the agent needs a command against a sibling
-  checkout
-- **THEN** the written habit it reads is `git -C <path>` / absolute paths, not a `cd`
-  prefix

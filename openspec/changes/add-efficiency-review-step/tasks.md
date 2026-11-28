@@ -9,13 +9,16 @@
 
 - [x] 2.1 Add the trigger section to `templates/core/rules/efficiency.md`: after archiving a change (or every third on a fix-heavy run) and at wave close, run the skill; advisory, nothing blocks [REQ: the-review-runs-at-defined-written-triggers]
 - [x] 2.2 Add the routing line to the same section: a proposal owned by another project leaves the tree as a batched bus request, recorded in the findings file [REQ: a-proposal-for-shared-machinery-leaves-the-tree]
-- [x] 2.3 Add the no-`cd` section to the same file with the measured why and the `git -C` / absolute-path habit [REQ: the-no-cd-habit-is-written-where-every-tree-reads-it]
+
+  (2.3, the no-`cd` rule, shipped in 7a68c7e6 and retracted in the follow-up commit: the
+  reported permission stop re-measured, on an exact replay, to a devkit bash-guard bug —
+  a shell variable holding a value ending in `-publish` — not to `cd`.)
 
 ## 3. Verification and ship
 
 - [x] 3.1 `openspec validate --strict` passes for the change [REQ: the-output-is-few-lines-and-exactly-one-proposal]
 - [x] 3.2 Deploy-path check: the new skill is picked up by the skill deploy (source tree glob), and the rule file addition renders in a consumer-tree dry run [REQ: the-review-runs-at-defined-written-triggers]
-- [ ] 3.3 Commit and push; answer the requesting desk on the bus with the request timestamp in `re:` [REQ: a-proposal-for-shared-machinery-leaves-the-tree]
+- [x] 3.3 Commit and push; answer the requesting desk on the bus with the request timestamp in `re:` [REQ: a-proposal-for-shared-machinery-leaves-the-tree]
 
 ## Acceptance Criteria (from spec scenarios)
 
@@ -27,4 +30,3 @@
 - [ ] AC-6: WHEN the GLM run exits with its defined failure code (empty credit, rate limit) THEN the review re-runs the same packet on the fallback model and the output says which model produced it and why GLM was skipped [REQ: the-reviewer-runs-without-tools-on-the-cheapest-allowed-model, scenario: glm-fails]
 - [ ] AC-7: WHEN the measurements support more than one improvement THEN the file records the runner-up in one line and proposes exactly one, so each review stays decision-grade [REQ: the-output-is-few-lines-and-exactly-one-proposal, scenario: the-review-found-two-candidate-proposals]
 - [ ] AC-8: WHEN the review concludes the cost lives in framework machinery another project owns THEN the session sends the proposal to that owner's desk over the bus (batched) and the findings file names the bus entry [REQ: a-proposal-for-shared-machinery-leaves-the-tree, scenario: the-proposal-belongs-to-the-framework]
-- [ ] AC-9: WHEN the loaded rule is in effect and the agent needs a command against a sibling checkout THEN the written habit it reads is `git -C <path>` / absolute paths, not a `cd` prefix [REQ: the-no-cd-habit-is-written-where-every-tree-reads-it, scenario: an-agent-composes-a-command-for-another-tree]

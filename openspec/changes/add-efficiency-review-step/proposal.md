@@ -18,13 +18,14 @@ proof loops of 20–30 min per change, and GLM near-zero in lanes that could car
 - A **trigger line** in `templates/core/rules/efficiency.md` (the rule every consumer tree
   already loads): after archiving a change — or every third archived change on a fix-heavy
   run — and at a wave close.
-- A **no-`cd`-prefix rule** in the same rule file, from the same Studio report: a compound
-  `cd <dir>; <cmd>` stopped the owner's phone with a permission card although permissions are
-  bypassed, and every PreToolUse hook allowed the command — the stop is Claude Code's own
-  Bash check, so the fix is a written habit, not a hook.
 - No new CLI in this change: v1 gathers its input with tools that already ship (`git log`,
   `set-usage`, gate logs, the change's own record). A dedicated gatherer is a measured
   follow-up, not a speculative one.
+
+A third item — a no-`cd` command-habit rule — was in the first commit and is **retracted**
+here: the reported permission stop re-measured, on an exact replay, to a devkit bash-guard
+bug (a shell variable ending in `-publish`), not to `cd`; a rule teaching the wrong cause
+is worse than none.
 
 ## Capabilities
 
