@@ -242,3 +242,24 @@ If a row fails, the remedy is narrower than a revert. Keep GLM for the request k
 passed (facts, docs, bounded fixes) and send the rest back to Opus. The per-project override is
 in `~/.config/set-core/providers.json`, and its backup is `providers.json.bak-20261128-glmdesks`.
 Append the result here, dated.
+
+### 2026-11-29 — two changes before the check, from the four-model benchmark
+
+The benchmark (`docs/research/token-usage-2026-11-28.md`, section "Four models on real set-core
+work") came in before this check was due. It changed two things on the desks:
+
+- **Model: `glm-5.3-flash` → `glm-5.3`** for the three desks (`projects.<name>.model` in
+  `providers.json`, backup `providers.json.bak-20261129-glm53desks`). On five real fixes, flash was
+  5/5 green but used 2.6× the tokens and 3.8× the wall time of glm-5.3, with no better quality.
+  Only the project override changed. The provider's own default and its alias map (every alias →
+  flash) are machine-wide and stay as they are, so a desk's `model: sonnet` subagent still runs on
+  flash. Verified: `/api/fleet/providers?project=set-core` → `glm-5.3`, `model` from `project`.
+- **Verdicts leave the desk:** both GLMs said PASS on a change that could not be archived. A GLM
+  desk now gets its verify or review from `set-verdict <agent> "<prompt>"`, which runs on Anthropic
+  `sonnet` (change `verdict-on-anthropic`, `fa6ae3ec`). The owner-approved routing rule names it.
+  Live from a GLM-env shell: answered by `claude-sonnet-5-5`.
+
+Add one row to the 2026-12-05 check: **did the desks' verdicts come from `set-verdict`?** Measure
+it by `set-verdict` runs (an `Anthropic sonnet` describe line, or Sonnet `requestId`s in those trees'
+transcripts) against the `openspec-verifier` / `code-reviewer` subagent runs inside GLM desk
+transcripts. It passes when no verdict that led to an archive or a merge came from a GLM model.
