@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-269 — an owner's Discord reply to a relayed question never reached the session; the relay released it after 3300 s and later closed it as unanswered
+- **state:** open
+- **reported:** 2026-11-28 by a peer project's agent over the bus (FACT, 20:48), relaying the owner's statement that they typed a long answer to that question. Verified here in the logs. The owner's text itself was not seen.
+- **measured:** relay id `relay-1332600b-02ff99ef#Q1`. `relay-discord.log`: `17:57:08 posted (3 option(s))`, `18:52:06 already posted; not posted again`, `20:16:14 closed, no longer waits`. Apart from these the log has only `poll: wait` lines for it: no received message, no rejected or unparsed reply. The reporter adds `relay.log 18:52 'no answer within 3300 s; released'` (carrier hand-off) and `relay_backfill 20:15 'handed back to the terminal; nothing typed'`. Three later questions in the same session were answered normally. B-247 (closed 2026-11-26, `dd46cec7`) was meant to stop the 55-minute drop-off, yet this question still released at 3300 s on 2026-11-28.
+- **open questions the fix must answer:** (1) Does the poller read a reply posted after the 3300 s release, or during the carrier hand-off? (2) Is a reply that is free text rather than a number, or that sits outside the thread (a channel message, not a thread reply), ignored without a log line? Either way it is silent: an ignored reply must at least be logged by its shape, and the post should tell the answerer it was not taken.
+- **fail direction:** silent loss of the owner's work, the most expensive direction. The owner answered, the session concluded "nothing typed", and nothing on either side said the answer was dropped.
+- **fixed when:** a replay test posts a free-text reply (a) inside the thread after the 3300 s release and (b) as a non-thread message, and asserts that (a) reaches the session and (b) is logged and acknowledged on Discord as not taken. The live check: a question left unanswered past 55 min, then answered in free text, arrives in the session.
+
 ### B-268 — `set-project init` appends `.set/` to `.gitignore` again on every run when a file under `.set/` is tracked
 - **state:** open
 - **reported:** 2026-11-28 by this session, in the post-init diff check of a fleet-wide `set-project init`.
