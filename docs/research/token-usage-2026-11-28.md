@@ -311,7 +311,17 @@ claims spot-checked per report):
 - The original reports (whatever model ran them at the time) came last but one. Re-running a
   verifier is cheap compared with trusting a weak one.
 
-### What follows: which model for what (proposal, 2026-11-28 night — the owner's decision)
+### What follows: which model for what (APPROVED by the owner 2026-11-28 ~23:55, „Mehet így")
+
+Shipped as the deployed core rule `templates/core/rules/model-routing.md` (set-core's own copy in
+`.claude/rules/`; consumers get it as `set-model-routing.md` at their next `set-project init`,
+checked with a dry-run on a scratch repo: "Would deploy 11 core rule(s)"). set-core's own
+`code-reviewer` and `openspec-verifier` already ran on `sonnet`, so nothing changed there.
+**One consequence the table does not show by itself:** a session on GLM maps every alias to GLM
+(`ANTHROPIC_DEFAULT_SONNET_MODEL`, `lib/set_orch/providers/config.py:148`), so a GLM desk's
+`model: sonnet` verifier runs on GLM too. That belongs to the GLM-desk lane and was handed to it.
+Pushing the 19 rollout trees that carry other sessions' commits: left to each tree's desk
+(owner, same answer).
 
 | work | model | why (rows above) |
 |---|---|---|
@@ -386,7 +396,10 @@ Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk
    (every 10 min, last hour; `[1113]` is a fail at once). Run over the past week it finds the
    GLM outage of 11-24..27. Still open: a stored history of the GLM credit window, and logging
    an Anthropic fallback at GLM call sites.
-7. ⏸ **Route bounded work to GLM, with a fallback** — read-only search subagents to Sonnet or
+7. ✅ (routing rule) / ⏸ (GLM fallback in code) **Route bounded work to GLM, with a fallback** —
+   measured and approved 2026-11-28 night (section "Four models on real set-core work"): read-only
+   and verdict work to Sonnet, never GLM on a verdict, GLM-5.3 for test-bounded fixes with a
+   review. Original wording: read-only search subagents to Sonnet or
    GLM, a GLM pre-pass before an auto-answer fork. The review adds a precondition: GLM ran out
    of credit for three days this week, so a call site moves only together with a fallback that
    reads the credit window the poller already measures.
