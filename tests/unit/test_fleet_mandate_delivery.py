@@ -123,7 +123,7 @@ def test_every_mandate_names_the_fact_route_and_that_it_starts_nothing(store, ki
 def test_a_desk_answers_a_bare_report_in_one_line(store):
     text = mandate_delivery.render_context(
         _work(store, kind="desk", goal="Answer requests addressed to proj-a", label="proj-a-desk"))
-    assert "only reports or thanks" in text and "one-line linked answer" in text
+    assert "only reports or thanks" in text and "one-line linked" in text and "--quiet" in text
     work = mandate_delivery.render_context(_work(store))
     assert "one-line linked answer" not in work
 

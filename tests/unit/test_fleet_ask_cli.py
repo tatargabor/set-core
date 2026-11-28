@@ -264,7 +264,16 @@ def test_a_fact_carries_the_link_it_closes():
     bus = Bus()
     code, _out, err = _tell(bus, re_ts="2026-11-28T19:04:29.000+01:00")
     assert code == 0, err
-    assert bus.calls[0][-2:] == ["--re", "2026-11-28T19:04:29.000+01:00"]
+    assert bus.calls[0][-3:] == ["--re", "2026-11-28T19:04:29.000+01:00", "--quiet"]
+
+
+def test_a_fact_without_a_link_keeps_the_bus_s_waking_rule_unless_asked():
+    bus = Bus()
+    _tell(bus)
+    assert "--quiet" not in bus.calls[0]
+    bus = Bus()
+    _tell(bus, quiet=True)
+    assert bus.calls[0][-1] == "--quiet"
 
 
 def test_a_refused_fact_fails_with_the_bus_reason():

@@ -256,7 +256,7 @@ def flush(project: str, *, http: Http = _http, out=None, err=None) -> int:
 
 
 def tell(project: str, text: str, *, seat: str, re_ts: Optional[str] = None,
-         run: Run = subprocess.run, out=None, err=None) -> int:
+         quiet: Optional[bool] = None, run: Run = subprocess.run, out=None, err=None) -> int:
     """Send a FACT to `project`, as this session. Never resolves, records or starts anything.
 
     Addressed to the project by NAME, not to a desk seat: finding the seat is resolution, and
@@ -268,6 +268,11 @@ def tell(project: str, text: str, *, seat: str, re_ts: Optional[str] = None,
     argv = [SAC, "send", "FACT", text, "--to", project]
     if re_ts:
         argv += ["--re", re_ts]
+    # A closer (`--re`) wakes nobody: the bus delivers it at the next read (`--quiet`, measured
+    # 2026-11-28: a "nothing to do" answer woke a 470 k-token asker twice). A fact without
+    # `--re` keeps the bus's waking rule, because a notice may need to interrupt.
+    if quiet if quiet is not None else bool(re_ts):
+        argv.append("--quiet")
     try:
         done = run(argv, capture_output=True, text=True, timeout=60)
         sent = json.loads(done.stdout or "{}") if getattr(done, "returncode", 1) == 0 else None
@@ -325,7 +330,10 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
     parser.add_argument("--fact", action="store_true",
                         help="a report, thanks or notice that asks for nothing: sent as a FACT, "
                              "starts no desk, records nothing")
-    parser.add_argument("--re", help="with --fact: the timestamp of the entry this one closes")
+    parser.add_argument("--re", help="with --fact: the timestamp of the entry this one closes "
+                                      "(sent --quiet: it wakes nobody)")
+    parser.add_argument("--quiet", action="store_true",
+                        help="with --fact: wake nobody; read at the recipient's next inbox")
     parser.add_argument("--batch", nargs="?", const="daily", choices=("daily", "release"),
                         help="a request that can wait: sent now, handed to the desk at the daily "
                              "flush or when the desk is live; starts nothing now")
@@ -349,7 +357,7 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
         print("--fact asks for nothing, so it takes neither --question nor --subject", file=sys.stderr)
         parser.print_usage(sys.stderr)
         return 2
-    if args.re and not args.fact:
+    if (args.re or args.quiet) and not args.fact:
         print("--re goes with --fact", file=sys.stderr)
         parser.print_usage(sys.stderr)
         return 2
@@ -358,7 +366,7 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
         # A fact needs no seat of ours: the bus names the sender itself, and nothing here
         # records who sent it (B-260 — a cleared session must still be able to report).
         return tell(args.project, args.request, seat=args.seat or "(the bus decides)",
-                    re_ts=args.re, run=run)
+                    re_ts=args.re, quiet=True if args.quiet else None, run=run)
     seat = args.seat or own_seat(os.environ.get("CLAUDE_CODE_SESSION_ID"), run=run)
     if not seat:
         print("this session has no seat on the bus, so it cannot be answered. Enrol the project "

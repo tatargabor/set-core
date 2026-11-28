@@ -146,7 +146,8 @@ def render_context(record: Mapping[str, Any]) -> str:
             "- Answer on the bus with a reply LINKED to the request (its timestamp in `re:`). "
             "An unlinked reply does not close the request.",
             "- A request that only reports or thanks and asks for nothing gets a one-line linked "
-            "answer and no further message: every reply wakes the sender again.",
+            "answer sent with `--quiet` (`sac send ANSWER \"…\" --re <ts> --quiet`), and no "
+            "further message: a plain reply wakes the sender again for nothing.",
             "- When nothing addressed to you is open, stop. The fleet closes a quiet desk on its own.",
         ]
         takeover = record.get("takeover")
