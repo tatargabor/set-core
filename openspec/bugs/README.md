@@ -68,6 +68,27 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-278 — a session ends with ALL DONE and "nothing needs a decision" while an item is blocked by a limit only the owner can lift, so the question relay never sees the decision
+- **state:** open
+- **reported:** 2026-11-29 by the user (a screenshot of a consumer desk's tile; the owner then typed the decision by hand), measured by this session.
+- **measured:** the session's last turn lists "The 22 refusal sentences: need a new OpenSpec change. There are already 6 active changes against a limit of 5" under `ALL DONE:`, after the line "Nothing that still needs a decision from you came up." The owner's next input lifted the WIP limit for that one change. A WIP-limit exception is the owner's call, so this was a question reported as a blocker. The relay is driven by `AskUserQuestion` and the wait detector (`set-hook-wait-detect`); an `ALL DONE` turn produces neither, so nothing reached the phone.
+- **fail direction:** silent stall. The work waits for an event that only the owner can cause, and the owner is never told.
+- **fixed when:** a framework rule (deployed by `set-project init`) says that a blocker the owner can lift (a WIP limit, a budget, a policy exception) is asked as a question with options, never listed under `ALL DONE`; and a reload of the same situation produces an `AskUserQuestion` that the relay delivers.
+
+### B-277 — the warm-idle reload prompt says the session was "waiting for the user" and forbids continuing, even when its handoff says it waits on a running agent
+- **state:** open; the prompt lives in set-claude-handoff (`templates/watch-auto-clear.sh`, `DEFAULT_IDLE_CONTINUE`).
+- **reported:** 2026-11-29 by the user (screenshot: the session after the clear answered "NEED INPUT: you do not need to decide anything; the thread waits on a fleet agent"), measured by this session.
+- **measured:** the prompt text is fixed: "WAITING FOR THE USER … Do NOT start or continue any work. Reply … NEED INPUT:". The reloaded handoff's own §0 said the thread waited on a running fleet agent (`ps -p <pid>`; "gone = finished"). The session obeyed the prompt, wrote a `NEED INPUT:` line that asked nothing, and parked; the owner had to type "continue". `lib/set_orch/fleet/state.py:113` classifies any `NEED INPUT:` line as an owner handover, so the tile showed the session as waiting on the owner.
+- **fail direction:** silent stall plus a false "waiting on you" on the owner's screen.
+- **fixed when:** the warm-idle prompt lets the handoff decide: NEED INPUT only for an open owner question or decision; otherwise re-arm the watch on what the handoff waits for and say so on a `WAITING ON:` line (or equivalent) that the fleet does not count as an owner handover. A reload of a handoff that waits on a process ends without `NEED INPUT:`.
+
+### B-276 — a broadcast FACT that answers what another session is explicitly waiting for wakes nobody, so a two-hop wait chain stalled for six hours
+- **state:** open; the wake rule is set-agent-comm's (`bin/sac.mjs` `wait`, gate 1: "a broadcast FACT never wakes anyone").
+- **reported:** 2026-11-29 by the user (the stalled consumer session above), traced by this session.
+- **measured:** session A waited for fleet agent B's process to exit. B waited for a "box free" notice on the shared test machine, with its `sac wait --once` running from 00:54 (pid alive at 07:2x, empty output file). The machine owner's session posted "box free" at 01:32:51 in the right room, as a broadcast FACT (no `--to`, no `--re`), because it had been asked to "post 'box free' in this room". B had no declared focus, and the safety net did not wake it. A FACT sent at 07:2x with `--to <B's seat>` woke B within 20 s (its watch exited). The whole chain lost about six hours.
+- **fail direction:** silent stall. Every link looks healthy: the waiter is "quiet", the notice is on the bus, nobody errs.
+- **fixed when:** a notice that closes a known wait reaches the waiter. Either the convention changes (a session asked to "tell X when …" answers with `--re <request ts>` or `--to <seat>`, and the relaying desk passes the seat on), or the waiter's wait is declarable (focus) and the net wakes on a matching FACT, measured with the same broadcast.
+
 ### B-275 — a set-core-shipped skill names a registered project, so every consumer that receives it can no longer commit the deploy
 - **state:** closed 2026-11-29. set-core half: `594231c5` (the skill's target is now a `<family-base>` placeholder). Verified on a fresh deploy into six family trees: `set-leakscan --staged` went from 4 findings to 3, and none of the 3 is in a set-core-owned file. Family-template half: the family base is the owner's own private repo, so by the 2026-11-24 own-repo rule its name went into the machine-local allow list (`leakscan-allow.txt`, 'own product repos', owner's decision 2026-11-29). After that, 4 of the 6 deploy commits passed every gate. The other two are refused by their own unrelated hook setup (a missing `npm ci`, a missing script).
 - **reported:** 2026-11-29 by this session, while committing a fleet-wide `set-project init`.
