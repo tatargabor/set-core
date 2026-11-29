@@ -612,13 +612,13 @@ def test_set_fleet_ask_carrier_passes_no_provider_and_its_own_seat(tmp_path, mon
     fake = tmp_path / "bin"
     fake.mkdir()
     (fake / "set-fleet-ask").write_text("#!/bin/sh\necho \"$SET_AGENT_NAME|$CLAUDE_CODE_SESSION_ID|$@\" > "
-                                        + str(tmp_path / "args") + "\necho 'sent (engagement eng-7)'\n")
+                                        + str(tmp_path / "args") + "\necho 'e-7a7a7a7a: sent to proj desk proj#1 (started).'\n")
     (fake / "set-fleet-ask").chmod(0o755)
     monkeypatch.setenv("PATH", str(fake) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "abc")
     res = wd_dispatch.set_fleet_ask("set-agent-comm", "brief", "watchdog: p")
     args = (tmp_path / "args").read_text()
-    assert res == {"ok": True, "engagement": "eng-7"}
+    assert res == {"ok": True, "engagement": "e-7a7a7a7a"}  # the shape set-fleet-ask really prints
     assert args.startswith("set-watchdog||set-agent-comm brief --subject watchdog: p --from set-watchdog")
     assert "provider" not in args and "glm" not in args.lower()
 
@@ -738,3 +738,14 @@ def test_a_healthy_watcher_is_not_a_stall():
     procs = lambda unit: [(10, "bash", 400_000.0, "bash w.sh"), (13, "sleep", 30.0, "sleep 60"),
                           (14, "node", 2.0, "node clear-gate.mjs")]
     assert P.watcher_stall(["u.service"], 600, procs=procs) is None
+
+
+# The engagement id set-fleet-ask prints first (2026-11-29: every dispatch recorded None).
+@pytest.mark.parametrize("out,want", [
+    ("e-2a346700dee1: sent to proj's desk proj#ab12cd34 (started). The answer…\n", "e-2a346700dee1"),
+    ("e-ac45c87c44cb: on the bus for x, held until 2026-11-29 09:00 — or until its desk is live.\n", "e-ac45c87c44cb"),
+    ("could not reach the dashboard\n", None),
+])
+def test_engagement_id_is_read_from_set_fleet_ask_output(out, want):
+    from set_orch.fleet_watchdog import dispatch as d
+    assert d.engagement_id(out) == want

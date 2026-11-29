@@ -76,8 +76,22 @@ def set_fleet_ask(owner: str, text: str, subject: str) -> Dict[str, Any]:
     if res.returncode != 0:
         tail = (res.stderr or res.stdout).strip().splitlines()[-1:] or ["?"]
         return {"ok": False, "reason": tail[0][:160]}
-    m = re.search(r"engagement[ :]+([A-Za-z0-9_-]+)", res.stdout)
-    return {"ok": True, "engagement": m.group(1) if m else None}
+    return {"ok": True, "engagement": engagement_id(res.stdout)}
+
+
+# set-fleet-ask prints the id FIRST: `e-2a346700dee1: sent to …` / `e-…: on the bus for …`
+# (ask_cli.py). The first parser looked for `engagement <id>`, a shape it never prints, so every
+# dispatch recorded `engagement None` and the panel could not link a finding to its answer.
+# Measured 2026-11-29: three dispatches, three open engagements in `set-fleet-ask --list`, all None.
+_ENGAGEMENT_RX = re.compile(r"^(e-[0-9a-f]{6,}):", re.M)
+
+
+def engagement_id(stdout: str) -> Optional[str]:
+    m = _ENGAGEMENT_RX.search(stdout or "")
+    if m:
+        return m.group(1)
+    logger.warning("watchdog: set-fleet-ask output carried no engagement id (%d chars)", len(stdout or ""))
+    return None
 
 
 def holdback(rec: Dict[str, Any], store: Store, now: float, daily: int) -> Optional[str]:
