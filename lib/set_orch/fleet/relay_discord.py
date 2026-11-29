@@ -296,10 +296,15 @@ def answer_path(rec: Dict[str, Any]) -> Path:
     return qr.answer_file(Path(rec["answer_dir"]), rec["id"], rec["key"])
 
 
-def write_answer(rec: Dict[str, Any], text: str) -> bool:
-    """`{"valasz": text}`, mode 600, never over an existing file. False when one already exists."""
+def write_answer(rec: Dict[str, Any], text: str, how: str = "") -> bool:
+    """`{"valasz": text}` (plus provenance when `how` is given), mode 600, never over an
+    existing file. False when one already exists."""
     path = answer_path(rec)
     path.parent.mkdir(parents=True, exist_ok=True)
+    payload: Dict[str, Any] = {"valasz": text}
+    if how:
+        payload["forras"] = "discord"
+        payload["hogyan"] = how
     # Written whole into a private temp file, then linked into place: the link is atomic and
     # fails if the answer exists, so a crash never leaves an empty answer file that the relay
     # cannot read and the next poll would take for "answered elsewhere".
@@ -307,7 +312,7 @@ def write_answer(rec: Dict[str, Any], text: str) -> bool:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"valasz": text}, ensure_ascii=False))
+            fh.write(json.dumps(payload, ensure_ascii=False))
         try:
             os.link(tmp, path)
         except FileExistsError:
@@ -424,6 +429,11 @@ class World:
     client: Optional[Discord] = None
     base: Optional[Path] = None
     now: Callable[[], float] = time.time
+    # Late-answer delivery (B-269): the live fleet terminals, the session records they are
+    # matched through, and the typing itself — injectable so a test never touches a terminal.
+    fleet: Optional[Callable[[], List[Dict[str, Any]]]] = None
+    records: Optional[Path] = None
+    type_line: Optional[Callable[[str, str], None]] = None
 
     def discord(self) -> Discord:
         if self.client is None:
@@ -467,6 +477,7 @@ def post(payload: str, kind: str, w: World) -> int:
             return 3
         rec = {"id": cid, "key": key, "kind": _text(kind) or "ask", "channel_id": channel,
                "message_id": str(msg["id"]), "options": options, "multi": multi,
+               "question": _text(e.get("question")),
                "answer_dir": _text(e.get("valasz_tar")) or str((w.base or qr.state_dir()) / "answers"),
                "posted": w.now(), "state": "open"}
         save_record(rec, w.base)
@@ -552,6 +563,92 @@ def gather(d: Discord, rec: Dict[str, Any], message: Dict[str, Any]) -> Dict[str
 _RECORD_KEYS = ("id", "key", "channel_id", "message_id", "options", "answer_dir")
 
 
+def _late_line(rec: Dict[str, Any]) -> str:
+    """The typed line that hands a late answer to the session (B-269). Provenance is in the
+    line itself: the call it answers has already ended, so the tool result cannot carry it."""
+    head = " ".join(str(rec.get("question") or "").split())
+    if not head:
+        head = " / ".join(str(o) for o in rec.get("options") or []) or "the question"
+    late = rec.get("late") or {}
+    return ("[fleet] An answer arrived on Discord after the question's call had already ended "
+            f"(it was not applied to the call): “{head[:120]}” → {late.get('text') or ''} "
+            "[via discord] — act on it as you see fit.")
+
+
+def _label_for_session(cid: str, w: World) -> Optional[str]:
+    """The fleet terminal label of the session a call id belongs to. The cid's second leg is
+    the first 8 characters of the session id; a live fleet agent whose session record starts
+    with them gives the label. None when the session is not reachable."""
+    parts = str(cid).split("-")
+    if len(parts) < 3 or not parts[1]:
+        return None
+    leg = parts[1]
+    if w.fleet is not None:
+        agents = w.fleet()
+    else:
+        from .relay_backfill import _fleet_agents
+        try:
+            agents = _fleet_agents()
+        except Exception as exc:
+            logger.warning("relay discord: the fleet's terminals could not be listed (%s)",
+                           type(exc).__name__)
+            agents = []
+    records = w.records
+    if records is None:
+        from .relay_backfill import SESSION_RECORDS
+        records = SESSION_RECORDS
+    from .relay_backfill import _session_record
+    for agent in agents:
+        record = _session_record(agent.get("pid"), records) if agent.get("pid") else None
+        sid = str((record or {}).get("sessionId") or "")
+        if sid.startswith(leg):
+            label = str(agent.get("label") or "")
+            if label:
+                return label
+    return None
+
+
+def _type_line(w: World, label: str, line: str) -> None:
+    if w.type_line is not None:
+        w.type_line(label, line)
+        return
+    from .takeover import owner_interrupt
+    owner_interrupt(label, line)
+
+
+def _deliver_late(rec: Dict[str, Any], verdict, w: World, d: Discord, can_reply: bool) -> str:
+    """A decided answer on a post whose question no longer waits: held, then typed into the
+    session's terminal — never dropped, never fabricated into the ended call (B-269/B-242)."""
+    tag = f"{rec['id']}#{rec['key']}"
+    if not rec.get("late"):
+        rec["late"] = {"text": verdict.text, "how": verdict.how, "at": w.now()}
+        save_record(rec, w.base)
+        logger.info("relay discord [%s]: an answer was decided after the question stopped "
+                    "waiting; held for delivery", tag)
+    label = _label_for_session(rec["id"], w)
+    if label is not None:
+        try:
+            _type_line(w, label, _late_line(rec))
+        except Exception as exc:
+            logger.warning("relay discord [%s]: the late answer could not be typed into its "
+                           "terminal (%s); still held", tag, type(exc).__name__)
+            label = None
+    if label is not None:
+        rec["late"]["delivered"] = {"label": label, "at": w.now()}
+        if can_reply:
+            _reply(d, rec, f"📬 Handed to the session (late — the question's call had already "
+                           f"ended): {verdict.text}")
+        _end(rec, "answered", w, "late")
+        logger.info("relay discord [%s]: late answer handed to the session", tag)
+        return "answered-late"
+    if can_reply and not rec.get("late_said"):
+        _reply(d, rec, "📬 Your answer arrived after the question stopped waiting. It is kept, "
+                       "and will be handed to the session as soon as it is reachable.")
+        rec["late_said"] = True
+        save_record(rec, w.base)
+    return "late-held"
+
+
 def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set], allowed: List[str],
               bot_id: str, replies: Dict[str, List[Dict[str, str]]], empty_refs: set) -> str:
     """One open post → its outcome name. Raises DiscordError for a failed read."""
@@ -562,49 +659,69 @@ def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set],
         _end(rec, "answered", w, "elsewhere")
         logger.info("relay discord [%s]: answered elsewhere", tag)
         return "answered-elsewhere"
-    if waiting is not None and rec["id"] not in waiting and w.now() - float(rec.get("posted") or 0) > GRACE_S:
-        _reply(d, rec, "🔒 Closed — this question no longer waits (it was answered at the terminal, "
-                       "released, or timed out). An answer written here would reach nobody.")
-        _end(rec, "closed", w, "no longer waits")
-        logger.info("relay discord [%s]: closed, no longer waits", tag)
-        return "closed"
+    stale = (waiting is not None and rec["id"] not in waiting
+             and w.now() - float(rec.get("posted") or 0) > GRACE_S)
+    if not stale:
+        try:
+            message = d.message(rec["channel_id"], rec["message_id"])
+        except DiscordError as exc:
+            if exc.status == 404:
+                _end(rec, "closed", w, "post deleted")
+                logger.info("relay discord [%s]: the post is gone; closed", tag)
+                return "closed"
+            raise
+        reactions = gather(d, rec, message)
+        if rec["message_id"] in empty_refs and not rec.get("empty_said"):
+            _reply(d, rec, "⚠ A reply here arrived with no readable text: the bot's Message Content intent "
+                           "is off (Developer Portal → Bot). Reactions still work; or reply with the ping on.")
+            rec["empty_said"] = True
+            save_record(rec, w.base)
+        verdict = decide(rec["options"], bool(rec.get("multi")), reactions,
+                         replies.get(rec["message_id"], []), allowed, bot_id)
+        if verdict.state != "answer":
+            if verdict.state == "unclear" and rec.get("unclear_said") != verdict.how:
+                _reply(d, rec, f"⚠ Not taken as an answer: {verdict.how}. Change the reactions or reply with text.")
+                rec["unclear_said"] = verdict.how
+                save_record(rec, w.base)
+            if verdict.state == "defer" and not rec.get("defer_said"):
+                _reply(d, rec, "⏸ Left for later (❌). Remove the ❌ to answer it here.")
+                rec["defer_said"] = True
+                save_record(rec, w.base)
+            return verdict.state
+        if not write_answer(rec, verdict.text, verdict.how):
+            _end(rec, "answered", w, "elsewhere")
+            return "answered-elsewhere"
+        try:
+            d.react(rec["channel_id"], rec["message_id"], RECORDED)
+        except DiscordError:
+            pass
+        _reply(d, rec, f"{RECORDED} Recorded ({verdict.how}): {verdict.text}")
+        _end(rec, "answered", w, verdict.how)
+        logger.info("relay discord [%s]: answer written (%s)", tag, verdict.how)
+        return "answered"
+    # The question no longer waits (answered at the terminal, released, timed out — or its
+    # call was rejected by another hook). Decide first: a decided answer is delivered late,
+    # never dropped; only a post with no decided answer gets the lock message (B-269/B-242).
+    message: Optional[Dict[str, Any]] = None
     try:
         message = d.message(rec["channel_id"], rec["message_id"])
     except DiscordError as exc:
-        if exc.status == 404:
-            _end(rec, "closed", w, "post deleted")
-            logger.info("relay discord [%s]: the post is gone; closed", tag)
-            return "closed"
-        raise
-    reactions = gather(d, rec, message)
-    if rec["message_id"] in empty_refs and not rec.get("empty_said"):
-        _reply(d, rec, "⚠ A reply here arrived with no readable text: the bot's Message Content intent "
-                       "is off (Developer Portal → Bot). Reactions still work; or reply with the ping on.")
-        rec["empty_said"] = True
-        save_record(rec, w.base)
+        if exc.status != 404:
+            raise
+    reactions = gather(d, rec, message) if message else {}
     verdict = decide(rec["options"], bool(rec.get("multi")), reactions,
                      replies.get(rec["message_id"], []), allowed, bot_id)
-    if verdict.state != "answer":
-        if verdict.state == "unclear" and rec.get("unclear_said") != verdict.how:
-            _reply(d, rec, f"⚠ Not taken as an answer: {verdict.how}. Change the reactions or reply with text.")
-            rec["unclear_said"] = verdict.how
-            save_record(rec, w.base)
-        if verdict.state == "defer" and not rec.get("defer_said"):
-            _reply(d, rec, "⏸ Left for later (❌). Remove the ❌ to answer it here.")
-            rec["defer_said"] = True
-            save_record(rec, w.base)
-        return verdict.state
-    if not write_answer(rec, verdict.text):
-        _end(rec, "answered", w, "elsewhere")
-        return "answered-elsewhere"
-    try:
-        d.react(rec["channel_id"], rec["message_id"], RECORDED)
-    except DiscordError:
-        pass
-    _reply(d, rec, f"{RECORDED} Recorded ({verdict.how}): {verdict.text}")
-    _end(rec, "answered", w, verdict.how)
-    logger.info("relay discord [%s]: answer written (%s)", tag, verdict.how)
-    return "answered"
+    if verdict.state == "answer":
+        return _deliver_late(rec, verdict, w, d, can_reply=message is not None)
+    if message is None:
+        _end(rec, "closed", w, "post deleted")
+        logger.info("relay discord [%s]: the post is gone; closed", tag)
+        return "closed"
+    _reply(d, rec, "🔒 Closed — this question no longer waits (it was answered at the terminal, "
+                   "released, or timed out) and no answer was decided here.")
+    _end(rec, "closed", w, "no longer waits")
+    logger.info("relay discord [%s]: closed, no longer waits", tag)
+    return "closed"
 
 
 def poll(w: World) -> Dict[str, int]:
@@ -646,6 +763,10 @@ def poll(w: World) -> Dict[str, int]:
         by_channel.setdefault(rec["channel_id"], []).append(rec)
     replies: Dict[str, List[Dict[str, str]]] = {}
     empty_refs: set = set()
+    # An allowed user's message that is not a reply to any post: counted by shape only
+    # (author, length — never its text), warned about once, and acknowledged on the newest
+    # open post of its channel as not taken (B-269: an ignored answer shape is never silent).
+    loose: Dict[str, List[tuple]] = {}
     for channel, recs in by_channel.items():
         try:
             after = str(min(int(r["message_id"]) for r in recs) - 1)
@@ -653,6 +774,9 @@ def poll(w: World) -> Dict[str, int]:
                 ref = _text((m.get("message_reference") or {}).get("message_id"))
                 author = _text((m.get("author") or {}).get("id"))
                 if not ref:
+                    text = _text(m.get("content"))
+                    if author in allowed and text and author != bot_id:
+                        loose.setdefault(channel, []).append((author, len(text)))
                     continue
                 if author in allowed and not _text(m.get("content")) and not m.get("attachments"):
                     empty_refs.add(ref)
@@ -675,6 +799,23 @@ def poll(w: World) -> Dict[str, int]:
             logger.warning("relay discord [%s#%s]: skipped this run (%s)", rec.get("id"), rec.get("key"),
                            type(exc).__name__)
             bump("error")
+    for channel, shapes in loose.items():
+        recs = [r for r in by_channel.get(channel, []) if r.get("state") == "open"]
+        if not recs:
+            for author, length in shapes:
+                logger.warning("relay discord poll: a channel message from an allowed user (%s, "
+                               "length %d) is not a reply to any open post; not taken", author, length)
+            continue
+        newest = max(recs, key=lambda r: int(r["message_id"]))
+        seen = int(newest.get("loose_said") or 0)
+        for author, length in shapes[seen:]:
+            logger.warning("relay discord poll: a channel message from an allowed user (%s, "
+                           "length %d) is not a reply to a post; not taken", author, length)
+        if len(shapes) > seen:
+            _reply(d, newest, "⚠ A message in this channel was not taken as an answer — it was "
+                              "not a reply to the post. Reply to the post itself to answer it.")
+            newest["loose_said"] = len(shapes)
+            save_record(newest, w.base)
     return counts
 
 

@@ -240,7 +240,7 @@ def test_an_allowed_reaction_writes_the_answer_and_acknowledges(tmp_path):
     d.user_reacts(rec["message_id"], "1️⃣")
     assert rd.poll(w) == {"answered": 1}
     path = rd.answer_path(rec)
-    assert json.loads(path.read_text()) == {"valasz": "Yes"}
+    assert json.loads(path.read_text()) == {"valasz": "Yes", "forras": "discord", "hogyan": "reaction"}
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert rd.RECORDED in d.reactions[rec["message_id"]]
     assert d.sent[-1][1] == rec["message_id"] and "Yes" in d.sent[-1][0]
@@ -295,7 +295,7 @@ def test_a_reply_answers_and_two_reactions_are_said_once(tmp_path):
     assert rd.poll(w) == {"unclear": 1} and len(d.sent) == n, "the warning is posted once"
     d.user_replies(rec["message_id"], "2, after lunch")
     assert rd.poll(w) == {"answered": 1}
-    assert json.loads(rd.answer_path(rec).read_text()) == {"valasz": "No — after lunch"}
+    assert json.loads(rd.answer_path(rec).read_text())["valasz"] == "No — after lunch"
 
 
 def test_a_deleted_post_is_closed(tmp_path):
@@ -473,7 +473,7 @@ def test_the_answer_file_is_linked_whole_and_never_overwritten(tmp_path):
     d, w, rec = posted(tmp_path)
     assert rd.write_answer(rec, "first") is True
     assert rd.write_answer(rec, "second") is False
-    assert json.loads(rd.answer_path(rec).read_text()) == {"valasz": "first"}
+    assert json.loads(rd.answer_path(rec).read_text())["valasz"] == "first"
     assert [p.name for p in rd.answer_path(rec).parent.iterdir()] == [rd.answer_path(rec).name], "no temp left"
 
 
@@ -494,7 +494,7 @@ def test_keycaps_match_with_or_without_the_selector_and_custom_emoji_never(tmp_p
 
     d.message = message
     assert rd.poll(w) == {"answered": 1}
-    assert json.loads(rd.answer_path(rec).read_text()) == {"valasz": "No"}
+    assert json.loads(rd.answer_path(rec).read_text())["valasz"] == "No"
 
 
 def test_one_bad_record_does_not_stop_the_others(tmp_path):
@@ -550,3 +550,77 @@ def test_a_burst_of_429_gets_three_tries():
         return (429, b'{"retry_after": 0.01}', {}) if len(calls) < 3 else (200, b'{"id": "1"}', {})
 
     assert rd.Discord("t", opener=opener, sleep=lambda s: None).me() == {"id": "1"} and len(calls) == 3
+
+
+# ------------------------------------------------------------- late answers (B-269)
+
+def _late_world(tmp_path, d, agents, typed, now):
+    records = tmp_path / "records"
+    records.mkdir(exist_ok=True)
+    (records / "123.json").write_text(json.dumps({"sessionId": "abcd1234-the-full-session-id"}))
+    return rd.World(get=config(), client=d, base=tmp_path, now=lambda: now,
+                    fleet=lambda: agents, records=records,
+                    type_line=lambda label, line: typed.append((label, line)))
+
+
+def test_a_free_text_reply_after_the_release_reaches_the_session(tmp_path):
+    """B-269 AC-1: the question was released, the owner replied anyway — the answer is
+    handed to the session's terminal, not dropped with 'would reach nobody'."""
+    d, _, rec = posted(tmp_path)
+    (tmp_path / "waiting").mkdir()                      # no waiting record: released
+    d.user_replies(rec["message_id"], "Do it tomorrow, after the backup")
+    typed = []
+    w = _late_world(tmp_path, d, [{"pid": 123, "label": "term-7"}], typed, NOW + rd.GRACE_S + 1)
+    assert rd.poll(w) == {"answered-late": 1}
+    assert typed and typed[0][0] == "term-7"
+    assert "Do it tomorrow, after the backup" in typed[0][1] and "[via discord]" in typed[0][1]
+    assert "Handed to the session" in d.sent[-1][0]
+    r = rd.load_records(tmp_path)[0]
+    assert r["state"] == "answered" and r["how"] == "late"
+    assert r["late"]["delivered"]["label"] == "term-7"
+    assert not rd.answer_path(rec).exists(), "the ended call is never answered afterwards"
+
+
+def test_a_late_answer_is_held_and_retried_until_the_session_is_reachable(tmp_path):
+    """B-269 AC-2: no live terminal → kept, Discord told once, the next poll delivers."""
+    d, _, rec = posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    d.user_replies(rec["message_id"], "ship it")
+    typed = []
+    w_gone = _late_world(tmp_path, d, [], typed, NOW + rd.GRACE_S + 1)
+    assert rd.poll(w_gone) == {"late-held": 1}
+    assert not typed and "kept" in d.sent[-1][0].lower()
+    r = rd.load_records(tmp_path)[0]
+    assert r["state"] == "open" and r["late"]["text"] == "ship it"
+    n = len(d.sent)
+    assert rd.poll(w_gone) == {"late-held": 1} and len(d.sent) == n, "the kept notice is said once"
+    w_back = _late_world(tmp_path, d, [{"pid": 123, "label": "term-3"}], typed, NOW + rd.GRACE_S + 120)
+    assert rd.poll(w_back) == {"answered-late": 1}
+    assert typed and typed[0][0] == "term-3"
+
+
+def test_a_channel_message_is_shape_logged_and_acknowledged_once(tmp_path, caplog):
+    """B-269 AC-3: a non-thread answer shape is never silent — logged by shape, acknowledged
+    on the post once, and no answer is written from it."""
+    d, w, rec = posted(tmp_path)
+    waiting(tmp_path)
+    d._new(CHANNEL, "an answer typed straight into the channel", None, author=ME)
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        assert rd.poll(w) == {"wait": 1}
+    assert any("not a reply" in r.message for r in caplog.records)
+    assert any("2222222222" in r.message and "length" in r.message for r in caplog.records), "shape only"
+    assert not any("typed straight into" in r.message for r in caplog.records), "never the text"
+    assert "not taken" in d.sent[-1][0] and not rd.answer_path(rec).exists()
+    n = len(d.sent)
+    assert rd.poll(w) == {"wait": 1} and len(d.sent) == n, "the notice is posted once"
+
+
+# ------------------------------------------------------------- provenance (B-243)
+
+def test_a_provenance_marked_answer_is_distinguishable():
+    from set_orch.fleet import question_relay as qr
+    tool_input = {"questions": [{"question": "A?", "options": []}, {"question": "B?", "options": []}]}
+    out = qr.answer_output(tool_input, ["Yes", "No"], ["discord", None])
+    answers = out["hookSpecificOutput"]["updatedInput"]["answers"]
+    assert answers["A?"] == "Yes [via discord]"
+    assert answers["B?"] == "No"

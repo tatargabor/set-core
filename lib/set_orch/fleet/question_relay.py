@@ -525,6 +525,27 @@ def collect_answers(answer_dir: Path, cid: str, count: int) -> List[Optional[str
     return out
 
 
+def collect_sources(answer_dir: Path, cid: str, count: int) -> List[Optional[str]]:
+    """Each question's `forras` (where the answer came from), None where it says nothing.
+
+    Optional: an outbound that knows where its answers come from writes `forras` beside
+    `valasz`; one that does not writes `valasz` alone and every entry here is None, so the
+    delivered answers stay byte-for-byte what they were.
+    """
+    out: List[Optional[str]] = []
+    for i in range(1, count + 1):
+        source: Optional[str] = None
+        try:
+            data = json.loads(answer_file(answer_dir, cid, f"Q{i}").read_text(encoding="utf-8"))
+            value = data.get("forras") if isinstance(data, dict) else None
+            if isinstance(value, str) and value.strip():
+                source = value.strip()
+        except (OSError, ValueError):
+            pass
+        out.append(source)
+    return out
+
+
 def waiting_record(session_id: str, base: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """The live waiting record for one session, or None."""
     for record in list_waiting(base):
@@ -579,9 +600,18 @@ def deliver_answer(session_id: str, text: str, base: Optional[Path] = None) -> O
     return deliver_answers(session_id, [text], base)
 
 
-def answer_output(tool_input: Dict[str, Any], texts: List[str]) -> Dict[str, Any]:
-    """The hook result that answers the tool call: allow, with `answers` added to the input."""
-    answers = {str(q.get("question", "")): t for q, t in zip(questions_of(tool_input), texts)}
+def answer_output(tool_input: Dict[str, Any], texts: List[str],
+                  sources: Optional[List[Optional[str]]] = None) -> Dict[str, Any]:
+    """The hook result that answers the tool call: allow, with `answers` added to the input.
+
+    A question whose answer file carried a `forras` gets a short provenance suffix, so the
+    session's transcript can tell an answer that arrived through the relay channel from one
+    typed at the terminal (B-243). Without a source the answer is delivered verbatim.
+    """
+    answers = {}
+    for i, (q, t) in enumerate(zip(questions_of(tool_input), texts)):
+        src = sources[i] if sources and i < len(sources) else None
+        answers[str(q.get("question", ""))] = f"{t} [via {src}]" if src else t
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -1085,9 +1115,10 @@ def _relay(hook_input: Dict[str, Any], *,
             texts = collect_answers(answer_dir, cid, count)
             if all(t is not None for t in texts):
                 logger.info("question relay [%s]: answered on the channel (%s)", sid, cid)
+                sources = collect_sources(answer_dir, cid, count)
                 for i in range(1, count + 1):
                     answer_file(answer_dir, cid, f"Q{i}").unlink(missing_ok=True)
-                return answer_output(tool_input, [t for t in texts if t is not None])
+                return answer_output(tool_input, [t for t in texts if t is not None], sources)
             if not readiness(get)["enabled"]:
                 logger.info("question relay [%s]: switch turned off while waiting; released", sid)
                 return None
