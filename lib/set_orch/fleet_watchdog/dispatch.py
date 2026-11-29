@@ -25,6 +25,13 @@ MODES = ("off", "notify", "propose", "auto")
 DEFAULT_MODE = "auto"
 DEFAULT_DAILY = 3
 COOLDOWN_S = 24 * 3600
+
+#: Dispatch-failure reasons the next tick cannot change (B-266): the owner is not on the
+#: bus, and only an enrolment (outside this loop) changes that. Held this long between
+#: retries — long enough that one finding costs one engagement per window, short enough
+#: that an enrolment is noticed the same day.
+STATIC_FAILURES = ("not-on-bus",)
+STATIC_FAILURE_HOLD_S = 6 * 3600
 COUNTER = "dispatches"
 SEAT = "set-watchdog"
 
@@ -99,10 +106,21 @@ def holdback(rec: Dict[str, Any], store: Store, now: float, daily: int) -> Optio
 
     One open dispatch per fingerprint: a dispatched finding stays dispatched until it resolves.
     A finding that resolved and came back is not re-sent within the cooldown of its last send.
+    A dispatch that FAILED for a reason the next tick cannot change is held with that reason
+    (B-266, measured: one `not-on-bus` finding left a NEW failed engagement every ~5 min tick,
+    21 of them) — re-tried only after the static-failure hold, so an owner enrolling in the
+    meantime is noticed, but not by waking a desk every five minutes.
     """
     d = rec.get("dispatch") or {}
     if d.get("state") == "dispatched":
         return "already dispatched"
+    # The static-failure hold survives its own recording: `dispatch_ready` writes the held
+    # state back as `{"state": "held", "reason": "held: <why>"}`, so both the failed record
+    # and the held record it became must keep holding (measured by this change's own test).
+    reason = str(d.get("reason") or "")
+    static = next((r for r in STATIC_FAILURES if reason in (r, f"held: {r}")), None)
+    if static is not None and now - float(d.get("at") or 0) < STATIC_FAILURE_HOLD_S:
+        return f"held: {static}"
     last = d.get("last_dispatched_at")
     if last and now - float(last) < COOLDOWN_S:
         return "cooldown"

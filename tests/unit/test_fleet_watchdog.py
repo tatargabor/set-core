@@ -749,3 +749,39 @@ def test_a_healthy_watcher_is_not_a_stall():
 def test_engagement_id_is_read_from_set_fleet_ask_output(out, want):
     from set_orch.fleet_watchdog import dispatch as d
     assert d.engagement_id(out) == want
+
+
+def test_a_static_dispatch_failure_is_held_not_re_sent_every_tick(base):
+    """B-266, measured live: one finding whose owner was not on the bus left a NEW failed
+    engagement on every ~5 min tick (21 of them). A `not-on-bus` failure now holds with that
+    reason; only the static-failure hold (6 h) re-tries, so an enrolment is still noticed."""
+    s = _store_with(base, f())
+    fp = fingerprint("p", "s1")
+    _real(s, fp)
+    asked = []
+    refuse = lambda *a: asked.append(a) or {"ok": False, "reason": "not-on-bus"}
+    assert wd_dispatch.dispatch_ready(s, now=NOW, get=cfg(), asker=refuse) == 0
+    assert s.findings[fp]["dispatch"]["state"] == "failed"
+    # two more ticks inside the hold: no further ask, no further engagement
+    assert wd_dispatch.dispatch_ready(s, now=NOW + 300, get=cfg(), asker=refuse) == 0
+    assert wd_dispatch.dispatch_ready(s, now=NOW + 3600, get=cfg(), asker=refuse) == 0
+    assert len(asked) == 1, "each tick must not re-send a not-on-bus failure"
+    assert s.findings[fp]["dispatch"]["state"] == "held"
+    # past the hold, ONE re-try: the owner may have enrolled by then
+    assert wd_dispatch.dispatch_ready(s, now=NOW + 6 * 3600 + 60, get=cfg(), asker=refuse) == 0
+    assert len(asked) == 2
+
+
+def test_a_transient_dispatch_failure_still_uses_the_cooldown(base):
+    """A send that failed for a transient reason (the bus hiccuped) is not a static hold —
+    the ordinary cooldown governs the retry."""
+    s = _store_with(base, f())
+    fp = fingerprint("p", "s1")
+    _real(s, fp)
+    asked = []
+    assert wd_dispatch.dispatch_ready(s, now=NOW, get=cfg(),
+                                      asker=lambda *a: asked.append(a) or {"ok": False, "reason": "send-failed"}) == 0
+    assert s.findings[fp]["dispatch"]["state"] == "failed"
+    assert wd_dispatch.dispatch_ready(s, now=NOW + 300, get=cfg(),
+                                      asker=lambda *a: asked.append(a) or {"ok": True, "engagement": "e9"}) == 1
+    assert len(asked) == 2
