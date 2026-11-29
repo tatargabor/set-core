@@ -1499,4 +1499,65 @@ class TestPushModeJudgesTheRemoteThePushTargets:
         r, home, base, registry = push_repo
         blocked = _hook(r, "git push ghost main", home)
         assert blocked.returncode == 2, blocked.stdout + blocked.stderr
-        assert "did not resolve" in blocked.stderr, blocked.stderr
+
+    # B-283 — the remote git PUSHES to, not the fetch URL or the upstream. Each
+    # shape below targets the unknown mirror while the private origin is what a
+    # fetch-URL / upstream reading sees; measured 2026-11-29 to exit 0 after the
+    # B-271 fix. Each must block.
+
+    @staticmethod
+    def _track_origin(r):
+        branch = git("symbolic-ref", "--short", "HEAD", cwd=r).stdout.strip()
+        git("config", f"branch.{branch}.remote", "origin", cwd=r)
+        git("config", f"branch.{branch}.merge", f"refs/heads/{branch}", cwd=r)
+        # the scanner's range is @{u}..HEAD: the tracking ref must exist
+        base = git("rev-parse", "HEAD~1", cwd=r).stdout.strip()
+        git("update-ref", f"refs/remotes/origin/{branch}", base, cwd=r)
+        return branch
+
+    def test_a_pushurl_on_the_named_remote_is_what_is_judged(self, push_repo):
+        r, home, base, registry = push_repo
+        git("config", "remote.origin.pushurl", self.OTHER, cwd=r)
+        blocked = _hook(r, "git push origin main", home)
+        assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+        scan = run(r, registry, "--range", f"{base}..HEAD", "--push-remote", "origin")
+        assert scan.returncode == 1, scan.stdout + scan.stderr
+
+    def test_a_dash_c_in_the_git_invocation_judges_all_remotes(self, push_repo):
+        r, home, base, registry = push_repo
+        blocked = _hook(r, f"git -c remote.origin.pushurl={self.OTHER} push origin main", home)
+        assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+
+    def test_a_bare_push_follows_push_default_not_the_upstream(self, push_repo):
+        r, home, base, registry = push_repo
+        self._track_origin(r)
+        git("config", "remote.pushDefault", "mirror", cwd=r)
+        blocked = _hook(r, "git push", home)
+        assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+
+    def test_a_bare_push_follows_the_branch_push_remote(self, push_repo):
+        r, home, base, registry = push_repo
+        branch = self._track_origin(r)
+        git("config", f"branch.{branch}.pushRemote", "mirror", cwd=r)
+        blocked = _hook(r, "git push", home)
+        assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+
+    def test_repo_equals_names_the_remote(self, push_repo):
+        r, home, base, registry = push_repo
+        self._track_origin(r)
+        blocked = _hook(r, "git push --repo=mirror", home)
+        assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+
+    def test_an_insteadof_rewrite_judges_all_remotes(self, push_repo):
+        r, home, base, registry = push_repo
+        git("config", f"url.{self.OTHER}.pushInsteadOf", self.ORIGIN, cwd=r)
+        blocked = _hook(r, "git push origin main", home)
+        assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+
+    def test_a_bare_push_to_the_private_upstream_still_passes(self, push_repo):
+        """The B-271 half must hold: with nothing redirecting it, a bare push
+        goes to the tracked private origin and is judged by it alone."""
+        r, home, base, registry = push_repo
+        self._track_origin(r)
+        allowed = _hook(r, "git push", home)
+        assert allowed.returncode == 0, allowed.stdout + allowed.stderr

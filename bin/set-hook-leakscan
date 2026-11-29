@@ -265,11 +265,38 @@ def push_target_args(cmd, verb_pos, target):
     a URL it uses directly. A bare `git push` names nothing: the current
     branch's upstream decides, and without one the fallback is the
     all-remotes aggregate, the pre-B-271 behaviour.
+
+    B-283: the target is resolved the way git resolves it for a PUSH — the
+    push URL (`pushurl`, `pushInsteadOf`), `--repo=`, and for a bare push
+    `branch.<b>.pushRemote` → `remote.pushDefault` → `branch.<b>.remote`.
+    Anything this function cannot resolve with certainty returns [] (judge ALL
+    remotes, whose aggregate includes every push URL): a `-c`/`--config-env`
+    in the git invocation (it can rewrite any of the above for this one
+    command), a remote with more than one push URL, or any `insteadOf`
+    rewrite. Judging the fetch URL or the upstream instead let four push
+    shapes to a public remote through (measured 2026-11-29).
     """
     seg = cmd[verb_pos:]
     cut = re.search(r"[;&|\n]", seg)
     if cut:
         seg = seg[:cut.start()]
+    # The git invocation before `push`, from the last command separator.
+    head = cmd[:verb_pos]
+    sep = max(head.rfind(c) for c in ";&|\n")
+    head = head[sep + 1:]
+    if re.search(r"(?:^|\s)(?:-c|--config-env)(?:\s|=|$)", head) or "GIT_CONFIG" in head:
+        return []
+
+    def git_out(*args):
+        p = subprocess.run(["git", *args], cwd=target,
+                           capture_output=True, text=True, timeout=10)
+        return (p.stdout or "").strip() if p.returncode == 0 else ""
+
+    # Any URL rewrite (`url.<base>.insteadOf` / `.pushInsteadOf`) can turn a
+    # name or a literal URL into another host: judge everything.
+    if git_out("config", "--get-regexp", r"^url\..*insteadof$"):
+        return []
+
     toks = seg.split()[1:]                       # drop `push` itself
     remote = None
     i = 0
@@ -278,36 +305,32 @@ def push_target_args(cmd, verb_pos, target):
         if t in ("-r", "--repo") and i + 1 < len(toks):
             remote = toks[i + 1].strip("'\"")
             break
+        if t.startswith("--repo="):
+            remote = t.split("=", 1)[1].strip("'\"")
+            break
         if not t.startswith("-"):
             remote = t.strip("'\"")
             break
         i += 1
 
-    def url_of(name):
-        p = subprocess.run(["git", "remote", "get-url", name], cwd=target,
-                           capture_output=True, text=True, timeout=10)
-        url = (p.stdout or "").strip()
-        if p.returncode == 0 and url and ("://" in url or "@" in url):
-            return url
-        return None
+    def push_url_of(name):
+        urls = git_out("remote", "get-url", "--push", "--all", name).split()
+        urls = sorted({u for u in urls if "://" in u or "@" in u})
+        return urls[0] if len(urls) == 1 else None
 
-    if remote:
-        if "://" in remote or "@" in remote:
-            return ["--push-url", remote]
-        url = url_of(remote)
-        if url:
-            return ["--push-url", url]
-        # The scanner resolves and announces the miss itself — the refusal (if
-        # any) must say on what visibility it was judged.
-        return ["--push-remote", remote]
-    p = subprocess.run(["git", "rev-parse", "--abbrev-ref",
-                        "--symbolic-full-name", "@{u}"], cwd=target,
-                       capture_output=True, text=True, timeout=10)
-    up = (p.stdout or "").strip()
-    if p.returncode == 0 and "/" in up:
-        url = url_of(up.split("/", 1)[0])
-        if url:
-            return ["--push-url", url]
+    if not remote:
+        branch = git_out("symbolic-ref", "--quiet", "--short", "HEAD")
+        if branch:
+            remote = (git_out("config", f"branch.{branch}.pushRemote")
+                      or git_out("config", "remote.pushDefault")
+                      or git_out("config", f"branch.{branch}.remote"))
+        if not remote or remote == ".":
+            return []
+    if "://" in remote or "@" in remote:
+        return ["--push-url", remote]
+    url = push_url_of(remote)
+    if url:
+        return ["--push-url", url]
     return []
 
 

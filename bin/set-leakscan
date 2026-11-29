@@ -1211,8 +1211,12 @@ def main():
                             or getattr(args, "push_remote", None)):
         u = (getattr(args, "push_url", None) or "").strip()
         if not u and getattr(args, "push_remote", None):
-            u = sh(["git", "remote", "get-url", args.push_remote],
-                   cwd=cwd).strip()
+            # The PUSH URL(s), not the fetch URL (B-283); more than one is
+            # not a single target, so it falls back to all remotes.
+            pu = sorted({x for x in sh(["git", "remote", "get-url", "--push", "--all",
+                                        args.push_remote], cwd=cwd).split()
+                         if "://" in x or "@" in x})
+            u = pu[0] if len(pu) == 1 else ""
             if not (u and ("://" in u or "@" in u)):
                 push_note = (f"push remote '{args.push_remote}' did not resolve "
                              "to a URL; judging ALL remotes")
