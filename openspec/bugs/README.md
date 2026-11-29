@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-274 — five resolver tests expect the retired `claude-opus-4-6` id map, so the resolver suite is red on a clean HEAD and every regression check reads five false failures
+- **state:** open
+- **reported:** 2026-11-29 by this session, while fixing B-272 (stash-and-rerun attributed them: 5 failed with the fix stashed too).
+- **measured:** `.venv/bin/pytest tests/unit/test_providers_resolver.py -q` on clean HEAD `14b4c6ba`: `test_the_derived_regex_is_byte_identical_to_the_literal_it_replaced`, `test_the_test_s_own_model_list_is_the_frameworks_not_a_second_copy`, `test_every_name_the_old_validator_accepted_still_validates`, `test_the_model_is_translated_to_a_cli_id_on_the_way_out`, `test_a_declared_anthropic_without_a_model_ids_block_launches_the_default_pins` — all assert e.g. `'claude-opus-5-5[1m]' == 'claude-opus-4-6[1m]'`: the shipped default map moved to the 5-5 ids and the tests were not moved with it.
+- **fail direction:** noise that hides signal — a red suite on a clean tree trains the "those five always fail" habit, which is how a real sixth failure would slip through.
+- **fixed when:** the five expectations name the shipped map (or better, derive from it the way `test_the_test_s_own_model_list…` already tries to), and the suite is green on a clean HEAD.
+
 ### B-273 — a multi-select question is answered by the FIRST option tap on the relay board: a single-question call is sent by the click itself, so one question that allows several choices goes out on the first one
 - **state:** closed (`287c6095` relay board, `ccecfd1e` Now-card contract half; the publisher project's side, their `8139d31`, was already done and tested). Both changes archived: `2026-11-29-relay-board-multi-select`, `2026-11-29-now-card-multi-select`.
 - **reported:** 2026-11-29 by the user, in chat: *„ha multiple choice választó van, akkor is, amint az elsőt megnyomom, már küldi is vissza a terminálnak. pedig multiple esetén külön küldés gomb kellene"*.
@@ -96,7 +103,7 @@ consumer's name, path, or content.
   ranker-made multi decisions on the Now card, not the relay path. Change `now-card-multi-select`.
 
 
-- **state:** open. Reported 2026-11-29 by set-core#0cd8097e, after the owner pointed out that the model routing had changed.
+- **state:** closed (`129495fe`, change `provider-launch-model-steering-keys`). Measured while fixing — the entry's "the fix belongs in the launch plan" held, but only halfway: an unset alone is REFILLED by the user settings file's `env` block (applied after the process environment), and a present process value is overwritten by it too; only a `--settings` JSON wins. The plan now neutralizes in both layers (unset + `--settings` override with the provider's default model). Fixed-when re-measured live: `set-glm -p` with one subagent call shows `modelUsage: ['glm-5.3-flash']` — no Anthropic id, on the plain command with no manual flag.
 - **measured:** `~/.claude/settings.json` gained `"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "claude-sonnet-5-5"}` on 2026-11-28 23:56. Run: `set-glm -p 'Call the Agent tool once with subagent_type "general-purpose" … PONG'` with `--output-format json`. Result: `PONG`, and `modelUsage` keys `["claude-sonnet-5-5","glm-5.3-flash"]`. The session's `ANTHROPIC_BASE_URL` is the GLM endpoint, so the subagent request carrying the Anthropic id went there. **Assumption, not measured:** that the GLM endpoint then answered with one of its own models. The alternative would be a second endpoint, and nothing configures one.
 - **fail direction:** **false value.**
   1. A GLM desk's transcripts and usage say "Sonnet" for GLM work. A measurement by model name over-counts Anthropic, and it would also count a GLM verdict as a Sonnet one, which is the exact case the routing rule forbids.
