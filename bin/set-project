@@ -1101,6 +1101,21 @@ cmd_init() {
         fi
     fi
 
+    # The question relay's hooks, machine-locally (.claude/settings.local.json, kept out of
+    # git) — the same step `register` takes. It cannot be left to the manager POST below:
+    # this command has already written the registry entry, so the manager answers "exists"
+    # and returns before its own wiring step. Measured 2026-11-29: a project taken in with
+    # `init` showed as unwired in the fleet header, missing four of the six hooks.
+    local relay_wire
+    relay_wire="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/set-relay-wire"
+    if [[ -x "$relay_wire" ]]; then
+        if [[ "$DRY_RUN" == "true" ]]; then
+            "$relay_wire" --dry-run "$git_root" || true
+        else
+            "$relay_wire" "$git_root" || warn "  question relay hooks not wired — the fleet header lists '$name' as unwired"
+        fi
+    fi
+
     # Register with the web manager API (if running) so the lifecycle
     # service picks up the project without a restart.
     local manager_url="${SET_MANAGER_URL:-http://localhost:7400}"

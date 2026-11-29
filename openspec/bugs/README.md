@@ -89,6 +89,13 @@ consumer's name, path, or content.
 - **fail direction:** noise. One failed engagement per tick continues, exactly what B-266 measured.
 - **fixed when:** a test drives the real `set_fleet_ask` failure text through `dispatch_ready` for two ticks and asserts one engagement.
 
+### B-290 — a project taken in with `set-project init` is left without the question relay's hooks, so its questions stay in its terminal
+- **state:** fixed 2026-11-29 (this commit). `cmd_init` now runs `set-relay-wire <root>` itself, the step `cmd_register` already took (`--dry-run` under a dry run), instead of relying on the manager POST. Proved in isolated `HOME`s on a fresh git repo, manager unreachable: with the change `.claude/settings.local.json` gets the four hook events and `unwired_projects()` returns `[]`; with `bin/set-project` from HEAD (a worktree) no `settings.local.json` is written and the same check names four missing hooks.
+- **reported:** 2026-11-29 by the owner (fleet header screenshot: "Not wired — … <project> missing set-hook-notify-relay, set-hook-permission-relay, set-hook-continue-relay, set-hook-relay-supersede"; „<project> nem lett fleet-be regelve?").
+- **measured:** the project was registered at 14:31Z by `init` (registry entry carries `addedAt`, no `deploy` key). `init` writes `.projects[$name]` itself and THEN posts to `POST /api/projects`, whose wiring step (`api/projects.py`, `_qr.wire_project`) sits after an early `return {"status": "exists"}` — the entry `init` just wrote — so it never ran. Only the two hooks the tracked `settings.json` carries (question relay, wait detect) were present. Repaired for the project by `set-relay-wire <path>` at 16:34; `set-relay-wire --registered --dry-run` → "nothing to wire", `GET /api/fleet/question-relay` → `unwired: []`.
+- **fail direction:** silent — the relay reads ready, the project's permission prompts, notifications and continue prompts never reach the channel.
+- **fixed when:** `set-project init` on a new project leaves `unwired_projects()` empty for it without the manager running.
+
 ### B-289 — the machine's provider config does not hold the routing the record says was applied: every desk, the customer-content trees too, resolves to `glm / glm-5.3-flash`
 - **state:** open. Worked around 2026-11-29 13:25 on the owner's go (*„Yes, set it back to anthropic opus and push"*): `default` set to `anthropic / opus` (backup `providers.json.bak-20261129-b289-default-anthropic`); `/api/fleet/providers?project=<p>` now answers `anthropic / opus`, `machine-default`, for the three set-* desks and a family tree. Open for the cause (what put the 11-23 file back) and the probe.
 - **reported:** 2026-11-29 by this session, checking whether the 2026-11-28/29 review summary is applied.
