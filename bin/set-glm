@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 from set_orch.providers import is_secret_env_key, resolve  # noqa: E402
 from set_orch.providers.config import load_or_legacy  # noqa: E402
+from set_orch.providers.resolver import merge_settings_args  # noqa: E402
 from set_orch.providers.errors import ProviderError  # noqa: E402
 
 PROVIDER = "glm"
@@ -148,7 +149,8 @@ def main(argv):
     # drift apart again. They did: this line carried the `--model` append and the
     # owner's start path did not, so an agent started from the screen ran the
     # CLI's default model under the name of the one that was chosen.
-    args += list(plan.launch_args(args))
+    # One --settings: the CLI keeps only the last, which dropped the B-272 override (B-285).
+    args = merge_settings_args(args + list(plan.launch_args(args)))
 
     if want_check:
         note(f"probe: {plan.describe()}")

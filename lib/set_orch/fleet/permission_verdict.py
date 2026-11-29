@@ -296,7 +296,8 @@ def _launch(model: str, *, resolve: Optional[Callable[..., Any]] = None,
     cfg, _ = (load or load_or_legacy)()
     plan = (resolve or default_resolve)(provider=PROVIDER, model=model, config=cfg)
     argv = ["claude", "-p", "--tools", "", "--settings", json.dumps({"disableAllHooks": True})]
-    argv += list(plan.launch_args(argv[1:]))
+    from ..providers.resolver import merge_settings_args
+    argv = merge_settings_args(argv + list(plan.launch_args(argv[1:])))
     return argv, dict(plan.env), tuple(plan.unset), plan.describe()
 
 

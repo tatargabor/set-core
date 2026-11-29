@@ -727,6 +727,54 @@ def test_a_model_steering_key_is_neutralized_on_a_launch_on_another_provider(tmp
     assert _json.loads(plan.args[i + 1]) == {"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "glm-5.3-flash"}}
 
 
+def _settings(argv):
+    import json as _json
+    idx = [i for i, a in enumerate(argv) if a == "--settings"]
+    return idx, [_json.loads(argv[i + 1]) for i in idx]
+
+
+def test_a_caller_settings_no_longer_drops_the_override_or_the_other_args(tmp_path):
+    """B-285: `launch_args` was all-or-nothing — a caller's own --settings dropped every
+    declared arg (the B-272 override AND --autocompact). Per flag now, and the final argv
+    carries ONE --settings with both the caller's keys and the override."""
+    cfg = make(tmp_path)
+    plan = res.resolve(provider="glm", model="glm-5.3", config=cfg)
+    caller = ["claude", "-p", "--settings", '{"disableAllHooks": true}']
+    argv = res.merge_settings_args(caller + list(plan.launch_args(caller[1:])))
+    idx, vals = _settings(argv)
+    assert len(idx) == 1, argv
+    assert vals[0]["disableAllHooks"] is True
+    assert vals[0]["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "glm-5.3-flash"
+    for flag in (a for a in plan.args if a.startswith("--") and a != "--settings"):
+        assert flag in argv, f"{flag} dropped by the caller's --settings"
+
+
+def test_a_caller_autocompact_keeps_its_value_and_the_override(tmp_path):
+    cfg = make(tmp_path)
+    plan = res.resolve(provider="glm", model="glm-5.3", config=cfg)
+    caller = ["claude", "--autocompact", "1m"]
+    argv = res.merge_settings_args(caller + list(plan.launch_args(caller)))
+    assert argv.count("--autocompact") == 1 and argv[argv.index("--autocompact") + 1] == "1m"
+    _, vals = _settings(argv)
+    assert vals and vals[0]["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "glm-5.3-flash"
+
+
+def test_merge_settings_args_earlier_wins_lists_append_and_position_holds():
+    argv = ["claude", "--settings", '{"env": {"K": "caller"}, "hooks": {"S": [1]}}',
+            "--model", "m", "--settings", '{"env": {"K": "plan", "J": "x"}, "hooks": {"S": [2]}}',
+            "the prompt"]
+    out = res.merge_settings_args(argv)
+    idx, vals = _settings(out)
+    assert idx == [1] and out[-1] == "the prompt"
+    assert vals[0] == {"env": {"K": "caller", "J": "x"}, "hooks": {"S": [1, 2]}}
+
+
+def test_merge_settings_args_leaves_a_file_path_alone_and_says_so(caplog):
+    argv = ["claude", "--settings", "/some/file.json", "--settings", '{"a": 1}']
+    assert res.merge_settings_args(argv) == argv
+    assert "not a JSON object" in caplog.text
+
+
 def test_a_model_steering_key_passes_through_on_the_anthropic_provider(tmp_path):
     cfg = make(tmp_path)
     plan = res.resolve(provider="anthropic", model="sonnet", config=cfg)

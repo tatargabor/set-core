@@ -182,9 +182,15 @@ class LaunchPlan:
         """
         caller = set(caller_args)
         add: List[str] = []
-        declared_flags = {a for a in self.args if a.startswith("--")}
-        if not (declared_flags & caller):
-            add += list(self.args)
+        # Per FLAG, not all-or-nothing (B-285): a caller's own `--settings` used to drop
+        # every declared arg (`--autocompact` with it), and a caller's `--autocompact`
+        # dropped the B-272 override. A flag the caller passed keeps the caller's value;
+        # `--settings` is the exception — it is always added, and the caller's own JSON
+        # is kept whole by `merge_settings_args()` on the final argv, the caller winning
+        # on any key both name.
+        for flag, value in _flag_groups(self.args):
+            if flag == "--settings" or flag not in caller:
+                add += [flag] + ([value] if value is not None else [])
         if self.model and "--model" not in caller and "--model" not in add:
             # Through the effective map only: a catalogue holding real ids has
             # an empty map and delivers as declared, and a name whose meaning
@@ -207,6 +213,60 @@ class LaunchPlan:
             f"model from {self.provenance.get('model', '?')}, "
             f"credential from {self.provenance.get('credential', '?')})"
         )
+
+
+def _flag_groups(args: Sequence[str]) -> List[Tuple[str, Optional[str]]]:
+    """Declared args as (flag, value-or-None) pairs; a non-flag token is a value of the
+    flag before it. A leading bare token (none today) is kept as its own group."""
+    groups: List[Tuple[str, Optional[str]]] = []
+    for a in args:
+        if a.startswith("-") or not groups or groups[-1][1] is not None:
+            groups.append((a, None))
+        else:
+            groups[-1] = (groups[-1][0], a)
+    return groups
+
+
+def _merge_settings(into: Dict[str, object], other: Dict[str, object]) -> None:
+    """Merge `other` UNDER `into`: a key `into` already has wins, dicts merge, lists append."""
+    for k, v in other.items():
+        if k not in into:
+            into[k] = v
+        elif isinstance(into[k], dict) and isinstance(v, dict):
+            _merge_settings(into[k], v)  # type: ignore[arg-type]
+        elif isinstance(into[k], list) and isinstance(v, list):
+            into[k] = list(into[k]) + [x for x in v if x not in into[k]]  # type: ignore[operator]
+
+
+def merge_settings_args(argv: Sequence[str]) -> List[str]:
+    """One `--settings` per argv: the CLI keeps only the LAST one (B-285, measured: a
+    mandate's hook `--settings` appended after the plan's silently dropped the B-272
+    subagent-model override). Every JSON value is merged into the FIRST occurrence's
+    place, an EARLIER occurrence winning on a key both name (the caller's argv comes
+    first, then the plan's additions, then the mandate's), dicts merged, lists appended
+    (hooks from both survive). A value that is not a JSON object (a settings FILE path)
+    cannot be merged: the argv is returned unchanged and the loss is logged, never hidden.
+    """
+    out = list(argv)
+    idx = [i for i, a in enumerate(out[:-1]) if a == "--settings"]
+    if len(idx) < 2:
+        return out
+    merged: Dict[str, object] = {}
+    for i in idx:
+        try:
+            value = json.loads(out[i + 1])
+        except ValueError:
+            value = None
+        if not isinstance(value, dict):
+            logger.warning("providers: %d --settings flags and one is not a JSON object; "
+                           "the CLI keeps only the last", len(idx))
+            return out
+        _merge_settings(merged, value)
+    out[idx[0] + 1] = json.dumps(merged)
+    for i in reversed(idx[1:]):
+        del out[i:i + 2]
+    logger.debug("providers: merged %d --settings flags into one", len(idx))
+    return out
 
 
 def _check_model(provider: Provider, model: str) -> None:
@@ -398,8 +458,9 @@ def resolve(
         # `env` block is applied after the process environment — an unset key is refilled
         # from it, and a present process value is overwritten by it. Only a `--settings`
         # JSON wins, so the override rides the plan's args: the key set to the provider's
-        # own model (its declared default, else the resolved one). `launch_args()` drops a
-        # declared flag the caller itself passed, so a caller's own --settings stays whole.
+        # own model (its declared default, else the resolved one). `launch_args()` always
+        # adds it and `merge_settings_args()` folds it into the caller's own --settings
+        # (caller wins on a shared key) — the CLI keeps only the last --settings (B-285).
         + tuple(flag
                 for k in MODEL_STEERING_KEYS
                 if chosen != "anthropic" and k not in declared.env

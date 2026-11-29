@@ -1242,7 +1242,9 @@ FORK_FLAGS = ("-p", "--fork-session", "--no-session-persistence", "--strict-mcp-
 
 
 def fork_argv(launch: Launch, session_id: str) -> List[str]:
-    return [*launch.argv, "--resume", session_id, *FORK_FLAGS]
+    # One --settings (B-285): the launch's own (a provider override) and the fork's hooks-off.
+    from ..providers.resolver import merge_settings_args
+    return merge_settings_args([*launch.argv, "--resume", session_id, *FORK_FLAGS])
 
 
 def fallback_argv(model: str) -> List[str]:

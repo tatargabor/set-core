@@ -83,7 +83,8 @@ def build(argv, environ):
         raise ValueError(f"the resolved environment did not survive: {', '.join(lost)}")
     agent, prompt, rest = args[0], args[1], args[2:]
     claude_argv = ["claude", "-p", prompt, "--agent", agent, *rest]
-    claude_argv += list(plan.launch_args(claude_argv[1:]))
+    from set_orch.providers.resolver import merge_settings_args
+    claude_argv = merge_settings_args(claude_argv + list(plan.launch_args(claude_argv[1:])))
     return plan, child_env, claude_argv
 
 

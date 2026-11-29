@@ -688,6 +688,9 @@ class OwnerDaemon:
             env = {**(env or {}), **add_env}
             argv = argv + add_argv
             logger.info("fleet owner: %s carries mandate %s", label, mandate_id)
+        # One --settings: the CLI keeps only the LAST, and the mandate's hook settings
+        # dropped the provider's B-272 override (B-285).
+        argv = providers.merge_settings_args(argv)
 
         # Blocking: `start` waits for systemd to report the scope active. Off the
         # loop, or every other agent's drain stalls behind it.
@@ -815,6 +818,8 @@ class OwnerDaemon:
                 "--resume", params["session_id"]]) + add_argv
             env = {**(env or {}), **add_env}
             logger.info("fleet owner: recovering %s with mandate %s", unit, mandate_id)
+        if resume_argv:
+            resume_argv = providers.merge_settings_args(resume_argv)  # B-285
 
         agent = await asyncio.to_thread(
             recover,

@@ -246,6 +246,29 @@ def test_a_start_with_a_mandate_gets_the_id_the_carrier_and_the_opening_line(mon
     assert call["argv"][-1] == mandate_delivery.OPENING_DESK
 
 
+def test_a_glm_start_with_a_mandate_keeps_the_subagent_model_override(monkeypatch, tmp_path):
+    """B-285: the mandate's hook --settings was appended AFTER the plan's B-272 override,
+    and the CLI keeps only the last --settings — so a GLM desk's subagents were recorded
+    as claude-sonnet-5-5 again. One merged --settings must carry both."""
+    import test_providers_resolver as tpr
+    from set_orch.providers import resolver as res
+    (tmp_path / "cfg").mkdir()
+    cfg = tpr.make(tmp_path / "cfg")
+    real_resolve = res.resolve      # ownerd's `providers` IS the resolver module
+    monkeypatch.setattr(ownerd_mod.providers, "resolve",
+                        lambda **kw: real_resolve(provider="glm", model="glm-5.3", config=cfg))
+    daemon, owner = _daemon(monkeypatch, tmp_path)
+    _run(daemon._do_start({"label": "d", "cwd": "/tmp", "provider": "glm",
+                           "mandate_id": "m-abc", "mandate_kind": "desk"}))
+    argv = owner.calls[0]["argv"]
+    idx = [i for i, a in enumerate(argv) if a == "--settings"]
+    assert len(idx) == 1, argv
+    merged = json.loads(argv[idx[0] + 1])
+    assert merged["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "glm-5.3-flash"
+    assert merged.get("hooks"), "the mandate's SessionStart carrier was lost"
+    assert argv[-1] == mandate_delivery.OPENING_DESK
+
+
 def test_a_start_without_a_mandate_is_exactly_what_it_was(monkeypatch, tmp_path):
     daemon, owner = _daemon(monkeypatch, tmp_path)
     _run(daemon._do_start({"label": "plain", "cwd": "/tmp"}))
