@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-275 — a set-core-shipped skill names a registered project, so every consumer that receives it can no longer commit the deploy
+- **state:** open
+- **reported:** 2026-11-29 by this session, while committing a fleet-wide `set-project init`.
+- **measured:** `.claude/skills/set/efficiency-review/SKILL.md:62` (added in `7a68c7e6`) carries `` `set-fleet-ask <family-base-slug> "<proposal>" --batch` ``, with the family base's real registry slug. In five consumers of that family the deploy commit was refused by the consumer's own gate: `set-leakscan: 4 finding(s) — COMMIT REFUSED`, `consumer-name (4) [BLOCKS]`, listing `.claude/skills/set/efficiency-review/SKILL.md:62` beside three lines in family rule templates that the family's own project type deploys (`aiplus-ai-first.md:3-4`, `aiplus-working-rules.md:206`). In each of those trees the slug is a different project's name, so the consumer-name class fires, as it should. The template, not the gate, is wrong. Three of the four findings come from the family's own templates. That half belongs to the family base desk and is the same class it already reported on 2026-11-25 (options: reword the headers, or exempt the family base's own name in consumer-name resolution).
+- **fail direction:** blocks in the safe direction, but it blocks the deploy itself. Every init leaves those trees dirty with an uncommittable change, and the only way through is a bypass, which the rules forbid.
+- **fixed when:** no file under set-core's deployed templates or `.claude/skills/set/` names a registry slug. Either it uses a placeholder resolved at run time (the family base from the project type's config), or the project type supplies that line. A test runs `set-leakscan --staged` on a fresh deploy into a tree registered under a different family slug and asserts no consumer-name finding from set-core-owned files.
+
 ### B-274 — five resolver tests expect the retired `claude-opus-4-6` id map, so the resolver suite is red on a clean HEAD and every regression check reads five false failures
 - **state:** open
 - **reported:** 2026-11-29 by this session, while fixing B-272 (stash-and-rerun attributed them: 5 failed with the fix stashed too).
