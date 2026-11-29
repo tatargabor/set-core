@@ -89,6 +89,13 @@ consumer's name, path, or content.
 - **fail direction:** noise. One failed engagement per tick continues, exactly what B-266 measured.
 - **fixed when:** a test drives the real `set_fleet_ask` failure text through `dispatch_ready` for two ticks and asserts one engagement.
 
+### B-292 — Opus 5.5 seats run at `medium`, not the `high` the owner decided to keep; the record says the machine file sets `claude-opus-5-5` high, and it does not
+- **state:** open. Not changed on the machine: raising every seat's effort changes cost, so the owner decides between applying „Maradjon high" (add `modelSettings.claude-opus-5-5.effortLevel: high`) and keeping the measured `medium`.
+- **reported:** 2026-11-29 by set-core#9e26c51d, while answering the owner's "do we use tg's smart effort handling?".
+- **measured:** `~/.claude/settings.json` has top-level `effortLevel: medium` and `modelSettings` keys only for `claude-opus-5` and `claude-fable-5` (both `high`); no `claude-opus-5-5` key. This session's own transcript (`claude-opus-5-5`, Claude Code 2.1.332) records `output_config.effort: "medium"` and `perTurnEffort: "medium"` on every request. `docs/research/claude-practices-review-2026-11-28.md` F3 states the opposite, and R5's „Maradjon high" was decided on that statement.
+- **fail direction:** quiet — the seats run cheaper than the decision says; a cost or quality comparison built on "every Opus seat is high" measures a different setup.
+- **fixed when:** the owner has chosen, the machine file says what was chosen for `claude-opus-5-5`, a fresh Opus 5.5 session's transcript shows that effort, and F3 says what the file holds.
+
 ### B-291 — the watchdog's first tick after the user manager starts reports set-web "does not answer" because it reads the API one second before set-web listens
 - **state:** fixed 2026-11-29 (this commit). `fleet_payload()` retries a REFUSED connection 3× at 5 s (`REFUSED_RETRIES`, `REFUSED_WAIT_S` in `lib/set_orch/fleet_watchdog/probes.py`); a timeout or any other error is reported at once, as before. New tests in `tests/unit/test_fleet_watchdog.py`: the startup-window test fails with `probes.py` stashed by pathspec and passes with it; the still-refused and no-retry-on-timeout controls pass both ways. Watchdog suite: 78 passed.
 - **reported:** 2026-11-29 by set-watchdog (finding `service-health` 9113a64ede7d4915, triaged "real"), checked by the set-core desk.

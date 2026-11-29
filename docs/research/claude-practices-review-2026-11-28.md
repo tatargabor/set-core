@@ -76,6 +76,8 @@ The token page measured that 30 % of Opus output is thinking. It also decided no
 interactive seats without a before/after measurement. This finding is the reason to run that
 measurement now, not a reason to skip it (see R5).
 
+*Corrected 2026-11-29 (B-292):* measured that day, the machine file has no `claude-opus-5-5` key: top-level `effortLevel: medium`, `high` only for `claude-opus-5` and `claude-fable-5`. An Opus 5.5 session's transcript records `effort: medium`. Opus 5.5 seats run `medium`, not `high`.
+
 ### F4 — 22 of 46 open set-core changes are finished or nearly finished
 
 Counted from `tasks.md` checkboxes: 3 have every task ticked, 19 have one or two left, and
