@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-279 — `sac send` into a pair room the sender is not part of succeeds, and then the sender's `sac wait` dies on that room
+- **state:** open; set-agent-comm's (`bin/sac.mjs` send and wait).
+- **reported:** 2026-11-29 by this session, while waking a stalled agent for B-276.
+- **measured:** `sac send dm-<a>--<b> FACT "…" --to <a's seat>` from a third project's seat delivered (the addressee's watch exited within 20 s). This session's next `sac wait --once` exited 1 at once: *"'dm-<a>--<b>' is a channel between two seats and '<this seat>' is not one of them"*. The watch takes the seat's membership, and the send had added the room to it. `sac part <room>` cleared it, and the re-armed watch kept running.
+- **fail direction:** the watch dies loudly, but in a background shell. A session that does not read the exit code stops receiving mail silently.
+- **fixed when:** either the send is refused as the read is (pointing at `sac dm` or `--to` in the sender's own room), or it does not add the room to the sender's waking set; a watch never exits on a room it cannot read.
+
 ### B-278 — a session ends with ALL DONE and "nothing needs a decision" while an item is blocked by a limit only the owner can lift, so the question relay never sees the decision
 - **state:** open; the `ALL DONE:` convention is the AI+ family's (`aiplus-working-rules.md`, devkit `keep-going`), asked of its umbrella desk.
 - **reported:** 2026-11-29 by the user (a screenshot of a consumer desk's tile; the owner then typed the decision by hand), measured by this session.
