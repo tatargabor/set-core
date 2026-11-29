@@ -89,6 +89,13 @@ consumer's name, path, or content.
 - **fail direction:** noise. One failed engagement per tick continues, exactly what B-266 measured.
 - **fixed when:** a test drives the real `set_fleet_ask` failure text through `dispatch_ready` for two ticks and asserts one engagement.
 
+### B-288 — a second restore round resumes a session a second time once the first resume has auto-cleared
+- **state:** fixed 2026-11-29 (this commit). `discovery.live_session_ids()` also counts the `--resume X` / `--resume=X` / `-r X` / `--session-id X` target of every live agent process as bound, so a cleared process keeps its lineage. It only adds ids, the safe direction for every caller (restore, the owner's resume refusal, the roster `running` counts). New tests in `tests/unit/test_fleet_waiters_platform.py`: the binding test fails with `discovery.py` stashed by pathspec and passes with it; its negative control (unreadable argv keeps the record answer) passes both ways. Fleet suites: 73 passed; the two other failures under `-k "fleet or roster or owner"` (`test_a_recorded_origin_outranks_ancestry_and_says_which_it_is`, `test_a_rename_carries_the_record_and_the_layout`) fail without the change too.
+- **reported:** 2026-11-29 by this session, after the owner-approved `set-agent-owner` restart.
+- **measured:** the restart script ran `POST /api/fleet/roster/{project}/restore` twice, 36 s apart (12:10:46, 12:11:22). Between the rounds two of the restored sessions auto-cleared: the native record `~/.claude/sessions/<pid>.json` of pid 1022552 (launched `--resume d0a65016…`) named `43808a6f…`, and pid 1025405 (`--resume c614bb14…`) named `d04815e9…`. `live_session_ids()` reads only the record's `sessionId`, so round 2 found the old ids free and started `…-r2` scopes resuming them again (pids 1033739, 1034656) — two processes on one conversation. Both duplicates were stopped by hand at ~12:12 (`systemctl --user stop` on the two `-r2` scopes).
+- **fail direction:** a silent fork — two agents act on one conversation's state; exactly what the restore's liveness check exists to prevent.
+- **fixed when:** a live process launched with `--resume X` keeps X in `live_session_ids()` after its record names a new session id, and a test holds that.
+
 ### B-287 — a relayed question that another PreToolUse hook denies loses the owner's channel answer, and the agent asks the identical question again
 - **state:** open.
 - **reported:** 2026-11-29 by the owner (*„van hogy egy kérdést 2x ad fel az auto relay... mar sokadjára latom"*), measured by this session.

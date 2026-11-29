@@ -320,3 +320,38 @@ def test_an_alive_session_still_blocks_removal(removable):
     assert result["removed"] is False
     assert result["reason"] == "its session is alive"
     assert killed == []
+
+
+def test_a_cleared_process_still_binds_the_session_it_resumed(monkeypatch):
+    """Measured 2026-11-29: a restore resumed X, the session auto-cleared (its
+    record now names Y), and a second restore round resumed X AGAIN beside it —
+    two copies of one conversation. The `--resume X` argument keeps X bound.
+    """
+    from set_orch.fleet import discovery, procsource
+
+    monkeypatch.setattr(procsource, "live_pids", lambda name, root=None: [101, 102, 103])
+    monkeypatch.setattr(discovery, "_load_session_records", lambda d: {
+        101: {"sessionId": "Y-after-clear"},
+        102: {"sessionId": "Z"},
+    })
+    monkeypatch.setattr(procsource, "argvs", lambda pids, root=None: {
+        101: ["claude", "--dangerously-skip-permissions", "--resume", "X-resumed"],
+        102: ["claude", "--resume=Z"],
+        103: ["claude", "--model", "opus"],
+    })
+
+    live = discovery.live_session_ids()
+    assert "X-resumed" in live, "a cleared process no longer binds what it resumed"
+    assert live == {"Y-after-clear", "X-resumed", "Z"}
+
+
+def test_unreadable_arguments_keep_the_record_answer(monkeypatch):
+    """Negative control: argv adds ids, it never takes the records' answer away."""
+    from set_orch.fleet import discovery, procsource
+
+    monkeypatch.setattr(procsource, "live_pids", lambda name, root=None: [101])
+    monkeypatch.setattr(discovery, "_load_session_records",
+                        lambda d: {101: {"sessionId": "Y"}})
+    monkeypatch.setattr(procsource, "argvs", lambda pids, root=None: None)
+
+    assert discovery.live_session_ids() == {"Y"}

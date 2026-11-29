@@ -527,11 +527,37 @@ def live_session_ids(
         logger.warning("fleet discovery: cannot read the session records: %s", exc)
         return None
 
-    return {
+    bound = {
         str(record.get("sessionId"))
         for pid, record in records.items()
         if pid in live_pids and record.get("sessionId")
     }
+    # A process launched with `--resume X` stays X's lineage after a /clear, but its
+    # record then names the NEW session id. Measured 2026-11-29: two restore rounds
+    # 36 s apart, both round-1 sessions auto-cleared in between, and round 2 resumed
+    # X a second time beside the running process — two copies of one conversation.
+    # So the resume target counts as bound too. This only ever ADDS ids, which is
+    # the safe direction for every caller (fewer resumes, never more).
+    bound |= _resume_targets(sorted(live_pids), proc_root)
+    return bound
+
+
+def _resume_targets(pids: Sequence[int], proc_root: str = "/proc") -> set:
+    """The session ids these processes were started to resume (`--resume X`,
+    `--resume=X`, `-r X`, `--session-id X`). Unreadable arguments add nothing."""
+    argvs = procsource.argvs(pids, root=proc_root) or {}
+    targets = set()
+    for argv in argvs.values():
+        for i, arg in enumerate(argv or []):
+            if arg in ("--resume", "-r", "--session-id") and i + 1 < len(argv):
+                value = argv[i + 1]
+            elif arg.startswith(("--resume=", "--session-id=")):
+                value = arg.split("=", 1)[1]
+            else:
+                continue
+            if value and not value.startswith("-"):
+                targets.add(value)
+    return targets
 
 
 def is_agent_process(pid: int, proc_root: str = "/proc") -> bool:
