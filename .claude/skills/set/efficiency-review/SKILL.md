@@ -59,7 +59,7 @@ family's own review lane, not this one; elsewhere run the cheapest Anthropic mod
 | owner | where it goes |
 |---|---|
 | `tree` | becomes a task or an OpenSpec change in this tree — never an open loop in chat |
-| `family` | `set-fleet-ask aiplus-platform "<proposal>" --batch` (the family baseline / devkit owns the shared family machinery) |
+| `family` | `set-fleet-ask <family-base> "<proposal>" --batch`, where `<family-base>` is the project that owns the family baseline (the devkit that deployed this tree's family rules; its name is in the tree's project-type config, never written into a shared file) |
 | `set-core` | from this tree: `set-fleet-ask set-core "<proposal>" --batch`; from set-core itself: the bug register (a defect) or a change proposal (a mechanism) |
 
 Record the bus entry in the findings file. When the family's own review script is
