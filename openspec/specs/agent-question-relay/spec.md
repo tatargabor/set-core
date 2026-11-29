@@ -47,6 +47,13 @@ directory where this relay expects the answer). The hook SHALL then wait until a
 and SHALL answer the tool call by returning `permissionDecision: "allow"` with the original
 input plus `answers`, mapping each question's text to its answer text.
 
+An answer file MAY carry `forras` (where the answer came from, e.g. `discord`) and `hogyan`
+(how it was decided, e.g. `reply`). When a question's answer file carries a non-empty
+`forras`, the delivered `answers` value for that question SHALL mark it — the answer text
+with a short provenance suffix — so a session can tell an answer that arrived through the
+relay channel from one typed at the terminal. Files without the fields are delivered exactly
+as before.
+
 #### Scenario: Answered on the channel
 
 - **WHEN** the relay is on, the outbound accepts the envelope, and answer files arrive for
@@ -57,6 +64,12 @@ input plus `answers`, mapping each question's text to its answer text.
 
 - **WHEN** a call carries two questions and only the first answer has arrived
 - **THEN** the hook keeps waiting
+
+#### Scenario: A provenance-marked answer is distinguishable
+
+- **WHEN** an answer file carries `{"valasz": "Yes", "forras": "discord", "hogyan": "reply"}`
+  and another question's file carries only `{"valasz": "No"}`
+- **THEN** the delivered answers carry the provenance suffix on "Yes" and none on "No"
 
 ### Requirement: Every failure releases the question to the terminal
 
