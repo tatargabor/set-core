@@ -337,3 +337,78 @@ def test_a_request_from_a_cleared_session_uses_the_bus_s_self(monkeypatch, capsy
     api, bus = Api(), SelfBus()
     assert ask_cli.main(["beta", "please do it"], http=api, run=bus) == 0
     assert api.calls[0][2]["requested_by"] == SEAT
+
+
+# ── B-262: a call from outside the tree finds the seat from the session's own root ─────────
+
+class CwdBus(Bus):
+    """`sac` names the caller from its cwd: only a call run in `root` gets `self`."""
+
+    def __init__(self, root, **kw):
+        super().__init__(**kw)
+        self.root = root
+        self.cwds = []
+
+    def __call__(self, argv, **kw):
+        if argv[1] == "agents":
+            self.cwds.append(kw.get("cwd"))
+            payload = {"agents": []}
+            if kw.get("cwd") == self.root:
+                payload["self"] = SEAT
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(payload))
+        return super().__call__(argv, **kw)
+
+
+def _record(tmp_path, cwd):
+    records = tmp_path / "sessions"
+    records.mkdir()
+    (records / "4242.json").write_text(json.dumps({"pid": 4242, "cwd": str(cwd)}))
+    return str(records)
+
+
+def test_outside_the_tree_the_seat_is_found_from_the_session_root(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    elsewhere = tmp_path / "scratch"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    bus = CwdBus(str(root))
+    seat, outside = ask_cli.find_seat("cleared-id", run=bus, env={"CLAUDE_PID": "4242"},
+                                      record_dir=_record(tmp_path, root))
+    assert seat == SEAT and outside is None
+    assert bus.cwds == [None, str(root)]
+
+
+def test_outside_the_tree_with_no_seat_anywhere_names_the_root_not_enrolment(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    elsewhere = tmp_path / "scratch"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    seat, outside = ask_cli.find_seat("cleared-id", run=CwdBus("/nowhere"),
+                                      env={"CLAUDE_PID": "4242"},
+                                      record_dir=_record(tmp_path, root))
+    assert seat is None and outside == str(root)
+
+
+def test_inside_the_root_there_is_no_second_lookup(tmp_path, monkeypatch):
+    """Negative control: in the root itself a miss is a real miss — one call, enrol advice."""
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    bus = CwdBus("/nowhere")
+    seat, outside = ask_cli.find_seat("x", run=bus, env={"CLAUDE_PID": "4242"},
+                                      record_dir=_record(tmp_path, root))
+    assert (seat, outside) == (None, None) and bus.cwds == [None]
+
+
+def test_no_session_record_means_no_root():
+    assert ask_cli.session_root(env={}) is None
+    assert ask_cli.session_root(env={"CLAUDE_PID": "not-a-pid"}) is None
+
+
+@pytest.fixture(autouse=True)
+def _no_real_session_record(monkeypatch):
+    """The suite runs inside an agent session; its real `CLAUDE_PID` must not reach the
+    machine's own session records through `session_root()`."""
+    monkeypatch.delenv("CLAUDE_PID", raising=False)

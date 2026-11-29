@@ -85,7 +85,8 @@ def _http(method: str, path: str, body: Optional[Dict[str, Any]], timeout: float
         return 0, {"detail": f"the dashboard could not be reached at {_api_base()}: {exc}"}
 
 
-def own_seat(session_id: Optional[str], *, run: Run = subprocess.run) -> Optional[str]:
+def own_seat(session_id: Optional[str], *, run: Run = subprocess.run,
+             cwd: Optional[str] = None) -> Optional[str]:
     """This session's seat on the bus, from the bus's own machine-readable list.
 
     The bus's `self` field wins when it is there: the bus names the caller's seat by the
@@ -94,7 +95,8 @@ def own_seat(session_id: Optional[str], *, run: Run = subprocess.run) -> Optiona
     id match found nothing). Without `self` the session id is matched, as before.
     """
     try:
-        done = run([SAC, "agents", "--json"], capture_output=True, text=True, timeout=20)
+        kw: Dict[str, Any] = {"cwd": cwd} if cwd else {}
+        done = run([SAC, "agents", "--json"], capture_output=True, text=True, timeout=20, **kw)
         data = json.loads(done.stdout or "{}") if getattr(done, "returncode", 1) == 0 else {}
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -110,6 +112,55 @@ def own_seat(session_id: Optional[str], *, run: Run = subprocess.run) -> Optiona
             if seat.get("session") == session_id and seat.get("seat"):
                 return str(seat["seat"])
     return None
+
+
+def session_root(env: Optional[Dict[str, str]] = None,
+                 record_dir: Optional[str] = None) -> Optional[str]:
+    """The directory this session was started in, from its native session record.
+
+    `sac` names the caller from its cwd, so a call from a scratch directory outside the
+    project tree finds no seat even though the project is enrolled (B-262, measured
+    2026-11-28 and again 2026-11-29). `CLAUDE_PID` reaches every Bash call, and the record
+    `~/.claude/sessions/<pid>.json` carries the session's own `cwd`. None when unknown.
+    """
+    env = os.environ if env is None else env
+    pid = (env.get("CLAUDE_PID") or "").strip()
+    if not pid.isdigit():
+        return None
+    base = record_dir or os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+    try:
+        with open(os.path.join(base, f"{pid}.json"), encoding="utf-8") as fh:
+            cwd = json.load(fh).get("cwd")
+    except (OSError, ValueError, AttributeError) as exc:
+        logger.debug("set-fleet-ask: no session record for pid %s: %s", pid, type(exc).__name__)
+        return None
+    return cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None
+
+
+def find_seat(session_id: Optional[str], *, run: Run = subprocess.run,
+              env: Optional[Dict[str, str]] = None,
+              record_dir: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    """`(seat, outside)`: the seat from here, else from the session's own root.
+
+    `outside` names the session root when the call came from a different directory and
+    the seat still could not be found, so the refusal can say where the caller is instead
+    of telling an enrolled project to enrol.
+    """
+    seat = own_seat(session_id, run=run)
+    if seat:
+        return seat, None
+    root = session_root(env, record_dir)
+    try:
+        here = os.path.realpath(os.getcwd())
+    except OSError:
+        here = None
+    if not root or os.path.realpath(root) == here:
+        return None, None
+    seat = own_seat(session_id, run=run, cwd=root)
+    if seat:
+        logger.info("set-fleet-ask: seat %s found from the session root %s (cwd %s)", seat, root, here)
+        return seat, None
+    return None, root
 
 
 def _detail(payload: Any) -> Dict[str, Any]:
@@ -374,10 +425,18 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
         # records who sent it (B-260 — a cleared session must still be able to report).
         return tell(args.project, args.request, seat=args.seat or "(the bus decides)",
                     re_ts=args.re, quiet=True if args.quiet else None, run=run)
-    seat = args.seat or own_seat(os.environ.get("CLAUDE_CODE_SESSION_ID"), run=run)
+    outside = None
+    seat = args.seat
     if not seat:
-        print("this session has no seat on the bus, so it cannot be answered. Enrol the project "
-              "(`sac install`), or pass --from <seat>.", file=sys.stderr)
+        seat, outside = find_seat(os.environ.get("CLAUDE_CODE_SESSION_ID"), run=run)
+    if not seat:
+        if outside:
+            print(f"no seat on the bus from {os.getcwd()}, nor from this session's own directory "
+                  f"{outside}. Run it from inside an enrolled project, or pass --from <seat>.",
+                  file=sys.stderr)
+        else:
+            print("this session has no seat on the bus, so it cannot be answered. Enrol the project "
+                  "(`sac install`), or pass --from <seat>.", file=sys.stderr)
         return 3
     if args.list:
         return list_own(seat, http=http, as_json=args.json)
