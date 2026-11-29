@@ -271,3 +271,22 @@ it by `set-verdict` runs (its `anthropic: sonnet` describe line). **Not** by Son
 `message.model` in those trees' transcripts: since 2026-11-28 23:56, a GLM desk's subagents are
 *recorded* as `claude-sonnet-5-5` while the GLM endpoint answers them (B-272) against the `openspec-verifier` / `code-reviewer` subagent runs inside GLM desk
 transcripts. It passes when no verdict that led to an archive or a merge came from a GLM model.
+
+### 2026-11-29 — the check came early: coding on the desks goes back to Anthropic
+
+The owner set the condition beforehand: *„ha elbuknak a glm kodok akkor visszatesszük őket csak
+reviewra meg kutatási feldatokra kodolasra meg csak opus és sonent."* It was met before 12-05. One
+independent Sonnet review per commit of the first GLM night found 5 of 14 code commits defective,
+5 of them fail-open (`docs/research/token-usage-2026-11-28.md`, section "The first night on GLM
+desks, reviewed"; register B-282..B-285). So the "Was the work right?" row failed, and the
+remedy above applies at its narrow end.
+
+- **Done:** the three `projects` overrides were removed from `providers.json` (backup
+  `providers.json.bak-20261129-desks-back-anthropic`), so set-core, set-agent-comm and
+  set-claude-handoff desks resolve to the machine default. Verified:
+  `/api/fleet/providers?project=<each>` → `anthropic` / `opus`, provenance `machine-default`.
+  A desk already running keeps the provider it started with until its next start.
+- **GLM keeps:** bulk mechanical steps, research digests, and review-shaped reading where a
+  Sonnet or Opus session judges the result. No verdict runs on GLM (the `set-verdict` rule).
+- **The 12-05 check is therefore closed** for coding. Re-open it only if GLM is to code again,
+  and with a per-commit review like the one above, not a share or a green test.
