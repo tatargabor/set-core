@@ -84,8 +84,11 @@
 #                 again only after it answered, at most 3 times. Same presence gate; a working turn is
 #                 waited out (no Escape for a nudge).
 #
-#   --idle-minutes M / --idle-floor N   the WARM-IDLE trigger (change warm-idle-rotation), defaults 48 and
-#                 200000 in the gate, 0 disables. The runtime compacts an idle 200k+ session by itself at
+#   --idle-minutes M / --idle-floor N / --armed-idle-floor P   the WARM-IDLE trigger (change
+#                 warm-idle-rotation), defaults 48, 200000 and 200000 in the gate, 0 disables.
+#                 A session with a FRESH handoff is judged against P, not N: its handoff cost is
+#                 already paid, so a raised N (pricing the ask) must not hold its clear (B-270).
+#                 The runtime compacts an idle 200k+ session by itself at
 #                 ~53.8 min after its last request, a race no size threshold can win. A session idle for M
 #                 minutes at ≥ N tokens is asked for its handoff (the arm-nudge record, with the word
 #                 warm-idle) and, once armed by its own last act, cleared. Never with an Escape: the turn
@@ -117,7 +120,7 @@
 #   <root>/.set/handoff/auto-clear.log     one line per verdict
 set -u
 
-ARM_NUDGE="true"; NUDGE_RATIO=""; IDLE_MINUTES=""; IDLE_FLOOR=""
+ARM_NUDGE="true"; NUDGE_RATIO=""; IDLE_MINUTES=""; IDLE_FLOOR=""; ARMED_IDLE_FLOOR=""
 WARM_MISSED=" "   # sessions whose missed warm window was logged (a string set: macOS bash 3.2 has no -A)
 DIR=""; INTERVAL=60; THRESHOLD=""; FRESHNESS=""; BG="false"; AFTER=""; AFTER_GIVEN=0; STAMP_MODE=0; WIRED_MS=""; GATE=""; DRY=0; LOG_MAX_KB=""
 HELPER_TIMEOUT=30
@@ -148,6 +151,7 @@ while [ $# -gt 0 ]; do
     --nudge-ratio) NUDGE_RATIO="$2"; shift 2;;
     --idle-minutes) IDLE_MINUTES="$2"; shift 2;;
     --idle-floor) IDLE_FLOOR="$2"; shift 2;;
+    --armed-idle-floor) ARMED_IDLE_FLOOR="$2"; shift 2;;
     --log-max-kb) LOG_MAX_KB="$2"; shift 2;;
     --helper-timeout) HELPER_TIMEOUT="$2"; shift 2;;
     --dry-run) DRY=1; shift;;
@@ -904,7 +908,7 @@ is_descendant() {
 if [ "$AFTER_GIVEN" = "1" ]; then AFTER_LABEL="$AFTER"
 elif [ "$STAMP_MODE" = "1" ]; then AFTER_LABEL="wired${WIRED_MS:+ $(ms_to_iso "$WIRED_MS")}"
 else AFTER_LABEL="any"; fi
-log "watcher started dir=$DIR interval=${INTERVAL}s threshold=${THRESHOLD:-default} bg-blocks=$BG started-after=$AFTER_LABEL dry-run=$DRY auto-continue=$([ -n "$CONTINUE_PROMPT" ] && echo on || echo off) autopilot=$([ "$AUTOPILOT" = "1" ] && echo on || echo off) compact-on-background=$([ "$COMPACT_BG" = "true" ] && echo "on (≥ ${COMPACT_THRESHOLD:-default})" || echo off) arm-nudge=$([ "$ARM_NUDGE" = "true" ] && echo "on (ratio ${NUDGE_RATIO:-default})" || echo off) warm-idle=$([ "${IDLE_MINUTES:-48}" = "0" ] || [ "${IDLE_FLOOR:-200000}" = "0" ] && echo off || echo "on (${IDLE_MINUTES:-48} min, floor ${IDLE_FLOOR:-200000})") helper-timeout=$([ "$HELPER_TIMEOUT" = "0" ] && echo "OFF (unbounded)" || echo "${HELPER_TIMEOUT}s via ${TIMEOUT_BIN:-watchdog}")"
+log "watcher started dir=$DIR interval=${INTERVAL}s threshold=${THRESHOLD:-default} bg-blocks=$BG started-after=$AFTER_LABEL dry-run=$DRY auto-continue=$([ -n "$CONTINUE_PROMPT" ] && echo on || echo off) autopilot=$([ "$AUTOPILOT" = "1" ] && echo on || echo off) compact-on-background=$([ "$COMPACT_BG" = "true" ] && echo "on (≥ ${COMPACT_THRESHOLD:-default})" || echo off) arm-nudge=$([ "$ARM_NUDGE" = "true" ] && echo "on (ratio ${NUDGE_RATIO:-default})" || echo off) warm-idle=$([ "${IDLE_MINUTES:-48}" = "0" ] || [ "${IDLE_FLOOR:-200000}" = "0" ] && echo off || echo "on (${IDLE_MINUTES:-48} min, floor ${IDLE_FLOOR:-200000}, armed floor ${ARMED_IDLE_FLOOR:-200000})") helper-timeout=$([ "$HELPER_TIMEOUT" = "0" ] && echo "OFF (unbounded)" || echo "${HELPER_TIMEOUT}s via ${TIMEOUT_BIN:-watchdog}")"
 # Heartbeat, every pass, in every watched tree that has a handoff dir (the main tree always). keep-going
 # reads it to know a watcher acts on its handoff demand when no per-repo watcher file exists. Only the
 # mtime counts; the body names who wrote it.
@@ -959,6 +963,7 @@ while :; do
     else gate_args+=(--nudge-ratio 0); fi
     [ -n "$IDLE_MINUTES" ] && gate_args+=(--idle-minutes "$IDLE_MINUTES")
     [ -n "$IDLE_FLOOR" ] && gate_args+=(--idle-floor "$IDLE_FLOOR")
+    [ -n "$ARMED_IDLE_FLOOR" ] && gate_args+=(--armed-idle-floor "$ARMED_IDLE_FLOOR")
     verdict=$(node "$GATE" "${gate_args[@]}" 2>/dev/null) || { log "skip  $sid  gate errored"; continue; }
     eligible=$(printf '%s' "$verdict" | jq -r '.eligible // false')
     failed=$(printf '%s' "$verdict" | jq -r '[.gates[] | select(.ok == false) | .name + ":" + .detail] | join("; ")')

@@ -67,7 +67,9 @@
  *                   compactions, every one under 250k). The verdict's `idle` {due, minutes, floor,
  *                   late, reason} is due for a session that meets all of these:
  *                   · its turn has ended;
- *                   · it is at ≥ --idle-floor tokens (default 200 000, the runtime's own floor);
+ *                   · it is at ≥ --idle-floor tokens (default 200 000, the runtime's own floor) — or,
+ *                     when its marker is FRESH (the handoff is already written and paid for), at
+ *                     ≥ --armed-idle-floor tokens (default 200 000; 0 falls back to --idle-floor);
  *                   · it is not opted out;
  *                   · either it has been idle for ≥ --idle-minutes (default 48) but < 54, or it
  *                     answered a warm-idle nudge (its marker is newer than the record).
@@ -87,7 +89,7 @@
  *        [--dir <handoffDir>] [--transcript <path>] [--tokens-file <path>] [--json] [--dry-run]
  *        [--compact-on-background true|false] [--compact-threshold N]
  *        [--request-ttl SEC] [--request-window SEC] [--nudge-ratio R]
- *        [--idle-minutes M] [--idle-floor N]
+ *        [--idle-minutes M] [--idle-floor N] [--armed-idle-floor N]
  *   The verdict's `action` is `clear` (all gates hold), `compact` (opt-in: only background work refuses
  *   the clear; the session keeps its agents) or null.
  *   A hook-style JSON on stdin (session_id, transcript_path, cwd) is also accepted.
@@ -146,6 +148,15 @@ const BACKGROUND_NONE_PATTERN = "none left|none running|no (?:background|running
 // watcher restart, a late pass) to the 400k size path; then any idle ≥ --idle-minutes is due.
 export const DEFAULT_IDLE_MINUTES = 48
 export const DEFAULT_IDLE_FLOOR = 200_000
+// The ARMED floor (2026-11-29, set-core B-270): a session with a FRESH marker has already paid the
+// ~150k a handoff costs, so the reason a watcher raises --idle-floor (do not price the ask before
+// the session is big enough to be worth clearing) does not apply to it. Measured case: a 267k
+// session, marker fresh, idle waiting for a background loop; the watcher's --idle-floor 300000
+// returned "267055 < floor 300000" for ever, and at the 1 h cache TTL it cold-wrote 267k (weighted
+// ×2 ≈ 534k) where a clear + idle-continue costs about 2 × (baseline + handoff) ≈ 160k. The armed
+// path keeps its own floor — the runtime's own idle-compaction floor, under which even a cleared
+// session is not worth reloading. 0 or absent falls back to --idle-floor, so old callers are safe.
+export const DEFAULT_ARMED_IDLE_FLOOR = 200_000
 export const IDLE_STOP_MINUTES = 54
 // The nudge record's trigger word: a handoff written after a warm-idle nudge is cleared at once,
 // not another 48 minutes later (the nudge's own turn restarts the idle clock).
@@ -355,9 +366,14 @@ export function lastAssistantAt(path, window = 400) {
  * Whether the marker is FRESH (the handoff was the last act) is the marker gate's business. A due
  * verdict with a stale marker is not eligible, and the nudge asks for a fresh handoff instead.
  */
-export function warmIdleVerdict({ minutesOpt, floor, tokens, turnIdle, turnReason, optoutOk, lastAt, now,
+export function warmIdleVerdict({ minutesOpt, floor, armedFloor, tokens, turnIdle, turnReason, optoutOk, lastAt, now,
   markerMtime, nudgeRecord, runtimeCompacts = true }) {
-  const base = { due: false, minutes: null, floor, late: false }
+  // A FRESH marker (the caller passes markerMtime only then) switches to the armed floor: the
+  // handoff is written, its cost is paid, so the clear does not have to wait for the bigger
+  // --idle-floor that prices the nudge ask. 0 or missing armedFloor falls back to --idle-floor.
+  const armed = markerMtime != null
+  const effFloor = armed && armedFloor > 0 ? armedFloor : floor
+  const base = { due: false, minutes: null, floor: effFloor, late: false }
   if (!(minutesOpt > 0) || !(floor > 0)) return { ...base, reason: "off" }
   const minutes = lastAt == null ? null : Math.round(((now - lastAt) / 60_000) * 10) / 10
   const out = (reason, extra = {}) => ({ ...base, minutes, reason, ...extra })
@@ -366,14 +382,14 @@ export function warmIdleVerdict({ minutesOpt, floor, tokens, turnIdle, turnReaso
   if (!answered && minutes < minutesOpt) return out(`idle ${minutes} min < ${minutesOpt}`)
   if (!turnIdle) return out(`turn not idle: ${turnReason}`)
   if (tokens == null) return out("context size unknown")
-  if (tokens < floor) return out(`${tokens} < floor ${floor}`)
+  if (tokens < effFloor) return out(`${tokens} < ${armed ? "armed floor" : "floor"} ${effFloor}`)
   if (!optoutOk) return out("opted out")
   if (!answered && runtimeCompacts && minutes >= IDLE_STOP_MINUTES) {
     return out(`warm window missed: idle ${minutes} min ≥ ${IDLE_STOP_MINUTES}${markerMtime == null ? " with no armed handoff" : ""} — the runtime's idle compaction is under way; nothing typed`, { late: true })
   }
   return out(answered
-    ? `handoff written after the ${WARM_IDLE} nudge, ${tokens} ≥ floor ${floor}, turn ended`
-    : `idle ${minutes} min ≥ ${minutesOpt}, ${tokens} ≥ floor ${floor}, turn ended`, { due: true })
+    ? `handoff written after the ${WARM_IDLE} nudge, ${tokens} ≥ ${armed ? "armed floor" : "floor"} ${effFloor}, turn ended`
+    : `idle ${minutes} min ≥ ${minutesOpt}, ${tokens} ≥ ${armed ? "armed floor" : "floor"} ${effFloor}, turn ended`, { due: true })
 }
 
 /**
@@ -491,6 +507,7 @@ export function evaluate(opts = {}) {
   const { fresh: markerFresh, lagSec, markerMtime, lastAt } = markerFreshness({ dir, s8, transcriptPath, windowSec })
   const warm = warmIdleVerdict({
     minutesOpt: Number(opts.idleMinutes ?? DEFAULT_IDLE_MINUTES), floor: Number(opts.idleFloor ?? DEFAULT_IDLE_FLOOR),
+    armedFloor: Number(opts.armedIdleFloor ?? DEFAULT_ARMED_IDLE_FLOOR),
     tokens: tok.tokens, turnIdle: turn.idle, turnReason: turn.reason, optoutOk: optoutEarly,
     lastAt, now, markerMtime: markerFresh ? markerMtime : null, nudgeRecord: records.latest,
     runtimeCompacts: typeof opts.idleCompaction === "boolean"
@@ -618,6 +635,7 @@ function main(argv) {
     else if (a === "--nudge-ratio") o.nudgeRatio = argv[++i]
     else if (a === "--idle-minutes") o.idleMinutes = argv[++i]
     else if (a === "--idle-floor") o.idleFloor = argv[++i]
+    else if (a === "--armed-idle-floor") o.armedIdleFloor = argv[++i]
     else { console.error(`unknown flag: ${a}`); return 2 }
   }
   if (!o.sessionId || !o.transcriptPath) {
