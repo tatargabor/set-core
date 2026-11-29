@@ -99,6 +99,16 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[SET] Takeover watch startup failed: {e}", flush=True)
 
+    # The parked-worker wake: a fleet work agent that stayed parked while its bus rooms were
+    # written in is typed one line pointing at those rooms (fleet-parked-worker-wake, B-276).
+    parked_wake = None
+    try:
+        import asyncio
+        from .api.fleet_mandate import parked_wake_loop
+        parked_wake = asyncio.create_task(parked_wake_loop())
+    except Exception as e:
+        print(f"[SET] Parked-worker wake startup failed: {e}", flush=True)
+
     yield
 
     # Shutdown: desk sweep → Discord → service → sessions → watchers
@@ -106,6 +116,8 @@ async def lifespan(app: FastAPI):
         desk_sweep.cancel()
     if takeover_watch is not None:
         takeover_watch.cancel()
+    if parked_wake is not None:
+        parked_wake.cancel()
     if discord_bot:
         try:
             await discord_bot.stop()
