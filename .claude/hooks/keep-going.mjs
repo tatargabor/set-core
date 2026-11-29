@@ -15,7 +15,7 @@
  * Stop decisions, in order — each one logged to .set/handoff/keep-going.log:
  *   1. kill switch (.no-keepgoing / .no-keepgoing-<session8>)          → allow the stop
  *   2. background tasks running (their notification wakes the session) → allow
- *   3. the last message has a line `NEED INPUT:` or `ALL DONE:`         → allow
+ *   3. the last message has a line `NEED INPUT:`, `ALL DONE:` or `WAITING ON:` → allow
  *   4. context ≥ threshold:
  *        a fresh arm marker for this session (≤ 30 min)  → allow: the watcher clears it now
  *        otherwise → BLOCK: "write the handoff now"      (at most 3 times, then allow + log)
@@ -38,7 +38,12 @@ import { readTokens, session8, markerFreshness, tailLines, DEFAULT_THRESHOLD } f
 // threshold: the gate's own constant, imported, so the two cannot drift apart (they did: consumer
 // settings still carried --threshold 500000 after the gate moved to 400k).
 export const DEFAULTS = { threshold: DEFAULT_THRESHOLD, max: 40, markerFreshMs: 30 * 60_000, handoffNudges: 3, postEveryMs: 10 * 60_000 }
-const STOP_MARK = /^[\s>*_`-]*(NEED INPUT|ALL DONE)\s*:/im
+// WAITING ON joined the stop marks for B-277 (measured 2026-11-29): a warm-idle reload whose
+// handoff waits on a process, fleet agent or bus notice re-arms that wait and ends on a
+// `WAITING ON:` line — a real external wait, not a reason to keep working. Without it here the
+// hook would block that stop and the parked session would be told to "continue with the next
+// step" of work nobody asked for.
+const STOP_MARK = /^[\s>*_`-]*(NEED INPUT|ALL DONE|WAITING ON)\s*:/im
 
 /** The last assistant text of the transcript — the fallback when the Stop input lacks it. */
 export function lastAssistantText(lines) {
@@ -106,8 +111,9 @@ export function decideStop({ message, backgroundTasks = [], tokens, markerAgeMs,
     reason: `[keep-going ${st.count}/${o.max}] Do not stop here — continue with the next step of the current work (the loaded handoff's next steps, if there is one). ` +
       "Do not ask permission-style questions (\"Want me to…?\", \"Shall I…?\"): if the task or the human's earlier words already cover the step, do it. " +
       "The exception: an outward, irreversible or permission step (sending a mail, a push, publishing, a deletion, a payment, filling an approval field) is never covered by earlier words; ask it with a `NEED INPUT:` line. " +
-      "Stop only when (a) you need a concrete decision from the human that nothing earlier answers — put it on its own line starting with `NEED INPUT:` — or " +
-      "(b) everything is finished — start a line with `ALL DONE:`.",
+      "Stop only when (a) you need a concrete decision from the human that nothing earlier answers — put it on its own line starting with `NEED INPUT:` — " +
+      "(b) everything is finished — start a line with `ALL DONE:` — or " +
+      "(c) you are parked on a wait the handoff records (a process, a fleet agent, a bus notice) — start a line with `WAITING ON:`.",
   }
 }
 

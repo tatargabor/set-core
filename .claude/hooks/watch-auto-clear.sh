@@ -127,11 +127,17 @@ HELPER_TIMEOUT=30
 CONTINUE_PROMPT=""; CONTINUE_DELAY=20; AUTOPILOT=0; COMPACT_BG="false"; COMPACT_THRESHOLD=""
 COMPACT_CONTINUE="Continue after an automatic /compact (compact-on-background): your background agents are still running and will notify you. Re-read your own handoff file in full, then continue its CURRENT next step - a later UPDATE section supersedes earlier next steps, and a step marked done is never redone. Write a fresh handoff before the context fills again."
 DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): read the reloaded handoff file in full - it is THIS session's own thread. Continue with its CURRENT next step - a later UPDATE section supersedes the original next-steps list, and a step marked done is never redone. A project-level goal or plan file is context, not a work queue: never take over a step or lane another session owns. Stop and wait only at a decision that the thread's recorded human direction does not already answer - ask it on its own line starting with NEED INPUT: so the keep-going hook lets the stop through."
-# After a WARM-IDLE clear the session was not working: its turn had ended and it was waiting for
-# the user. Continuing "the next step" there would start work nobody asked for, so the prompt opens
-# with a marker the user sees in the pane, and the session only says what it was waiting for.
-# (Owner request 2026-11-24.) --idle-continue overrides it; `default` selects this text.
-DEFAULT_IDLE_CONTINUE="WAITING FOR THE USER - this session was cleared after an idle wait (warm-idle): its last turn had ended and it was waiting for the user, not working. Read the reloaded handoff file in full - it is THIS session's own thread. Do NOT start or continue any work. Reply with one short message: on its own first line starting with NEED INPUT:, say what you were waiting for (the open question or decision from the handoff), then stop."
+# After a WARM-IDLE clear the session was not working: its turn had ended in a wait. Continuing
+# "the next step" there would start work nobody asked for (owner request 2026-11-24), but ASSERTING
+# "waiting for the user" parked sessions whose handoff waited on a running agent or a bus notice
+# (B-277, measured 2026-11-29: the session obeyed the prompt, wrote a NEED INPUT line that asked
+# nothing, and the owner had to type 'continue'). So the handoff decides what the wait was on:
+# NEED INPUT only for an open owner question or decision; anything else the handoff waits on
+# (a process, a fleet agent, a bus notice) is re-armed as the handoff says and named on a
+# WAITING ON: line, which the fleet does not count as an owner handover (set-core state.py
+# matches only NEED INPUT / ALL DONE) and the keep-going hook lets through. --idle-continue
+# overrides it; `default` selects this text.
+DEFAULT_IDLE_CONTINUE="IDLE WAIT RELOADED - this session was cleared after an idle wait (warm-idle): its last turn had ended in a wait, not in work. Read the reloaded handoff file in full - it is THIS session's own thread, and IT names what the wait was on. Do NOT start any new work; the only acting allowed is re-arming a wait the handoff already records. Reply with one short message whose own first line names the wait, then stop: NEED INPUT: <the open question or decision the handoff puts to the owner> - only when the handoff waits on the owner's answer; or WAITING ON: <the process, fleet agent or bus notice the handoff waits for> - re-arm that wait exactly as the handoff says (check the pid, restart the background watch) before you stop. The fleet counts only NEED INPUT as a handover to the owner; WAITING ON parks this session on its wait, and the keep-going hook lets both markers through."
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="$2"; shift 2;;
