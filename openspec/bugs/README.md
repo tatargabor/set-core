@@ -90,7 +90,7 @@ consumer's name, path, or content.
 - **fixed when:** a test drives the real `set_fleet_ask` failure text through `dispatch_ready` for two ticks and asserts one engagement.
 
 ### B-292 — Opus 5.5 seats run at `medium`, not the `high` the owner decided to keep; the record says the machine file sets `claude-opus-5-5` high, and it does not
-- **state:** open. Not changed on the machine: raising every seat's effort changes cost, so the owner decides between applying „Maradjon high" (add `modelSettings.claude-opus-5-5.effortLevel: high`) and keeping the measured `medium`.
+- **state:** closed 2026-11-29 by the owner's decision (question relay: "Keep medium"). The machine file stays as it is: Opus 5.5 runs `medium`, which is what Anthropic recommends for it. R5's „Maradjon high" is superseded, and F3 is corrected in the practices review.
 - **reported:** 2026-11-29 by set-core#9e26c51d, while answering the owner's "do we use tg's smart effort handling?".
 - **measured:** `~/.claude/settings.json` has top-level `effortLevel: medium` and `modelSettings` keys only for `claude-opus-5` and `claude-fable-5` (both `high`); no `claude-opus-5-5` key. This session's own transcript (`claude-opus-5-5`, Claude Code 2.1.332) records `output_config.effort: "medium"` and `perTurnEffort: "medium"` on every request. `docs/research/claude-practices-review-2026-11-28.md` F3 states the opposite, and R5's „Maradjon high" was decided on that statement.
 - **fail direction:** quiet — the seats run cheaper than the decision says; a cost or quality comparison built on "every Opus seat is high" measures a different setup.

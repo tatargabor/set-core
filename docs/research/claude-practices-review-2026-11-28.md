@@ -177,6 +177,8 @@ is the measured way to test that line. It is an owner rule (2026-09-21), so the 
    `medium` holds.
    **Owner, 2026-11-29: „Maradjon high".** The default stays `high`, and no A/B run is
    scheduled.
+   **Superseded 2026-11-29 (B-292):** Opus 5.5 was measured at `medium`, not `high`, and the
+   owner chose to keep `medium`.
 6. 📏 **A `Stop`-hook done check in the trees that have a fast typecheck/test**, with `async:
    true` + `asyncRewake` for slow suites. Measure false blocks before rolling it out (the cap is
    8 consecutive blocks, `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`).
