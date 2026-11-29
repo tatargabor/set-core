@@ -312,3 +312,28 @@ def test_missing_or_malformed_background_tasks_falls_back_to_the_classifier(tmp_
         hook["background_tasks"] = field
     assert wd.decide(hook, get=config(), classifier=spy, env={}, base=tmp_path)["decision"] == "block"
     assert spy.calls == [WAIT]
+
+
+REAL_281 = ("WAITING ON: a fleet desk-ek busz-válaszaira és az első valódi 🔴 kérdésre a Discordon.\n\n"
+            "A taget a tulajdonos review-ja után teszik fel.")
+
+
+def test_a_declared_waiting_on_turn_is_self_without_the_classifier_b281(tmp_path):
+    """B-281, measured 2026-11-29: this message, with only the standing inbox watch live, was
+    classified WAITING and the session was told to re-ask the owner."""
+    spy = Spy("WAITING")
+    hook = _with_tasks(REAL_281, [INBOX_WATCH])
+    assert wd.decide(hook, get=config(), classifier=spy, env={}, base=tmp_path) is None
+    assert spy.calls == []
+    assert wd.read_verdict(hook["session_id"], tmp_path)["verdict"] == "SELF"
+
+
+@pytest.mark.parametrize("message", [
+    "WAITING ON: the build.\nNEED INPUT: monthly or yearly plan?",
+    "Status first.\nWAITING ON: the build.",
+    "I am not WAITING ON: anything, tell me \"done\".",
+])
+def test_waiting_on_decides_only_as_the_first_line_and_never_beside_need_input(tmp_path, message):
+    spy = Spy("WAITING")
+    assert wd.decide(stop_input(message), get=config(), classifier=spy, env={}, base=tmp_path)["decision"] == "block"
+    assert spy.calls == [message]

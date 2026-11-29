@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-281 — the wait detector reads a `WAITING ON:` reload line as a wait on the owner and tells the session to re-ask a question it does not have
+- **state:** fixed 2026-11-29. `lib/set_orch/fleet/wait_detect.py` `declares_non_owner_wait()`: a turn whose first non-empty line is `WAITING ON:`, with no `NEED INPUT:` line anywhere, is recorded SELF without the classifier. A new test with the real message fails without the fix (1 failed, 37 passed with `wait_detect.py` stashed by pathspec) and passes with it (38 passed). Three negative cases still go to the classifier: the marker beside `NEED INPUT:`, the marker not on the first line, and the marker inside prose.
+- **reported:** 2026-11-29 by this session, from its own Stop hook.
+- **measured:** a warm-idle reload (the B-277 prompt) ended "WAITING ON: a fleet desk-ek busz-válaszaira és az első valódi 🔴 kérdésre a Discordon." Its only background task was the standing inbox watch, which `own_background_work()` excludes by design. The classifier's recorded verdict for the turn was `WAITING`, read from the relay state's `verdicts/<session>.json`, and the hook returned the re-ask REASON. B-277's verification had said this hook classifies such a wait as SELF. That held for the English fixture and failed on a Hungarian status message that also mentions the owner's review elsewhere.
+- **fail direction:** a false question to the owner's phone, and a session pushed to invent one. That is the opposite of what the `WAITING ON:` marker exists for.
+- **fixed when:** a `WAITING ON:` first line is SELF without a classifier call, and a `NEED INPUT:` line still reaches the classifier. Both are held in `tests/unit/test_wait_detect.py`.
+
 ### B-280 — a request released from a batch hold is interrupted as "past-ceiling" moments after its desk starts on it, because the desk clock counted the hold
 - **state:** fixed (this commit). `release()` stores `released_at`, and the takeover's desk-side clocks (idle-not-woken, past-ceiling, the minutes in the interrupt line) start there. The claim grace keeps the send time on purpose: a released hold gets no second grace (fleet-ask-batch).
 - **reported:** 2026-11-29 by the user (*„ellenőrizd a relation map-et is esetleg elárul-e hibát"*): the map showed "waiting · 8h" on a request flushed minutes earlier.

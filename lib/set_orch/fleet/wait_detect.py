@@ -190,6 +190,25 @@ def classify(message: str, get=local_config.get) -> Optional[str]:
 STANDING_WATCH = re.compile(r"\bsac(?:\.mjs)?\b.*\bwait\b")
 
 
+#: B-281: the reload marker of a non-owner wait (set-claude-handoff 15945c9, B-277). By that
+#: contract `WAITING ON:` names a process, agent or bus notice and `NEED INPUT:` the owner's question.
+WAITING_ON_LINE = re.compile(r"^\s*WAITING ON:", re.MULTILINE)
+NEED_INPUT_LINE = re.compile(r"^\s*NEED INPUT:", re.MULTILINE)
+
+
+def declares_non_owner_wait(message: str) -> bool:
+    """True when the turn's FIRST non-empty line is `WAITING ON:` and no line is `NEED INPUT:`.
+
+    Measured 2026-11-29: a reloaded session ended "WAITING ON: the fleet desks' bus replies and
+    the first real 🔴 question …", its only background task was the standing inbox watch, and the
+    classifier said WAITING, so the session was told to re-ask the owner a question it did not
+    have. The marker is the agent's own declaration, so it decides without the classifier; a
+    `NEED INPUT:` line anywhere still goes to the classifier, because then the owner IS asked.
+    """
+    first = next((line for line in message.splitlines() if line.strip()), "")
+    return bool(WAITING_ON_LINE.match(first)) and not NEED_INPUT_LINE.search(message)
+
+
 def own_background_work(hook_input: Dict[str, Any]) -> list:
     """The in-flight tasks of this session that its own notification will wake it for.
 
@@ -290,6 +309,10 @@ def decide(hook_input: Dict[str, Any], *, get=local_config.get,
         # while a background shell and a subagent were live.
         logger.info("wait detect [%s]: %d background task(s) of its own running (%s); not a wait on the user",
                     sid, len(own), ",".join(sorted({str(t.get("type") or "?") for t in own})))
+        _record(hook_input, "SELF", base)
+        return None
+    if declares_non_owner_wait(message):
+        logger.info("wait detect [%s]: the turn declares a WAITING ON: wait (B-281); not a wait on the user", sid)
         _record(hook_input, "SELF", base)
         return None
     verdict = (classifier or (lambda m: classify(m, get)))(message)
