@@ -69,11 +69,11 @@ consumer's name, path, or content.
 ## Open
 
 ### B-278 — a session ends with ALL DONE and "nothing needs a decision" while an item is blocked by a limit only the owner can lift, so the question relay never sees the decision
-- **state:** open
+- **state:** open; the `ALL DONE:` convention is the AI+ family's (`aiplus-working-rules.md`, devkit `keep-going`), asked of its umbrella desk.
 - **reported:** 2026-11-29 by the user (a screenshot of a consumer desk's tile; the owner then typed the decision by hand), measured by this session.
 - **measured:** the session's last turn lists "The 22 refusal sentences: need a new OpenSpec change. There are already 6 active changes against a limit of 5" under `ALL DONE:`, after the line "Nothing that still needs a decision from you came up." The owner's next input lifted the WIP limit for that one change. A WIP-limit exception is the owner's call, so this was a question reported as a blocker. The relay is driven by `AskUserQuestion` and the wait detector (`set-hook-wait-detect`); an `ALL DONE` turn produces neither, so nothing reached the phone.
 - **fail direction:** silent stall. The work waits for an event that only the owner can cause, and the owner is never told.
-- **fixed when:** a framework rule (deployed by `set-project init`) says that a blocker the owner can lift (a WIP limit, a budget, a policy exception) is asked as a question with options, never listed under `ALL DONE`; and a reload of the same situation produces an `AskUserQuestion` that the relay delivers.
+- **fixed when:** the rule that defines `ALL DONE:` says that a blocker the owner can lift (a WIP limit, a budget, a policy exception) is asked as a question with options, never listed under `ALL DONE`; and a reload of the same situation produces an `AskUserQuestion` that the relay delivers.
 
 ### B-277 — the warm-idle reload prompt says the session was "waiting for the user" and forbids continuing, even when its handoff says it waits on a running agent
 - **state:** open; the prompt lives in set-claude-handoff (`templates/watch-auto-clear.sh`, `DEFAULT_IDLE_CONTINUE`).
