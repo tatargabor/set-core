@@ -821,3 +821,53 @@ def test_a_transient_dispatch_failure_still_uses_the_cooldown(base):
     assert wd_dispatch.dispatch_ready(s, now=NOW + 300, get=cfg(),
                                       asker=lambda *a: asked.append(a) or {"ok": True, "engagement": "e9"}) == 1
     assert len(asked) == 2
+
+
+# ---- B-291: a set-web that is still starting is not "does not answer" ------------------
+
+def _refused_error():
+    import urllib.error
+    return urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+
+def test_a_refused_fleet_fetch_is_retried_through_the_startup_window(monkeypatch):
+    """B-291: the timer and set-web start in the same second; the first read is refused."""
+    calls = []
+
+    def http(url, timeout=P.HTTP_TIMEOUT_S):
+        calls.append(url)
+        if len(calls) == 1:
+            raise _refused_error()
+        return {"projects": [], "owner_reachable": True, "bus_reachable": True}
+    monkeypatch.setattr(P, "_http_json", http)
+    monkeypatch.setattr(P.time, "sleep", lambda s: None)
+    monkeypatch.setattr(P, "_systemctl", lambda *a: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(P, "_registry", lambda get: {})
+    c = Context(now=NOW, get=cfg())
+    assert [x.subject for x in P.probe_service_health(c)] == []
+    assert len(calls) == 2
+
+
+def test_a_server_that_stays_refused_is_still_reported(monkeypatch):
+    def http(url, timeout=P.HTTP_TIMEOUT_S):
+        raise _refused_error()
+    monkeypatch.setattr(P, "_http_json", http)
+    monkeypatch.setattr(P.time, "sleep", lambda s: None)
+    monkeypatch.setattr(P, "_systemctl", lambda *a: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(P, "_registry", lambda get: {})
+    out = P.probe_service_health(Context(now=NOW, get=cfg()))
+    assert [(x.subject, x.severity) for x in out] == [("unit:set-web", "fail")]
+
+
+def test_a_timeout_is_not_retried(monkeypatch):
+    """A hung server would cost 20 s per retry; only a refusal is the startup window."""
+    import socket
+    calls = []
+
+    def http(url, timeout=P.HTTP_TIMEOUT_S):
+        calls.append(url)
+        raise socket.timeout("timed out")
+    monkeypatch.setattr(P, "_http_json", http)
+    monkeypatch.setattr(P.time, "sleep", lambda s: None)
+    ok, _ = P.fleet_payload(Context(now=NOW, get=cfg()))
+    assert not ok and len(calls) == 1

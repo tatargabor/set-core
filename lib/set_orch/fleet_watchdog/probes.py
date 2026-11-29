@@ -35,8 +35,33 @@ def _http_json(url: str, timeout: float = HTTP_TIMEOUT_S) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
+#: B-291: the watchdog timer and set-web start in the same second when the user manager
+#: comes up, and the first tick read the API ~1 s before uvicorn listened. A REFUSED
+#: connection is that window, so it is retried; a timeout (a hung server) is not.
+REFUSED_RETRIES = 3
+REFUSED_WAIT_S = 5.0
+
+
+def _refused(exc: BaseException) -> bool:
+    reason = getattr(exc, "reason", exc)
+    return isinstance(reason, ConnectionRefusedError)
+
+
+def _http_json_startup(url: str, retries: int = REFUSED_RETRIES, wait_s: float = REFUSED_WAIT_S,
+                       fetch=None, sleep=time.sleep) -> Any:
+    fetch = fetch or _http_json
+    for attempt in range(retries + 1):
+        try:
+            return fetch(url)
+        except OSError as exc:  # URLError is an OSError
+            if attempt >= retries or not _refused(exc):
+                raise
+            logger.info("watchdog: %s refused (attempt %d), retrying in %ss", url, attempt + 1, wait_s)
+            sleep(wait_s)
+
+
 def fleet_payload(ctx: Context) -> Tuple[bool, Any]:
-    return ctx.once("fleet", lambda: _http_json(api_base(ctx.get) + "/api/fleet/agents"))
+    return ctx.once("fleet", lambda: _http_json_startup(api_base(ctx.get) + "/api/fleet/agents"))
 
 
 def live_agents(payload: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
