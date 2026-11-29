@@ -16,9 +16,10 @@ from set_orch.providers.errors import (
     UnknownProvider,
 )
 
-ANTHROPIC_MODELS = ["haiku", "sonnet", "opus", "sonnet-1m", "opus-1m",
-                    "opus-4-6", "opus-4-7", "opus-4-6-1m", "opus-4-7-1m",
-                    "fable"]
+#: B-274: the framework's own list, never a second copy — a hand-copied list here
+#: drifted twice (opus-5-5, sonnet-5-5) and turned five tests red on a clean HEAD.
+from set_orch.config import ANTHROPIC_MODEL_NAMES
+ANTHROPIC_MODELS = list(ANTHROPIC_MODEL_NAMES)
 
 
 def make(tmp_path, **over):
@@ -256,7 +257,9 @@ def test_the_derived_regex_is_byte_identical_to_the_literal_it_replaced():
     from set_orch.config import MODEL_NAME_RE
     assert MODEL_NAME_RE == (
         r"^(haiku|sonnet|opus|sonnet-1m|opus-1m"
-        r"|opus-4-6|opus-4-7|opus-4-6-1m|opus-4-7-1m|fable)$"
+        r"|opus-4-6|opus-4-7|opus-4-8|opus-5|opus-4-6-1m|opus-4-7-1m|opus-5-1m"
+        r"|opus-5-5|opus-5-5-1m|fable|sonnet-5-5|sonnet-5-5-1m|haiku-5-5"
+        r"|sonnet-4-6|sonnet-4-6-1m|haiku-4-5)$"
     )
 
 
@@ -446,9 +449,9 @@ def test_the_model_is_translated_to_a_cli_id_on_the_way_out():
 
     ids = dict(DEFAULT_MODEL_IDS)
     assert _bare_plan(provider="anthropic", model="opus-1m", model_ids=ids).launch_args(
-    )[-1] == "claude-opus-4-6[1m]"
+    )[-1] == DEFAULT_MODEL_IDS["opus-1m"]
     assert _bare_plan(provider="anthropic", model="opus", model_ids=ids).launch_args(
-    )[-1] == "claude-opus-4-6"
+    )[-1] == DEFAULT_MODEL_IDS["opus"]
 
     # An unmapped name passes through — for anthropic that means a name the CLI
     # resolves natively (`fable`, measured 2026-08-29: no unrecognized_model and
@@ -568,12 +571,13 @@ def test_a_declared_anthropic_without_a_model_ids_block_launches_the_default_pin
     """AC-1 — the shipped default applies to a DECLARED anthropic that carries
     no block of its own. The default must reach the argv through resolve(),
     not through a code table at launch time."""
+    from set_orch.providers.defaults import DEFAULT_MODEL_IDS
     cfg = make(tmp_path)  # anthropic declared, no model_ids block
     plan = res.resolve(provider="anthropic", model="opus-1m", config=cfg)
-    assert plan.launch_args()[-1] == "claude-opus-4-6[1m]"
+    assert plan.launch_args()[-1] == DEFAULT_MODEL_IDS["opus-1m"]
     # the plan CARRIES the map, so `set-providers show` and the argv answer
     # from one resolved value rather than two lookups that can drift
-    assert plan.model_ids["sonnet"] == "claude-sonnet-4-6"
+    assert plan.model_ids["sonnet"] == DEFAULT_MODEL_IDS["sonnet"]
     # `fable` is deliberately absent from the default map (CLI-native,
     # measured 2026-08-29) — pass-through, not a missing entry
     fable = res.resolve(provider="anthropic", model="fable", config=cfg)
