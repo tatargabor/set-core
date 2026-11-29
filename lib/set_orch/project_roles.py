@@ -277,6 +277,12 @@ def _reaching(name: str, roles: dict, registry: dict, self_public: bool, vis: Vi
         f"change — goes with `--batch`: the fleet hands it to that project's desk together with the",
         "others, once a day or as soon as its desk is live, instead of starting a session for each.",
         f"`--batch release` waits for `{ASK_COMMAND} --flush <project>`, which you run at your release.",
+        "",
+        # B-276 (2026-11-29): a promised "tell X when …" sent as a broadcast FACT woke nobody, and
+        # a two-hop wait chain slept six hours. set-agent-comm 6ee45c4 added the declared wait.
+        "A notice somebody is waiting for (\"tell me when box1 is free\") goes ADDRESSED: `--to <their",
+        "seat>` or `--re <their request ts>` — a broadcast FACT wakes nobody. When you park on such a",
+        "promised notice, declare it: `sac focus --waiting-for \"<words>\"`, and a matching entry wakes you.",
     ]
     return lines
 
