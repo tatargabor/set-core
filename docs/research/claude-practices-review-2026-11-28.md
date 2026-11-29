@@ -131,6 +131,7 @@ to cause over-work than fix a stall. Giving Claude a check to pass is different.
 `keep-going` already stops on background work and on declared `NEED INPUT:`/`ALL DONE:`.
 Conditioning its "continue" on a failing check, rather than on the absence of a reason to stop,
 is the measured way to test that line. It is an owner rule (2026-09-21), so the owner decides.
+**Owner, 2026-11-29: „Később".** `keep-going` stays as it is for now.
 
 **More gates?** Not more in number. The existing ones need to be closed:
 - fail-closed (`onFailure: "block"`, F1);
@@ -165,16 +166,22 @@ is the measured way to test that line. It is an owner rule (2026-09-21), so the 
 4. ⏸ **The AI+ family rules get `paths:`** where a rule is about part of the tree. This is
    `migrate-rule-scope`'s job, done by the family's desks. The context-window page warns that a
    rule which must survive compaction should stay unscoped.
+   **Owner, 2026-11-29 (question relay): „Mehet".** It was already on the family board as
+   `p-rules-start-load` (aiplus-platform `dc8e4f6`), held for review. The go was passed on,
+   batched: engagement `e-f7bd44772247`.
 5. 📏 **Opus 5.5 `medium` vs `high` on real desk work.** For each arm, take output tokens per
    request, turns per finished task and gate pass rate over a week of one desk, at one effort
    per seat start (a mid-session switch rewrites the cache). Lower the machine default only if
    `medium` holds.
+   **Owner, 2026-11-29: „Maradjon high".** The default stays `high`, and no A/B run is
+   scheduled.
 6. 📏 **A `Stop`-hook done check in the trees that have a fast typecheck/test**, with `async:
    true` + `asyncRewake` for slow suites. Measure false blocks before rolling it out (the cap is
    8 consecutive blocks, `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`).
 7. 📏 **`if` filters on the git-only Bash hooks**, and a `--debug-file` measurement of what the
    `*`-matcher hooks cost per tool call.
 8. ⏸ **A CI leak-scan job** in each repo whose leak scan runs only in local hooks.
+   **Owner, 2026-11-29: „Később".** Parked, still open.
 9. ✅ **Delegation briefs carry objective, output format, tools/sources, boundaries; results
    come back as paths.** These are a guidance line in the agent-comm skill and in the
    framework's subagent briefs.
