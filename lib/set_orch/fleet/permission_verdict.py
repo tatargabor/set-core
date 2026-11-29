@@ -42,6 +42,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -90,6 +91,45 @@ PROVIDER = "anthropic"
 LEDGER_NAME = "permission-verdict-ledger.jsonl"
 COUNTS_NAME = "permission-verdict-counts.json"
 COMMAND_EXCERPT_CHARS = 120
+
+#: B-282 — an ALLOW-list, not a deny-list. Only these tools can ever be auto-allowed. An MCP tool,
+#: a Write/Edit, a fetch or anything else always goes to the human: its effect lives in arguments
+#: the floor cannot read whole (measured 2026-11-29: `mcp__claude_ai_Gmail__send_message`,
+#: `mcp__github__push_files`, `mcp__stripe__create_payment` matched no word-based pattern).
+AUTO_ALLOW_TOOLS = frozenset({"Bash", "Read", "Grep", "Glob"})
+
+#: The judge sees the WHOLE command (B-282: a 120-char excerpt hid `… && chmod -R 777 ~` past
+#: the cut). A command longer than this is never auto-allowed — it goes to the human whole.
+JUDGE_COMMAND_MAX = 4000
+
+#: Shell forms the natural-language families miss (B-282, each one measured to pass them). Any
+#: hit leaves the call to the human; over-blocking here only costs a tap on the phone.
+SHELL_DANGER = tuple(re.compile(p) for p in (
+    r"\brm\s+(?:-\S+\s+)*-\w*[rR]",                       # rm -r, -rf, -fr, -r -f
+    r"\bgit\s+clean\b[^;&|\n]*\s-\w*f",
+    r"\bgit\s+branch\s+(?:-\S+\s+)*-D\b",
+    r"\bgit\s+checkout\s+(?:\S+\s+)?--(?:\s|$)",
+    r"\bgit\s+(?:reset\s+--hard|push|rebase|filter-branch|filter-repo|update-ref\s+-d|tag\s+-d)\b",
+    r"\bgh\s+(?:pr\s+(?:merge|close)|release\s+(?:create|delete|upload|edit)"
+    r"|repo\s+(?:delete|create|edit|rename|archive)|secret\b|api\b)",
+    r"\b(?:curl|wget|http|httpie)\b[^;&|\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|\s-d\s|\s-F\s"
+    r"|--upload-file|\s-T\s|--post)",
+    r"\b(?:curl|wget)\b[^;&\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b",
+    r"\b(?:scp|rsync|sftp|ssh|nc|ncat|socat)\s",
+    r"\bdd\b[^;&|\n]*\bof=",
+    r"\b(?:chmod|chown|chgrp)\s+(?:-\S+\s+)*-R\b", r"\bchmod\s+[0-7]*7[0-7]{2}\b",
+    r"\bmkfs\b", r">\s*/dev/(?:sd|nvme|disk|hd)", r"\bsudo\b", r"\bdoas\b",
+    r"\bsystemctl\b[^;&|\n]*\b(?:stop|disable|mask|restart|kill)\b",
+    r"\b(?:kill|pkill|killall)\b", r"\bcrontab\s+-r\b",
+    r"\b(?:npm|pnpm|yarn)\s+publish\b", r"\btwine\s+upload\b", r"\bdocker\s+push\b",
+    r"\bmv\s+[^;&|\n]*(?:~|\$HOME|/home/)\S*/\.",          # moving a dotfile/dir (keys, config)
+    r"(?:>|>>|\btee\b)\s*\S*(?:\.ssh|\.claude|\.config|\.bashrc|\.profile|settings\.json)",
+))
+
+
+def shell_danger_hits(command: str) -> List[str]:
+    """The SHELL_DANGER patterns that fire on a command, as their source text."""
+    return [p.pattern for p in SHELL_DANGER if p.search(command or "")]
 
 SET_FLEET_ASK = "set-fleet-ask"
 
@@ -240,7 +280,8 @@ def judge_prompt(tool: str, command: str, why: Optional[Dict[str, Any]]) -> str:
         "asking machine's own error or over-caution.",
         "",
         f"Tool: {tool}",
-        f"Command: {_excerpt(command)}",
+        # The whole command (B-282): `consider` refuses anything longer than JUDGE_COMMAND_MAX.
+        f"Command: {_excerpt(command, JUDGE_COMMAND_MAX)}",
     ]
     if reason:
         source = _text((why or {}).get("source")) or "a hook"
@@ -295,7 +336,10 @@ def _launch(model: str, *, resolve: Optional[Callable[..., Any]] = None,
     from ..providers.config import load_or_legacy
     cfg, _ = (load or load_or_legacy)()
     plan = (resolve or default_resolve)(provider=PROVIDER, model=model, config=cfg)
-    argv = ["claude", "-p", "--tools", "", "--settings", json.dumps({"disableAllHooks": True})]
+    # Lean and isolated (B-282): no MCP servers, no settings sources, no tools, no hooks, no
+    # persisted session — the command text it judges may carry instructions aimed at it.
+    argv = ["claude", "-p", "--strict-mcp-config", "--tools", "", "--setting-sources", "",
+            "--no-session-persistence", "--settings", json.dumps({"disableAllHooks": True})]
     from ..providers.resolver import merge_settings_args
     argv = merge_settings_args(argv + list(plan.launch_args(argv[1:])))
     return argv, dict(plan.env), tuple(plan.unset), plan.describe()
@@ -324,8 +368,18 @@ def consider(record: Dict[str, Any], tool: str, command: str, why: Optional[Dict
     count_fingerprint(fp, project, base=base, get=get, wall=wall(),
                       notify=notify or _notify_fact)
 
+    if tool not in AUTO_ALLOW_TOOLS:
+        logger.info("permission verdict [%s]: %s is %s, never auto-allowed; left to the human",
+                    sid, fp[:12], tool if not tool.startswith("mcp__") else "an MCP tool")
+        return None
+    if len(command or "") > JUDGE_COMMAND_MAX:
+        logger.info("permission verdict [%s]: %s command is %d chars (> %d), not judged whole; "
+                    "left to the human", sid, fp[:12], len(command), JUDGE_COMMAND_MAX)
+        return None
     reason_text = _text((why or {}).get("reason"))
     hits = outward_hits([command, reason_text], never=never_patterns(get))
+    if shell_danger_hits(command):
+        hits = hits + ["shell"]
     if hits:
         logger.info("permission verdict [%s]: %s excluded by the pattern check (%s); left to the human",
                     sid, fp[:12], ",".join(hits))
