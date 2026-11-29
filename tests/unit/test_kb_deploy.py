@@ -115,11 +115,29 @@ def test_set_project_wires_deploy_kb_into_both_deploy_paths():
     directly after the skills/rules pass — and the DRY_RUN plan must name it
     too."""
     text = (REPO_ROOT / "bin" / "set-project").read_text()
-    assert re.search(
-        r'_deploy_skills "\$project_path"\n\s*_deploy_kb "\$project_path" \|\| \(\(_warnings\+\+\)\) \|\| true',
-        text,
-    ), "bin/set-project never calls _deploy_kb in the real deploy path"
-    assert re.search(
-        r'_deploy_skills "\$project_path"\n\s*_deploy_kb "\$project_path"\n',
-        text,
-    ), "the DRY_RUN plan does not report the kb step"
+    # B-275 (measured 2026-11-29): the regex demanded _deploy_kb DIRECTLY after
+    # _deploy_skills; the retirement pass put _retire_framework_files between them, and the
+    # suite went red on a clean tree. The promise is ORDER (skills/rules before kb), not
+    # adjacency — other subsystem steps may join the sequence.
+    kb = re.search(r'_deploy_kb "\$project_path" \|\| \(\(_warnings\+\+\)\) \|\| true', text)
+    assert kb, "bin/set-project never calls _deploy_kb in the real deploy path"
+    assert text.index('_deploy_skills "$project_path"') < kb.start(), \
+        "_deploy_kb must follow the skills/rules pass"
+    assert re.search(r'_deploy_kb "\$project_path"\n', text), \
+        "the DRY_RUN plan does not report the kb step"
+
+
+def test_a_tracked_file_under_set_does_not_duplicate_the_ignore_entry(tmp_path):
+    """B-268: `git check-ignore -q .set/` reports a path holding TRACKED content as not
+    ignored, so every init appended another '.set/' line. The guard now asks whether the
+    RULE exists (--no-index, with a probe inside the directory)."""
+    root = configured_project(tmp_path, "trackedset")
+    (root / ".set").mkdir()
+    (root / ".set" / "keep").write_text("tracked before the rule\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "-f", ".set/keep"], check=True, timeout=30)
+    first = run_deploy_kb(root)
+    assert first.returncode == 0, first.stderr
+    assert (root / ".gitignore").read_text() == ".env\n.set/\n"
+    second = run_deploy_kb(root)
+    assert second.returncode == 0, second.stderr
+    assert (root / ".gitignore").read_text() == ".env\n.set/\n", "no duplicate on re-deploy"

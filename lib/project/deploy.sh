@@ -359,7 +359,12 @@ _deploy_kb() {
     info "  kb skill + rule deploy via .claude/skills/set/ and .claude/rules/set-kb-search.md (provenance-guarded)"
 
     # AC: project without ignore entry — deploy adds it and reports it.
-    if git -C "$project_path" check-ignore -q .set/ 2>/dev/null; then
+    # B-268: the guard asks whether the RULE exists, not whether the path is currently
+    # ignored — `git check-ignore -q .set/` reports a path holding TRACKED content as not
+    # ignored, so a tree with one tracked file under .set/ got a second '.set/' line on
+    # every init. `--no-index` looks at the ignore rules alone; the probe names a file
+    # inside the directory so a rule for '.set/' itself matches too.
+    if git -C "$project_path" check-ignore -q --no-index .set/probe 2>/dev/null; then
         info "  .set/ already ignored — the kb index path is safe"
         return 0
     fi
