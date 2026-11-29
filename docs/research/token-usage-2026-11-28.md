@@ -340,6 +340,38 @@ owner, so it suits the per-task lane, not a fan-out. The set-* desks moved to GL
 this evening belong to another session's lane (check due 2026-12-05); these numbers were sent
 there.
 
+### The first night on GLM desks, reviewed (2026-11-29) — coding goes back to Opus/Sonnet
+
+The owner, before the result: *„ha elbuknak a glm kodok akkor visszatesszük őket csak reviewra meg
+kutatási feldatokra kodolasra meg csak opus és sonent."* The set-core, set-agent-comm and
+set-claude-handoff desks had run on GLM since the evening of 2026-11-28. Their commits carry the
+trailer `Claude Code <noreply@anthropic.com>`, with no model name; the shas match the GLM-model
+transcripts. Each of the 14 code commits got one independent Sonnet review in a scratch
+worktree at HEAD (`glm_night_review.py`; the review checks claims vs. delivery, fail direction,
+tests with the commit locally reverted, and later changes):
+
+| verdict | count | commits |
+|---|---|---|
+| defect | 5 | set-core `af27a910`, `1b339ff3`, `129495fe`, `20828d7a`; set-agent-comm `6ee45c4` |
+| minor issues | 8 | set-core `87c68ace`, `287c6095`, `ccecfd1e`, `76391b55`, `7a68c7e6`, `655961e0`; set-claude-handoff `ffcbaaa`, `15945c9` |
+| sound | 1 | set-claude-handoff `87b28ce` |
+
+**5 of the 14 were fail-open**, three of them in guards: the permission auto-allow floor (B-282;
+re-measured: `outward_hits()` is empty for an MCP mail send, a GitHub push and a Stripe payment),
+the agent push leak gate (B-283), and the stop-mark escape and armed-floor override in
+set-claude-handoff. Two "closed" bugs were not fixed on the production path (B-284, B-285), and one
+register entry was deleted rather than closed. Almost every commit's own tests failed without it,
+so the tests were real; what failed is the part the tests did not drive. That is the same pattern
+as B-255 in the benchmark, at a much higher rate. The permission verdict pass was switched off the
+same morning (nothing had been auto-allowed).
+
+**Decision (the owner's condition, met):** coding on the set-* desks goes back to Opus/Sonnet. GLM keeps
+bulk, mechanical steps whose output a command or Claude checks (gathering, condensing, scans,
+first drafts, test vectors). This session's objection is on the record: the benchmark ranks GLM
+LAST on review and investigation, and it failed open on verdicts. So "review" is not a GLM
+seat either, and the routing rule keeps verdicts on Sonnet/Opus. The studio was told the same
+by the owner directly.
+
 ## The plan, in order — reviewed 2026-11-28
 
 Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk.
