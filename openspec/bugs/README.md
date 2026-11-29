@@ -89,6 +89,13 @@ consumer's name, path, or content.
 - **fail direction:** noise. One failed engagement per tick continues, exactly what B-266 measured.
 - **fixed when:** a test drives the real `set_fleet_ask` failure text through `dispatch_ready` for two ticks and asserts one engagement.
 
+### B-287 — a relayed question that another PreToolUse hook denies loses the owner's channel answer, and the agent asks the identical question again
+- **state:** open.
+- **reported:** 2026-11-29 by the owner (*„van hogy egy kérdést 2x ad fel az auto relay... mar sokadjára latom"*), measured by this session.
+- **measured:** Claude Code runs every matching PreToolUse hook in parallel, and a deny from any of them wins. In one case on 2026-11-29: `AskUserQuestion` at 11:03:03 was relayed (`relay-894a5984-78a74cfa`), the owner answered on the channel at 11:07:39, and the tool result at the same second was another hook's deny (a family "search the knowledge base first" gate in the consumer's settings). The agent searched, then re-asked the identical text at 11:08:07, which was relayed again. Transcript scan over 7 days: **21** identical re-asks after an `AskUserQuestion` hook denial, all from that one gate. Of the 16 with timestamps, **11** were held by the relay for more than 30 s before the deny arrived. 4 of those 11 were released unanswered at 3300 s, and in the rest the owner's answer was discarded. The other 5 were denied at once. Recipe: pair each `AskUserQuestion` tool_use with its tool_result, keep the ones whose result is a `PreToolUse:AskUserQuestion hook error`, and match the next `AskUserQuestion` of the session on identical question text.
+- **fail direction:** the owner's work is wasted and the same question reaches the phone twice. An answer the owner gave never reaches the agent.
+- **fixed when:** an identical re-ask from the same session, within a window after the channel answered it, is answered from that stored answer without a second hand-over. A test drives deny → identical re-ask and asserts one hand-over and the stored answer returned. The consumer-side gate is asked separately: a "search first" nudge that denies in parallel with a holding hook should be advisory context, or decide before the relay holds.
+
 ### B-286 — `test_a_carrier_killed_mid_wait_removes_its_record` is flaky: the waiting record sometimes survives the carrier's kill
 - **state:** open.
 - **reported:** 2026-11-29 by this session, while fixing B-282.
