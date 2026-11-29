@@ -229,7 +229,8 @@ def test_the_measured_launch_parameters_come_from_the_configuration(tmp_path):
     cfg = make(tmp_path)
     plan = res.resolve(provider="glm", model="glm-5.3", config=cfg)
     assert plan.env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "900000"
-    assert plan.args == ("--autocompact", "700k")
+    assert plan.args[:2] == ("--autocompact", "700k")
+    # the rest is the B-272 model-steering override, asserted by its own tests below
 
 
 def test_the_resolver_reads_nothing_from_the_ambient_environment(tmp_path, monkeypatch):
@@ -706,3 +707,33 @@ def test_a_providers_own_env_key_is_not_unset(tmp_path):
     plan = res.resolve(provider="glm", model="glm-5.3", config=cfg)
     assert plan.env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "900000"
     assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in plan.unset
+
+
+def test_a_model_steering_key_is_neutralized_on_a_launch_on_another_provider(tmp_path):
+    """B-272: a machine-wide `CLAUDE_CODE_SUBAGENT_MODEL` naming an Anthropic id outranked
+    the GLM alias map, so GLM subagents asked the GLM endpoint for `claude-sonnet-5-5`.
+    Measured: the user settings env block refills an unset key, so the plan neutralizes
+    in BOTH layers — unset from the environment AND overridden via --settings."""
+    import json as _json
+    cfg = make(tmp_path)
+    plan = res.resolve(provider="glm", model="glm-5.3", config=cfg)
+    assert "CLAUDE_CODE_SUBAGENT_MODEL" in plan.unset
+    assert "--settings" in plan.args
+    i = plan.args.index("--settings")
+    assert _json.loads(plan.args[i + 1]) == {"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "glm-5.3-flash"}}
+
+
+def test_a_model_steering_key_passes_through_on_the_anthropic_provider(tmp_path):
+    cfg = make(tmp_path)
+    plan = res.resolve(provider="anthropic", model="sonnet", config=cfg)
+    assert "CLAUDE_CODE_SUBAGENT_MODEL" not in plan.unset
+    assert "--settings" not in plan.args
+
+
+def test_a_model_steering_key_the_provider_declares_is_delivered_not_unset(tmp_path):
+    cfg = make(tmp_path)
+    cfg.providers["glm"].env["CLAUDE_CODE_SUBAGENT_MODEL"] = "glm-5.3"
+    plan = res.resolve(provider="glm", model="glm-5.3", config=cfg)
+    assert plan.env["CLAUDE_CODE_SUBAGENT_MODEL"] == "glm-5.3"
+    assert "CLAUDE_CODE_SUBAGENT_MODEL" not in plan.unset
+    assert "--settings" not in plan.args

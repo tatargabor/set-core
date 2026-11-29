@@ -52,6 +52,7 @@ the work in a different frame, on a different bill, with nothing saying so.
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -93,6 +94,17 @@ FOREIGN_KEYS: Tuple[str, ...] = (
 SECRET_ENV_KEYS: Tuple[str, ...] = (
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+)
+
+#: Model-steering keys whose value names a MODEL, not a setting. `CLAUDE_CODE_SUBAGENT_MODEL`
+#: outranks the provider's alias map inside the child, so a machine-wide Anthropic id (B-272,
+#: user settings, 2026-11-28) made a GLM session's subagents ask the GLM endpoint for
+#: `claude-sonnet-5-5` — recorded as Sonnet work GLM answered. Removed on every provider that
+#: does not own the ids the key names, i.e. every non-`anthropic` one. Listed literally, never
+#: matched as a family: a `CLAUDE_CODE_*_MODEL` pattern would be a substring test wearing a
+#: rule's appearance (see `SECRET_ENV_KEYS`). A sibling key joins when someone measures it.
+MODEL_STEERING_KEYS: Tuple[str, ...] = (
+    "CLAUDE_CODE_SUBAGENT_MODEL",
 )
 
 
@@ -374,8 +386,25 @@ def resolve(
                         for k in other.env
                         if k not in declared.env and k not in emitted
                         and k not in FOREIGN_KEYS
-                        and k not in MODEL_ALIASES.values()})),
-        args=declared.args,
+                        and k not in MODEL_ALIASES.values()}))
+        # A model-steering key naming an Anthropic id is neutralized on every launch on a
+        # provider that does not own it (B-272): its source — user settings or a calling
+        # shell — is not distinguishable at launch time, and is deliberately not consulted.
+        # A provider that declares the key in its own `env` keeps it, as above.
+        + tuple(k for k in MODEL_STEERING_KEYS
+                if chosen != "anthropic" and k not in declared.env),
+        args=declared.args
+        # The OTHER half of the neutralization, measured (B-272): the user settings file's
+        # `env` block is applied after the process environment — an unset key is refilled
+        # from it, and a present process value is overwritten by it. Only a `--settings`
+        # JSON wins, so the override rides the plan's args: the key set to the provider's
+        # own model (its declared default, else the resolved one). `launch_args()` drops a
+        # declared flag the caller itself passed, so a caller's own --settings stays whole.
+        + tuple(flag
+                for k in MODEL_STEERING_KEYS
+                if chosen != "anthropic" and k not in declared.env
+                for flag in ("--settings",
+                             json.dumps({"env": {k: declared.default_model or chosen_model}}))),
         provenance=provenance,
         model_ids=declared.effective_model_ids(),
     )
