@@ -348,3 +348,11 @@ def test_the_handover_fact_does_not_close_the_request(tmp_path):
         handle.write("## 2026-11-24T09:10:00.000+01:00 — ANSWER (re: 2026-11-24T08:04:53.868+01:00)\nok\n")
     assert eng_mod.linked_reply("dm-a--b", "2026-11-24T08:04:53.868+01:00", "beta",
                                 store_root=root) == "2026-11-24T09:10:00.000+01:00"
+
+
+def test_the_desk_clock_of_a_released_hold_starts_at_the_release():
+    """B-280: a desk cannot have seen a held request before its release."""
+    held = eng(sent_at=NOW - 30_000, released_at=NOW - 90)
+    assert decide(held, row(last_movement_seconds=5)) == (tk.NONE, "moving")
+    assert decide(eng(sent_at=NOW - 30_000), row(last_movement_seconds=5)) == (tk.INTERRUPT, "past-ceiling")
+    assert "open for 1 min" in tk.interrupt_line(held, "past-ceiling", now=NOW)

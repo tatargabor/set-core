@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-280 — a request released from a batch hold is interrupted as "past-ceiling" moments after its desk starts on it, because the desk clock counted the hold
+- **state:** fixed (this commit). `release()` stores `released_at`, and the takeover's desk-side clocks (idle-not-woken, past-ceiling, the minutes in the interrupt line) start there. The claim grace keeps the send time on purpose: a released hold gets no second grace (fleet-ask-batch).
+- **reported:** 2026-11-29 by the user (*„ellenőrizd a relation map-et is esetleg elárul-e hibát"*): the map showed "waiting · 8h" on a request flushed minutes earlier.
+- **measured:** `journalctl --user` 07:31:29: `fleet takeover: e-96e1c4f5f09a -> interrupt (past-ceiling; desk=set-agent-comm-desk moved=31.5 cpu=6.1%)`. The request was sent at 23:13, held (`hold_mode: daily`), flushed at 07:30, and the desk had started on it about 90 s before. `decide()` took `age = now - sent_at` (`lib/set_orch/fleet/takeover.py`), so every held request was over the 30-minute ceiling the moment it was released.
+- **fail direction:** a working desk's turn is cut with Esc on every batch release, which costs a turn and can lose work in flight. Nothing is lost silently, but the escalation fires on healthy work.
+- **fixed when:** `tests/unit/test_fleet_ask_batch.py::test_a_request_held_overnight_is_not_past_the_ceiling_when_its_desk_starts_on_it` and `tests/unit/test_fleet_takeover.py::test_the_desk_clock_of_a_released_hold_starts_at_the_release` pass. Both fail on the previous `engagement.py` and `takeover.py`, checked with a pathspec stash. The map's age label still counts from the send, and that is the asker's wait, so it is honest. The spec (`engagement-takeover`: "older than the hard ceiling") is read as the time since the desk could see the request.
+
 ### B-279 — `sac send` into a pair room the sender is not part of succeeds, and then the sender's `sac wait` dies on that room
 - **state:** open; set-agent-comm's (`bin/sac.mjs` send and wait).
 - **reported:** 2026-11-29 by this session, while waking a stalled agent for B-276.

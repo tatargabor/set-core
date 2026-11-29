@@ -218,6 +218,10 @@ def _normalise(raw: Any) -> Optional[Dict[str, Any]]:
         "hold_mode": raw.get("hold_mode") if raw.get("hold_mode") in HOLD_MODES else None,
         "hold_until": raw.get("hold_until") if isinstance(raw.get("hold_until"), (int, float))
         and not isinstance(raw.get("hold_until"), bool) else None,
+        # B-280: when a held request was released. A desk cannot have seen it earlier, so the
+        # takeover's clocks for the desk (idle-not-woken, past-ceiling) start here, not at send.
+        "released_at": raw.get("released_at") if isinstance(raw.get("released_at"), (int, float))
+        and not isinstance(raw.get("released_at"), bool) else None,
     }
 
 
@@ -371,7 +375,7 @@ class EngagementStore:
 
     def release(self, engagement_id: str) -> Optional[Dict[str, Any]]:
         """`held` → an unclaimed `open`: the round's claim pass gives it a desk."""
-        return self._transition(engagement_id, ("held",), state="open")
+        return self._transition(engagement_id, ("held",), state="open", released_at=self._clock())
 
     def flush(self, project: str) -> List[str]:
         """Make every held request for `project` due now. Returns their ids."""

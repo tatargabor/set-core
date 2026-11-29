@@ -129,6 +129,19 @@ def _number(value: Any) -> Optional[float]:
     return float(value)
 
 
+def _desk_clock_start(engagement: Dict[str, Any], now: float) -> float:
+    """When the desk could first have seen the request (B-280).
+
+    A request released from a hold reached no desk before its release, so the desk-side
+    clocks start there. Measured 2026-11-29: a request sent at 23:13 and held until a flush at
+    07:30 was interrupted as "past-ceiling" 90 s after its desk started on it, because the
+    clock ran from the send. The claim grace keeps using the send time on purpose: a released
+    request has waited already and gets no second grace (fleet-ask-batch).
+    """
+    return (_number(engagement.get("released_at")) or _number(engagement.get("sent_at"))
+            or _number(engagement.get("opened_at")) or now)
+
+
 def decide(engagement: Dict[str, Any], desk_row: Optional[Dict[str, Any]], *,
            cpu_percent: Any, asking: int, now: float, b: Bounds) -> Tuple[str, str]:
     """(decision, why) for one OPEN engagement. Pure.
@@ -158,7 +171,7 @@ def decide(engagement: Dict[str, Any], desk_row: Optional[Dict[str, Any]], *,
     busy = cpu_percent is not None and cpu_percent >= b.cpu_percent
     stalled = moved is not None and moved > b.stall_seconds and not busy
     basis = "movement+cpu" if cpu_percent is not None else "movement-only"
-    started = _number(engagement.get("sent_at")) or _number(engagement.get("opened_at")) or now
+    started = _desk_clock_start(engagement, now)
     age = now - started
     nudged = _number(engagement.get("nudged_at"))
 
@@ -257,7 +270,7 @@ class CpuSampler:
 def interrupt_line(engagement: Dict[str, Any], why: str, *, now: float) -> str:
     """The one line typed into the desk. Pointers only — never the request's text."""
     room, ts, asker = engagement.get("room"), engagement.get("ts"), engagement.get("asker") or "another agent"
-    started = _number(engagement.get("sent_at")) or _number(engagement.get("opened_at")) or now
+    started = _desk_clock_start(engagement, now)
     minutes = max(1, int((now - started) // 60))
     if why == "past-ceiling":
         head = (f"[fleet] The request in bus room {room} at {ts} from {asker} has been open for "

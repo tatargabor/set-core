@@ -259,3 +259,23 @@ def test_a_released_hold_gets_a_desk_even_if_a_live_session_read_it(tmp_path):
         b=B, clock=lambda: r.now, seen=lambda *a: "beta#0000aaaa")
     out = watch.run()
     assert out[0]["decision"] == tk.START and r.engagements.get(rec["id"])["desk_seat"] == "beta#0000eeee"
+
+
+def test_a_request_held_overnight_is_not_past_the_ceiling_when_its_desk_starts_on_it(tmp_path):
+    """B-280, measured 2026-11-29: sent 23:13, held until a 07:30 flush, interrupted as
+    "past-ceiling" 90 s after its desk took it, because the desk clock ran from the send."""
+    r = Round(tmp_path, NOW - 8 * 3600)
+    rec = hold(r.engagements, room="dm-alpha--beta", ts=iso(30))
+    assert r.engagements.get(rec["id"])["sent_at"] == NOW - 8 * 3600
+    r.now = NOW
+    r.engagements.flush("beta")
+    released, out = r.run([desk_row()])
+    assert released == [rec["id"]] and out[0]["decision"] == tk.ASSIGN
+    assert r.engagements.get(rec["id"])["released_at"] == NOW
+    r.now = NOW + 90
+    _, out = r.run([desk_row(last_movement_seconds=3.0)])
+    assert out[0]["decision"] == tk.NONE, out
+    # the ceiling still applies, counted from the release
+    r.now = NOW + B.ceiling_seconds + 60
+    _, out = r.run([desk_row(last_movement_seconds=3.0)])
+    assert (out[0]["decision"], out[0]["why"]) == (tk.INTERRUPT, "past-ceiling")
