@@ -772,6 +772,42 @@ def test_a_static_dispatch_failure_is_held_not_re_sent_every_tick(base):
     assert len(asked) == 2
 
 
+def test_the_real_asker_s_refusal_text_is_held_too(base, monkeypatch):
+    """B-284: the test above fakes the reason as the bare code; the real set-fleet-ask prints
+    `not sent — not-on-bus: <detail>` (measured live 2026-11-29), which the first hold never
+    matched, so production re-sent on every tick. Drive the REAL `set_fleet_ask` parser."""
+    import subprocess as sp
+    refusal = ("not sent — not-on-bus: set-claude-handoff is not enrolled on the bus; "
+               "enrol it (`sac install` in the project)\n")
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        return sp.CompletedProcess(argv, 1, stdout="", stderr=refusal)
+
+    monkeypatch.setattr(wd_dispatch.subprocess, "run", fake_run)
+    s = _store_with(base, f())
+    fp = fingerprint("p", "s1")
+    _real(s, fp)
+    for t in (0, 300, 3600):
+        wd_dispatch.dispatch_ready(s, now=NOW + t, get=cfg(), asker=wd_dispatch.set_fleet_ask)
+    assert len(calls) == 1, f"re-sent on every tick: {len(calls)} asks"
+    assert s.findings[fp]["dispatch"]["state"] == "held"
+
+
+@pytest.mark.parametrize("reason,want", [
+    ("not sent — not-on-bus: x is not enrolled on the bus", "not-on-bus"),
+    ("held: not-on-bus", "not-on-bus"),
+    ("not-on-bus", "not-on-bus"),
+    ("not sent — the bus refused the send to x#ab12", None),
+    ("send-failed", None),
+    ("TimeoutExpired", None),
+    ("", None),
+])
+def test_static_failure_reads_the_code_inside_the_text(reason, want):
+    assert wd_dispatch.static_failure(reason) == want
+
+
 def test_a_transient_dispatch_failure_still_uses_the_cooldown(base):
     """A send that failed for a transient reason (the bus hiccuped) is not a static hold —
     the ordinary cooldown governs the retry."""

@@ -83,7 +83,7 @@ consumer's name, path, or content.
 - **fixed when:** the gate resolves the push URL the way git does (`get-url --push`, `pushRemote` → `pushDefault` → upstream, `--repo=`), and a test holds each of the four shapes as a block while B-271's private-origin case still passes.
 
 ### B-284 — B-266's hold never fires in production: it matches the bare reason `not-on-bus`, the real asker reports `not sent — not-on-bus: …`
-- **state:** open. B-266 is marked closed (`906f0fe1`) on a test that fakes the reason string.
+- **state:** fixed 2026-11-29 (this commit). `static_failure()` reads the reason code inside `not sent — <code>: <detail>` and `held: <code>`. A new test drives the REAL `set_fleet_ask` with the refusal text measured live today. Three ticks gave **3 asks** with `dispatch.py` stashed by pathspec (the production bug reproduced) and 1 with the fix. The old bare-string test passes either way, which is why it never caught this. Watchdog suite: 75 passed. Was: B-266 marked closed (`906f0fe1`) on a test that faked the reason string.
 - **reported:** 2026-11-29 by an independent Sonnet review of `20828d7a`, checked by this session in the code.
 - **measured:** `lib/set_orch/fleet_watchdog/dispatch.py:121` matches `reason in (r, f"held: {r}")`. `lib/set_orch/fleet/ask_cli.py:154` prints `not sent — {reason}: {detail}`. The test feeds `{"reason": "not-on-bus"}` (`tests/unit/test_fleet_watchdog.py:762`), a shape the real asker never returns.
 - **fail direction:** noise. One failed engagement per tick continues, exactly what B-266 measured.

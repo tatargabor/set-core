@@ -101,6 +101,19 @@ def engagement_id(stdout: str) -> Optional[str]:
     return None
 
 
+# The reason CODE inside what set-fleet-ask prints on a refusal: `not sent — not-on-bus: <detail>`
+# (ask_cli.py), or the held record's own `held: not-on-bus`. B-284: the first hold matched only the
+# bare code, which the real asker never prints, so in production every tick re-sent anyway.
+_REASON_CODE_RX = re.compile(r"^(?:held:\s*)?(?:not sent\s*[—-]\s*)?([a-z][a-z0-9-]*)(?::|\s|$)")
+
+
+def static_failure(reason: str) -> Optional[str]:
+    """The static failure code a dispatch reason carries, or None."""
+    m = _REASON_CODE_RX.match((reason or "").strip())
+    code = m.group(1) if m else None
+    return code if code in STATIC_FAILURES else None
+
+
 def holdback(rec: Dict[str, Any], store: Store, now: float, daily: int) -> Optional[str]:
     """Why this finding may not be dispatched now, or None. Holds in every mode.
 
@@ -117,8 +130,7 @@ def holdback(rec: Dict[str, Any], store: Store, now: float, daily: int) -> Optio
     # The static-failure hold survives its own recording: `dispatch_ready` writes the held
     # state back as `{"state": "held", "reason": "held: <why>"}`, so both the failed record
     # and the held record it became must keep holding (measured by this change's own test).
-    reason = str(d.get("reason") or "")
-    static = next((r for r in STATIC_FAILURES if reason in (r, f"held: {r}")), None)
+    static = static_failure(str(d.get("reason") or ""))
     if static is not None and now - float(d.get("at") or 0) < STATIC_FAILURE_HOLD_S:
         return f"held: {static}"
     last = d.get("last_dispatched_at")
