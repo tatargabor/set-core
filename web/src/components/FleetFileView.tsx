@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ChevronDown, ChevronRight, Expand, ExternalLink, EyeOff, File as FileIcon, Maximize2, Minimize2,
+  BookOpen, ChevronDown, ChevronRight, Code2, Expand, ExternalLink, EyeOff, File as FileIcon, Maximize2, Minimize2,
   PanelLeftClose, PanelLeftOpen, RefreshCw, Save, Shrink, WrapText, X,
 } from 'lucide-react'
 
@@ -9,6 +9,10 @@ import { classifyLoadFailure, type LoadFailure } from '../lib/buildFreshness'
 import { DOCK_CONTROLS, IconButton } from './TileControls'
 import FleetSplitter from './FleetSplitter'
 import type { DockEdge } from '../lib/fleetDocks'
+
+/* The Markdown renderer arrives on first use, like the editor: most opens are
+   not Markdown, and the dashboard's first paint should not carry it. */
+const MarkdownView = lazy(() => import('./MarkdownView'))
 
 /**
  * The file view — a project's structure on the left, one file on the right.
@@ -373,6 +377,14 @@ export default function FleetFileView({ root, projectName, request, initial, onC
     ask for the ruler to stop matching, so wrapping is something they turn on.
   */
   const [wrap, setWrap] = useState(() => remembered(WRAP_KEY, false))
+  /*
+    A Markdown file's two views — asked for 2026-11-29: a document opened from a
+    link should be READ, not shown as source. Rendered by default; the source
+    when the reference named a line, because the line marker lives in the
+    editor. Reset on every open (see `load`), never stored: it is a property of
+    this opening, not a preference about the reader.
+  */
+  const [mdSource, setMdSource] = useState(false)
   const [showIgnored, setShowIgnored] = useState(() => remembered(IGNORED_KEY, false))
   useEffect(() => { remember(WRAP_KEY, wrap) }, [wrap])
   useEffect(() => { remember(IGNORED_KEY, showIgnored) }, [showIgnored])
@@ -540,6 +552,7 @@ export default function FleetFileView({ root, projectName, request, initial, onC
 
   const load = useCallback(async (path: string, line?: number) => {
     setOpened({ kind: 'loading', path })
+    setMdSource(line !== undefined)
     setSave({ kind: 'idle' })
     // The mark follows the LAST act. Leaving a revealed directory marked while
     // a file opens would put two current positions on one list.
@@ -732,6 +745,13 @@ export default function FleetFileView({ root, projectName, request, initial, onC
   }, [opened, readRoot, text])
 
   const openPath = opened.kind === 'none' ? null : opened.path
+  const isMarkdown = opened.kind === 'open' && languageOf(opened.path) === 'markdown'
+  const showRendered = isMarkdown && !mdSource
+  /* The editor is unmounted while the document is rendered; a handle to the
+     disposed one must not be driven by the line-jump effect. */
+  useEffect(() => {
+    if (showRendered) { editorRef.current = null; markRef.current = null }
+  }, [showRendered])
 
   /**
    * WHERE THE READER IS in the structure — the open file, or a revealed
@@ -911,6 +931,17 @@ export default function FleetFileView({ root, projectName, request, initial, onC
                 : 'hide the file list — whatever is open takes its width'}
             onClick={() => setTreeHidden(v => !v)}
           />
+          {isMarkdown && (
+            <IconButton
+              icon={mdSource ? BookOpen : Code2}
+              testId="file-md-view"
+              mark={{ 'data-fleet-file-md-view': mdSource ? 'source' : 'rendered' }}
+              label={mdSource
+                ? 'read it rendered — headings, lists, tables and links drawn'
+                : 'show the Markdown source in the editor'}
+              onClick={() => setMdSource(v => !v)}
+            />
+          )}
           <IconButton
             icon={WrapText}
             testId="file-wrap"
@@ -1233,7 +1264,11 @@ export default function FleetFileView({ root, projectName, request, initial, onC
                   this file is empty
                 </div>
               )}
-              {ready && MonacoRef.current ? (
+              {showRendered ? (
+                <Suspense fallback={<div className="p-2 text-xs text-fg-ghost">loading the reader…</div>}>
+                  <MarkdownView text={text} path={opened.path} onOpenFile={openFile} />
+                </Suspense>
+              ) : ready && MonacoRef.current ? (
                 <MonacoRef.current
                   height="100%"
                   theme="vs-dark"

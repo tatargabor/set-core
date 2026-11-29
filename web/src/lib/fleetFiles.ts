@@ -960,3 +960,32 @@ export function fileToOpen(requested: FileRef, remembered?: FileRef | null): Fil
   if (requested.path) return requested
   return remembered ?? requested
 }
+
+/**
+ * Resolve a link found inside a project document to a project-relative path.
+ *
+ * `fromPath` is the document's own project-relative path; `href` is what its
+ * link says. A `#fragment` and a `?query` are dropped, a leading `/` means the
+ * project root, and `.`/`..` are folded. A link that climbs ABOVE the root
+ * answers `null` — the panel reads one project and must not be talked out of it
+ * by a document's `../../..`. Absolute URLs (`https:`, `mailto:` …) and a bare
+ * fragment are not file links and also answer `null`.
+ */
+export function resolveRelativeLink(fromPath: string, href: string): string | null {
+  if (!href || href.startsWith('#') || /^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith('//')) return null
+  let target = href.split('#')[0].split('?')[0]
+  if (!target) return null
+  try { target = decodeURIComponent(target) } catch { /* keep it as written */ }
+  const base = target.startsWith('/') ? [] : fromPath.split('/').slice(0, -1)
+  const parts = [...base]
+  for (const seg of target.split('/')) {
+    if (seg === '' || seg === '.') continue
+    if (seg === '..') {
+      if (parts.length === 0) return null
+      parts.pop()
+      continue
+    }
+    parts.push(seg)
+  }
+  return parts.length ? parts.join('/') : null
+}
