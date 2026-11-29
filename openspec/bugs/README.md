@@ -68,6 +68,34 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-282 — the permission verdict pass's "never auto-allow" floor misses MCP tool names and common destructive shell forms, and its judge sees only a 120-char excerpt
+- **state:** open. **Mitigated 2026-11-29 ~11:20:** `permission_verdict.enabled` switched from `true` to `false` in local config (`set-config set permission_verdict.enabled false`; `permission_verdict.enabled()` → `False`). Until then 3 asks had reached it, all excluded by the pattern check and left to the human (`relay.log`, `permission-verdict-counts.json`), so nothing had been auto-allowed.
+- **reported:** 2026-11-29 by an independent Sonnet review of `af27a910` (the owner asked for a check of the night's GLM-written commits), re-measured by this session.
+- **measured:** `outward_hits([...])` returns `[]` for `mcp__claude_ai_Gmail__send_message`, `mcp__github__push_files`, `mcp__stripe__create_payment`, `rm -fr /x` and `gh pr merge 3`, and `['push']` for `git push origin main`. The word-start lookbehind in `lib/set_orch/fleet/auto_answer.py:497` treats `_` as a word character. The judge sees `_excerpt` (120 chars, `permission_verdict.py:243`), a Write/Edit path without its content, or a bare MCP tool name. It also runs without `--strict-mcp-config` / `--setting-sources ''` (`permission_verdict.py:298`).
+- **fail direction:** ALLOW. Once enabled, an outward or destructive call rests on a model's guess about input it cannot see.
+- **fixed when:** the floor matches the tool name AND the full arguments (MCP `send|push|payment|delete|merge|publish|create_*`, the `rm -r -f` / `git clean -fdx` / `git branch -D` / `gh pr merge` / `curl -X POST` / `curl|sh` forms), the judge sees the whole input, the launch is lean, and a test holds each of the measured misses as a block. Re-enable only after that.
+
+### B-283 — the agent push gate judges the fetch URL and the upstream, not the remote git actually pushes to (B-271's fix opened four push shapes)
+- **state:** open. A regression from `1b339ff3` (B-271). The git pre-push hook layer still sees the real target URL, so a human push stays guarded. The agent-side PreToolUse gate is the one that opens.
+- **reported:** 2026-11-29 by an independent Sonnet review of `1b339ff3`.
+- **measured:** `bin/set-hook-leakscan` `url_of()` runs `git remote get-url <name>` without `--push`. `--repo=` is skipped as an option (`:276-283`) and `@{u}` is used instead of `pushRemote` / `pushDefault` (`:303-310`). The reviewer's probes: `remote.origin.pushurl` set, `-c remote.origin.pushurl=…`, `remote.pushDefault=mirror`, and `git push --repo=mirror` with an upstream all exit 0, where the old aggregate blocked them.
+- **fail direction:** ALLOW, on the leak gate of a public repository.
+- **fixed when:** the gate resolves the push URL the way git does (`get-url --push`, `pushRemote` → `pushDefault` → upstream, `--repo=`), and a test holds each of the four shapes as a block while B-271's private-origin case still passes.
+
+### B-284 — B-266's hold never fires in production: it matches the bare reason `not-on-bus`, the real asker reports `not sent — not-on-bus: …`
+- **state:** open. B-266 is marked closed (`906f0fe1`) on a test that fakes the reason string.
+- **reported:** 2026-11-29 by an independent Sonnet review of `20828d7a`, checked by this session in the code.
+- **measured:** `lib/set_orch/fleet_watchdog/dispatch.py:121` matches `reason in (r, f"held: {r}")`. `lib/set_orch/fleet/ask_cli.py:154` prints `not sent — {reason}: {detail}`. The test feeds `{"reason": "not-on-bus"}` (`tests/unit/test_fleet_watchdog.py:762`), a shape the real asker never returns.
+- **fail direction:** noise. One failed engagement per tick continues, exactly what B-266 measured.
+- **fixed when:** a test drives the real `set_fleet_ask` failure text through `dispatch_ready` for two ticks and asserts one engagement.
+
+### B-285 — B-272's subagent-model override is lost on GLM fleet starts that carry a mandate, and B-272's register entry was deleted instead of closed
+- **state:** open.
+- **reported:** 2026-11-29 by an independent Sonnet review of `129495fe` + `26054eee`.
+- **measured:** the plan's `--settings` (the override) is followed by the mandate's own `--settings` (`lib/set_orch/fleet/ownerd.py:673` then `:683-689`; resume `:798` then `:812-815`; `mandate_delivery.py:110`). The CLI keeps only the last `--settings`. Adding `--settings` to `plan.args` also couples it to `launch_args`' all-or-nothing rule: a caller's `--settings` drops `--autocompact`, and a caller's `--autocompact` drops the override (`resolver.py:185-187`). Separately, `grep -n '^### B-272' openspec/bugs/README.md` returns nothing: the heading was removed in `093b923e`, against this file's "closed, never deleted" rule.
+- **fail direction:** a GLM subagent recorded as `claude-sonnet-5-5` again. Measurements by model name lie, which is exactly what B-272 was about.
+- **fixed when:** the override survives a mandate start and a resume (one merged `--settings`), a test holds both, and B-272 is restored here as a closed entry citing `129495fe` and this one.
+
 ### B-281 — the wait detector reads a `WAITING ON:` reload line as a wait on the owner and tells the session to re-ask a question it does not have
 - **state:** fixed 2026-11-29. `lib/set_orch/fleet/wait_detect.py` `declares_non_owner_wait()`: a turn whose first non-empty line is `WAITING ON:`, with no `NEED INPUT:` line anywhere, is recorded SELF without the classifier. A new test with the real message fails without the fix (1 failed, 37 passed with `wait_detect.py` stashed by pathspec) and passes with it (38 passed). Three negative cases still go to the classifier: the marker beside `NEED INPUT:`, the marker not on the first line, and the marker inside prose.
 - **reported:** 2026-11-29 by this session, from its own Stop hook.
