@@ -617,6 +617,16 @@ def check_watchdog(ctx: Context, now: Optional[float] = None) -> Check:
         return Check("fleet", "watchdog", "fail", f"set-watchdog.timer is installed but {(so or '?').strip()}",
                      sh("systemctl --user enable --now set-watchdog.timer"))
     last = _last_watchdog_tick(ctx)
+    # B-294: the watchdog's own doctor-delta probe runs this check from INSIDE a tick, whose
+    # record is written only when the tick ends. Without this, the first tick after a machine
+    # was off judged the watchdog by the tick before the downtime and reported it stale.
+    running = ctx.env.get("SET_WATCHDOG_TICK_AT")
+    try:
+        running_at = float(running) if running else None
+    except ValueError:
+        running_at = None
+    if running_at is not None and (last is None or running_at > float(last["at"])):
+        last = dict(last or {}, at=running_at)
     if last is None:
         return Check("fleet", "watchdog", "fail", "the timer is active but no tick was ever recorded",
                      sh("journalctl --user -u set-watchdog.service -n 30"))

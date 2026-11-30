@@ -871,3 +871,22 @@ def test_a_timeout_is_not_retried(monkeypatch):
     monkeypatch.setattr(P.time, "sleep", lambda s: None)
     ok, _ = P.fleet_payload(Context(now=NOW, get=cfg()))
     assert not ok and len(calls) == 1
+
+
+def test_doctor_delta_tells_the_doctor_a_tick_is_running(monkeypatch):
+    """B-294: set-doctor runs inside the tick, so it must be told the tick exists."""
+    import json as _json
+    import subprocess as _sp
+    seen = {}
+
+    class R:
+        stdout = _json.dumps({"checks": []})
+
+    def fake_run(cmd, **kw):
+        seen.update(kw.get("env") or {})
+        return R()
+
+    monkeypatch.setattr(_sp, "run", fake_run)
+    from set_orch.fleet_watchdog import probes as _P
+    assert _P._doctor_records() == []
+    assert float(seen["SET_WATCHDOG_TICK_AT"]) > 0

@@ -555,7 +555,10 @@ DOCTOR_TIMEOUT_S = 240
 
 
 def _doctor_records() -> List[Dict[str, Any]]:
-    res = subprocess.run(["set-doctor", "--json"], capture_output=True, text=True, timeout=DOCTOR_TIMEOUT_S)
+    # B-294: this call runs inside a tick, so the tick itself is proof the watchdog ticks.
+    env = dict(os.environ, SET_WATCHDOG_TICK_AT=repr(time.time()))
+    res = subprocess.run(["set-doctor", "--json"], capture_output=True, text=True,
+                         timeout=DOCTOR_TIMEOUT_S, env=env)
     data = json.loads(res.stdout)
     return [r for r in data.get("checks") or [] if isinstance(r, dict)]
 

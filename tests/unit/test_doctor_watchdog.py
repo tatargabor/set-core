@@ -84,3 +84,21 @@ def test_a_fleet_ok_renders_too_b264(tmp_path, active):
     c = ck.check_watchdog(ctx_at(tmp_path), now=NOW)
     out = render_text(ctx_at(tmp_path), [c], show_all=False)
     assert "ok" in out and "watchdog" in out
+
+
+def test_a_running_tick_counts_as_the_freshest_tick(tmp_path, active):
+    """B-294: the first tick after a machine was off runs this check from inside itself;
+    the tick before the downtime is hours old, but the running tick proves the watchdog ticks."""
+    install_timer(tmp_path)
+    write_tick(tmp_path, NOW - 11 * 3600)
+    ctx = ck.Context(root=str(tmp_path), home=str(tmp_path),
+                     env={"PATH": "/usr/bin", "SET_WATCHDOG_TICK_AT": repr(NOW - 5)})
+    c = ck.check_watchdog(ctx, now=NOW)
+    assert c.status == "ok", c.detail
+
+
+def test_without_a_running_tick_the_same_log_is_still_stale(tmp_path, active):
+    """B-294 control: a plain `set-doctor` on a machine whose watchdog stopped still fails."""
+    install_timer(tmp_path)
+    write_tick(tmp_path, NOW - 11 * 3600)
+    assert ck.check_watchdog(ctx_at(tmp_path), now=NOW).status == "fail"
