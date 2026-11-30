@@ -11,7 +11,22 @@
 export interface DetailReference {
   kind: string | null
   quote: string | null
+  /** As the channel shows it: relative to the call's tree, `~/…` outside it. */
   path: string | null
+  /** relay-decider-citations: what the citation rests on, from the path's shape (`source_class`). */
+  source: string
+  decision: boolean
+  /** The decision-time check: true = verbatim, false = did not check out, null = never checked. */
+  checked: boolean | null
+  check_reason: string
+  /** Inside the call's tree, so the fleet's file view can open it. */
+  in_tree: boolean
+  /** Read when the detail was asked for, never stored: where the quote sits now. */
+  line: number | null
+  end: number | null
+  first: number | null
+  context: string[]
+  locate_note: string
 }
 
 export interface DetailQuestion {
@@ -25,12 +40,16 @@ export interface DetailQuestion {
   choice: string | null
   tier: string | null
   confidence: number | null
+  /** The decider's own one-line reason for its proposal. */
+  note: string
   references: DetailReference[]
 }
 
 export interface RelayDetail {
   id: string
   project: string | null
+  /** The asking session's working directory — a citation's path is relative to it. */
+  root: string | null
   kind: string
   questions: number | null
   seconds: number | null
@@ -62,6 +81,7 @@ export function parseDetail(d: unknown): RelayDetail | null {
   return {
     id: o.id,
     project: strOrNull(o.project),
+    root: strOrNull(o.root),
     kind: str(o.kind) || 'question',
     questions: num(o.questions),
     seconds: num(o.seconds),
@@ -81,8 +101,17 @@ export function parseDetail(d: unknown): RelayDetail | null {
         choice: strOrNull(q.choice),
         tier: strOrNull(q.tier),
         confidence: num(q.confidence),
+        note: str(q.note),
         references: (Array.isArray(q.references) ? q.references : []).map((r: Record<string, unknown>) => ({
           kind: strOrNull(r.kind), quote: strOrNull(r.quote), path: strOrNull(r.path),
+          source: str(r.source) || (r.kind === 'operator' ? 'operator' : 'file'),
+          decision: r.decision === true,
+          checked: typeof r.checked === 'boolean' ? r.checked : null,
+          check_reason: str(r.check_reason),
+          in_tree: r.in_tree === true,
+          line: num(r.line), end: num(r.end), first: num(r.first),
+          context: Array.isArray(r.context) ? r.context.filter((x): x is string => typeof x === 'string') : [],
+          locate_note: str(r.locate_note),
         })),
       })),
     } : null,

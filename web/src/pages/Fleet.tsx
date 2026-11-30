@@ -2661,6 +2661,9 @@ export default function Fleet() {
     revealDirectory(root, path, from)
   }, [latestOn, revealDirectory])
 
+  /* relay-decider-citations: the roots a citation can open in — the projects on the screen. */
+  const relayRoots = useMemo(() => (data?.projects ?? []).map(p => p.root).filter((r): r is string => !!r), [data])
+
   /** Close it: the panel stops existing, wherever it was. */
   const closeFiles = useCallback((root: string) => {
     setFilesOpen(prev => {
@@ -3913,7 +3916,8 @@ export default function Fleet() {
         {/* The question relay: while it is on, agents' blocking questions go to the chat
             channel. Beside the PM switch because both are machine-wide modes; the count
             of questions waiting on the channel rides on it, closed. */}
-        <FleetRelay />
+        <FleetRelay roots={relayRoots}
+                    onOpenFile={(root, path, line) => openFileFor(root, line === null ? { path } : { path, line })} />
         {/* Automatic answers (fleet-auto-answer): on/off and the count of proposals that
             will be written unless somebody answers; the panel floats like the map's. */}
         <FleetAutoAnswer />

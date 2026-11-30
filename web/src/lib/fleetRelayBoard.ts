@@ -9,7 +9,7 @@
  */
 
 import type { WaitingQuestion } from './fleetRelay'
-import type { DetailQuestion, RelayDetail } from './fleetRelayTeach'
+import type { DetailQuestion, DetailReference, RelayDetail } from './fleetRelayTeach'
 
 export interface BoardChoice {
   /** What is sent — exactly the option text, so the agent sees its own option back. */
@@ -213,4 +213,77 @@ export function statusCounts(statuses: RowStatus[]): { key: RowStatusKey; icon: 
       return { key, label, n: hit.length, icon: hit[0]?.icon ?? '', tone: hit[0]?.tone ?? 'muted' }
     })
     .filter(c => c.n > 0)
+}
+
+
+// --------------------------------------------------------------------------- citations
+//
+// relay-decider-citations. Owner, 2026-11-30: „ki tudnánk írani a javaslatnál hogy miért ez a
+// javaslat és mi a hivatkozási alapja, pl korábbi döntés vagy előző munkamenet bármi? egyfajta
+// citation amit meg is lehet tekinteni akár egy kattintással részletesen is kifejtve egy popupban".
+
+/** A source class (`auto_answer.source_class`) as a reader names it. Unknown → "source". */
+export const SOURCE_WORDS: Record<string, string> = {
+  operator: 'your words',
+  taught: 'taught rule',
+  decision: 'decision',
+  handoff: 'previous session',
+  memory: 'memory',
+  bugs: 'bug register',
+  openspec: 'change / spec',
+  rules: 'project rule',
+  file: 'file',
+}
+
+export function sourceWord(source: string): string {
+  return SOURCE_WORDS[source] ?? 'source'
+}
+
+/** What one source class means, for the popup's first line. */
+export const SOURCE_MEANING: Record<string, string> = {
+  operator: 'Your own words, earlier in this agent\'s session.',
+  taught: 'A rule you taught from the relay board — the project\'s taught-rules file.',
+  decision: 'A decision on record — an instructions file, or an excerpt the decider marked as a decision.',
+  handoff: 'A previous session\'s handoff — what an earlier session left for the next one.',
+  memory: 'The project\'s memory — a fact a session saved for later ones.',
+  bugs: 'The bug register.',
+  openspec: 'An OpenSpec change or spec.',
+  rules: 'One of the project\'s rules.',
+  file: 'A file of the project.',
+}
+
+/**
+ * The chip: "[n] class · file name" — the operator's words carry no file. A file outside the
+ * project tree keeps its `~/…/` mark: seen on the board on 2026-11-30, the project's CLAUDE.md
+ * and the global one read as two identical chips.
+ */
+export function citationLabel(ref: DetailReference, index: number): string {
+  const word = sourceWord(ref.source)
+  const base = ref.path ? ref.path.split('/').filter(Boolean).pop() ?? ref.path : ''
+  const name = base && ref.path?.startsWith('~/') ? `~/…/${base}` : base
+  return name && ref.source !== 'operator' ? `[${index + 1}] ${word} · ${name}` : `[${index + 1}] ${word}`
+}
+
+/** The check, as a sentence — the decision-time verdict, not a re-check. */
+export function checkSentence(ref: DetailReference): { text: string; ok: boolean | null } {
+  if (ref.checked === true) {
+    return { text: ref.kind === 'operator' ? 'Checked: you said this, before the question.' : 'Checked: the excerpt occurs in the file verbatim.', ok: true }
+  }
+  if (ref.checked === false) return { text: `Did not check out${ref.check_reason ? `: ${ref.check_reason}` : ''} — not counted for the tier.`, ok: false }
+  return { text: 'Not checked.', ok: null }
+}
+
+/**
+ * A citation's file as the fleet's file view can open it: the project whose root holds the
+ * call's tree, and the path relative to THAT root. The detail's path is relative to the asking
+ * session's cwd, which can sit below the root. Null when no project on the screen holds it.
+ */
+export function projectFileOf(roots: readonly string[], cwd: string | null, path: string | null): { root: string; path: string } | null {
+  if (!cwd || !path || path.startsWith('~') || path.startsWith('/')) return null
+  const trim = (s: string) => s.replace(/\/+$/, '')
+  const c = trim(cwd)
+  const root = [...roots].map(trim).filter(r => c === r || c.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]
+  if (!root) return null
+  const below = c.slice(root.length).replace(/^\//, '')
+  return { root, path: below ? `${below}/${path}` : path }
 }

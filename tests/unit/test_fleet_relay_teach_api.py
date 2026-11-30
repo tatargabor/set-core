@@ -264,3 +264,23 @@ def test_the_single_call_teach_route_still_refuses_several_questions(world):
     _two_question_pending(world)
     res = api.question_relay_teach(CID, api.TeachBody(answer="x"))
     assert res["answered"] is False and "several questions" in res["answer_reason"]
+
+
+def test_detail_shows_every_citation_with_its_class_line_and_verdict(world):
+    """relay-decider-citations: a failed reference is returned too, marked; the note travels."""
+    from set_orch.api import fleet_relay_teach as api
+    (world / "proj" / "CLAUDE.md").write_text("intro\nreleases wait for the owner's yes\nend\n")
+    wait(world)
+    pending(world, outcome="excluded", choice="Még ne", tier="decided", note="the owner decides releases",
+            references=[{"kind": "decision", "path": "CLAUDE.md", "quote": "releases wait for the owner's yes",
+                         "decision": True, "checked": True},
+                        {"kind": "operator", "quote": "ship it today please", "checked": False,
+                         "reason": "not in an operator turn before the question"}])
+    d = api.question_relay_detail(CID)
+    assert d["root"] == str(world / "proj")
+    q = d["decider"]["questions"][0]
+    assert q["note"] == "the owner decides releases"
+    first, second = q["references"]
+    assert first["source"] == "decision" and first["path"] == "CLAUDE.md" and first["line"] == 2
+    assert first["in_tree"] is True and first["checked"] is True
+    assert second["source"] == "operator" and second["checked"] is False

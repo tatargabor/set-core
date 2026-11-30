@@ -1050,3 +1050,52 @@ def test_hard_never_marker_without_a_file_and_invalid_regex_is_literal(tmp_path)
     rules = [("f", 7, "upload(")]
     assert aa.hard_never([_q("bulk upload( now")], "", rules) == "never auto-answered: f:7"
     assert aa.hard_never([_q("bulk upload now")], "", rules) is None
+
+
+# --------------------------------------------------------------------------- relay-decider-citations
+
+@pytest.mark.parametrize("kind,path,decision,want", [
+    ("operator", "", False, "operator"),
+    ("file", ".claude/rules/auto-answer-taught.md", False, "taught"),       # before the rules folder
+    ("file", ".claude/rules/auto-answer-taught.md", True, "taught"),
+    ("file", ".set/handoff/1128-0bad--thread.md", False, "handoff"),
+    ("file", "~/.claude/projects/-x-proj/memory/fact.md", False, "memory"),
+    ("file", "openspec/bugs/README.md", False, "bugs"),                      # before openspec
+    ("file", "openspec/changes/c/design.md", True, "openspec"),
+    ("file", "CLAUDE.md", False, "decision"),
+    ("file", "~/.claude/CLAUDE.md", False, "decision"),
+    ("file", ".claude/rules/release-safety.md", True, "decision"),           # marked a decision
+    ("file", ".claude/rules/release-safety.md", False, "rules"),
+    ("file", "lib/x.py", False, "file"),
+])
+def test_source_class_reads_the_path_shape_in_order(kind, path, decision, want):
+    assert aa.source_class(kind, path, decision) == want
+
+
+def test_locate_quote_finds_a_quote_across_lines_with_context():
+    text = "\n".join(f"line {i}" for i in range(1, 11)).replace("line 5", "the decision   is\n\nTEAL here")
+    # lines: 1..4 "line n", 5 "the decision   is", 6 "", 7 "TEAL here", 8.. "line 6".."line 10"
+    found = aa.locate_quote(text, "decision is TEAL", around=2)
+    assert found is not None and (found.line, found.end, found.first) == (5, 7, 3)
+    assert found.context == ["line 3", "line 4", "the decision   is", "", "TEAL here", "line 6", "line 7"]
+
+
+def test_locate_quote_says_none_when_the_quote_is_gone():
+    assert aa.locate_quote("a\nb\n", "not there at all") is None
+    assert aa.locate_quote("a\nb\n", "   ") is None
+
+
+def test_citation_view_locates_in_tree_and_reports_a_changed_file(tmp_path):
+    (tmp_path / "CLAUDE.md").write_text("# rules\n\nwe always ship on Fridays\nend\n")
+    shown = lambda p, cwd: os.path.relpath(p, cwd)
+    v = aa.citation_view({"kind": "file", "path": "CLAUDE.md", "quote": "always ship on  Fridays",
+                          "checked": True}, str(tmp_path), shown)
+    assert v["source"] == "decision" and v["path"] == "CLAUDE.md" and v["in_tree"] is True
+    assert v["line"] == 3 and v["first"] == 1 and v["context"][2] == "we always ship on Fridays"
+    gone = aa.citation_view({"kind": "file", "path": "CLAUDE.md", "quote": "ship on Mondays",
+                             "checked": True}, str(tmp_path), shown)
+    assert gone["line"] is None and gone["locate_note"] == "the file no longer holds this quote"
+    op = aa.citation_view({"kind": "operator", "quote": "yes do it", "checked": False,
+                           "reason": "not in an operator turn before the question"}, str(tmp_path), shown)
+    assert op["source"] == "operator" and op["path"] is None and op["checked"] is False
+    assert op["check_reason"].startswith("not in an operator turn")

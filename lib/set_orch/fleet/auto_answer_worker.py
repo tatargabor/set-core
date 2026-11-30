@@ -529,6 +529,7 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
             "reason": reasons[q.key],
             **({"choice": decision.answers[q.key].choice, "tier": decision.answers[q.key].tier,
                 "confidence": decision.answers[q.key].confidence,
+                "note": decision.answers[q.key].note,
                 "references": [r.as_record() for r in decision.answers[q.key].references]}
                if q.key in decision.answers else {}),
         } for q in questions],
@@ -676,6 +677,7 @@ def _close(w: World, pending: Dict[str, Any], decision: aa.Decision, outcome: Di
             "choice": a.choice if a else None, "tier": a.tier if a else None,
             "claimed_tier": a.claimed_tier if a else None, "confidence": a.confidence if a else None,
             "references": [r.as_record() for r in a.references] if a else [],
+            "note": a.note if a else "",
             "taught": bool(a and a.taught),
             "outcome": outcome.get(key), "reason": reasons.get(key, ""),
             "human_answer": human.get(key), "method": decision.method, "notes": decision.notes,

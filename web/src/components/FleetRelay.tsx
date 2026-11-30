@@ -31,7 +31,12 @@ import FleetRelayBoard from './FleetRelayBoard'
 /** Waiting questions come and go on the scale of seconds; the hook polls every 3 s. */
 const READ_INTERVAL_MS = 5_000
 
-export default function FleetRelay() {
+export default function FleetRelay({ roots = [], onOpenFile }: {
+  /** The project roots on the fleet screen, for a citation's "open in file view". */
+  roots?: readonly string[]
+  /** Opens a project file in the fleet's file view (relay-decider-citations). */
+  onOpenFile?: (root: string, path: string, line: number | null) => void
+} = {}) {
   useAgentNames()
   const [state, setState] = useState<RelayState | null>(null)
   const [open, setOpen] = useState(false)
@@ -59,6 +64,8 @@ export default function FleetRelay() {
     if (!open) return
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
     const onDown = (e: PointerEvent) => {
+      // A citation popup is portalled to <body> (FleetCitation): a click in it is not outside.
+      if ((e.target as Element | null)?.closest?.('[data-fleet-citation]')) return
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false)
     }
     document.addEventListener('keydown', onKey)
@@ -212,7 +219,12 @@ export default function FleetRelay() {
 
           <FleetRelayBoard waiting={waiting} busy={busy} decideBound={state.decide_timeout_s}
                            onRelease={sid => post(`/api/fleet/question-relay/release/${encodeURIComponent(sid)}`)}
-                           onAnswered={read} />
+                           onAnswered={read} roots={roots}
+                           onOpenFile={onOpenFile ? (root, path, line) => {
+                             // The board covers the screen: close it, or the file opens behind it.
+                             setOpen(false)
+                             onOpenFile(root, path, line)
+                           } : undefined} />
         </div>
       )}
     </span>

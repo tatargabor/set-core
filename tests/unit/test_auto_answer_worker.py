@@ -622,3 +622,20 @@ def test_an_excluded_outward_step_is_marked_for_the_owner_with_the_recommendatio
 def test_a_long_reason_is_cut_in_the_headline():
     line = aw.headline(False, None, "x" * 500, None)
     assert line.startswith("🔴 YOU DECIDE") and len(line.split("(", 1)[1]) <= aw.HEADLINE_REASON_CHARS + 4
+
+
+def test_the_pending_record_and_the_log_keep_the_deciders_reason_and_a_failed_reference(tmp_path):
+    """relay-decider-citations: the board shows WHY and every citation, the failed ones too."""
+    refs = [aa.Reference("operator", "the release colour is TEAL", checked=True),
+            aa.Reference("file", "never quoted", path="docs/x.md", checked=False, reason="excerpt not in the file")]
+    a = answer(refs=refs)
+    a.note = "the operator chose TEAL for the release"
+    d = aa.Decision({"Q1": a}, {}, "fork", [], {}, "anthropic/x")
+    seen = {}
+    r = Relay(tmp_path, d, events={5: lambda rl: seen.update(p=aw.list_pending(rl.base))})
+    r.work()
+    q = seen["p"][0]["questions"][0]
+    assert q["note"] == "the operator chose TEAL for the release"
+    assert [x["checked"] for x in q["references"]] == [True, False]
+    assert q["references"][1]["reason"] == "excerpt not in the file"
+    assert r.records()[0]["note"] == "the operator chose TEAL for the release"

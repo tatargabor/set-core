@@ -16,13 +16,13 @@ const waiting = (over: Partial<WaitingQuestion> = {}): WaitingQuestion => ({
 })
 
 const detailBody = (multi: boolean) => ({
-  id: 'relay-abc12345-deadbeef', session_id: 'sess-1', project: 'proj', kind: 'question', questions: 1,
+  id: 'relay-abc12345-deadbeef', session_id: 'sess-1', project: 'proj', root: null, kind: 'question', questions: 1,
   seconds: 42, release_requested: false, waits_for: 'answer',
   decider: {
     state: 'forwarded', method: 'fork', seconds_left: null,
     questions: [{
       key: 'Q1', question: 'Melyik kettőt nézzem meg?', options: ['A jelenlegi', 'A régi', 'Mindkettő'],
-      multi, outcome: 'no-decision', reason: '', choice: null, tier: null, confidence: null, references: [],
+      multi, outcome: 'no-decision', reason: '', choice: null, tier: null, confidence: null, note: '', references: [],
     }],
   },
   teach: { allowed: false, reason: 'several questions', prefill: '' },

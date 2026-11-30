@@ -1602,6 +1602,141 @@ def check_references(answer: Answer, turns: Sequence[str], cwd: str) -> Answer:
 
 
 # --------------------------------------------------------------------------- #
+# what a citation rests on, as the relay board shows it (relay-decider-citations)
+# --------------------------------------------------------------------------- #
+
+SOURCE_OPERATOR = "operator"      # the operator's own words in this session
+SOURCE_TAUGHT = "taught"          # the project's taught-rules file
+SOURCE_HANDOFF = "handoff"        # a previous session's handoff
+SOURCE_MEMORY = "memory"          # the project's memory directory
+SOURCE_BUGS = "bugs"              # the bug register
+SOURCE_OPENSPEC = "openspec"      # a change or a spec
+SOURCE_DECISION = "decision"      # a recorded decision, or an instructions file
+SOURCE_RULES = "rules"            # the project's rules folder
+SOURCE_FILE = "file"              # any other file
+
+
+def source_class(kind: str, path: str, decision: bool = False) -> str:
+    """The source class of a reference, from its kind and its PATH'S SHAPE alone (design D2).
+
+    Ordered, because the shapes overlap: the taught-rules file sits in the rules folder, and a
+    decision can be quoted from anywhere. The file's content is never read here — a class that
+    the cited file could steer would be a claim, not a fact.
+    """
+    if kind == "operator":
+        return SOURCE_OPERATOR
+    p = "/" + (path or "").replace("\\", "/").lstrip("/")
+    name = p.rsplit("/", 1)[-1]
+    if p.endswith("/" + TAUGHT_REL.as_posix()) or name == TAUGHT_REL.name:
+        return SOURCE_TAUGHT
+    if "/.set/handoff/" in p:
+        return SOURCE_HANDOFF
+    if "/.claude/projects/" in p and "/memory/" in p:
+        return SOURCE_MEMORY
+    if "/openspec/bugs/" in p:
+        return SOURCE_BUGS
+    if "/openspec/" in p:
+        return SOURCE_OPENSPEC
+    if decision or name == "CLAUDE.md":
+        return SOURCE_DECISION
+    if "/.claude/rules/" in p:
+        return SOURCE_RULES
+    return SOURCE_FILE
+
+
+@dataclass
+class Located:
+    line: int                     # 1-based line where the quote begins
+    end: int                      # 1-based line where it ends
+    first: int                    # 1-based number of context[0]
+    context: List[str]
+
+
+def locate_quote(text: str, quote: str, around: int = 3) -> Optional[Located]:
+    """Where a quote sits in a file's text, with `around` lines either side — or None.
+
+    Matched with the same normalisation as `check_references` (whitespace collapsed), so a
+    quote that checked out is found: the non-empty lines, each normalised, joined by one space,
+    are exactly `normalise(text)`, and each line's offset in that string maps a match back to it.
+    """
+    want = normalise(quote)
+    if not want:
+        return None
+    lines = text.splitlines()
+    starts: List[Tuple[int, int]] = []   # (offset in the joined string, 0-based line index)
+    parts: List[str] = []
+    pos = 0
+    for i, raw in enumerate(lines):
+        n = normalise(raw)
+        if not n:
+            continue
+        if parts:
+            pos += 1
+        starts.append((pos, i))
+        parts.append(n)
+        pos += len(n)
+    joined = " ".join(parts)
+    at = joined.find(want)
+    if at < 0:
+        return None
+    last = at + len(want) - 1
+
+    def line_of(offset: int) -> int:
+        idx = 0
+        for off, i in starts:
+            if off > offset:
+                break
+            idx = i
+        return idx
+
+    begin, end = line_of(at), line_of(last)
+    lo, hi = max(0, begin - around), min(len(lines), end + around + 1)
+    return Located(line=begin + 1, end=end + 1, first=lo + 1, context=lines[lo:hi])
+
+
+def citation_view(ref: Dict[str, Any], cwd: str, shown_path: Callable[[str, str], str],
+                  around: int = 3) -> Dict[str, Any]:
+    """One stored reference as the relay board shows it: its class, its verdict, and — read now,
+    never stored or logged — the line it sits on and the lines around it (design D3)."""
+    kind = _text(ref.get("kind")) or "file"
+    path = _text(ref.get("path"))
+    quote = str(ref.get("quote") or "")
+    out: Dict[str, Any] = {
+        "kind": kind, "quote": quote, "path": None,
+        "source": source_class(kind, path, bool(ref.get("decision"))),
+        "decision": bool(ref.get("decision")),
+        "checked": ref.get("checked") if isinstance(ref.get("checked"), bool) else None,
+        "check_reason": _text(ref.get("reason")),
+        "in_tree": False, "line": None, "end": None, "first": None, "context": [], "locate_note": "",
+    }
+    if kind == "operator" or not path:
+        return out
+    target = _resolve(path, cwd)
+    out["path"] = shown_path(str(target), cwd)
+    root = os.path.realpath(cwd) if cwd else ""
+    real = os.path.realpath(str(target))
+    out["in_tree"] = bool(root) and real.startswith(root.rstrip("/") + "/")
+    try:
+        if not target.is_file():
+            out["locate_note"] = "the file is not there any more"
+            return out
+        if target.stat().st_size > MAX_FILE_BYTES:
+            out["locate_note"] = "the file is too large to show"
+            return out
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        logger.debug("citation: file unreadable (%s)", type(exc).__name__)
+        out["locate_note"] = "the file could not be read"
+        return out
+    found = locate_quote(text, quote, around)
+    if found is None:
+        out["locate_note"] = "the file no longer holds this quote"
+        return out
+    out.update(line=found.line, end=found.end, first=found.first, context=found.context)
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # the whole decision
 # --------------------------------------------------------------------------- #
 

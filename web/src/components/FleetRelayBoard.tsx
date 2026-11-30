@@ -25,11 +25,12 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import FleetCitation from './FleetCitation'
 import { age } from '../lib/fleetAge'
 import { agentName, kindLabel } from '../lib/fleetAutoAnswer'
 import {
-  answerable, boardChoices, composeAnswer, composeMulti, oneClick, PERMISSION_ANSWERS, permissionButtons, readyToSend, rowStatus,
-  taughtLine, verdictSentence, type RowStatus, type TaughtResult,
+  answerable, boardChoices, citationLabel, composeAnswer, composeMulti, oneClick, PERMISSION_ANSWERS, permissionButtons,
+  projectFileOf, readyToSend, rowStatus, taughtLine, verdictSentence, type RowStatus, type TaughtResult,
 } from '../lib/fleetRelayBoard'
 import type { WaitingQuestion } from '../lib/fleetRelay'
 import { parseDetail, type RelayDetail } from '../lib/fleetRelayTeach'
@@ -60,9 +61,13 @@ type Sent = { ok: boolean; lines: string[] }
 /** Per call, per question index. */
 type PerQ<T> = Record<string, Record<number, T>>
 
-export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease, onAnswered }: {
+export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease, onAnswered, roots = [], onOpenFile }: {
   waiting: WaitingQuestion[]
   busy: boolean
+  /** The project roots on the fleet screen — a citation opens in the file view of one of them. */
+  roots?: readonly string[]
+  /** Opens a project file in the fleet's file view (relay-decider-citations). */
+  onOpenFile?: (root: string, path: string, line: number | null) => void
   /** The decider's time bound (`decide_timeout_s`), for telling "still reading" from "gave up". */
   decideBound?: number | null
   onRelease: (sessionId: string) => void
@@ -76,6 +81,9 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
   const [when, setWhen] = useState<PerQ<string>>({})
   const [sent, setSent] = useState<Record<string, Sent>>({})
   const [sending, setSending] = useState<string | null>(null)
+  /** The citation open in the popup: call id, question index, reference index. */
+  const [cited, setCited] = useState<{ id: string; q: number; r: number } | null>(null)
+  const closeCited = useCallback(() => setCited(null), [])
   const ids = waiting.map(w => w.id).filter((x): x is string => !!x)
   const idsKey = ids.join(' ')
   const live = useRef(true)
@@ -318,9 +326,46 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
                   )}
                   {last && doneLines}
                 </td>
-                <td className={`py-2 align-top ${verdict.tone === 'due' ? 'text-amber-300' : verdict.tone === 'held' ? 'text-amber-200/80' : 'text-fg-muted'}`}
-                    data-fleet-relay-auto={q.outcome ?? 'none'}>
-                  {verdict.text}
+                <td className="py-2 align-top" data-fleet-relay-auto={q.outcome ?? 'none'}>
+                  <div className={verdict.tone === 'due' ? 'text-amber-300' : verdict.tone === 'held' ? 'text-amber-200/80' : 'text-fg-muted'}>
+                    {verdict.text}
+                  </div>
+                  {q.choice && q.note && (
+                    <div className="mt-1 text-xs text-fg-strong" data-fleet-relay-why>
+                      <span className="text-fg-muted">Why: </span>{q.note}
+                    </div>
+                  )}
+                  {q.choice && (
+                    q.references.length > 0 ? (
+                      <div className="mt-1 flex flex-wrap gap-1" data-fleet-relay-citations>
+                        {q.references.map((r, ri) => {
+                          const failed = r.checked === false
+                          return (
+                            <button key={ri} type="button" onClick={() => setCited({ id, q: i, r: ri })}
+                                    className={`max-w-full truncate rounded border px-1.5 py-0 text-xs ${failed
+                                      ? 'border-amber-400/40 text-amber-300/70 line-through decoration-amber-400/70'
+                                      : 'border-sky-400/40 text-sky-200 hover:bg-sky-400/10'}`}
+                                    title={failed
+                                      ? `Did not check out${r.check_reason ? `: ${r.check_reason}` : ''} — click to read what was cited`
+                                      : 'Click to read it in context'}
+                                    data-fleet-relay-citation={failed ? 'failed' : 'checked'}>
+                              {citationLabel(r, ri)}{failed && <span className="ml-1 no-underline">✗</span>}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    ) : (
+                      <div className="mt-1 text-xs text-fg-muted" data-fleet-relay-citations="none">no citation — inferred</div>
+                    )
+                  )}
+                  {cited && cited.id === id && cited.q === i && q.references[cited.r] && (() => {
+                    const ref = q.references[cited.r]
+                    const target = ref.in_tree && onOpenFile ? projectFileOf(roots, d.root, ref.path) : null
+                    return (
+                      <FleetCitation citation={ref} index={cited.r} onClose={closeCited}
+                                     onOpenFile={target ? () => onOpenFile!(target.root, target.path, ref.line) : null} />
+                    )
+                  })()}
                 </td>
               </tr>
             )

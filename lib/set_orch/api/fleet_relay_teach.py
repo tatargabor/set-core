@@ -40,6 +40,7 @@ class TeachBody(BaseModel):
 
 
 def _detail(call_id: str) -> Dict[str, Any]:
+    from ..fleet import auto_answer as aa
     from ..fleet import auto_answer_worker as aw
     from ..fleet import question_relay as qr
     from ..fleet import relay_teach as rt
@@ -64,9 +65,12 @@ def _detail(call_id: str) -> Dict[str, Any]:
                 "multi": q.get("multi") is True,
                 "outcome": q.get("outcome"), "reason": q.get("reason") or "",
                 "choice": q.get("choice"), "tier": q.get("tier"), "confidence": q.get("confidence"),
-                "references": [{"kind": r.get("kind"), "quote": r.get("quote"),
-                                "path": aw._shown_path(str(r["path"]), cwd) if r.get("path") else None}
-                               for r in q.get("references") or [] if r.get("checked")],
+                "note": q.get("note") or "",
+                # relay-decider-citations: every reference, the failed ones too — a failed
+                # citation is shown marked, never dropped — with its class and, read now and
+                # never stored, the line it sits on.
+                "references": [aa.citation_view(r, cwd, aw._shown_path)
+                               for r in q.get("references") or [] if isinstance(r, dict)],
             } for q in pending.get("questions") or []],
         }
     why_not = rt.teachable(waiting)
@@ -86,6 +90,7 @@ def _detail(call_id: str) -> Dict[str, Any]:
     first = (decider or {}).get("questions") or [{}]
     return {
         "id": call_id, "session_id": waiting.get("session_id"), "project": waiting.get("project"),
+        "root": cwd or None,
         "kind": waiting.get("kind") or "question", "questions": waiting.get("questions"),
         "seconds": (now - started) if isinstance(started, (int, float)) else None,
         "release_requested": bool(waiting.get("release_requested")),

@@ -9,11 +9,11 @@ import { parseDetail, type DetailQuestion } from '../../src/lib/fleetRelayTeach'
 const q = (over: Partial<DetailQuestion> = {}): DetailQuestion => ({
   key: 'Q1', question: 'Melyik menjen előbb?', options: ['Előbb a devauth-os felvétel', 'Előbb a UNAS (Recommended)'],
   outcome: 'below-bar', reason: 'likely 0.60 below 0.80', choice: 'Előbb a devauth-os felvétel', tier: 'likely',
-  confidence: 0.6, references: [], ...over,
+  confidence: 0.6, note: '', references: [], ...over,
 })
 
 const detail = (questions: DetailQuestion[], over: Record<string, unknown> = {}) => parseDetail({
-  id: 'relay-1', project: 'p', kind: 'question', questions: questions.length, seconds: 60, release_requested: false,
+  id: 'relay-1', project: 'p', root: null, kind: 'question', questions: questions.length, seconds: 60, release_requested: false,
   waits_for: 'answer', decider: { state: 'forwarded', method: 'fork', seconds_left: null, questions },
   teach: { allowed: true, reason: '', prefill: '' }, ...over,
 })!
