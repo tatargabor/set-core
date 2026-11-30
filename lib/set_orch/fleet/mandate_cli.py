@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-from . import mandate, mandate_delivery
+from . import bus_addressed, mandate, mandate_delivery
 
 logger = logging.getLogger(__name__)
 
@@ -164,26 +164,56 @@ def _pair_room(sac: str, requester: str) -> Optional[str]:
     return str(room) if room else None
 
 
-def _post_to_requester(requester: str, text: str) -> Optional[str]:
+def _post_to_requester(requester: str, text: str, *, quiet: bool = False) -> Optional[str]:
     """Send the done line to the requester seat. Returns None on success, else the reason.
 
     In the room of two with the requester when the channel can open one (B-207), else
     addressed without a room — and a refusal of that is carried back unchanged, never
-    retried as a broadcast.
+    retried as a broadcast. `quiet` sends it as a closer (`--quiet`): delivered, waking
+    nobody — used when the worker has already addressed the requester itself.
     """
     sac = _sac_bin()
     if sac is None:
         return "the bus client (sac) is not installed"
     room = _pair_room(sac, requester)
-    argv = [sac, "send"] + ([room] if room else []) + ["FACT", text, "--to", requester]
+    argv = [sac, "send"] + ([room] if room else []) + ["FACT", text, "--to", requester] \
+        + (["--quiet"] if quiet else [])
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"the bus client did not run: {exc}"
     if proc.returncode != 0:
         return (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-    logger.info("set-fleet-mandate done: told %s in %s", requester, room or "the resolved room")
+    logger.info("set-fleet-mandate done: told %s in %s%s", requester, room or "the resolved room",
+                " (quiet)" if quiet else "")
     return None
+
+
+def already_reported(record: Dict[str, Any], requester: str,
+                     environ: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """When this agent's own seat addressed the requester since the mandate was declared,
+    the timestamp of that entry; else None.
+
+    Measured 2026-11-30: the done line arrived 4-6 s after the worker's own report to the
+    same requester, and each one cost the requester a whole turn. A done line that follows
+    a report is a closer, so it goes quiet. Anything unmeasured answers None, which keeps
+    the done line waking — a wrong "already reported" would silence the only report.
+    """
+    env = os.environ if environ is None else environ
+    since = record.get("declared_at")
+    if not isinstance(since, (int, float)):
+        return None
+    sessions = list(record.get("session_ids") or [])
+    own = env.get("CLAUDE_CODE_SESSION_ID")
+    if own and own not in sessions:
+        sessions.append(own)
+    try:
+        seats = bus_addressed.seats_of_sessions(sessions)
+        return bus_addressed.addressed_since(seats, requester, float(since))
+    except Exception as exc:  # noqa: BLE001 — a failed measurement keeps the line waking
+        logger.warning("set-fleet-mandate done: could not tell whether the requester was "
+                       "already addressed (%s)", type(exc).__name__)
+        return None
 
 
 def _stop_label(label: str) -> Optional[str]:
@@ -247,14 +277,18 @@ def _done(args: argparse.Namespace) -> int:
               "through the fleet", file=sys.stderr)
         return 2
 
-    why_not = _post_to_requester(requester, f"[done] {label} (mandate {mandate_id}): {line}")
+    reported_at = already_reported(record, requester)
+    why_not = _post_to_requester(requester, f"[done] {label} (mandate {mandate_id}): {line}",
+                                 quiet=reported_at is not None)
     if why_not:
         print(f"not done: the line did not reach {requester} ({why_not}). Nothing was ended "
               "or stopped.", file=sys.stderr)
         return 1
     store.end(mandate_id, "agent-done")
     logger.info("set-fleet-mandate done: %s ended agent-done, stopping %s", mandate_id, label)
-    print(f"told {requester}; mandate {mandate_id} ended (agent-done); stopping {label}")
+    how = (f"quietly — you already addressed them at {reported_at}" if reported_at else "")
+    print(f"told {requester}{(' ' + how) if how else ''}; mandate {mandate_id} ended (agent-done); "
+          f"stopping {label}")
     sys.stdout.flush()
     why_not = _stop_label(label)
     if why_not:

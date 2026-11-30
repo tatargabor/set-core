@@ -17,10 +17,13 @@ from set_orch.fleet import state as S
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    # The bus store is isolated too: the done step now reads it to decide quiet or waking.
+    monkeypatch.setenv("SET_AGENT_COMM_DIR", str(tmp_path / "bus"))
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     store = mandate.MandateStore()
     calls = []
     monkeypatch.setattr(mandate_cli, "_post_to_requester",
-                        lambda who, text: calls.append(("post", who, text)) or None)
+                        lambda who, text, quiet=False: calls.append(("post", who, text, quiet)) or None)
     monkeypatch.setattr(mandate_cli, "_stop_label",
                         lambda label: calls.append(("stop", label, store.get(made_id[0])["ended"])) or None)
     made_id = [None]
@@ -47,10 +50,106 @@ def test_done_posts_then_ends_then_stops(env):
     assert store.get(rec["id"])["ended"]["reason"] == "agent-done"
 
 
+# --- the done line goes quiet after the worker's own report (wake cost, 2026-11-30) ---
+
+REQUESTER = "other#abcd1234"
+WORKER_SESSION = "5eed1234-0000-4000-8000-000000000000"
+
+
+def _bus(tmp_path, seats):
+    """A bus store with a registry naming `seats` ({seat: session}) and nothing else."""
+    root = tmp_path / "bus"
+    (root / "channels").mkdir(parents=True, exist_ok=True)
+    reg = {"agents": {"p": {"seats": {seat: {"session": sess} for seat, sess in seats.items()}}}}
+    (root / "registry.json").write_text(json.dumps(reg))
+    return root
+
+
+def _write(root, room, seat, header, body="text"):
+    d = root / "channels" / room
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / f"{seat}.md", "a") as f:
+        f.write(f"{header}\n{body}\n\n")
+
+
+def _ts(offset=0.0):
+    from datetime import datetime
+    return datetime.fromtimestamp(time.time() + offset).astimezone().isoformat(timespec="milliseconds")
+
+
+def test_done_goes_quiet_when_the_worker_already_addressed_the_requester(env, tmp_path, monkeypatch):
+    store, calls, make = env
+    root = _bus(tmp_path, {"p#5eed1234": WORKER_SESSION})
+    make(session_id=WORKER_SESSION)
+    _write(root, "studio", "p#5eed1234", f"## {_ts(1)} — FACT → {REQUESTER}")
+    assert mandate_cli.main(["done", "x"]) == 0
+    assert calls[0][0] == "post" and calls[0][3] is True
+
+
+def test_done_is_quiet_when_the_seat_is_found_through_the_own_session_env(env, tmp_path, monkeypatch):
+    _store, calls, make = env
+    root = _bus(tmp_path, {"p#5eed1234-2da": WORKER_SESSION})  # a grown seat name: looked up
+    make()
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", WORKER_SESSION)
+    _write(root, "r", "p#5eed1234-2da", f"## {_ts(1)} — ANSWER → x#11111111, {REQUESTER} (re: 2026-01-01T00:00:00.000+01:00)")
+    assert mandate_cli.main(["done", "x"]) == 0
+    assert calls[0][3] is True
+
+
+@pytest.mark.parametrize("header", [
+    "## {ts} — FACT",                                         # a broadcast names nobody
+    "## {ts} — FACT → x#11111111",                            # somebody else
+    "## {ts} — ANSWER → x#11111111 (re: other#abcd1234)",     # a back-reference is not an address
+    "## {ts} — FACT → other#abcd12345",                       # a longer seat is not the requester
+    "## {old} — FACT → other#abcd1234",                       # before the mandate began
+    "## not-a-ts — FACT → other#abcd1234",                    # not an entry header
+])
+def test_done_keeps_waking_without_a_report_to_the_requester(env, tmp_path, header):
+    _store, calls, make = env
+    root = _bus(tmp_path, {"p#5eed1234": WORKER_SESSION})
+    make(session_id=WORKER_SESSION)
+    _write(root, "studio", "p#5eed1234", header.format(ts=_ts(1), old=_ts(-3600)))
+    assert mandate_cli.main(["done", "x"]) == 0
+    assert calls[0][3] is False
+
+
+def test_another_sessions_report_does_not_silence_this_ones_done_line(env, tmp_path):
+    _store, calls, make = env
+    root = _bus(tmp_path, {"p#5eed1234": WORKER_SESSION, "p#99999999": "9999-other"})
+    make(session_id=WORKER_SESSION)
+    _write(root, "studio", "p#99999999", f"## {_ts(1)} — FACT → {REQUESTER}")
+    assert mandate_cli.main(["done", "x"]) == 0
+    assert calls[0][3] is False
+
+
+def test_an_unreadable_bus_keeps_the_done_line_waking(env, tmp_path):
+    _store, calls, make = env
+    (tmp_path / "bus").mkdir()
+    (tmp_path / "bus" / "registry.json").write_text("{not json")
+    make(session_id=WORKER_SESSION)
+    assert mandate_cli.main(["done", "x"]) == 0
+    assert calls[0][3] is False
+
+
+@pytest.mark.parametrize("quiet", [True, False])
+def test_post_passes_quiet_to_the_bus_only_when_asked(monkeypatch, quiet):
+    seen = []
+
+    class Done:
+        returncode, stdout, stderr = 0, "", ""
+
+    monkeypatch.setattr(mandate_cli, "_sac_bin", lambda: "sac")
+    monkeypatch.setattr(mandate_cli, "_pair_room", lambda sac, who: "dm-room")
+    monkeypatch.setattr(mandate_cli.subprocess, "run", lambda argv, **kw: seen.append(argv) or Done())
+    assert mandate_cli._post_to_requester(REQUESTER, "[done] x", quiet=quiet) is None
+    assert seen[0][:6] == ["sac", "send", "dm-room", "FACT", "[done] x", "--to"]
+    assert ("--quiet" in seen[0]) is quiet
+
+
 def test_a_failed_post_ends_nothing_and_stops_nothing(env, monkeypatch):
     store, calls, make = env
     rec = make()
-    monkeypatch.setattr(mandate_cli, "_post_to_requester", lambda who, text: "bus down")
+    monkeypatch.setattr(mandate_cli, "_post_to_requester", lambda who, text, quiet=False: "bus down")
     assert mandate_cli.main(["done", "x"]) == 1
     assert calls == []
     assert store.get(rec["id"])["ended"] is None
