@@ -175,9 +175,9 @@ class FakeDiscord(rd.Discord):
         self.pinned.add(message_id)
 
 
-def envelope(tmp_path, options=("Yes", "No"), multi=False, n=1):
+def envelope(tmp_path, options=("Yes", "No"), multi=False, n=1, cid="relay-abcd1234-0000beef"):
     return json.dumps({"questions": [{
-        "id": "relay-abcd1234-0000beef", "key": f"Q{i}", "question": QUESTION,
+        "id": cid, "key": f"Q{i}", "question": QUESTION,
         "optionsList": list(options), "multi": multi, "audience": "DEV",
         "source": "demo-project · abcd1234", "valasz_tar": str(tmp_path / "answers")}
         for i in range(1, n + 1)]})
@@ -1623,3 +1623,58 @@ def test_a_post_deleted_by_hand_counts_as_done(tmp_path):
     assert r["deleted"] and r["archive_result"] == "gone"
     rd.poll(forum_world(tmp_path, d, now=NOW + 300))
     assert sum(1 for c in d.calls if c[0] == "close") == 1
+
+
+# ------------------------------------------------------- released inside the grace (B-296)
+
+SESSION = "abcd1234-the-full-session-id"
+RELEASED_CID = rd.qr.call_id(SESSION, "toolu_released")
+
+
+def _park(tmp_path, tool_use_id="toolu_released"):
+    (tmp_path / "parked").mkdir(exist_ok=True)
+    (tmp_path / "parked" / "abcd1234.json").write_text(json.dumps({
+        "session_id": SESSION, "tool_use_id": tool_use_id, "tool_input": {}, "parked": NOW}))
+
+
+def test_an_answer_inside_the_grace_after_the_release_is_delivered_late(tmp_path):
+    """B-296: the fleet released the call 20 s after the post; the owner reacted 19 s later.
+    The answer is not written for a hook that stopped reading, and no "Recorded" is claimed:
+    it takes the late path, like any answer to a call that no longer waits."""
+    d, _, rec = posted(tmp_path, cid=RELEASED_CID)
+    (tmp_path / "waiting").mkdir()                      # the hook cleared its waiting record
+    _park(tmp_path)                                     # ... and parked the released call
+    d.user_reacts(rec["message_id"], "1️⃣")
+    typed = []
+    w = _late_world(tmp_path, d, [{"pid": 123, "label": "term-7"}], typed, NOW + 39)
+    assert rd.poll(w) == {"answered-late": 1}
+    assert not rd.answer_path(rec).exists(), "nothing reads an answer file of a released call"
+    assert typed and typed[0][0] == "term-7" and "Yes" in typed[0][1]
+    assert not any("Recorded" in m[0] for m in d.sent)
+
+
+def test_inside_the_grace_an_unparked_call_stays_live(tmp_path):
+    """The grace's own case: the post exists, the hook has not written waiting/ yet. A parked
+    record of ANOTHER call of the session does not make this one released."""
+    d, w, rec = posted(tmp_path, cid=RELEASED_CID)
+    (tmp_path / "waiting").mkdir()
+    _park(tmp_path, tool_use_id="toolu_an_older_call")
+    d.user_reacts(rec["message_id"], "1️⃣")
+    assert rd.poll(world(tmp_path, d, now=NOW + 39)) == {"answered": 1}
+    assert json.loads(rd.answer_path(rec).read_text())["valasz"] == "Yes"
+
+
+def test_a_pulled_in_call_is_live_even_while_still_parked(tmp_path):
+    """A switch-on pulls the parked call in under the same call id; waiting/ outranks parked/."""
+    d, w, rec = posted(tmp_path, cid=RELEASED_CID)
+    waiting(tmp_path, cid=RELEASED_CID)
+    _park(tmp_path)
+    d.user_reacts(rec["message_id"], "2️⃣")
+    assert rd.poll(world(tmp_path, d, now=NOW + 39)) == {"answered": 1}
+    assert json.loads(rd.answer_path(rec).read_text())["valasz"] == "No"
+
+
+def test_unreadable_parked_records_change_nothing(tmp_path):
+    (tmp_path / "parked").mkdir()
+    (tmp_path / "parked" / "x.json").write_text("{not json")
+    assert rd.released_ids(tmp_path) == set()

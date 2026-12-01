@@ -527,6 +527,19 @@ def waiting_ids(base: Optional[Path] = None) -> Optional[set]:
     return ids
 
 
+def released_ids(base: Optional[Path] = None) -> set:
+    """The call ids the relay has RELEASED to the terminal (B-296): every released
+    `AskUserQuestion` call is parked with the session and tool-use ids its call id is made of.
+    The grace exists only for a post whose hook has not written `waiting/` yet; a parked call
+    is past that, so an answer decided on its post must not be written as if the hook still
+    read it. A pulled-in call is in `waiting/` again and stays live. Never raises."""
+    try:
+        return {qr.call_id(str(r["session_id"]), str(r["tool_use_id"])) for r in qr.list_parked(base)}
+    except Exception as exc:
+        logger.warning("relay discord: the parked questions could not be read (%s)", type(exc).__name__)
+        return set()
+
+
 def answer_path(rec: Dict[str, Any]) -> Path:
     return qr.answer_file(Path(rec["answer_dir"]), rec["id"], rec["key"])
 
@@ -1123,7 +1136,8 @@ def _deliver_late(rec: Dict[str, Any], verdict, w: World, d: Discord, can_reply:
 
 
 def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set], allowed: List[str],
-              bot_id: str, replies: Dict[str, List[Dict[str, str]]], empty_refs: set) -> str:
+              bot_id: str, replies: Dict[str, List[Dict[str, str]]], empty_refs: set,
+              released: Optional[set] = None) -> str:
     """One open post → its outcome name. Raises DiscordError for a failed read."""
     tag = f"{rec['id']}#{rec['key']}"
     if answer_path(rec).exists():
@@ -1132,8 +1146,11 @@ def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set],
         _end(rec, "answered", w, "elsewhere")
         logger.info("relay discord [%s]: answered elsewhere", tag)
         return "answered-elsewhere"
-    stale = (waiting is not None and rec["id"] not in waiting
-             and w.now() - float(rec.get("posted") or 0) > GRACE_S)
+    gone = waiting is not None and rec["id"] not in waiting
+    young = w.now() - float(rec.get("posted") or 0) <= GRACE_S
+    stale = gone and (not young or rec["id"] in (released or set()))
+    if stale and young:
+        logger.info("relay discord [%s]: released to the terminal inside the grace; not live", tag)
     if not stale:
         try:
             message = d.message(rec["channel_id"], rec["message_id"])
@@ -1242,6 +1259,7 @@ def poll(w: World) -> Dict[str, int]:
     d = w.discord()
     bot_id = _text(w.get(KEY_BOT_ID))
     waiting = waiting_ids(w.base)
+    released = released_ids(w.base)
     if waiting is None:
         logger.info("relay discord poll: the relay's waiting records are unreadable in %s; nothing is "
                     "closed this run", w.base or qr.state_dir())
@@ -1292,7 +1310,7 @@ def poll(w: World) -> Dict[str, int]:
         if rec_mode(rec) == MODE_BOARD:
             _keep_reply_ids(rec, replies, allowed, w)
         try:
-            bump(_poll_one(rec, w, d, waiting, allowed, bot_id, replies, empty_refs))
+            bump(_poll_one(rec, w, d, waiting, allowed, bot_id, replies, empty_refs, released))
         except DiscordError as exc:
             bump("auth-failed" if exc.status in (401, 403) else "unreadable")
         except Exception as exc:  # one record must never stop the rest
