@@ -149,7 +149,7 @@ Every board carries **who owns an item**, never which machine touched it (a host
 readers nothing, so items no longer record one):
 
 - `assignees` on the board: the names the page offers, set with `init --assignees` or
-  `set-wave-board assignees <job> "András,Dana"`. Use the names the people use for each other.
+  `set-wave-board assignees <job> "Ada,Dana"`. Use the names the people use for each other.
 - `assignee` on an item: the default owner, set with `add --assignee` or
   `set-wave-board assign <job> <item> <name>` (`-` clears).
 - **On the page, a viewer picks the assignee** from a select on each row. The choice goes to the
