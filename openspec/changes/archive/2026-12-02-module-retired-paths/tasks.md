@@ -7,4 +7,4 @@
 
 ## 2. Rollout
 
-- [ ] 2.1 Tell the type's owner the commit, so it can list its renamed rule under `retired:` [REQ: a-file-a-module-stops-shipping-is-retired-through-its-declaration-and-only-an-untouched-copy-is-removed]
+- [x] 2.1 Tell the type's owner the commit, so it can list its renamed rule under `retired:` — sent 2026-12-02 00:13 on the bus (ANSWER re the request of 2026-12-01 22:41, naming bc4787a2) [REQ: a-file-a-module-stops-shipping-is-retired-through-its-declaration-and-only-an-untouched-copy-is-removed]
