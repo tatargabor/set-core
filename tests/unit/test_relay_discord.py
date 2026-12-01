@@ -50,7 +50,7 @@ class FakeDiscord(rd.Discord):
         self.fail_after = fail_after
         self.gone = set()
         self.calls, self.pinned, self.no_manage = [], set(), False
-        self.threads, self.tags, self.no_manage_channels = {}, [], False
+        self.threads, self.tags, self.no_manage_channels, self.bad_tags = {}, [], False, set()
 
     def _new(self, channel, content, ref=None, author=BOT):
         self.next_id += 1
@@ -102,6 +102,8 @@ class FakeDiscord(rd.Discord):
     # forum mode (relay-discord-forum-board)
     def start_post(self, forum_id, name, embed=None, content="", tags=None):
         self.calls.append(("start_post", forum_id))
+        if tags and any(t in self.bad_tags for t in tags):
+            raise rd.DiscordError(400, "POST /channels/<id>/threads")
         m = self._new(None, content)
         m["channel_id"] = m["id"]                     # the starter has the thread's id
         if embed is not None:
@@ -110,13 +112,14 @@ class FakeDiscord(rd.Discord):
                                  "archived": False, "locked": False}
         return {"id": m["id"], "name": name}
 
-    def close_post(self, thread_id, name):
-        self.calls.append(("close", thread_id))
+    def close_post(self, thread_id, name, lock=True):
+        self.calls.append(("close", thread_id, lock))
         t = self.threads.get(thread_id)
         if t is None:
             return "gone"
-        t.update(name=name, archived=True, locked=not self.no_manage)
-        return "archived" if self.no_manage else "locked"
+        locked = lock and not self.no_manage
+        t.update(name=name, archived=True, locked=locked)
+        return "locked" if locked else "archived"
 
     def forum_tags(self, forum_id):
         return list(self.tags)
@@ -1420,6 +1423,7 @@ def test_status_names_the_forum_without_question_text(tmp_path):
     text = "\n".join(lines)
     assert "mode: forum" in text and "forum: 1 open post(s), 0 waiting for archiving" in text
     assert "board:" not in text and QUESTION not in text
+    assert "stays in the channel" not in text, "forum review #6: the log-mode sentence is not said of a forum"
 
 
 def test_setup_picks_forum_mode_for_a_forum_channel(tmp_path):
@@ -1466,3 +1470,107 @@ def test_the_forum_rest_calls_hit_the_right_routes_with_the_right_bodies():
     assert rec.reqs[4] == ("PATCH", "/channels/92", {"name": "🔒 q", "archived": True, "locked": True})
     assert rec.reqs[5] == ("PATCH", f"/channels/{FORUM}",
                            {"available_tags": [{"id": "1", "name": "a", "moderated": False}, {"name": "b"}]})
+
+
+
+# ----------------------------------------------------------------------------- forum review fixes
+
+def test_a_stale_tag_never_fails_the_post(tmp_path, caplog):
+    """Forum review #1: a deleted/moderated tag → the post goes out untagged, the cache forgets it."""
+    d, w, rec = forum_posted(tmp_path)
+    tag = d.tags[0]["id"]
+    d.bad_tags.add(tag)
+    env = json.loads(envelope(tmp_path))
+    env["questions"][0]["key"] = "Q2"
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        assert rd.post(json.dumps(env), "ask", w) == 0
+    new = [r for r in rd.load_records(tmp_path) if r["key"] == "Q2"][0]
+    assert d.threads[new["channel_id"]]["tags"] == []
+    assert "demo-project" not in (rd.load_board(tmp_path)["forums"][FORUM].get("tags") or {})
+    assert any("project tag was refused" in r.message for r in caplog.records)
+
+
+def test_an_archived_post_is_reopened_for_its_final_edit():
+    """Forum review #2: a 400 on the card edit of a forum post → unarchive once, edit again."""
+    rec = Recorder((400, b"{}"), (200, b"{}"), (200, b"{}"))
+    d = rd.Discord("t", opener=rec, sleep=lambda s: None)
+    r = {"id": "c", "key": "Q1", "mode": "forum", "channel_id": "90", "message_id": "90", "options": ["a"],
+         "question": "q", "card_state": "closed"}
+    w = rd.World(get=Store(), client=d, base=None)
+    import unittest.mock as um
+    with um.patch.object(rd, "save_record"):
+        rd._show(d, r, w)
+    assert [q[0] + " " + q[1] for q in rec.reqs] == ["PATCH /channels/90/messages/90", "PATCH /channels/90",
+                                                    "PATCH /channels/90/messages/90"]
+    assert rec.reqs[1][2] == {"archived": False}
+
+
+def test_close_post_reopens_an_archived_post_and_a_second_refusal_raises():
+    rec = Recorder((400, b"{}"), (200, b"{}"), (200, b"{}"))
+    d = rd.Discord("t", opener=rec, sleep=lambda s: None)
+    assert d.close_post("90", "✅ q") == "locked"
+    assert rec.reqs[1] == ("PATCH", "/channels/90", {"archived": False})
+    rec2 = Recorder((403, b"{}"), (403, b"{}"))
+    with pytest.raises(rd.DiscordError):
+        rd.Discord("t", opener=rec2, sleep=lambda s: None).close_post("91", "✅ q")
+    rec3 = Recorder((200, b"{}"))
+    rd.Discord("t", opener=rec3, sleep=lambda s: None).close_post("92", "✅ q", lock=False)
+    assert rec3.reqs == [("PATCH", "/channels/92", {"name": "✅ q", "archived": True})]
+
+
+def test_an_unarchived_record_is_not_pruned_at_seven_days(tmp_path):
+    """Forum review #3: the prune keeps a post that never left the board."""
+    d, w, rec = forum_posted(tmp_path)
+    path = rd.record_path(rec["id"], rec["key"], tmp_path)
+    data = json.loads(path.read_text())
+    data.update(state="answered", ended=NOW)
+    path.write_text(json.dumps(data))
+    rd.prune(tmp_path, NOW + rd.RETENTION_S + 10)
+    assert path.exists()
+    data["deleted"] = NOW + 1
+    path.write_text(json.dumps(data))
+    rd.prune(tmp_path, NOW + rd.RETENTION_S + 10)
+    assert not path.exists()
+
+
+def test_once_the_lock_is_refused_archiving_does_not_ask_for_it_again(tmp_path):
+    """Forum review #8"""
+    d, w, rec = forum_posted(tmp_path, n=2)
+    d.no_manage = True
+    waiting(tmp_path)
+    for r in rd.load_records(tmp_path):
+        d.user_reacts(r["message_id"], "1️⃣")
+    rd.poll(w)
+    rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    closes = [c for c in d.calls if c[0] == "close"]
+    assert len(closes) == 2 and [c[2] for c in closes] == [True, False]
+
+
+def test_board_cards_and_forum_posts_in_one_poll(tmp_path):
+    """A board card and a forum post open at once: each answer reaches its own record."""
+    d = FakeDiscord()
+    assert rd.post(envelope(tmp_path), "ask", board_world(tmp_path, d)) == 0
+    env = json.loads(envelope(tmp_path))
+    env["questions"][0]["key"] = "Q2"
+    assert rd.post(json.dumps(env), "ask", forum_world(tmp_path, d)) == 0
+    recs = {r["key"]: r for r in rd.load_records(tmp_path)}
+    waiting(tmp_path)
+    d.user_replies(recs["Q1"]["message_id"], "1")
+    d.user_posts_in(recs["Q2"]["channel_id"], "2")
+    assert rd.poll(forum_world(tmp_path, d)) == {"answered": 2}
+    assert json.loads(rd.answer_path(recs["Q1"]).read_text())["valasz"] == "Yes"
+    assert json.loads(rd.answer_path(recs["Q2"]).read_text())["valasz"] == "No"
+
+
+def test_a_forum_notification_body_through_the_real_route():
+    rec = Recorder((201, b'{"id": "93"}'))
+    rd.Discord("t", opener=rec, sleep=lambda s: None).start_post(FORUM, "🔔 demo", content="hi")
+    assert rec.reqs[0][2] == {"name": "🔔 demo", "auto_archive_duration": 10080,
+                              "message": {"content": "hi", "allowed_mentions": {"parse": []}}}
+
+
+def test_the_forum_tag_match_ignores_case(tmp_path):
+    d = FakeDiscord()
+    d.tags.append({"id": "8888888888", "name": "Demo-Project"})
+    forum_posted(tmp_path, d)
+    assert not any(c[0] == "add_tag" for c in d.calls)
