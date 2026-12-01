@@ -1585,3 +1585,41 @@ def test_a_post_title_keeps_the_decider_mark_not_its_banner():
     assert rd.post_title(auto + "Merge it?") == "🤖 Merge it?"
     assert rd.post_title("Plain question\nsecond line") == "Plain question second line"
     assert len(rd.post_title(banner + "x" * 300)) == 100
+
+
+def test_the_project_tag_name_is_cut_to_twenty():
+    """Verify W1"""
+    assert rd.project_of("a-very-long-project-name-indeed · abcd1234") == "a-very-long-project-"
+    assert len(rd.project_of("x" * 40)) == 20
+
+
+def test_a_full_forum_gets_no_new_tag_and_says_so_once(tmp_path, caplog):
+    """Verify W2: 20 tags already → no add, untagged post, one warning, status names it."""
+    d = FakeDiscord()
+    d.tags.extend({"id": str(7_000_000_000 + i), "name": f"p{i}"} for i in range(rd.FORUM_TAG_MAX))
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        d, w, rec = forum_posted(tmp_path, d)
+        env = json.loads(envelope(tmp_path))
+        env["questions"][0]["key"] = "Q2"
+        assert rd.post(json.dumps(env), "ask", w) == 0
+    assert not any(c[0] == "add_tag" for c in d.calls)
+    assert all(t["tags"] == [] for t in d.threads.values())
+    assert sum("already has" in r.message for r in caplog.records) == 1
+    lines = []
+    rd.status(w, out=lines.append, systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    assert any("forum full" in ln for ln in lines)
+
+
+def test_a_post_deleted_by_hand_counts_as_done(tmp_path):
+    """Verify W3: a gone post at archive time is done, counted apart."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    del d.threads[rec["channel_id"]]
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("archive-gone") == 1 and "archived" not in counts
+    r = rd.load_records(tmp_path)[0]
+    assert r["deleted"] and r["archive_result"] == "gone"
+    rd.poll(forum_world(tmp_path, d, now=NOW + 300))
+    assert sum(1 for c in d.calls if c[0] == "close") == 1
