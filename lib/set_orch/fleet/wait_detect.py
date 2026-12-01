@@ -303,6 +303,15 @@ def decide(hook_input: Dict[str, Any], *, get=local_config.get,
         _record(hook_input, "SKIPPED", base)
         return None
     own = own_background_work(hook_input)
+    # B-293: a `NEED INPUT:` line is the agent's own declaration that the OWNER is asked — the
+    # same contract B-281 already honours. Measured 2026-12-01: a session ended "NEED INPUT:
+    # Mehet így a videó és a levél …?" with a monitor and a shell of its own running; this
+    # shortcut recorded SELF, the question never reached the relay, and it was answered at the
+    # terminal 10 h 44 min later. With the line present the background work does not decide.
+    if own and NEED_INPUT_LINE.search(message):
+        logger.info("wait detect [%s]: %d background task(s) running, but the turn declares NEED INPUT:; classifying",
+                    sid, len(own))
+        own = []
     if own:
         # Deterministic SELF: no classifier call. Measured 2026-11-28: a short status line
         # ("the workers run; when they finish I continue") was read WAITING by the classifier

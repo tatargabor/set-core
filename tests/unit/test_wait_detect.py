@@ -304,6 +304,18 @@ def test_the_standing_inbox_watch_does_not_count_as_own_work(tmp_path):
     assert spy.calls == [WAIT]
 
 
+def test_a_need_input_question_is_classified_even_with_own_background_work_b293(tmp_path):
+    """B-293, measured 2026-12-01: "NEED INPUT: Mehet így …?" ended a turn while a monitor and a
+    shell of the session's own ran; the background shortcut recorded SELF and the owner's
+    question never reached the relay. The declaration outranks the shortcut."""
+    msg = "Kész az előnézet.\n\nNEED INPUT: Mehet így a levél a fenti címzettekkel?"
+    spy = Spy("WAITING")
+    hook = _with_tasks(msg, [{"id": "b2", "type": "monitor", "status": "running", "command": "tail -f x"},
+                             {"id": "b3", "type": "shell", "status": "running", "command": "./serve.sh"}])
+    assert wd.decide(hook, get=config(), classifier=spy, env={}, base=tmp_path) == {"decision": "block", "reason": wd.REASON}
+    assert spy.calls == [msg]
+
+
 @pytest.mark.parametrize("field", [None, [], "garbage", [None, 3]])
 def test_missing_or_malformed_background_tasks_falls_back_to_the_classifier(tmp_path, field):
     spy = Spy("WAITING")

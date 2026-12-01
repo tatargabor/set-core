@@ -89,6 +89,13 @@ consumer's name, path, or content.
 - **fail direction:** noise. One failed engagement per tick continues, exactly what B-266 measured.
 - **fixed when:** a test drives the real `set_fleet_ask` failure text through `dispatch_ready` for two ticks and asserts one engagement.
 
+### B-293 — a turn that ends `NEED INPUT:` while the session has background work of its own is recorded SELF, so the owner's question never reaches the relay
+- **state:** fixed 2026-12-01 (this commit). `wait_detect.decide` skips the background-task shortcut when the message carries a `NEED INPUT:` line and lets the classifier decide, the contract B-281 already honours for `WAITING ON:`. New test `test_a_need_input_question_is_classified_even_with_own_background_work_b293` in `tests/unit/test_wait_detect.py` fails with the guard mutated to `if False:` and passes with it; the suite runs 39 passed.
+- **reported:** 2026-12-01 by the owner (dictated): a client mail with a half-finished video went out on a bare yes. Traced by the set-core desk with the sending project's seat.
+- **measured:** the sending session ended its turn at 2026-11-30 12:58:34 with a prose question that began `NEED INPUT:` (a send confirmation bundled with three other confirmations). `relay.log`: `wait detect [<sid>]: 2 background task(s) of its own running (monitor,shell); not a wait on the user`, then only a 201-char `question relay notify … delivered`. The decision log has no record for the session before 23:59. The owner's „igen, igen, iegn” came as a typed terminal turn at 23:42:51, 10 h 44 min later, and the agent sent the mail 6 s after that. The bundling and the self-stamped approval were fixed on the mail lane's side (its f895db3). This entry is the relay half only.
+- **fail direction:** silent — the owner's question is hidden from the channel and the board for as long as any monitor or shell of the session runs. The answer then comes late and out of context.
+- **fixed when:** a Stop payload whose message has a `NEED INPUT:` line goes to the classifier even with own background tasks, and a test holds that.
+
 ### B-292 — Opus 5.5 seats run at `medium`, not the `high` the owner decided to keep; the record says the machine file sets `claude-opus-5-5` high, and it does not
 - **state:** closed 2026-11-29 by the owner's decision (question relay: "Keep medium"). The machine file stays as it is: Opus 5.5 runs `medium`, which is what Anthropic recommends for it. R5's „Maradjon high" is superseded, and F3 is corrected in the practices review.
 - **reported:** 2026-11-29 by set-core#9e26c51d, while answering the owner's "do we use tg's smart effort handling?".
