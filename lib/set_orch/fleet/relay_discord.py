@@ -23,6 +23,7 @@ answer's text.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import logging
@@ -55,6 +56,23 @@ KEY_BOT_ID = "relay_discord.bot_id"
 KEY_PREVIOUS = "relay_discord.previous"
 KEY_AA_FORWARD = "auto_answer.forward_command"
 TOKEN_NAME = "relay-discord.token"
+
+# relay-discord-card-board: board mode (the default) keeps only the open questions in the channel.
+KEY_MODE = "relay_discord.mode"
+KEY_LINGER = "relay_discord.board_linger_s"
+KEY_NOTIFY_TTL = "relay_discord.notify_ttl_s"
+KEY_NOTIFY_CHANNEL = "relay_discord.notify_channel_id"
+KEY_GUILD = "relay_discord.guild_id"
+MODE_BOARD, MODE_LOG = "board", "log"
+DEFAULT_LINGER_S = 120.0
+DEFAULT_NOTIFY_TTL_S = 3600.0
+EMBED_TITLE_LIMIT = 256
+EMBED_DESC_LIMIT = 4096
+HEADER_QUESTION_CHARS = 80
+#: The card colour per state: open blue, waiting grey, a problem amber, done green, ended grey.
+CARD_COLOURS = {"open": 0x3B82F6, "defer": 0x9CA3AF, "unclear": 0xF59E0B, "recorded": 0x22C55E,
+                "elsewhere": 0x22C55E, "closed": 0x6B7280, "late-held": 0xF59E0B,
+                "late-delivered": 0x22C55E}
 
 NUMBERS = ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣")
 DEFER = "❌"
@@ -135,6 +153,31 @@ def missing(get: Getter = local_config.get, token: Optional[str] = None) -> List
     return out
 
 
+def mode(get: Getter = local_config.get) -> str:
+    """`board` unless the machine says exactly `log` — board is what the owner asked for."""
+    return MODE_LOG if _text(get(KEY_MODE)).lower() == MODE_LOG else MODE_BOARD
+
+
+def rec_mode(rec: Dict[str, Any]) -> str:
+    """The mode a post was made in. A record from before board mode existed was a plain message."""
+    return MODE_BOARD if rec.get("mode") == MODE_BOARD else MODE_LOG
+
+
+def seconds(get: Getter, key: str, default: float) -> float:
+    """A non-negative number of seconds from config; anything else is the default, said once per run."""
+    raw = get(key)
+    if raw is None or _text(raw) == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = -1.0
+    if value < 0:
+        logger.warning("relay discord: %s is not a non-negative number; using %s", key, default)
+        return default
+    return value
+
+
 # --------------------------------------------------------------------------- #
 # the answer rules — pure
 # --------------------------------------------------------------------------- #
@@ -213,6 +256,101 @@ def message_text(entry: Dict[str, Any], kind: str) -> str:
     if len(question) > room:
         question = question[:max(room - 1, 0)] + "…"
     return "\n".join([head, question, "", *tail])[:MESSAGE_LIMIT]
+
+
+# --------------------------------------------------------------------------- #
+# board mode: the card, the board state, the header (relay-discord-card-board)
+# --------------------------------------------------------------------------- #
+
+#: What a card says in each state. The same words log mode posts as replies, so the two modes
+#: tell the operator the same thing; `{text}` / `{how}` come from the decided answer.
+STATE_LINES = {
+    "open": "",
+    "defer": "⏸ Left for later (❌). Remove the ❌ to answer it here.",
+    "unclear": "⚠ Not taken as an answer: {how}. Change the reactions or reply with text.",
+    "recorded": "🖥️ Recorded ({how}): {text}",
+    "elsewhere": "✔ Answered elsewhere (the fleet, the terminal or the automatic answer); "
+                 "nothing was taken from here.",
+    "closed": "🔒 Closed — this question no longer waits (it was answered at the terminal, "
+              "released, or timed out) and no answer was decided here.",
+    "late-held": "📬 Your answer arrived after the question stopped waiting. It is kept, and will "
+                 "be handed to the session as soon as it is reachable.",
+    "late-delivered": "📬 Handed to the session (late — the question's call had already ended): {text}",
+}
+
+
+def card_embed(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """The card of one post, rendered from its record alone (so every poll renders the same card)."""
+    options = [str(o) for o in rec.get("options") or []]
+    multi = bool(rec.get("multi"))
+    state = rec.get("card_state") or "open"
+    title = f"❓ {_text(rec.get('source')) or 'an agent'} — {kind_label(rec.get('kind') or 'ask')}"
+    lines = [f"{NUMBERS[i] if i < len(NUMBERS) else f'{i + 1}.'} {o}" for i, o in enumerate(options)]
+    if multi:
+        how = "Pick any numbers, add a reply for anything else, then ✅ to send. ❌ leaves it for later."
+    else:
+        how = "React with a number, or reply with text (\"2, …\" adds a note to option 2). ❌ leaves it for later."
+    detail = rec.get("card_detail") or {}
+    status = STATE_LINES.get(state, "").format(text=detail.get("text", ""), how=detail.get("how", ""))
+    tail = [*lines, "", how]
+    if status:
+        tail += ["", f"**{status}**"]
+    tail += [f"_{n}_" for n in rec.get("card_notes") or []]
+    question = _text(rec.get("question"))
+    room = EMBED_DESC_LIMIT - sum(len(t) + 1 for t in tail) - 2
+    if len(question) > room:
+        question = question[:max(room - 1, 0)] + "…"
+    return {"title": title[:EMBED_TITLE_LIMIT],
+            "description": "\n".join([question, "", *tail])[:EMBED_DESC_LIMIT],
+            "footer": {"text": f"{rec.get('id')}#{rec.get('key')}"},
+            "color": CARD_COLOURS.get(state, CARD_COLOURS["open"])}
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def board_path(base: Optional[Path] = None) -> Path:
+    """Beside `posts/`, never inside it: `load_records` must not read the board as a post."""
+    return (base or qr.state_dir()) / "discord" / "board.json"
+
+
+def load_board(base: Optional[Path] = None) -> Dict[str, Any]:
+    try:
+        data = json.loads(board_path(base).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        logger.warning("relay discord: the board state is unreadable (%s); starting it again", type(exc).__name__)
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    data.setdefault("channels", {})
+    data.setdefault("notifications", [])
+    return data
+
+
+def save_board(board: Dict[str, Any], base: Optional[Path] = None) -> None:
+    _private_write(board_path(base), board)
+
+
+def header_text(open_recs: List[Dict[str, Any]], guild: str, channel: str) -> str:
+    """The board's header: the open count, and one line per open card with a jump link."""
+    if not open_recs:
+        return "📋 **No open questions.**"
+    head = f"📋 **Open questions: {len(open_recs)}**"
+    lines: List[str] = []
+    for n, rec in enumerate(sorted(open_recs, key=lambda r: int(r["message_id"]))):
+        q = " ".join(_text(rec.get("question")).split())
+        if len(q) > HEADER_QUESTION_CHARS:
+            q = q[:HEADER_QUESTION_CHARS - 1] + "…"
+        link = f" → https://discord.com/channels/{guild}/{channel}/{rec['message_id']}" if guild else ""
+        line = f"• {_text(rec.get('source')) or 'an agent'} — {kind_label(rec.get('kind') or 'ask')}: {q}{link}"
+        rest = f"… and {len(open_recs) - n} more"
+        if len(head) + sum(len(x) + 1 for x in lines) + len(line) + len(rest) + 3 > MESSAGE_LIMIT:
+            lines.append(rest)
+            break
+        lines.append(line)
+    return "\n".join([head, *lines])
 
 
 # --------------------------------------------------------------------------- #
@@ -400,6 +538,31 @@ class Discord:
     def message(self, channel_id: str, message_id: str) -> Dict[str, Any]:
         return self.call("GET", f"/channels/{channel_id}/messages/{message_id}")
 
+    def send_card(self, channel_id: str, embed: Dict[str, Any]) -> Dict[str, Any]:
+        """A message that is only a card: empty content, so the channel list shows the embed."""
+        return self.call("POST", f"/channels/{channel_id}/messages",
+                         {"content": "", "embeds": [embed], "allowed_mentions": {"parse": []}})
+
+    def edit_card(self, channel_id: str, message_id: str, embed: Dict[str, Any]) -> None:
+        self.call("PATCH", f"/channels/{channel_id}/messages/{message_id}", {"embeds": [embed]})
+
+    def edit_text(self, channel_id: str, message_id: str, content: str) -> None:
+        self.call("PATCH", f"/channels/{channel_id}/messages/{message_id}",
+                  {"content": content[:MESSAGE_LIMIT], "allowed_mentions": {"parse": []}})
+
+    def delete(self, channel_id: str, message_id: str) -> bool:
+        """True when deleted now, False when it was already gone (404 is the goal, not an error)."""
+        try:
+            self.call("DELETE", f"/channels/{channel_id}/messages/{message_id}")
+        except DiscordError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        return True
+
+    def pin(self, channel_id: str, message_id: str) -> None:
+        self.call("PUT", f"/channels/{channel_id}/pins/{message_id}")
+
     def reactors(self, channel_id: str, message_id: str, emoji: str) -> List[str]:
         users = self.call("GET", f"/channels/{channel_id}/messages/{message_id}/reactions/"
                                  f"{urllib.parse.quote(emoji)}?limit=100") or []
@@ -458,6 +621,8 @@ def post(payload: str, kind: str, w: World) -> int:
         return 4
     channel = _text(w.get(KEY_CHANNEL))
     d = w.discord()
+    board = mode(w.get) == MODE_BOARD
+    carded = False
     for e in entries:
         cid, key = _text(e.get("id")), _text(e.get("key"))
         options = [str(o) for o in e.get("optionsList") or []]
@@ -470,16 +635,22 @@ def post(payload: str, kind: str, w: World) -> int:
             # A retried envelope (an earlier run failed on a later question): this one is up.
             logger.info("relay discord post [%s#%s]: already posted; not posted again", cid, key)
             continue
+        rec = {"id": cid, "key": key, "kind": _text(kind) or "ask", "channel_id": channel,
+               "message_id": "", "options": options, "multi": multi,
+               "question": _text(e.get("question")), "source": _text(e.get("source")),
+               "answer_dir": _text(e.get("valasz_tar")) or str((w.base or qr.state_dir()) / "answers"),
+               "posted": w.now(), "state": "open", "mode": MODE_BOARD if board else MODE_LOG}
         try:
-            msg = d.send(channel, message_text(e, kind))
+            msg = d.send_card(channel, card_embed(rec)) if board else d.send(channel, message_text(e, kind))
         except DiscordError as exc:
+            if carded:
+                _refresh_headers(w, d)
             logger.warning("relay discord post [%s#%s]: not posted (%s)", cid, key, exc.status)
             return 3
-        rec = {"id": cid, "key": key, "kind": _text(kind) or "ask", "channel_id": channel,
-               "message_id": str(msg["id"]), "options": options, "multi": multi,
-               "question": _text(e.get("question")),
-               "answer_dir": _text(e.get("valasz_tar")) or str((w.base or qr.state_dir()) / "answers"),
-               "posted": w.now(), "state": "open"}
+        rec["message_id"] = str(msg["id"])
+        if board:
+            rec["card_hash"] = _digest(card_embed(rec))
+            carded = True
         save_record(rec, w.base)
         for n, emoji in enumerate([*NUMBERS[:len(options)], *((CLOSE,) if multi else ()), DEFER]):
             if n:
@@ -488,8 +659,10 @@ def post(payload: str, kind: str, w: World) -> int:
                 d.react(channel, rec["message_id"], emoji)
             except DiscordError as exc:  # a missing reaction still leaves the reply path
                 logger.warning("relay discord post [%s#%s]: reaction not added (%s)", cid, key, exc.status)
-        logger.info("relay discord post [%s#%s]: posted (%d option(s)%s)", cid, key, len(options),
-                    ", multi" if multi else "")
+        logger.info("relay discord post [%s#%s]: posted (%d option(s)%s%s)", cid, key, len(options),
+                    ", multi" if multi else "", ", card" if board else "")
+    if carded:
+        _refresh_headers(w, d)
     return 0
 
 
@@ -506,12 +679,22 @@ def notify(payload: str, w: World) -> int:
         return 4
     agent = _text(env.get("agent")) or _text(env.get("project")) or "an agent"
     text = f"🔔 **{agent}** — {_text(env.get('message')) or 'needs you at its terminal'}"
+    board = mode(w.get) == MODE_BOARD
+    own = _text(w.get(KEY_NOTIFY_CHANNEL))
+    # Board mode: a notification is an event, not a question — it goes to its own channel and
+    # stays, or onto the board with an expiry so the board keeps only what still waits.
+    channel = own if board and own.isdigit() else _text(w.get(KEY_CHANNEL))
     try:
-        w.discord().send(_text(w.get(KEY_CHANNEL)), text)
+        msg = w.discord().send(channel, text)
     except DiscordError as exc:
         logger.warning("relay discord notify: not posted (%s)", exc.status)
         return 3
-    logger.info("relay discord notify: posted")
+    if board and channel != own:
+        b = load_board(w.base)
+        b["notifications"].append({"channel": channel, "message_id": str(msg["id"]),
+                                   "expires": w.now() + seconds(w.get, KEY_NOTIFY_TTL, DEFAULT_NOTIFY_TTL_S)})
+        save_board(b, w.base)
+    logger.info("relay discord notify: posted%s", " (expires from the board)" if board and channel != own else "")
     return 0
 
 
@@ -524,7 +707,51 @@ def _reply(d: Discord, rec: Dict[str, Any], text: str) -> None:
 
 def _end(rec: Dict[str, Any], state: str, w: World, how: str = "") -> None:
     rec.update(state=state, ended=w.now(), how=how)
+    if rec_mode(rec) == MODE_BOARD:
+        # The final state stays readable for the linger, then the sweep deletes the card.
+        rec["delete_after"] = rec["ended"] + seconds(w.get, KEY_LINGER, DEFAULT_LINGER_S)
     save_record(rec, w.base)
+
+
+def _show(d: Discord, rec: Dict[str, Any], w: World) -> None:
+    """Board mode: edit the card when its rendered form changed since the last edit, else nothing."""
+    embed = card_embed(rec)
+    digest = _digest(embed)
+    if rec.get("card_hash") == digest:
+        return
+    try:
+        d.edit_card(rec["channel_id"], rec["message_id"], embed)
+    except DiscordError as exc:
+        logger.warning("relay discord [%s#%s]: card not edited (%s)", rec["id"], rec["key"], exc.status)
+        return
+    rec["card_hash"] = digest
+    save_record(rec, w.base)
+
+
+def _ack(d: Discord, rec: Dict[str, Any], w: World, state: str, log_text: Optional[str],
+         text: str = "", how: str = "") -> None:
+    """One acknowledgement, in the post's own mode: a reply under it (log), or the card's state (board)."""
+    if rec_mode(rec) == MODE_LOG:
+        if log_text:
+            _reply(d, rec, log_text)
+        return
+    rec["card_state"] = state
+    rec["card_detail"] = {"text": text, "how": how}
+    save_record(rec, w.base)
+    _show(d, rec, w)
+
+
+def _note(d: Discord, rec: Dict[str, Any], w: World, slot: str, note: str, log_text: str) -> None:
+    """A notice that is not a state: a reply (log), or a line on the card under `slot` (board)."""
+    if rec_mode(rec) == MODE_LOG:
+        _reply(d, rec, log_text)
+        return
+    notes = dict(rec.get("card_note_slots") or {})
+    notes[slot] = note
+    rec["card_note_slots"] = notes
+    rec["card_notes"] = [notes[k] for k in sorted(notes)]
+    save_record(rec, w.base)
+    _show(d, rec, w)
 
 
 def _emoji_key(name: str) -> str:
@@ -636,14 +863,14 @@ def _deliver_late(rec: Dict[str, Any], verdict, w: World, d: Discord, can_reply:
     if label is not None:
         rec["late"]["delivered"] = {"label": label, "at": w.now()}
         if can_reply:
-            _reply(d, rec, f"📬 Handed to the session (late — the question's call had already "
-                           f"ended): {verdict.text}")
+            _ack(d, rec, w, "late-delivered", f"📬 Handed to the session (late — the question's call had "
+                                              f"already ended): {verdict.text}", text=verdict.text)
         _end(rec, "answered", w, "late")
         logger.info("relay discord [%s]: late answer handed to the session", tag)
         return "answered-late"
     if can_reply and not rec.get("late_said"):
-        _reply(d, rec, "📬 Your answer arrived after the question stopped waiting. It is kept, "
-                       "and will be handed to the session as soon as it is reachable.")
+        _ack(d, rec, w, "late-held", "📬 Your answer arrived after the question stopped waiting. It is "
+                                     "kept, and will be handed to the session as soon as it is reachable.")
         rec["late_said"] = True
         save_record(rec, w.base)
     return "late-held"
@@ -654,8 +881,8 @@ def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set],
     """One open post → its outcome name. Raises DiscordError for a failed read."""
     tag = f"{rec['id']}#{rec['key']}"
     if answer_path(rec).exists():
-        _reply(d, rec, "✔ Answered elsewhere (the fleet, the terminal or the automatic answer); "
-                       "nothing was taken from here.")
+        _ack(d, rec, w, "elsewhere", "✔ Answered elsewhere (the fleet, the terminal or the automatic "
+                                     "answer); nothing was taken from here.")
         _end(rec, "answered", w, "elsewhere")
         logger.info("relay discord [%s]: answered elsewhere", tag)
         return "answered-elsewhere"
@@ -672,12 +899,19 @@ def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set],
             raise
         reactions = gather(d, rec, message)
         if rec["message_id"] in empty_refs and not rec.get("empty_said"):
-            _reply(d, rec, "⚠ A reply here arrived with no readable text: the bot's Message Content intent "
-                           "is off (Developer Portal → Bot). Reactions still work; or reply with the ping on.")
+            _note(d, rec, w, "empty", "⚠ A reply arrived with no readable text: the bot's Message Content "
+                                      "intent is off. Reactions still work.",
+                  "⚠ A reply here arrived with no readable text: the bot's Message Content intent "
+                  "is off (Developer Portal → Bot). Reactions still work; or reply with the ping on.")
             rec["empty_said"] = True
             save_record(rec, w.base)
         verdict = decide(rec["options"], bool(rec.get("multi")), reactions,
                          replies.get(rec["message_id"], []), allowed, bot_id)
+        if verdict.state != "answer" and rec_mode(rec) == MODE_BOARD:
+            # The card shows the CURRENT state: a removed ❌ or a fixed reaction goes back to open.
+            state = verdict.state if verdict.state in ("defer", "unclear") else "open"
+            _ack(d, rec, w, state, None, how=verdict.how if state == "unclear" else "")
+            return verdict.state
         if verdict.state != "answer":
             if verdict.state == "unclear" and rec.get("unclear_said") != verdict.how:
                 _reply(d, rec, f"⚠ Not taken as an answer: {verdict.how}. Change the reactions or reply with text.")
@@ -689,13 +923,15 @@ def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set],
                 save_record(rec, w.base)
             return verdict.state
         if not write_answer(rec, verdict.text, verdict.how):
+            _ack(d, rec, w, "elsewhere", None)
             _end(rec, "answered", w, "elsewhere")
             return "answered-elsewhere"
         try:
             d.react(rec["channel_id"], rec["message_id"], RECORDED)
         except DiscordError:
             pass
-        _reply(d, rec, f"{RECORDED} Recorded ({verdict.how}): {verdict.text}")
+        _ack(d, rec, w, "recorded", f"{RECORDED} Recorded ({verdict.how}): {verdict.text}",
+             text=verdict.text, how=verdict.how)
         _end(rec, "answered", w, verdict.how)
         logger.info("relay discord [%s]: answer written (%s)", tag, verdict.how)
         return "answered"
@@ -717,8 +953,8 @@ def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set],
         _end(rec, "closed", w, "post deleted")
         logger.info("relay discord [%s]: the post is gone; closed", tag)
         return "closed"
-    _reply(d, rec, "🔒 Closed — this question no longer waits (it was answered at the terminal, "
-                   "released, or timed out) and no answer was decided here.")
+    _ack(d, rec, w, "closed", "🔒 Closed — this question no longer waits (it was answered at the "
+                              "terminal, released, or timed out) and no answer was decided here.")
     _end(rec, "closed", w, "no longer waits")
     logger.info("relay discord [%s]: closed, no longer waits", tag)
     return "closed"
@@ -751,6 +987,7 @@ def poll(w: World) -> Dict[str, int]:
         open_recs.append(r)
     prune(w.base, w.now())
     if not open_recs:
+        _board_housekeeping(w, counts)
         return counts
     d = w.discord()
     bot_id = _text(w.get(KEY_BOT_ID))
@@ -780,7 +1017,8 @@ def poll(w: World) -> Dict[str, int]:
                     continue
                 if author in allowed and not _text(m.get("content")) and not m.get("attachments"):
                     empty_refs.add(ref)
-                replies.setdefault(ref, []).append({"author": author, "text": _text(m.get("content"))})
+                replies.setdefault(ref, []).append({"author": author, "text": _text(m.get("content")),
+                                                    "id": _text(m.get("id"))})
         except DiscordError as exc:
             logger.warning("relay discord poll: replies in a channel unreadable this run (%s)", exc.status)
             if exc.status in (401, 403):
@@ -791,6 +1029,13 @@ def poll(w: World) -> Dict[str, int]:
         logger.warning("relay discord poll: an allowed reply arrived with no text — is the bot's "
                        "Message Content intent on?")
     for rec in open_recs:
+        if rec_mode(rec) == MODE_BOARD:
+            # The allowed users' replies to a card leave the board with it (the sweep deletes them).
+            seen = [r["id"] for r in replies.get(rec["message_id"], []) if r.get("id") and r["author"] in allowed]
+            new = [i for i in seen if i not in (rec.get("reply_ids") or [])]
+            if new:
+                rec["reply_ids"] = [*(rec.get("reply_ids") or []), *new]
+                save_record(rec, w.base)
         try:
             bump(_poll_one(rec, w, d, waiting, allowed, bot_id, replies, empty_refs))
         except DiscordError as exc:
@@ -812,11 +1057,144 @@ def poll(w: World) -> Dict[str, int]:
             logger.warning("relay discord poll: a channel message from an allowed user (%s, "
                            "length %d) is not a reply to a post; not taken", author, length)
         if len(shapes) > seen:
-            _reply(d, newest, "⚠ A message in this channel was not taken as an answer — it was "
-                              "not a reply to the post. Reply to the post itself to answer it.")
+            _note(d, newest, w, "loose", f"⚠ {len(shapes)} message(s) in this channel were not taken as "
+                                         "an answer — reply to the card itself.",
+                  "⚠ A message in this channel was not taken as an answer — it was "
+                  "not a reply to the post. Reply to the post itself to answer it.")
             newest["loose_said"] = len(shapes)
             save_record(newest, w.base)
+    _board_housekeeping(w, counts)
     return counts
+
+
+def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
+    """After the answers: delete what has ended, expire notifications, bring the headers up to date.
+
+    Each step is its own failure domain — a refused delete never stops the header, and nothing
+    here makes the poll exit non-zero (a refused token on the bot's reads already does that).
+    """
+    def bump(name: str, n: int = 1) -> None:
+        if n:
+            counts[name] = counts.get(name, 0) + n
+
+    now = w.now()
+    records = load_records(w.base)
+    board = load_board(w.base)
+    due = [r for r in records if rec_mode(r) == MODE_BOARD and r.get("state") in ("answered", "closed")
+           and not r.get("deleted") and float(r.get("delete_after") or 0) <= now and r.get("message_id")]
+    expired = [n for n in board["notifications"] if float(n.get("expires") or 0) <= now]
+    if not due and not expired and not _headers_due(w, records, board):
+        return
+    try:
+        d = w.discord()
+    except Exception as exc:  # no client, no housekeeping this run
+        logger.warning("relay discord: board housekeeping skipped (%s)", type(exc).__name__)
+        return
+    for rec in due:
+        tag = f"{rec['id']}#{rec['key']}"
+        try:
+            d.delete(rec["channel_id"], rec["message_id"])
+        except DiscordError as exc:
+            logger.warning("relay discord [%s]: card not deleted this run (%s)", tag, exc.status)
+            bump("delete-failed")
+            continue
+        chan = board["channels"].setdefault(rec["channel_id"], {})
+        for rid in rec.get("reply_ids") or []:
+            try:
+                d.delete(rec["channel_id"], rid)
+            except DiscordError as exc:
+                if exc.status == 403:
+                    if not chan.get("replies_refused"):
+                        logger.warning("relay discord: the bot may not delete replies in channel %s "
+                                       "(Manage Messages); replies are left in place", rec["channel_id"])
+                    chan["replies_refused"] = True
+                    continue
+                logger.warning("relay discord [%s]: a reply not deleted (%s)", tag, exc.status)
+        rec["deleted"] = now
+        save_record(rec, w.base)
+        logger.info("relay discord [%s]: card deleted from the board", tag)
+        bump("deleted")
+    kept = []
+    for n in board["notifications"]:
+        if n in expired:
+            try:
+                d.delete(_text(n.get("channel")), _text(n.get("message_id")))
+                bump("notification-expired")
+                continue
+            except DiscordError as exc:
+                logger.warning("relay discord: an expired notification not deleted (%s)", exc.status)
+        kept.append(n)
+    board["notifications"] = kept
+    save_board(board, w.base)
+    _refresh_headers(w, d)
+
+
+def _board_channels(records: List[Dict[str, Any]], board: Dict[str, Any]) -> List[str]:
+    chans = set(board["channels"])
+    chans |= {r["channel_id"] for r in records if rec_mode(r) == MODE_BOARD and r.get("state") == "open"}
+    return sorted(c for c in chans if c)
+
+
+def _open_cards(records: List[Dict[str, Any]], channel: str) -> List[Dict[str, Any]]:
+    return [r for r in records if rec_mode(r) == MODE_BOARD and r.get("state") == "open"
+            and r.get("channel_id") == channel and r.get("message_id")]
+
+
+def _headers_due(w: World, records: List[Dict[str, Any]], board: Dict[str, Any]) -> bool:
+    """True when some board channel's header would read differently from its last post."""
+    for ch in _board_channels(records, board):
+        st = board["channels"].get(ch, {})
+        guild = _text(w.get(KEY_GUILD)) or _text(st.get("guild_id"))
+        if not st.get("header_id") or st.get("header_hash") != _digest(header_text(_open_cards(records, ch), guild, ch)):
+            return True
+        if not st.get("pinned") and not st.get("pin_refused"):
+            return True
+    return False
+
+
+def _refresh_headers(w: World, d: Discord) -> None:
+    """Post, edit or re-post each board channel's header; pin it once when allowed."""
+    records = load_records(w.base)
+    board = load_board(w.base)
+    for ch in _board_channels(records, board):
+        st = board["channels"].setdefault(ch, {})
+        guild = _text(w.get(KEY_GUILD)) or _text(st.get("guild_id"))
+        if not guild:
+            try:
+                guild = _text((d.channel(ch) or {}).get("guild_id"))
+            except DiscordError as exc:
+                logger.warning("relay discord: channel %s unreadable for the header's links (%s)", ch, exc.status)
+            if guild:
+                st["guild_id"] = guild
+        text = header_text(_open_cards(records, ch), guild, ch)
+        digest = _digest(text)
+        try:
+            if st.get("header_id") and st.get("header_hash") != digest:
+                try:
+                    d.edit_text(ch, st["header_id"], text)
+                except DiscordError as exc:
+                    if exc.status != 404:
+                        raise
+                    logger.info("relay discord: the header of channel %s is gone; posting it again", ch)
+                    st["header_id"], st["pinned"] = None, False
+            if not st.get("header_id"):
+                st["header_id"] = str(d.send(ch, text)["id"])
+                st["pinned"] = False
+            st["header_hash"] = digest
+        except DiscordError as exc:
+            logger.warning("relay discord: the header of channel %s not updated (%s)", ch, exc.status)
+            continue
+        if not st.get("pinned") and not st.get("pin_refused"):
+            try:
+                d.pin(ch, st["header_id"])
+                st["pinned"] = True
+            except DiscordError as exc:
+                if exc.status == 403:
+                    logger.warning("relay discord: the bot may not pin in channel %s; the header stays unpinned", ch)
+                    st["pin_refused"] = True
+                else:
+                    logger.warning("relay discord: the header not pinned this run (%s)", exc.status)
+    save_board(board, w.base)
 
 
 # --------------------------------------------------------------------------- #
@@ -942,8 +1320,11 @@ def setup(args: argparse.Namespace, w: World, *, set_value: Callable[[str, Any],
         me = d.me()
         set_value(KEY_BOT_ID, str(me.get("id")))
         out(f"✓ token works — bot {me.get('username')} ({me.get('id')})")
-        d.channel(_text(w.get(KEY_CHANNEL)))
+        ch = d.channel(_text(w.get(KEY_CHANNEL))) or {}
         out("✓ the bot can see the channel")
+        if _text(ch.get("guild_id")):
+            # The board header's jump links name the server (relay-discord-card-board).
+            set_value(KEY_GUILD, _text(ch.get("guild_id")))
     except DiscordError as exc:
         out(f"✗ Discord refused: {exc} — check the token, and that the bot is in the channel's server")
         return 1
@@ -1020,6 +1401,22 @@ def status(w: World, out: Callable[[str], None] = print, systemctl: Callable[...
     recs = load_records(w.base)
     out("posts: " + ", ".join(f"{s} {sum(1 for r in recs if r.get('state') == s)}"
                               for s in ("open", "answered", "closed")))
+    m = mode(w.get)
+    out(f"mode: {m}" + ("" if m == MODE_BOARD else " (every post and reply stays in the channel)"))
+    board_recs = [r for r in recs if rec_mode(r) == MODE_BOARD]
+    if m == MODE_BOARD or board_recs:
+        now = w.now()
+        b = load_board(w.base)
+        out(f"board: {sum(1 for r in board_recs if r.get('state') == 'open')} open card(s), "
+            f"{sum(1 for r in board_recs if r.get('state') in ('answered', 'closed') and not r.get('deleted'))} "
+            f"waiting for deletion; notifications past expiry not yet deleted: "
+            f"{sum(1 for n in b['notifications'] if float(n.get('expires') or 0) <= now)}")
+        for ch, st in sorted(b["channels"].items()):
+            header = ("pinned" if st.get("pinned") else "not pinned") if st.get("header_id") else "none"
+            refused = [what for what, flag in (("deleting replies", st.get("replies_refused")),
+                                               ("pinning", st.get("pin_refused"))) if flag]
+            out(f"board channel {ch}: header {header}"
+                + (f"; refused: {', '.join(refused)} (Manage Messages) — left in place" if refused else ""))
     if gaps:
         out("missing: " + ", ".join(gaps))
         return 1
@@ -1108,7 +1505,9 @@ first setup, once per machine:
   1. discord.com/developers/applications → New Application → Bot:
      Reset Token (copy it), and turn ON "Message Content Intent".
   2. OAuth2 → URL Generator: scope "bot"; permissions View Channel, Send Messages,
-     Read Message History, Add Reactions → open the URL, add the bot to your server.
+     Read Message History, Add Reactions, Manage Messages (board mode: it deletes your
+     replies with an ended card and pins the header; without it they stay) → open the URL,
+     add the bot to your server.
   3. In Discord: Settings → Advanced → Developer Mode ON; right-click the channel →
      Copy Channel ID; right-click your own name → Copy User ID.
   4. read -rs T   (paste the token, Enter — it stays out of the shell history), then
@@ -1118,6 +1517,12 @@ first setup, once per machine:
   6. Switch the question relay on: the fleet header, or
      set-config set question_relay.enabled true
   check: systemctl --user start set-relay-discord.service; journalctl --user -u set-relay-discord
+
+board mode (the default): the channel holds one card per question that waits now and a pinned
+header listing them; an answered or closed card shows its final state for
+relay_discord.board_linger_s (120 s), then is deleted. Notifications go to
+relay_discord.notify_channel_id, or expire from the board after relay_discord.notify_ttl_s.
+set-config set relay_discord.mode log keeps every post and reply in the channel instead.
 """
 
 

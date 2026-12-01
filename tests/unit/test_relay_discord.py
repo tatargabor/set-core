@@ -18,6 +18,7 @@ import pytest
 from set_orch.fleet import relay_discord as rd
 
 CHANNEL, ME, BOT, STRANGER = "1111111111", "2222222222", "9999999999", "3333333333"
+GUILD = "4444444444"
 NOW = 1_800_000_000.0
 QUESTION = "Should the zebra-banner-7Q ship today?"
 
@@ -33,7 +34,10 @@ class Store(dict):
 
 
 def config(**over):
-    s = Store({rd.KEY_CHANNEL: CHANNEL, rd.KEY_ALLOWED: json.dumps([ME]), rd.KEY_BOT_ID: BOT})
+    # The bridge's own tests pin log mode: they hold its reply-under-the-post behaviour, which board
+    # mode (the default since relay-discord-card-board) must leave unchanged. Board tests: board_config().
+    s = Store({rd.KEY_CHANNEL: CHANNEL, rd.KEY_ALLOWED: json.dumps([ME]), rd.KEY_BOT_ID: BOT,
+               rd.KEY_MODE: "log"})
     s.update(over)
     return s
 
@@ -44,6 +48,7 @@ class FakeDiscord(rd.Discord):
         self.next_id, self.messages, self.reactions, self.sent = 5_000_000_000, {}, {}, []
         self.fail_after = fail_after
         self.gone = set()
+        self.calls, self.pinned, self.no_manage = [], set(), False
 
     def _new(self, channel, content, ref=None, author=BOT):
         self.next_id += 1
@@ -87,7 +92,46 @@ class FakeDiscord(rd.Discord):
         return {"id": BOT, "username": "relay-bot"}
 
     def channel(self, channel_id):
-        return {"id": channel_id}
+        return {"id": channel_id, "guild_id": GUILD}
+
+    # board mode (relay-discord-card-board): cards, edits, deletes, pins — with the refusals a
+    # bot without Manage Messages meets, and a call log so a test can count requests.
+    def send_card(self, channel_id, embed):
+        if self.fail_after is not None and len(self.sent) >= self.fail_after:
+            raise rd.DiscordError(503, "POST /channels/<id>/messages")
+        self.sent.append(("<card>", None))
+        m = self._new(channel_id, "")
+        m["embeds"] = [embed]
+        return m
+
+    def edit_card(self, channel_id, message_id, embed):
+        self.calls.append(("edit", message_id))
+        if message_id not in self.messages:
+            raise rd.DiscordError(404, "PATCH")
+        self.messages[message_id]["embeds"] = [embed]
+
+    def edit_text(self, channel_id, message_id, content):
+        self.calls.append(("edit", message_id))
+        if message_id not in self.messages:
+            raise rd.DiscordError(404, "PATCH")
+        self.messages[message_id]["content"] = content
+
+    def delete(self, channel_id, message_id):
+        self.calls.append(("delete", message_id))
+        m = self.messages.get(message_id)
+        if m is None:
+            return False
+        if m["author"]["id"] != BOT and self.no_manage:
+            raise rd.DiscordError(403, "DELETE")
+        del self.messages[message_id]
+        self.gone.add(message_id)
+        return True
+
+    def pin(self, channel_id, message_id):
+        self.calls.append(("pin", message_id))
+        if self.no_manage:
+            raise rd.DiscordError(403, "PUT")
+        self.pinned.add(message_id)
 
 
 def envelope(tmp_path, options=("Yes", "No"), multi=False, n=1):
@@ -624,3 +668,372 @@ def test_a_provenance_marked_answer_is_distinguishable():
     answers = out["hookSpecificOutput"]["updatedInput"]["answers"]
     assert answers["A?"] == "Yes [via discord]"
     assert answers["B?"] == "No"
+
+
+# ============================================================================= board mode
+# relay-discord-card-board: one card per open question, state shown by editing it, ended
+# cards deleted after a linger, one header per board channel, notifications off the board.
+
+def board_config(**over):
+    s = config(**over)
+    del s[rd.KEY_MODE]          # unset = board, the default
+    return s
+
+
+def board_world(tmp_path, d, now=NOW, get=None, **kw):
+    return rd.World(get=get if get is not None else board_config(), client=d, base=tmp_path,
+                    now=lambda: now, **kw)
+
+
+def board_posted(tmp_path, get=None, **kw):
+    d = FakeDiscord()
+    w = board_world(tmp_path, d, get=get)
+    assert rd.post(envelope(tmp_path, **kw), "ask", w) == 0
+    recs = sorted(rd.load_records(tmp_path), key=lambda r: r["key"])
+    return d, w, recs[0]
+
+
+def card(d, rec):
+    return d.messages[rec["message_id"]]["embeds"][0]
+
+
+def replies_posted(d):
+    return [s for s in d.sent if s[1] is not None]
+
+
+def header(tmp_path, d):
+    st = rd.load_board(tmp_path)["channels"][CHANNEL]
+    return st, d.messages.get(st["header_id"])
+
+
+def test_mode_defaults_to_board_and_only_exact_log_is_log():
+    """1.1"""
+    assert rd.mode(Store()) == "board"
+    assert rd.mode(Store({rd.KEY_MODE: "log"})) == "log"
+    assert rd.mode(Store({rd.KEY_MODE: " LOG "})) == "log"
+    assert rd.mode(Store({rd.KEY_MODE: "cards"})) == "board"
+    assert rd.rec_mode({}) == "log", "a record from before board mode was a plain message"
+    assert rd.rec_mode({"mode": "board"}) == "board"
+
+
+def test_seconds_reads_non_negative_numbers_with_a_default():
+    """1.3"""
+    assert rd.seconds(Store(), rd.KEY_LINGER, 120.0) == 120.0
+    assert rd.seconds(Store({rd.KEY_LINGER: "0"}), rd.KEY_LINGER, 120.0) == 0.0
+    assert rd.seconds(Store({rd.KEY_LINGER: "45"}), rd.KEY_LINGER, 120.0) == 45.0
+    assert rd.seconds(Store({rd.KEY_LINGER: "-3"}), rd.KEY_LINGER, 120.0) == 120.0
+    assert rd.seconds(Store({rd.KEY_LINGER: "soon"}), rd.KEY_LINGER, 120.0) == 120.0
+
+
+def test_the_board_state_is_never_read_as_a_post(tmp_path):
+    """1.2"""
+    board_posted(tmp_path)
+    assert rd.board_path(tmp_path).exists()
+    assert all("channels" not in r for r in rd.load_records(tmp_path))
+    assert len(rd.load_records(tmp_path)) == 1
+
+
+def test_a_two_option_question_becomes_a_card(tmp_path):
+    """AC-1, AC-4: unset mode → a card with title, question, options, footer; reactions; board record."""
+    d, w, rec = board_posted(tmp_path)
+    msg = d.messages[rec["message_id"]]
+    assert msg["content"] == "" and len(msg["embeds"]) == 1
+    e = msg["embeds"][0]
+    assert "demo-project" in e["title"] and "question" in e["title"]
+    assert QUESTION in e["description"] and "1️⃣ Yes" in e["description"] and "2️⃣ No" in e["description"]
+    assert e["footer"]["text"] == "relay-abcd1234-0000beef#Q1"
+    assert set(d.reactions[rec["message_id"]]) == {"1️⃣", "2️⃣", "❌"}
+    assert rec["mode"] == "board" and rec["state"] == "open"
+    assert not replies_posted(d)
+
+
+def test_a_very_long_question_is_cut_and_keeps_options_and_footer(tmp_path):
+    """AC-5"""
+    long_q = "x" * 6000
+    env = json.loads(envelope(tmp_path))
+    env["questions"][0]["question"] = long_q
+    d = FakeDiscord()
+    assert rd.post(json.dumps(env), "ask", board_world(tmp_path, d)) == 0
+    e = card(d, rd.load_records(tmp_path)[0])
+    assert len(e["description"]) <= rd.EMBED_DESC_LIMIT
+    assert "…" in e["description"] and "2️⃣ No" in e["description"]
+    assert e["footer"]["text"].endswith("#Q1")
+
+
+def test_a_log_post_keeps_log_handling_after_the_switch_to_board(tmp_path):
+    """AC-3: the record's own mode decides; new questions are cards."""
+    d, w_log, rec = posted(tmp_path)               # log mode (config() pins it)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "❌")
+    w_board = board_world(tmp_path, d)
+    assert rd.poll(w_board) == {"defer": 1}
+    assert "Left for later" in replies_posted(d)[-1][0], "the log post still gets its reply"
+    env = json.loads(envelope(tmp_path))
+    env["questions"][0]["key"] = "Q9"
+    assert rd.post(json.dumps(env), "ask", w_board) == 0
+    new = [r for r in rd.load_records(tmp_path) if r["key"] == "Q9"][0]
+    assert new["mode"] == "board" and d.messages[new["message_id"]]["embeds"]
+
+
+def test_deferred_edits_the_card_and_a_removed_cross_reopens_it(tmp_path):
+    """AC-6"""
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "❌")
+    assert rd.poll(w) == {"defer": 1}
+    assert "Left for later" in card(d, rec)["description"]
+    assert card(d, rec)["color"] == rd.CARD_COLOURS["defer"]
+    assert not replies_posted(d)
+    d.reactions[rec["message_id"]]["❌"].remove(ME)
+    rd.poll(w)
+    assert "Left for later" not in card(d, rec)["description"]
+    assert card(d, rec)["color"] == rd.CARD_COLOURS["open"]
+
+
+def test_recorded_edits_the_card_and_posts_no_reply(tmp_path):
+    """AC-7"""
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "2️⃣")
+    assert rd.poll(w)["answered"] == 1
+    assert json.loads(rd.answer_path(rec).read_text())["valasz"] == "No"
+    e = card(d, rec)
+    assert "Recorded (reaction): No" in e["description"] and e["color"] == rd.CARD_COLOURS["recorded"]
+    assert BOT in d.reactions[rec["message_id"]][rd.RECORDED]
+    assert not replies_posted(d)
+
+
+def test_an_unchanged_card_costs_no_edit(tmp_path):
+    """AC-8"""
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "❌")
+    rd.poll(w)
+    edits = [c for c in d.calls if c == ("edit", rec["message_id"])]
+    assert len(edits) == 1
+    rd.poll(w)
+    rd.poll(w)
+    assert [c for c in d.calls if c == ("edit", rec["message_id"])] == edits
+
+
+def test_a_recorded_card_lingers_then_goes_with_its_reply(tmp_path):
+    """AC-9"""
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    reply = d.user_replies(rec["message_id"], "1, after lunch")
+    assert rd.poll(w)["answered"] == 1
+    assert rec["message_id"] in d.messages
+    rd.poll(board_world(tmp_path, d, now=NOW + 60))
+    assert rec["message_id"] in d.messages, "still inside the linger"
+    counts = rd.poll(board_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("deleted") == 1
+    assert rec["message_id"] not in d.messages and reply["id"] not in d.messages
+    assert rd.load_records(tmp_path)[0]["deleted"] == NOW + 121
+
+
+def test_linger_zero_deletes_in_the_same_poll(tmp_path):
+    d, w, rec = board_posted(tmp_path, get=board_config(**{rd.KEY_LINGER: "0"}))
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    w0 = board_world(tmp_path, d, get=board_config(**{rd.KEY_LINGER: "0"}))
+    assert rd.poll(w0) == {"answered": 1, "deleted": 1}
+    assert rec["message_id"] not in d.messages
+
+
+def test_answered_at_the_terminal_closes_then_deletes(tmp_path):
+    """AC-10"""
+    d, w, rec = board_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()                   # no waiting record: the call ended
+    t = NOW + rd.GRACE_S + 1
+    assert rd.poll(board_world(tmp_path, d, now=t)) == {"closed": 1}
+    assert "Closed" in card(d, rec)["description"] and not replies_posted(d)
+    rd.poll(board_world(tmp_path, d, now=t + 119))
+    assert rec["message_id"] in d.messages
+    rd.poll(board_world(tmp_path, d, now=t + 121))
+    assert rec["message_id"] not in d.messages
+
+
+def test_a_card_already_gone_counts_as_deleted(tmp_path):
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    del d.messages[rec["message_id"]]                 # somebody deleted it by hand
+    assert rd.poll(board_world(tmp_path, d, now=NOW + 200)).get("deleted") == 1
+    assert rd.load_records(tmp_path)[0].get("deleted")
+
+
+def test_without_manage_messages_the_card_goes_and_the_reply_stays(tmp_path, caplog):
+    """AC-11"""
+    d, w, rec = board_posted(tmp_path)
+    d.no_manage = True
+    waiting(tmp_path)
+    reply = d.user_replies(rec["message_id"], "2")
+    rd.poll(w)
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        counts = rd.poll(board_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("deleted") == 1
+    assert rec["message_id"] not in d.messages and reply["id"] in d.messages
+    assert rd.load_board(tmp_path)["channels"][CHANNEL]["replies_refused"] is True
+    assert sum("may not delete replies" in r.message for r in caplog.records) == 1
+    lines = []
+    rd.status(board_world(tmp_path, d), out=lines.append,
+              systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    assert any("refused: deleting replies" in ln for ln in lines)
+
+
+def _board_late_world(tmp_path, d, agents, typed, now):
+    records = tmp_path / "records"
+    records.mkdir(exist_ok=True)
+    (records / "123.json").write_text(json.dumps({"sessionId": "abcd1234-the-full-session-id"}))
+    return board_world(tmp_path, d, now=now, fleet=lambda: agents, records=records,
+                       type_line=lambda label, line: typed.append((label, line)))
+
+
+def test_a_held_late_answer_keeps_its_card_until_delivered(tmp_path):
+    """AC-12"""
+    d, w, rec = board_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    d.user_replies(rec["message_id"], "ship it")
+    typed = []
+    t = NOW + rd.GRACE_S + 1
+    assert rd.poll(_board_late_world(tmp_path, d, [], typed, t)) == {"late-held": 1}
+    assert "kept" in card(d, rec)["description"]
+    rd.poll(_board_late_world(tmp_path, d, [], typed, t + 3600))
+    assert rec["message_id"] in d.messages, "a held answer stays on the board"
+    back = [{"pid": 123, "label": "term-3"}]
+    assert rd.poll(_board_late_world(tmp_path, d, back, typed, t + 3700))["answered-late"] == 1
+    assert "Handed to the session" in card(d, rec)["description"] and not replies_posted(d)
+    rd.poll(_board_late_world(tmp_path, d, back, typed, t + 3700 + 121))
+    assert rec["message_id"] not in d.messages
+
+
+def test_the_header_lists_two_open_cards_with_jump_links_and_is_pinned(tmp_path):
+    """AC-13"""
+    d, w, rec = board_posted(tmp_path, n=2)
+    st, msg = header(tmp_path, d)
+    lines = msg["content"].splitlines()
+    assert "Open questions: 2" in lines[0] and len(lines) == 3
+    for r in rd.load_records(tmp_path):
+        assert f"https://discord.com/channels/{GUILD}/{CHANNEL}/{r['message_id']}" in msg["content"]
+    assert st["header_id"] in d.pinned and st["pinned"] is True
+
+
+def test_the_header_says_no_open_questions_after_the_last_card(tmp_path):
+    """AC-14"""
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    rd.poll(board_world(tmp_path, d, now=NOW + 121))
+    st, msg = header(tmp_path, d)
+    assert "No open questions" in msg["content"]
+    assert ("edit", st["header_id"]) in d.calls
+    assert sum(1 for c in d.calls if c[0] == "pin") == 1, "a pinned header is pinned once, not at every edit"
+
+
+def test_a_deleted_header_is_posted_again_at_the_next_change(tmp_path):
+    """AC-15"""
+    d, w, rec = board_posted(tmp_path)
+    st, _ = header(tmp_path, d)
+    old = st["header_id"]
+    del d.messages[old]
+    env = json.loads(envelope(tmp_path))
+    env["questions"][0]["key"] = "Q2"
+    assert rd.post(json.dumps(env), "ask", w) == 0
+    st2, msg = header(tmp_path, d)
+    assert st2["header_id"] != old and "Open questions: 2" in msg["content"]
+    assert st2["header_id"] in d.pinned
+
+
+def test_an_unchanged_header_is_not_edited(tmp_path):
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    st, _ = header(tmp_path, d)
+    rd.poll(w)
+    rd.poll(w)
+    assert ("edit", st["header_id"]) not in d.calls
+
+
+def test_a_refused_pin_is_said_once_and_shown_in_status(tmp_path, caplog):
+    d = FakeDiscord()
+    d.no_manage = True
+    w = board_world(tmp_path, d)
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        assert rd.post(envelope(tmp_path), "ask", w) == 0
+        waiting(tmp_path)
+        rd.poll(w)
+    assert sum("may not pin" in r.message for r in caplog.records) == 1
+    assert sum(1 for c in d.calls if c[0] == "pin") == 1
+    lines = []
+    rd.status(w, out=lines.append, systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    assert any("refused: pinning" in ln for ln in lines)
+
+
+def test_a_notification_on_the_board_expires(tmp_path):
+    """AC-16"""
+    d = FakeDiscord()
+    w = board_world(tmp_path, d)
+    assert rd.notify(json.dumps({"kind": "notification", "agent": "demo", "message": "stuck"}), w) == 0
+    mid = d.sent and max(d.messages, key=int)
+    assert mid in d.messages
+    rd.poll(board_world(tmp_path, d, now=NOW + 3599))
+    assert mid in d.messages
+    assert rd.poll(board_world(tmp_path, d, now=NOW + 3601)).get("notification-expired") == 1
+    assert mid not in d.messages and rd.load_board(tmp_path)["notifications"] == []
+
+
+def test_a_notification_channel_keeps_notifications(tmp_path):
+    """AC-17"""
+    d = FakeDiscord()
+    get = board_config(**{rd.KEY_NOTIFY_CHANNEL: "7777777777"})
+    sent_to = []
+    orig = d.send
+    d.send = lambda ch, content, reply_to=None: (sent_to.append(ch), orig(ch, content, reply_to))[1]
+    assert rd.notify(json.dumps({"agent": "demo", "message": "stuck"}), board_world(tmp_path, d, get=get)) == 0
+    assert sent_to == ["7777777777"]
+    assert rd.load_board(tmp_path)["notifications"] == []
+    mid = max(d.messages, key=int)
+    rd.poll(board_world(tmp_path, d, now=NOW + 99999, get=get))
+    assert mid in d.messages
+
+
+def test_status_names_the_board_without_question_text(tmp_path):
+    """AC-18"""
+    d, w, rec = board_posted(tmp_path)
+    lines = []
+    rd.status(w, out=lines.append, systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    text = "\n".join(lines)
+    assert "mode: board" in text
+    assert "board: 1 open card(s), 0 waiting for deletion" in text
+    assert f"board channel {CHANNEL}: header pinned" in text
+    assert QUESTION not in text
+
+
+def test_a_loose_channel_message_is_noted_on_the_card_not_replied(tmp_path):
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    d._new(CHANNEL, "typed into the channel", None, author=ME)
+    rd.poll(w)
+    assert "not taken" in card(d, rec)["description"] and not replies_posted(d)
+
+
+def test_board_logs_carry_no_question_text(tmp_path, caplog):
+    """5.3: post, answer, delete — the question and the answer never reach the log."""
+    with caplog.at_level(logging.DEBUG, logger="set_orch.fleet.relay_discord"):
+        d, w, rec = board_posted(tmp_path)
+        waiting(tmp_path)
+        d.user_replies(rec["message_id"], "zebra-answer-55")
+        rd.poll(w)
+        rd.poll(board_world(tmp_path, d, now=NOW + 121))
+    blob = "\n".join(r.getMessage() for r in caplog.records)
+    assert "card deleted" in blob
+    assert QUESTION not in blob and "zebra-answer-55" not in blob
+
+
+def test_setup_records_the_guild_for_the_header_links(tmp_path):
+    """4.4"""
+    get = Store({"question_relay.command": "/usr/local/bin/set-auto-answer", "question_relay.audience": "DEV"})
+    code, out, _ = run_setup(tmp_path, get)
+    assert code == 0, out
+    assert get[rd.KEY_GUILD] == GUILD
