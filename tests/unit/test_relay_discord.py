@@ -925,6 +925,8 @@ def test_the_header_says_no_open_questions_after_the_last_card(tmp_path):
     waiting(tmp_path)
     d.user_reacts(rec["message_id"], "1️⃣")
     rd.poll(w)
+    _, msg = header(tmp_path, d)
+    assert "No open questions" in msg["content"], "the header counts open cards: it drops when the card ENDS"
     rd.poll(board_world(tmp_path, d, now=NOW + 121))
     st, msg = header(tmp_path, d)
     assert "No open questions" in msg["content"]
@@ -963,7 +965,7 @@ def test_a_refused_pin_is_said_once_and_shown_in_status(tmp_path, caplog):
         assert rd.post(envelope(tmp_path), "ask", w) == 0
         waiting(tmp_path)
         rd.poll(w)
-    assert sum("may not pin" in r.message for r in caplog.records) == 1
+    assert sum("is not pinned" in r.message for r in caplog.records) == 1
     assert sum(1 for c in d.calls if c[0] == "pin") == 1
     lines = []
     rd.status(w, out=lines.append, systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
@@ -1037,3 +1039,141 @@ def test_setup_records_the_guild_for_the_header_links(tmp_path):
     code, out, _ = run_setup(tmp_path, get)
     assert code == 0, out
     assert get[rd.KEY_GUILD] == GUILD
+
+
+# ----------------------------------------------------------------------------- review fixes (6.2)
+
+def test_a_reply_in_the_linger_leaves_with_the_card(tmp_path):
+    """Review W1: a "thanks" posted after the answer, before the sweep, is deleted with the card."""
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    late = d.user_replies(rec["message_id"], "thanks")
+    rd.poll(board_world(tmp_path, d, now=NOW + 30))
+    rd.poll(board_world(tmp_path, d, now=NOW + 121))
+    assert rec["message_id"] not in d.messages and late["id"] not in d.messages
+
+
+def test_a_reply_delete_that_fails_is_retried_and_the_card_not_marked_deleted(tmp_path):
+    """Review W2: 429/5xx on a reply → kept for the next poll, never abandoned."""
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    reply = d.user_replies(rec["message_id"], "2")
+    rd.poll(w)
+    real = d.delete
+    d.delete = lambda ch, mid: (_ for _ in ()).throw(rd.DiscordError(503, "DELETE")) if mid == reply["id"] else real(ch, mid)
+    assert rd.poll(board_world(tmp_path, d, now=NOW + 121)).get("delete-failed") == 1
+    r = rd.load_records(tmp_path)[0]
+    assert not r.get("deleted") and r["reply_ids"] == [reply["id"]]
+    d.delete = real
+    assert rd.poll(board_world(tmp_path, d, now=NOW + 181)).get("deleted") == 1
+    assert reply["id"] not in d.messages
+
+
+def test_an_unreadable_board_is_not_overwritten(tmp_path, caplog):
+    """Review W3: a corrupt board.json is left for a person, never reset (that would orphan the header)."""
+    d, w, rec = board_posted(tmp_path)
+    rd.board_path(tmp_path).write_text("{ half a file")
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        rd.poll(w)
+        rd.poll(board_world(tmp_path, d, now=NOW + 121))       # the sweep saves the board → refused
+    assert rec["message_id"] not in d.messages, "the card still goes"
+    assert rd.board_path(tmp_path).read_text() == "{ half a file"
+    assert any("not overwritten" in r.message for r in caplog.records)
+    assert not list(rd.board_path(tmp_path).parent.glob("*.tmp")), "no temp file left behind"
+
+
+def test_the_board_lock_is_exclusive_and_bounded(tmp_path, monkeypatch):
+    """Review W4/W5: one board writer at a time; a held lock delays, then is said and passed."""
+    import fcntl
+    monkeypatch.setattr(rd, "BOARD_LOCK_WAIT_S", 0.3)
+    path = rd.board_path(tmp_path).with_name("board.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        with rd._BoardLock(tmp_path) as got:
+            assert got is False
+        d = FakeDiscord()
+        assert rd.notify(json.dumps({"agent": "demo", "message": "x"}), board_world(tmp_path, d)) == 0
+        assert len(rd.load_board(tmp_path)["notifications"]) == 1, "the append is not lost"
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    with rd._BoardLock(tmp_path) as got:
+        assert got is True
+
+
+class Recorder:
+    """An opener that records each request and answers from a script of (status, body)."""
+
+    def __init__(self, *answers):
+        self.answers, self.reqs = list(answers), []
+
+    def __call__(self, req, timeout):
+        self.reqs.append((req.get_method(), req.full_url.replace(rd.API, ""),
+                          json.loads(req.data) if req.data else None))
+        status, body = self.answers.pop(0) if self.answers else (204, b"")
+        return status, body, {}
+
+
+def test_the_board_rest_calls_hit_the_right_routes_with_the_right_bodies():
+    """Review W7: the fake replaces these methods, so the real routes and payloads are held here."""
+    rec = Recorder((200, b'{"id": "77"}'), (200, b"{}"), (200, b"{}"), (204, b""), (404, b"{}"), (204, b""))
+    d = rd.Discord("t", opener=rec, sleep=lambda s: None)
+    assert d.send_card(CHANNEL, {"title": "x"})["id"] == "77"
+    d.edit_card(CHANNEL, "77", {"title": "y"})
+    d.edit_text(CHANNEL, "78", "header")
+    assert d.delete(CHANNEL, "77") is True
+    assert d.delete(CHANNEL, "77") is False, "404 on delete is the goal, not an error"
+    d.pin(CHANNEL, "78")
+    assert rec.reqs == [
+        ("POST", f"/channels/{CHANNEL}/messages", {"content": "", "embeds": [{"title": "x"}], "allowed_mentions": {"parse": []}}),
+        ("PATCH", f"/channels/{CHANNEL}/messages/77", {"embeds": [{"title": "y"}]}),
+        ("PATCH", f"/channels/{CHANNEL}/messages/78", {"content": "header", "allowed_mentions": {"parse": []}}),
+        ("DELETE", f"/channels/{CHANNEL}/messages/77", None),
+        ("DELETE", f"/channels/{CHANNEL}/messages/77", None),
+        ("PUT", f"/channels/{CHANNEL}/messages/pins/78", None),
+    ]
+
+
+def test_pin_falls_back_to_the_older_route():
+    rec = Recorder((404, b"{}"), (204, b""))
+    rd.Discord("t", opener=rec, sleep=lambda s: None).pin(CHANNEL, "78")
+    assert [r[1] for r in rec.reqs] == [f"/channels/{CHANNEL}/messages/pins/78", f"/channels/{CHANNEL}/pins/78"]
+
+
+def test_a_pin_that_keeps_failing_stops_after_a_few_tries(tmp_path):
+    d = FakeDiscord()
+    d.pin = lambda ch, mid: (d.calls.append(("pin", mid)), (_ for _ in ()).throw(rd.DiscordError(500, "PUT")))
+    w = board_world(tmp_path, d)
+    assert rd.post(envelope(tmp_path), "ask", w) == 0
+    waiting(tmp_path)
+    for i in range(6):
+        rd.poll(board_world(tmp_path, d, now=NOW + i))
+    assert sum(1 for c in d.calls if c[0] == "pin") == rd.PIN_TRIES
+    assert rd.load_board(tmp_path)["channels"][CHANNEL]["pin_refused"] is True
+
+
+def test_a_record_without_mode_is_polled_as_a_log_post(tmp_path):
+    """A post from before board mode, polled on a board-mode machine: replies, no card edits."""
+    d, _, rec = posted(tmp_path)
+    path = rd.record_path(rec["id"], rec["key"], tmp_path)
+    data = json.loads(path.read_text())
+    data.pop("mode")
+    path.write_text(json.dumps(data))
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    assert rd.poll(board_world(tmp_path, d)) == {"answered": 1}
+    assert "Recorded" in replies_posted(d)[-1][0]
+    assert not any(c[0] == "edit" for c in d.calls)
+
+
+def test_an_answer_with_markdown_does_not_break_the_card():
+    rec = {"id": "c", "key": "Q1", "options": ["a"], "question": "q", "card_state": "recorded",
+           "card_detail": {"text": "**bold**\nsecond line", "how": "reply"}}
+    desc = rd.card_embed(rec)["description"]
+    assert "\\*\\*bold\\*\\* second line" in desc

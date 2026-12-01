@@ -23,6 +23,7 @@ answer's text.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import http.client
 import json
@@ -69,6 +70,8 @@ DEFAULT_NOTIFY_TTL_S = 3600.0
 EMBED_TITLE_LIMIT = 256
 EMBED_DESC_LIMIT = 4096
 HEADER_QUESTION_CHARS = 80
+BOARD_LOCK_WAIT_S = 20.0
+PIN_TRIES = 3
 #: The card colour per state: open blue, waiting grey, a problem amber, done green, ended grey.
 CARD_COLOURS = {"open": 0x3B82F6, "defer": 0x9CA3AF, "unclear": 0xF59E0B, "recorded": 0x22C55E,
                 "elsewhere": 0x22C55E, "closed": 0x6B7280, "late-held": 0xF59E0B,
@@ -279,6 +282,11 @@ STATE_LINES = {
 }
 
 
+def _md(value: Any) -> str:
+    """An answer inside the bold state line: one line, Discord's markdown characters escaped."""
+    return re.sub(r"([\\*_~`|>])", r"\\\1", " ".join(_text(value).split()))
+
+
 def card_embed(rec: Dict[str, Any]) -> Dict[str, Any]:
     """The card of one post, rendered from its record alone (so every poll renders the same card)."""
     options = [str(o) for o in rec.get("options") or []]
@@ -291,7 +299,7 @@ def card_embed(rec: Dict[str, Any]) -> Dict[str, Any]:
     else:
         how = "React with a number, or reply with text (\"2, …\" adds a note to option 2). ❌ leaves it for later."
     detail = rec.get("card_detail") or {}
-    status = STATE_LINES.get(state, "").format(text=detail.get("text", ""), how=detail.get("how", ""))
+    status = STATE_LINES.get(state, "").format(text=_md(detail.get("text", "")), how=_md(detail.get("how", "")))
     tail = [*lines, "", how]
     if status:
         tail += ["", f"**{status}**"]
@@ -316,21 +324,64 @@ def board_path(base: Optional[Path] = None) -> Path:
 
 
 def load_board(base: Optional[Path] = None) -> Dict[str, Any]:
+    unreadable = False
     try:
         data = json.loads(board_path(base).read_text(encoding="utf-8"))
     except FileNotFoundError:
         data = {}
     except (OSError, ValueError) as exc:
-        logger.warning("relay discord: the board state is unreadable (%s); starting it again", type(exc).__name__)
-        data = {}
-    data = data if isinstance(data, dict) else {}
+        logger.warning("relay discord: the board state is unreadable (%s); it is left as it is", type(exc).__name__)
+        data, unreadable = {}, True
+    if not isinstance(data, dict):
+        data, unreadable = {}, True
     data.setdefault("channels", {})
     data.setdefault("notifications", [])
+    if unreadable:
+        # Saving an empty board over it would forget the header id (a second header) and every
+        # notification's expiry; left alone, a person can repair or remove the file (review W3).
+        data["_unreadable"] = True
     return data
 
 
 def save_board(board: Dict[str, Any], base: Optional[Path] = None) -> None:
+    if board.get("_unreadable"):
+        logger.warning("relay discord: the board state was unreadable; not overwritten")
+        return
     _private_write(board_path(base), board)
+
+
+class _BoardLock:
+    """One writer of the board at a time: the relay hook's `post`/`notify` and the timer's `poll`
+    each read-modify-write `board.json` across HTTP calls (review W4/W5). Bounded: a holder
+    that hangs costs the waiter `BOARD_LOCK_WAIT_S`, then the waiter goes on without it and
+    says so — a late header is repaired by the next poll; a lost question is not acceptable."""
+
+    def __init__(self, base: Optional[Path]):
+        self.path = board_path(base).with_name("board.lock")
+        self.fd: Optional[int] = None
+
+    def __enter__(self) -> bool:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.fd = os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + BOARD_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError:
+                if time.monotonic() >= deadline:
+                    logger.warning("relay discord: the board lock is held for over %ss; going on without it",
+                                   BOARD_LOCK_WAIT_S)
+                    return False
+                time.sleep(0.2)
+
+    def __exit__(self, *exc: Any) -> None:
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.fd)
+                self.fd = None
 
 
 def header_text(open_recs: List[Dict[str, Any]], guild: str, channel: str) -> str:
@@ -363,7 +414,8 @@ def posts_dir(base: Optional[Path] = None) -> Path:
 
 def _private_write(path: Path, data: Dict[str, Any]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    # Per process: the relay hook's `post` and the timer's `poll` may write at once (review W3).
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(data, ensure_ascii=False, indent=1) + "\n")
@@ -561,7 +613,13 @@ class Discord:
         return True
 
     def pin(self, channel_id: str, message_id: str) -> None:
-        self.call("PUT", f"/channels/{channel_id}/pins/{message_id}")
+        """The current pins route; the older `/pins/<id>` one when this API answers 404/405 to it."""
+        try:
+            self.call("PUT", f"/channels/{channel_id}/messages/pins/{message_id}")
+        except DiscordError as exc:
+            if exc.status not in (404, 405):
+                raise
+            self.call("PUT", f"/channels/{channel_id}/pins/{message_id}")
 
     def reactors(self, channel_id: str, message_id: str, emoji: str) -> List[str]:
         users = self.call("GET", f"/channels/{channel_id}/messages/{message_id}/reactions/"
@@ -690,10 +748,11 @@ def notify(payload: str, w: World) -> int:
         logger.warning("relay discord notify: not posted (%s)", exc.status)
         return 3
     if board and channel != own:
-        b = load_board(w.base)
-        b["notifications"].append({"channel": channel, "message_id": str(msg["id"]),
-                                   "expires": w.now() + seconds(w.get, KEY_NOTIFY_TTL, DEFAULT_NOTIFY_TTL_S)})
-        save_board(b, w.base)
+        with _BoardLock(w.base):
+            b = load_board(w.base)
+            b["notifications"].append({"channel": channel, "message_id": str(msg["id"]),
+                                       "expires": w.now() + seconds(w.get, KEY_NOTIFY_TTL, DEFAULT_NOTIFY_TTL_S)})
+            save_board(b, w.base)
     logger.info("relay discord notify: posted%s", " (expires from the board)" if board and channel != own else "")
     return 0
 
@@ -735,9 +794,10 @@ def _ack(d: Discord, rec: Dict[str, Any], w: World, state: str, log_text: Option
         if log_text:
             _reply(d, rec, log_text)
         return
-    rec["card_state"] = state
-    rec["card_detail"] = {"text": text, "how": how}
-    save_record(rec, w.base)
+    if rec.get("card_state") != state or rec.get("card_detail") != {"text": text, "how": how}:
+        rec["card_state"] = state
+        rec["card_detail"] = {"text": text, "how": how}
+        save_record(rec, w.base)
     _show(d, rec, w)
 
 
@@ -986,7 +1046,11 @@ def poll(w: World) -> Dict[str, int]:
             continue
         open_recs.append(r)
     prune(w.base, w.now())
-    if not open_recs:
+    # Board cards that ended but are not deleted yet: a reply that lands in the linger (a
+    # "thanks") must leave with the card, so their replies are still collected (review W1).
+    lingering = [r for r in records if rec_mode(r) == MODE_BOARD and r.get("state") in ("answered", "closed")
+                 and not r.get("deleted") and all(k in r for k in _RECORD_KEYS)]
+    if not open_recs and not lingering:
         _board_housekeeping(w, counts)
         return counts
     d = w.discord()
@@ -1004,7 +1068,10 @@ def poll(w: World) -> Dict[str, int]:
     # (author, length — never its text), warned about once, and acknowledged on the newest
     # open post of its channel as not taken (B-269: an ignored answer shape is never silent).
     loose: Dict[str, List[tuple]] = {}
-    for channel, recs in by_channel.items():
+    scan: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in [*open_recs, *lingering]:
+        scan.setdefault(rec["channel_id"], []).append(rec)
+    for channel, recs in scan.items():
         try:
             after = str(min(int(r["message_id"]) for r in recs) - 1)
             for m in d.messages_after(channel, after):
@@ -1028,14 +1095,11 @@ def poll(w: World) -> Dict[str, int]:
     if empty_refs:
         logger.warning("relay discord poll: an allowed reply arrived with no text — is the bot's "
                        "Message Content intent on?")
+    for rec in lingering:
+        _keep_reply_ids(rec, replies, allowed, w)
     for rec in open_recs:
         if rec_mode(rec) == MODE_BOARD:
-            # The allowed users' replies to a card leave the board with it (the sweep deletes them).
-            seen = [r["id"] for r in replies.get(rec["message_id"], []) if r.get("id") and r["author"] in allowed]
-            new = [i for i in seen if i not in (rec.get("reply_ids") or [])]
-            if new:
-                rec["reply_ids"] = [*(rec.get("reply_ids") or []), *new]
-                save_record(rec, w.base)
+            _keep_reply_ids(rec, replies, allowed, w)
         try:
             bump(_poll_one(rec, w, d, waiting, allowed, bot_id, replies, empty_refs))
         except DiscordError as exc:
@@ -1067,6 +1131,16 @@ def poll(w: World) -> Dict[str, int]:
     return counts
 
 
+def _keep_reply_ids(rec: Dict[str, Any], replies: Dict[str, List[Dict[str, str]]], allowed: List[str],
+                    w: World) -> None:
+    """The allowed users' replies to a card leave the board with it (the sweep deletes them)."""
+    seen = [r["id"] for r in replies.get(rec["message_id"], []) if r.get("id") and r["author"] in allowed]
+    new = [i for i in seen if i not in (rec.get("reply_ids") or [])]
+    if new:
+        rec["reply_ids"] = [*(rec.get("reply_ids") or []), *new]
+        save_record(rec, w.base)
+
+
 def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
     """After the answers: delete what has ended, expire notifications, bring the headers up to date.
 
@@ -1085,48 +1159,63 @@ def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
     expired = [n for n in board["notifications"] if float(n.get("expires") or 0) <= now]
     if not due and not expired and not _headers_due(w, records, board):
         return
-    try:
-        d = w.discord()
-    except Exception as exc:  # no client, no housekeeping this run
-        logger.warning("relay discord: board housekeeping skipped (%s)", type(exc).__name__)
-        return
-    for rec in due:
-        tag = f"{rec['id']}#{rec['key']}"
+    with _BoardLock(w.base):
+        # Re-read under the lock: `post` or `notify` may have changed both since the check.
+        records = load_records(w.base)
+        board = load_board(w.base)
+        due = [r for r in records if rec_mode(r) == MODE_BOARD and r.get("state") in ("answered", "closed")
+               and not r.get("deleted") and float(r.get("delete_after") or 0) <= now and r.get("message_id")]
+        expired = [n for n in board["notifications"] if float(n.get("expires") or 0) <= now]
         try:
-            d.delete(rec["channel_id"], rec["message_id"])
-        except DiscordError as exc:
-            logger.warning("relay discord [%s]: card not deleted this run (%s)", tag, exc.status)
-            bump("delete-failed")
-            continue
-        chan = board["channels"].setdefault(rec["channel_id"], {})
-        for rid in rec.get("reply_ids") or []:
+            d = w.discord()
+        except Exception as exc:  # no client, no housekeeping this run
+            logger.warning("relay discord: board housekeeping skipped (%s)", type(exc).__name__)
+            return
+        for rec in due:
+            tag = f"{rec['id']}#{rec['key']}"
             try:
-                d.delete(rec["channel_id"], rid)
+                d.delete(rec["channel_id"], rec["message_id"])
             except DiscordError as exc:
-                if exc.status == 403:
-                    if not chan.get("replies_refused"):
-                        logger.warning("relay discord: the bot may not delete replies in channel %s "
-                                       "(Manage Messages); replies are left in place", rec["channel_id"])
-                    chan["replies_refused"] = True
-                    continue
-                logger.warning("relay discord [%s]: a reply not deleted (%s)", tag, exc.status)
-        rec["deleted"] = now
-        save_record(rec, w.base)
-        logger.info("relay discord [%s]: card deleted from the board", tag)
-        bump("deleted")
-    kept = []
-    for n in board["notifications"]:
-        if n in expired:
-            try:
-                d.delete(_text(n.get("channel")), _text(n.get("message_id")))
-                bump("notification-expired")
+                logger.warning("relay discord [%s]: card not deleted this run (%s)", tag, exc.status)
+                bump("delete-failed")
                 continue
-            except DiscordError as exc:
-                logger.warning("relay discord: an expired notification not deleted (%s)", exc.status)
-        kept.append(n)
-    board["notifications"] = kept
-    save_board(board, w.base)
-    _refresh_headers(w, d)
+            chan = board["channels"].setdefault(rec["channel_id"], {})
+            pending = []
+            for rid in rec.get("reply_ids") or []:
+                try:
+                    d.delete(rec["channel_id"], rid)
+                except DiscordError as exc:
+                    if exc.status == 403:
+                        if not chan.get("replies_refused"):
+                            logger.warning("relay discord: the bot may not delete replies in channel %s "
+                                           "(Manage Messages); replies are left in place", rec["channel_id"])
+                        chan["replies_refused"] = True
+                        continue
+                    # 429 past its retries, 5xx, the network: tried again next poll (review W2).
+                    logger.warning("relay discord [%s]: a reply not deleted this run (%s)", tag, exc.status)
+                    pending.append(rid)
+            rec["reply_ids"] = pending
+            if pending:
+                save_record(rec, w.base)
+                bump("delete-failed")
+                continue
+            rec["deleted"] = now
+            save_record(rec, w.base)
+            logger.info("relay discord [%s]: card deleted from the board", tag)
+            bump("deleted")
+        kept = []
+        for n in board["notifications"]:
+            if n in expired:
+                try:
+                    d.delete(_text(n.get("channel")), _text(n.get("message_id")))
+                    bump("notification-expired")
+                    continue
+                except DiscordError as exc:
+                    logger.warning("relay discord: an expired notification not deleted (%s)", exc.status)
+            kept.append(n)
+        board["notifications"] = kept
+        save_board(board, w.base)
+        _refresh_headers(w, d, locked=True)
 
 
 def _board_channels(records: List[Dict[str, Any]], board: Dict[str, Any]) -> List[str]:
@@ -1152,8 +1241,12 @@ def _headers_due(w: World, records: List[Dict[str, Any]], board: Dict[str, Any])
     return False
 
 
-def _refresh_headers(w: World, d: Discord) -> None:
+def _refresh_headers(w: World, d: Discord, locked: bool = False) -> None:
     """Post, edit or re-post each board channel's header; pin it once when allowed."""
+    if not locked:
+        with _BoardLock(w.base):
+            _refresh_headers(w, d, locked=True)
+        return
     records = load_records(w.base)
     board = load_board(w.base)
     for ch in _board_channels(records, board):
@@ -1187,10 +1280,14 @@ def _refresh_headers(w: World, d: Discord) -> None:
         if not st.get("pinned") and not st.get("pin_refused"):
             try:
                 d.pin(ch, st["header_id"])
-                st["pinned"] = True
+                st["pinned"], st["pin_tries"] = True, 0
             except DiscordError as exc:
-                if exc.status == 403:
-                    logger.warning("relay discord: the bot may not pin in channel %s; the header stays unpinned", ch)
+                st["pin_tries"] = int(st.get("pin_tries") or 0) + 1
+                if exc.status == 403 or st["pin_tries"] >= PIN_TRIES:
+                    # Refused, or failing every time (the channel's pin limit): stop asking each
+                    # poll; status names it (review: a failure that never settles).
+                    logger.warning("relay discord: the header in channel %s is not pinned (%s); not tried again",
+                                   ch, exc.status)
                     st["pin_refused"] = True
                 else:
                     logger.warning("relay discord: the header not pinned this run (%s)", exc.status)
@@ -1505,9 +1602,9 @@ first setup, once per machine:
   1. discord.com/developers/applications → New Application → Bot:
      Reset Token (copy it), and turn ON "Message Content Intent".
   2. OAuth2 → URL Generator: scope "bot"; permissions View Channel, Send Messages,
-     Read Message History, Add Reactions, Manage Messages (board mode: it deletes your
-     replies with an ended card and pins the header; without it they stay) → open the URL,
-     add the bot to your server.
+     Read Message History, Add Reactions, Manage Messages and Pin Messages (board mode:
+     it deletes your replies with an ended card and pins the header; without them they
+     stay) → open the URL, add the bot to your server.
   3. In Discord: Settings → Advanced → Developer Mode ON; right-click the channel →
      Copy Channel ID; right-click your own name → Copy User ID.
   4. read -rs T   (paste the token, Enter — it stays out of the shell history), then
