@@ -14,7 +14,8 @@
  *
  * Stop decisions, in order — each one logged to .set/handoff/keep-going.log:
  *   1. kill switch (.no-keepgoing / .no-keepgoing-<session8>)          → allow the stop
- *   2. background tasks running (their notification wakes the session) → allow
+ *   2. background tasks running (their notification wakes the session) → allow;
+ *      the standing `sac … wait` inbox watch does not count (B-294)
  *   3. the last message has a line `NEED INPUT:`, `ALL DONE:` or `WAITING ON:` → allow
  *   4. context ≥ threshold:
  *        a fresh arm marker for this session (≤ 30 min)  → allow: the watcher clears it now
@@ -44,6 +45,18 @@ export const DEFAULTS = { threshold: DEFAULT_THRESHOLD, max: 40, markerFreshMs: 
 // hook would block that stop and the parked session would be told to "continue with the next
 // step" of work nobody asked for.
 const STOP_MARK = /^[\s>*_`-]*(NEED INPUT|ALL DONE|WAITING ON)\s*:/im
+
+// B-294 (set-core register, measured 2026-12-01): a bus-enrolled session runs the inbox watch
+// (`sac … wait --once`, armed by the SessionStart hook) for its whole life. It wakes the session
+// only for mail, so it is not work the turn waits for — counted, it made every stop "allowed":
+// 285 of 351 decisions in one consumer's log, including a session that stopped with planned
+// work left. Same pattern as set-core's wait_detect STANDING_WATCH; keep the two equal.
+export const STANDING_WATCH = /\bsac(?:\.mjs)?\b.*\bwait\b/
+
+/** The background tasks whose notification the turn actually waits for (the standing watch excluded). */
+export function ownBackgroundWork(tasks) {
+  return (Array.isArray(tasks) ? tasks : []).filter((t) => !(t && STANDING_WATCH.test(String(t.command ?? ""))))
+}
 
 /** The last assistant text of the transcript — the fallback when the Stop input lacks it. */
 export function lastAssistantText(lines) {
@@ -85,7 +98,8 @@ export function decideStop({ message, backgroundTasks = [], tokens, markerAgeMs,
   // stored state carries `human` forward, so a budget with no human prompt still runs out (tested).
   const st = (state.human ?? null) === (human ?? null) ? { ...state } : { human, count: 0, handoffNudges: 0 }
   if (killed) return { block: false, why: `kill switch (${killed})`, state: st }
-  if (backgroundTasks.length) return { block: false, why: `${backgroundTasks.length} background task(s) running — their notification wakes the session`, state: st }
+  const own = ownBackgroundWork(backgroundTasks)
+  if (own.length) return { block: false, why: `${own.length} background task(s) running — their notification wakes the session`, state: st }
   const mark = STOP_MARK.exec(message ?? "")
   if (mark) return { block: false, why: `the message says ${mark[1].toUpperCase()}`, state: st }
   // The handoff demand exists for the auto-clear watcher to act on. Without one, it would keep a
