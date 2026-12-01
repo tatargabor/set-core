@@ -1177,3 +1177,29 @@ def test_an_answer_with_markdown_does_not_break_the_card():
            "card_detail": {"text": "**bold**\nsecond line", "how": "reply"}}
     desc = rd.card_embed(rec)["description"]
     assert "\\*\\*bold\\*\\* second line" in desc
+
+
+def test_board_answered_elsewhere_edits_the_card_and_it_leaves(tmp_path):
+    """Verify finding 1: the fleet answered first → the card says so, no reply, gone after the linger."""
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    rd.answer_path(rec).parent.mkdir(parents=True, exist_ok=True)
+    rd.answer_path(rec).write_text(json.dumps({"valasz": "from the fleet"}))
+    d.user_reacts(rec["message_id"], "2️⃣")
+    assert rd.poll(w)["answered-elsewhere"] == 1
+    assert "Answered elsewhere" in card(d, rec)["description"] and not replies_posted(d)
+    assert json.loads(rd.answer_path(rec).read_text())["valasz"] == "from the fleet"
+    rd.poll(board_world(tmp_path, d, now=NOW + 121))
+    assert rec["message_id"] not in d.messages
+
+
+def test_board_two_reactions_show_unclear_on_the_card(tmp_path):
+    """Verify finding 3: 'not taken as an answer' on a single-select card, by editing it."""
+    d, w, rec = board_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    d.user_reacts(rec["message_id"], "2️⃣")
+    assert rd.poll(w) == {"unclear": 1}
+    e = card(d, rec)
+    assert "Not taken as an answer: more than one option" in e["description"]
+    assert e["color"] == rd.CARD_COLOURS["unclear"] and not replies_posted(d)
