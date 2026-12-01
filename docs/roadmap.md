@@ -30,6 +30,11 @@ for, who it works for, or which session answers for a project.
 - `fleet-mandate-and-desk` (58/125) — mandates, and the desk that answers for a project.
 - `fleet-waiting-on-you` (17/33), `relay-answerable-blocking-points` (39/46), `fleet-relay-teach`
   (0/26) — what waits on the human, and teaching the relay to answer more of it.
+- Shipped 2026-12-01: `relay-decider-citations` (a proposal shows its reason and the sources it
+  rests on) and `decider-source-precedence` (sources ranked by authority, then time; an answer
+  resting only on the standing delegation is proposed, never written). Both archived.
+- `relay-decider-audit` (proposed) — the answers already written, weakest basis first, marked good
+  or bad, and a bad one turned into a taught rule.
 
 ## 3. The work cycle
 
