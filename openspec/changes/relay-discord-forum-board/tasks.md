@@ -1,0 +1,42 @@
+## 1. Mode and transport (`lib/set_orch/fleet/relay_discord.py`)
+
+- [ ] 1.1 `MODE_FORUM`; `mode()` takes `forum` as written; `rec_mode()` knows it; a `carded(rec)` helper for board-or-forum, used at every branch that board mode added. Tests. [REQ: board-mode-is-the-default-and-log-mode-keeps-the-old-behaviour]
+- [ ] 1.2 Client: `start_post(forum, name, embed, tags)` (`POST /channels/<id>/threads`, `auto_archive_duration` 10080, empty content), `close_post(thread, name, lock)` (`PATCH /channels/<id>`), `forum_tags(forum)` / `add_forum_tag(forum, name)` (`GET`/`PATCH available_tags`). A route-and-body test through an injected opener, as for the board calls. [REQ: each-question-is-one-forum-post]
+
+## 2. Posting
+
+- [ ] 2.1 `post` in forum mode: name = the question on one line cut to 100 with "…", the card starter, reactions on the starter, record with `mode: forum`, `channel_id` = `message_id` = thread id, `forum_id`. Tests: a two-option post, a long title. [REQ: each-question-is-one-forum-post]
+- [ ] 2.2 Project tag: project from `source` before " · ", 20 chars; existing tag by name; else add one when fewer than 20 (403 → `tags_refused`, logged once, post without a tag). Tests: existing tag, new tag, refused. [REQ: the-asking-project-is-a-tag-when-the-bot-may-make-one]
+
+## 3. Answers and ending
+
+- [ ] 3.1 Reply scan: for a forum record every message in its thread except the starter is a reply to it. Test: a plain "2, after lunch" message answers with the note. [REQ: every-message-in-the-post-is-a-reply]
+- [ ] 3.2 Sweep: a due forum record → rename with ✅ (answered) / 🔒 (closed), archive and lock in one PATCH; 403 → archive without the lock, `lock_refused`, logged once; 404 → done; held late answer stays open; replies never deleted. Tests: answered, lock refused, gone, held. [REQ: an-ended-post-is-archived-and-locked-after-the-linger]
+- [ ] 3.3 Board and log behaviour unchanged: the whole existing suite passes. [REQ: board-mode-is-the-default-and-log-mode-keeps-the-old-behaviour]
+
+## 4. Notifications, status, setup
+
+- [ ] 4.1 `notify` in forum mode: notify channel when set, else a "🔔 <agent>" post recorded with an expiry; the sweep archives it. Test. [REQ: notifications-in-forum-mode]
+- [ ] 4.2 `status` in forum mode: open posts, posts waiting for archiving, lock/tag refusals, no text. Test. [REQ: status-says-what-the-forum-holds]
+- [ ] 4.3 Setup reads the channel type: forum → mode `forum`; text with mode `forum` → `board`; says which. Tests. [REQ: setup-chooses-forum-mode-from-the-channel-type]
+- [ ] 4.4 Help text and the capability-guide line name forum mode and its permissions. [REQ: setup-chooses-forum-mode-from-the-channel-type]
+
+## 5. Wrap-up
+
+- [ ] 5.1 Relay suites green; mutations of the archive, the reply-scan and the setup type check each caught. [REQ: an-ended-post-is-archived-and-locked-after-the-linger]
+- [ ] 5.2 Live on the owner's machine: a forum channel with the bot added (Send Messages, Send Messages in Threads, Add Reactions, Read Message History, Embed Links, Manage Threads, Manage Channels for tags), setup switches to forum, a relayed question appears as a post, a 1️⃣ answers it, the post is archived after the linger. Needs the owner's forum channel. [REQ: each-question-is-one-forum-post]
+
+## Acceptance Criteria (from spec scenarios)
+
+- [ ] AC-1: WHEN setup runs with a forum channel THEN the mode is forum and named [REQ: setup-chooses-forum-mode-from-the-channel-type, scenario: a-forum-channel]
+- [ ] AC-2: WHEN setup runs with a text channel while the mode is forum THEN the mode becomes board, with the reason [REQ: setup-chooses-forum-mode-from-the-channel-type, scenario: forum-mode-on-a-text-channel]
+- [ ] AC-3: WHEN a two-option question is posted in forum mode THEN one post named by the question, starter card with 1️⃣ 2️⃣ ❌, record `forum` with the thread id [REQ: each-question-is-one-forum-post, scenario: a-question-becomes-a-post]
+- [ ] AC-4: WHEN the question is over 100 characters THEN the name is 100 ending "…" and the card holds it whole [REQ: each-question-is-one-forum-post, scenario: a-long-question-title]
+- [ ] AC-5: WHEN a project has no tag and the bot may manage the forum THEN the tag is added and applied [REQ: the-asking-project-is-a-tag-when-the-bot-may-make-one, scenario: a-new-project]
+- [ ] AC-6: WHEN adding the tag answers 403 THEN the post has no tag, one warning, status says refused [REQ: the-asking-project-is-a-tag-when-the-bot-may-make-one, scenario: tags-refused]
+- [ ] AC-7: WHEN an allowed user writes "2, after lunch" in the post THEN option 2 with the note is written and the card says recorded [REQ: every-message-in-the-post-is-a-reply, scenario: a-plain-message-answers]
+- [ ] AC-8: WHEN a post is answered and the linger passes THEN it is named "✅ …", archived, locked, record archived [REQ: an-ended-post-is-archived-and-locked-after-the-linger, scenario: answered-on-discord]
+- [ ] AC-9: WHEN archive-and-lock answers 403 THEN archived without lock, status says locking refused, one warning [REQ: an-ended-post-is-archived-and-locked-after-the-linger, scenario: lock-refused]
+- [ ] AC-10: WHEN a notification arrives with no notify channel THEN a 🔔 post is made and archived after the TTL [REQ: notifications-in-forum-mode, scenario: no-notification-channel]
+- [ ] AC-11: WHEN status runs with one open post THEN forum mode, 1 open, 0 waiting, no text [REQ: status-says-what-the-forum-holds, scenario: one-open-post]
+- [ ] AC-12: WHEN the mode is forum and a question is posted THEN it is a forum post with a `forum` record [REQ: board-mode-is-the-default-and-log-mode-keeps-the-old-behaviour, scenario: forum-is-taken-as-written]
