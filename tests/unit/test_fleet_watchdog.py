@@ -437,7 +437,18 @@ def test_doctor_delta_baseline_then_new_fail():
     assert P.probe_doctor_delta(c(), fetch=lambda: [old]) == []
     out = P.probe_doctor_delta(c(), fetch=lambda: [old, new])
     assert len(out) == 1 and out[0].evidence["module"] == "m" and out[0].evidence["project"] == "b"
-    assert out[0].owner_hint == "m"
+    # B-299: a per-project record is owned by the project whose tree its fix changes, not the module
+    assert out[0].owner_hint == "b"
+
+
+def test_doctor_delta_machine_record_keeps_the_module_hint():
+    """B-299 control: a module record with no project still hints the module."""
+    states = {}
+    machine = {"status": "fail", "module": "m", "project": None, "section": "machine", "name": "y"}
+    c = lambda: Context(now=NOW, get=cfg(), states=states)
+    assert P.probe_doctor_delta(c(), fetch=lambda: []) == []
+    out = P.probe_doctor_delta(c(), fetch=lambda: [machine])
+    assert len(out) == 1 and out[0].owner_hint == "m"
 
 
 def test_doctor_delta_unreadable_is_a_warn():

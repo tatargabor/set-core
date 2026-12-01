@@ -587,11 +587,16 @@ def probe_doctor_delta(ctx: Context, fetch=_doctor_records) -> List[Finding]:
         if key in baseline:
             continue
         subject = ":".join(str(rec.get(k) or "-") for k in ("module", "project", "name"))
+        # B-299: a per-project record's fix lands in that project's tree (its fix line is
+        # `cd <repo> && …`), so the project is the measured owner. The module name is a
+        # project type, never a registered project, and as a hint it was ignored, so the
+        # model's guess decided where to send the finding.
+        hint = rec.get("project") or rec.get("module") or None
         out.append(Finding("doctor-delta", "fail", f"doctor:{subject}"[:160],
                            f"set-doctor: {rec.get('section')} / {str(rec.get('name'))[:80]} is fail",
                            {"module": rec.get("module"), "project": rec.get("project"),
                             "section": rec.get("section"), "check": str(rec.get("name"))[:80]},
-                           owner_hint=rec.get("module") or None))
+                           owner_hint=hint))
     return out
 
 

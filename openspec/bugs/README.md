@@ -68,6 +68,12 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-299 — the watchdog's doctor-delta probe hints the MODULE as a per-project finding's owner, so the hint is ignored and the triage model's guess decides where the finding goes
+- **state:** fixed 2026-12-02 (this commit). `probe_doctor_delta` now hints the record's `project` when it has one, the module otherwise. Test: `test_doctor_delta_baseline_then_new_fail` (`tests/unit/test_fleet_watchdog.py`) fails with `lib/set_orch/fleet_watchdog/probes.py` stashed by pathspec and passes with it; the control `test_doctor_delta_machine_record_keeps_the_module_hint` passes both ways. Suite: 80 passed.
+- **reported:** 2026-12-02 by this session, while answering the set-watchdog request for finding `ac373ab2afa44c68` (`doctor:aiplus:<project>:4 bus`), which arrived at set-core.
+- **measured:** `~/.local/share/set-core/watchdog/findings.json` → that finding has `owner_hint: "aiplus"` (a project type, not a registered project) and `triage.owner: "set-core"`. `dispatch.owner_of` (`lib/set_orch/fleet_watchdog/dispatch.py`) uses a hint only when it is a registered project, so the model's guess won. The model's brief also misread the check: "its seat is not answering on the bus". `sac doctor --json` showed 12 live seats for that project. The check actually fails because every bus hook is wired twice: four registry-resolved hook commands in the project's tracked `.claude/settings.json` (classed `settings.json:path`) plus the same four from the devkit plugin, and the room is shared. The fix belongs in that project's tree, not set-core's.
+- **fixed when:** a per-project module-doctor fail is dispatched to the project it names (the test above holds the hint).
+
 ### B-298 — in forum mode with no notify channel every relay notification becomes its own forum post, between the questions
 - **state:** open. Worked around on the owner's machine 2026-12-01 23:27 by setting `relay_discord.notify_channel_id` to the text channel the notifications went to before the switch (the replaced notify command's route, kept in `relay_discord.previous`); the next notification (23:28:34) logged `notify: posted` without "(expires from the board)", so it left the forum.
 - **reported:** 2026-12-01 by the owner, with a screenshot of the forum: *„ezek furak ezek a relay uzenetek cardban nincs kerdes"*.
