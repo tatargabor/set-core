@@ -279,6 +279,9 @@ class Reference:
     decision: bool = False        # a file excerpt that records a decision
     checked: Optional[bool] = None
     reason: str = ""
+    delegation: bool = False      # inside a configured standing-decision section (level 6)
+    dated: Optional[float] = None  # when the cited statement was made (decider-source-precedence)
+    dated_by: str = ""            # "transcript" | "git" | "mtime"
 
     def as_record(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"kind": self.kind, "quote": self.quote, "checked": self.checked}
@@ -288,6 +291,10 @@ class Reference:
             out["decision"] = True
         if self.reason:
             out["reason"] = self.reason
+        if self.delegation:
+            out["delegation"] = True
+        if self.dated is not None:
+            out["dated"], out["dated_by"] = self.dated, self.dated_by
         return out
 
 
@@ -1178,6 +1185,23 @@ def is_taught_reference(ref: "Reference", cwd: str, files: Sequence[Path]) -> bo
     return any(target == f.resolve() for f in files)
 
 
+#: decider-source-precedence: authority first, then time (owner, 2026-12-01: „kellene egy
+#: precedencia-rendszer … mert nyilván időrendiségben is fontos, hogy mi írja felül").
+PRECEDENCE = """
+PRECEDENCE of the sources, highest first — cite the HIGHEST level that settles the question:
+  1. the operator's own words in this conversation;
+  2. the project's taught rules;
+  3. the operator's decisions recorded in files (instructions files, decision notes, rules);
+  4. the thread's newest handoff (the previous session's state and next step);
+  5. other project information: specs and changes, the bug register, memory, knowledge-base hits;
+  6. the standing delegation — it says the operator lets work move forward, never WHICH option.
+Within one level the newer statement wins over the older one. When a newer source on a LOWER level
+contradicts a higher one, abstain and name the conflict in your reason. An answer that rests only on
+level 6 is shown to the operator as a proposal and is not written automatically — so search the
+levels above it (Read/Grep the files listed below) before you settle for it.
+"""
+
+
 TAUGHT_POLICY = """
 TAUGHT RULES. The block(s) above are answers the operator taught for this project, each with the
 question it answers and, when given, the condition or reason. When a question here is the one a
@@ -1197,7 +1221,7 @@ def build_prompt(kind: str, questions: Sequence[Question], kb_hits: Sequence[Dic
                  locations: Sequence[str], conversation: bool = True,
                  allowed: Sequence[str] = (), standing: Sequence[Tuple[str, str]] = (),
                  taught: Sequence[Tuple[str, str]] = ()) -> str:
-    parts = [PROMPT_HEAD]
+    parts = [PROMPT_HEAD, PRECEDENCE]
     for path, text in taught:
         parts.append(f"\nTAUGHT RULES of the operator for this project, path {path}:\n<<<\n{text}\n>>>\n")
     if taught:
@@ -1457,7 +1481,13 @@ def _human_origin(entry: Dict[str, Any], origin: Any) -> bool:
 
 
 def operator_turns(path: Optional[Path], before: float, exclude: Iterable[str] = ()) -> List[str]:
-    """The operator's own words in the transcript, before `before`, normalised.
+    """The operator's own words in the transcript, before `before`, normalised."""
+    return [t for t, _ in operator_turns_dated(path, before, exclude)]
+
+
+def operator_turns_dated(path: Optional[Path], before: float,
+                         exclude: Iterable[str] = ()) -> List[Tuple[str, float]]:
+    """`operator_turns` with each turn's timestamp — what dates an operator quote.
 
     Four carriers, all measured on 2026-11-26 — 42 of 43 operator quotes the check had
     refused were in the transcript, in one of the last three:
@@ -1475,16 +1505,17 @@ def operator_turns(path: Optional[Path], before: float, exclude: Iterable[str] =
     if path is None:
         return []
     dropped = {_fold(e) for e in exclude if e and e.strip()}
-    out: List[str] = []
+    out: List[Tuple[str, float]] = []
     try:
         handle = path.open("rb")
     except OSError:
         return []
+    when = 0.0
 
     def keep(text: str) -> None:
         text = normalise(text)
         if text and _fold(text) not in dropped:
-            out.append(text)
+            out.append((text, when))
 
     with handle:
         for line in handle:
@@ -1499,6 +1530,7 @@ def operator_turns(path: Optional[Path], before: float, exclude: Iterable[str] =
             ts = _epoch(entry.get("timestamp"))
             if ts is None or ts >= before:
                 continue
+            when = ts
             if entry.get("type") == "attachment":
                 att = entry.get("attachment")
                 if (isinstance(att, dict) and att.get("type") == "queued_command"
@@ -1569,16 +1601,24 @@ def _resolve(path: str, cwd: str) -> Path:
     return p if p.is_absolute() else Path(cwd or "/") / p
 
 
-def check_references(answer: Answer, turns: Sequence[str], cwd: str) -> Answer:
-    """Check every reference verbatim and derive the tier from what checks out."""
+def check_references(answer: Answer, turns: Sequence[str], cwd: str,
+                     turn_times: Sequence[float] = (), dating: bool = False) -> Answer:
+    """Check every reference verbatim and derive the tier from what checks out.
+
+    With `dating`, a checked reference also records WHEN its statement was made
+    (decider-source-precedence): the newest operator turn it matches (`turn_times`, aligned with
+    `turns`), or the quoted lines' git time / the file's mtime (`date_excerpt`)."""
     for ref in answer.references:
         quote = normalise(ref.quote)
         if len(quote) < MIN_QUOTE_CHARS:
             ref.checked, ref.reason = False, "too short to prove anything"
             continue
         if ref.kind == "operator":
-            ref.checked = any(quote_in(quote, t) for t in turns)
+            hits = [i for i, t in enumerate(turns) if quote_in(quote, t)]
+            ref.checked = bool(hits)
             ref.reason = "" if ref.checked else "not in an operator turn before the question"
+            if hits and dating and len(turn_times) == len(turns):
+                ref.dated, ref.dated_by = max(turn_times[i] for i in hits), "transcript"
             continue
         target = _resolve(ref.path, cwd)
         try:
@@ -1591,6 +1631,8 @@ def check_references(answer: Answer, turns: Sequence[str], cwd: str) -> Answer:
             continue
         ref.checked = quote in body
         ref.reason = "" if ref.checked else "excerpt not in the file"
+        if ref.checked and dating:
+            ref.dated, ref.dated_by = date_excerpt(target, ref.quote)
     ok = [r for r in answer.references if r.checked]
     if any(r.kind == "operator" or r.decision for r in ok):
         answer.tier = TIER_DECIDED
@@ -1614,9 +1656,24 @@ SOURCE_OPENSPEC = "openspec"      # a change or a spec
 SOURCE_DECISION = "decision"      # a recorded decision, or an instructions file
 SOURCE_RULES = "rules"            # the project's rules folder
 SOURCE_FILE = "file"              # any other file
+SOURCE_DELEGATION = "delegation"  # inside a configured standing-decision section
 
 
-def source_class(kind: str, path: str, decision: bool = False) -> str:
+#: decider-source-precedence — authority first, then time (owner, 2026-12-01). The level is
+#: the AUTHORITY of what a citation rests on; within one level the newer statement wins.
+LEVELS: Dict[str, int] = {
+    SOURCE_OPERATOR: 1, SOURCE_TAUGHT: 2, SOURCE_DECISION: 3, SOURCE_HANDOFF: 4,
+    SOURCE_OPENSPEC: 5, SOURCE_BUGS: 5, SOURCE_RULES: 5, SOURCE_MEMORY: 5, SOURCE_FILE: 5,
+    SOURCE_DELEGATION: 6,
+}
+LEVEL_COUNT = 6
+
+
+def level_of(source: str) -> int:
+    return LEVELS.get(source, 5)
+
+
+def source_class(kind: str, path: str, decision: bool = False, delegation: bool = False) -> str:
     """The source class of a reference, from its kind and its PATH'S SHAPE alone (design D2).
 
     Ordered, because the shapes overlap: the taught-rules file sits in the rules folder, and a
@@ -1625,6 +1682,8 @@ def source_class(kind: str, path: str, decision: bool = False) -> str:
     """
     if kind == "operator":
         return SOURCE_OPERATOR
+    if delegation:
+        return SOURCE_DELEGATION
     p = "/" + (path or "").replace("\\", "/").lstrip("/")
     name = p.rsplit("/", 1)[-1]
     if p.endswith("/" + TAUGHT_REL.as_posix()) or name == TAUGHT_REL.name:
@@ -1694,6 +1753,70 @@ def locate_quote(text: str, quote: str, around: int = 3) -> Optional[Located]:
     return Located(line=begin + 1, end=end + 1, first=lo + 1, context=lines[lo:hi])
 
 
+GIT_BLAME_TIMEOUT_S = 5.0
+
+
+def date_excerpt(target: Path, quote: str, run: Runner = subprocess.run) -> Tuple[Optional[float], str]:
+    """When a file excerpt was written: the newest committer time of its lines, or the mtime.
+
+    `git blame --porcelain` over exactly the quoted lines; a line not yet committed (author
+    "Not Committed Yet") means the text on disk is newer than any commit, so the mtime dates it.
+    Outside a work tree, or on any git failure, the mtime. Unreadable → no date, never a guess."""
+    try:
+        mtime = target.stat().st_mtime
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, ""
+    found = locate_quote(text, quote, around=0)
+    if found is None:
+        return mtime, "mtime"
+    try:
+        res = run(["git", "-C", str(target.parent), "blame", "--porcelain", "-L", f"{found.line},{found.end}",
+                   "--", target.name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                  timeout=GIT_BLAME_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug("citation date: git blame not run (%s)", type(exc).__name__)
+        return mtime, "mtime"
+    if getattr(res, "returncode", 1) != 0:
+        return mtime, "mtime"
+    out = res.stdout or ""
+    if "\nauthor Not Committed Yet" in out or out.startswith("author Not Committed Yet"):
+        return mtime, "mtime"
+    times = [float(m) for m in re.findall(r"^committer-time (\d+)$", out, re.M)]
+    return (max(times), "git") if times else (mtime, "mtime")
+
+
+def mark_delegation(answer: "Answer", standing: Sequence[Tuple[str, str]], cwd: str) -> None:
+    """Flag a reference whose excerpt lies inside a configured standing-decision section (level 6).
+
+    The standing sections are read verbatim by `standing_decisions`; a reference is the
+    delegation only when it cites THAT file and its quote occurs inside THAT section — the
+    same file's other sections are the operator's ordinary recorded decisions (level 3)."""
+    sections = [(os.path.realpath(os.path.expanduser(p)), normalise(t)) for p, t in standing]
+    for ref in answer.references:
+        if ref.kind == "operator" or not ref.path:
+            continue
+        real = os.path.realpath(str(_resolve(ref.path, cwd)))
+        q = normalise(ref.quote)
+        ref.delegation = bool(q) and any(real == p and q in t for p, t in sections)
+
+
+#: The one question a delegation alone may still answer (owner, 2026-12-01: the exception to
+#: "a delegation-only answer is proposed, never written") — matching DELEGATION's own wording.
+_ENDER = re.compile(r"anything else|van m[eé]g (?:valami|m[aá]s|teend)|egy[eé]b teend", re.I)
+DELEGATION_ONLY = "rests only on the standing delegation"
+
+
+def delegation_only(answer: "Answer", question: "Question") -> Optional[str]:
+    """The exclusion reason when every checked reference is the standing delegation, else None."""
+    ok = [r for r in answer.references if r.checked]
+    if not ok or not all(r.delegation for r in ok):
+        return None
+    if _ENDER.search(question.text or ""):
+        return None
+    return DELEGATION_ONLY
+
+
 def citation_view(ref: Dict[str, Any], cwd: str, shown_path: Callable[[str, str], str],
                   around: int = 3) -> Dict[str, Any]:
     """One stored reference as the relay board shows it: its class, its verdict, and — read now,
@@ -1703,12 +1826,16 @@ def citation_view(ref: Dict[str, Any], cwd: str, shown_path: Callable[[str, str]
     quote = str(ref.get("quote") or "")
     out: Dict[str, Any] = {
         "kind": kind, "quote": quote, "path": None,
-        "source": source_class(kind, path, bool(ref.get("decision"))),
+        "source": source_class(kind, path, bool(ref.get("decision")), bool(ref.get("delegation"))),
         "decision": bool(ref.get("decision")),
+        "delegation": bool(ref.get("delegation")),
+        "dated": ref.get("dated") if isinstance(ref.get("dated"), (int, float)) else None,
+        "dated_by": _text(ref.get("dated_by")),
         "checked": ref.get("checked") if isinstance(ref.get("checked"), bool) else None,
         "check_reason": _text(ref.get("reason")),
         "in_tree": False, "line": None, "end": None, "first": None, "context": [], "locate_note": "",
     }
+    out["level"] = level_of(out["source"])
     if kind == "operator" or not path:
         return out
     target = _resolve(path, cwd)
@@ -1792,9 +1919,12 @@ def decide(envelope: Dict[str, Any], *, kind: str, session_id: str, cwd: str, as
                         launch=launch.describe() if launch else "")
     text, usage = result_text(out)
     answers, refused = parse_decision(text, questions, kind)
-    turns = operator_turns(path, asked_at, written(session_id)) if method == "fork" else []
+    dated = operator_turns_dated(path, asked_at, written(session_id)) if method == "fork" else []
+    turns, times = [t for t, _ in dated], [ts for _, ts in dated]
+    standing = standing_decisions(get)
     for a in answers.values():
-        check_references(a, turns, cwd)
+        check_references(a, turns, cwd, times, dating=True)
+        mark_delegation(a, standing, cwd)
     logger.info("auto answer [%s]: %s — %d answered, %d refused (%s)", (session_id or "?")[:8], method,
                 len(answers), len(refused), "; ".join(sorted(set(refused.values()))) or "-")
     return Decision(answers, refused, method, notes, usage, launch.describe() if launch else "")

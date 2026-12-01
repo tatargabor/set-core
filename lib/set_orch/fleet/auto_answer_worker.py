@@ -500,7 +500,9 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
             outcome[q.key], reasons[q.key] = OUT_NO_DECISION, decision.refused.get(q.key, "no decision")
             continue
         a.taught = any(aa.is_taught_reference(r, cwd, taught_files) for r in a.references)
-        excl = aa.exclusion(kind, q, a.choice, a.outward, never, aa.allow_families(w.get), taught=a.taught)
+        excl = (aa.exclusion(kind, q, a.choice, a.outward, never, aa.allow_families(w.get), taught=a.taught)
+                # decider-source-precedence: the standing delegation alone proposes, never writes.
+                or aa.delegation_only(a, q))
         outcome[q.key] = aa.allow(a.tier, a.confidence, excl, bar)
         reasons[q.key] = excl or ("" if outcome[q.key] == aa.OUTCOME_ALLOWED else
                                   f"likely {a.confidence:.2f} below {bar:.2f}")

@@ -16,6 +16,11 @@ export interface DetailReference {
   /** relay-decider-citations: what the citation rests on, from the path's shape (`source_class`). */
   source: string
   decision: boolean
+  /** decider-source-precedence: 1 your words … 6 the standing delegation. */
+  level: number
+  /** Epoch seconds the cited statement was made, and how that was measured. */
+  dated: number | null
+  dated_by: string
   /** The decision-time check: true = verbatim, false = did not check out, null = never checked. */
   checked: boolean | null
   check_reason: string
@@ -106,6 +111,9 @@ export function parseDetail(d: unknown): RelayDetail | null {
           kind: strOrNull(r.kind), quote: strOrNull(r.quote), path: strOrNull(r.path),
           source: str(r.source) || (r.kind === 'operator' ? 'operator' : 'file'),
           decision: r.decision === true,
+          level: num(r.level) ?? 5,
+          dated: num(r.dated),
+          dated_by: str(r.dated_by),
           checked: typeof r.checked === 'boolean' ? r.checked : null,
           check_reason: str(r.check_reason),
           in_tree: r.in_tree === true,

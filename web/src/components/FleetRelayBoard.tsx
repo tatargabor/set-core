@@ -29,7 +29,7 @@ import FleetCitation from './FleetCitation'
 import { age } from '../lib/fleetAge'
 import { agentName, kindLabel } from '../lib/fleetAutoAnswer'
 import {
-  answerable, boardChoices, citationLabel, composeAnswer, composeMulti, oneClick, PERMISSION_ANSWERS, permissionButtons,
+  answerable, boardChoices, byPrecedence, citationLabel, composeAnswer, composeMulti, oneClick, PERMISSION_ANSWERS, permissionButtons,
   projectFileOf, readyToSend, rowStatus, taughtLine, verdictSentence, type RowStatus, type TaughtResult,
 } from '../lib/fleetRelayBoard'
 import type { WaitingQuestion } from '../lib/fleetRelay'
@@ -230,7 +230,10 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
             )
           }
 
-          return qs.map((q, i) => {
+          return qs.map((q0, i) => {
+            /* decider-source-precedence: citations in authority order, then newest first — the
+               numbering and the popup both follow it. */
+            const q = { ...q0, references: byPrecedence(q0.references) }
             const choices = boardChoices(q)
             const verdict = verdictSentence(q, d.decider?.seconds_left ?? null)
             const multiQ = q.multi === true

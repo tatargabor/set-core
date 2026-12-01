@@ -96,6 +96,15 @@ session, checks the sources it cites, sends the question **with** a proposal, an
 allowed answer after a window unless a human answered first. Outward steps and permission
 prompts are never written by it.
 
+The sources follow a fixed precedence, authority first and then time: 1 the operator's words
+in the session, 2 the project's taught rules, 3 the operator's decisions recorded in files,
+4 the thread's newest handoff, 5 other project information (specs, bug register, memory,
+knowledge-base hits), 6 the standing delegation (`auto_answer.standing`). Within one level the
+newer statement wins. Every checked citation is dated from the transcript, from `git blame`
+of the quoted lines, or from the file's mtime. An answer that rests only on level 6 is shown
+as a proposal and never written on its own. The one exception is "anything else?" after
+finished work. The relay board lists each proposal's citations in this order, with their dates.
+
 ```bash
 set-config set auto_answer.forward_command "<the value question_relay.command had>"
 set-config set question_relay.command set-auto-answer

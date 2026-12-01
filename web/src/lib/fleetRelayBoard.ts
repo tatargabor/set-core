@@ -233,6 +233,7 @@ export const SOURCE_WORDS: Record<string, string> = {
   openspec: 'change / spec',
   rules: 'project rule',
   file: 'file',
+  delegation: 'standing delegation',
 }
 
 export function sourceWord(source: string): string {
@@ -250,6 +251,30 @@ export const SOURCE_MEANING: Record<string, string> = {
   openspec: 'An OpenSpec change or spec.',
   rules: 'One of the project\'s rules.',
   file: 'A file of the project.',
+  delegation: 'Your standing delegation — it lets work move forward, but never says which option. An answer resting on it alone is only proposed.',
+}
+
+/** decider-source-precedence: the six levels, highest authority first (owner, 2026-12-01). */
+export const LEVEL_NAMES = ['', 'your words', 'taught rule', 'recorded decision', 'handoff', 'project information', 'standing delegation'] as const
+
+/** A citation's date as a chip shows it: month-day, local time. */
+export function shortDate(epoch: number | null): string {
+  if (epoch === null) return ''
+  const d = new Date(epoch * 1000)
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+/** Authority first, then time: by level, then newest first; undated last within a level. */
+export function byPrecedence(refs: readonly DetailReference[]): DetailReference[] {
+  return [...refs].sort((a, b) => a.level - b.level || (b.dated ?? -Infinity) - (a.dated ?? -Infinity))
+}
+
+/** The popup's precedence line. */
+export function levelLine(ref: DetailReference): string {
+  const by = ref.dated_by === 'git' ? 'dated by git' : ref.dated_by === 'mtime' ? 'dated by the file\'s mtime'
+    : ref.dated_by === 'transcript' ? 'dated by the transcript' : 'not dated'
+  const when = ref.dated !== null ? `${new Date(ref.dated * 1000).toISOString().slice(0, 10)}, ${by}` : by
+  return `level ${ref.level} of 6 · ${LEVEL_NAMES[ref.level] ?? 'source'} · ${when}`
 }
 
 /**
@@ -261,7 +286,10 @@ export function citationLabel(ref: DetailReference, index: number): string {
   const word = sourceWord(ref.source)
   const base = ref.path ? ref.path.split('/').filter(Boolean).pop() ?? ref.path : ''
   const name = base && ref.path?.startsWith('~/') ? `~/…/${base}` : base
-  return name && ref.source !== 'operator' ? `[${index + 1}] ${word} · ${name}` : `[${index + 1}] ${word}`
+  // The date before the file name: a long name is truncated on the chip, and the date is the
+  // part a reader compares (seen on the board, 2026-12-01).
+  const date = shortDate(ref.dated ?? null)
+  return [`[${index + 1}] ${word}`, date, ref.source !== 'operator' ? name : ''].filter(Boolean).join(' · ')
 }
 
 /** The check, as a sentence — the decision-time verdict, not a re-check. */

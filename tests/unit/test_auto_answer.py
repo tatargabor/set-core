@@ -680,7 +680,7 @@ def test_references_that_fail(tmp_path, ref):
 
 # --------------------------------------------------------------------------- the whole decision
 
-def run_decide(tmp_path, out, *, launch=True, kb=None, transcript_entries=None, envelope=None, reason="ok"):
+def run_decide(tmp_path, out, *, launch=True, kb=None, transcript_entries=None, envelope=None, reason="ok", config=None):
     t = write_transcript(tmp_path / f"{SID}.jsonl", transcript_entries or
                          [user("I decided: the release color is TEAL, not orange."), assistant("claude-haiku-5-5")])
     seen = {}
@@ -691,7 +691,7 @@ def run_decide(tmp_path, out, *, launch=True, kb=None, transcript_entries=None, 
     lnch = aa.Launch(argv=["claude", "--model", "claude-haiku-5-5"], env={}, unset=(), provider="anthropic",
                      model="claude-haiku-5-5", source="transcript")
     d = aa.decide(envelope or env_of(q()), kind=aa.KIND_ASK, session_id=SID, cwd=str(tmp_path), asked_at=ASKED,
-                  get=cfg(**{aa.KEY_MODEL: "claude-fable-5-2"}),
+                  get=cfg(**{aa.KEY_MODEL: "claude-fable-5-2", **(config or {})}),
                   kb=kb or (lambda qs, cwd: ([], "kb: not used (exit 2)")),
                   launch_of=lambda s, p: lnch if launch else None,
                   transcript=lambda s: t, runner=runner, written=lambda s: [])
@@ -1099,3 +1099,84 @@ def test_citation_view_locates_in_tree_and_reports_a_changed_file(tmp_path):
                            "reason": "not in an operator turn before the question"}, str(tmp_path), shown)
     assert op["source"] == "operator" and op["path"] is None and op["checked"] is False
     assert op["check_reason"].startswith("not in an operator turn")
+
+
+# --------------------------------------------------------------------------- decider-source-precedence
+
+def test_levels_put_authority_first_and_the_delegation_last():
+    assert aa.source_class("file", "~/.claude/CLAUDE.md", True, delegation=True) == "delegation"
+    order = ["operator", "taught", "decision", "handoff", "openspec", "delegation"]
+    assert [aa.level_of(s) for s in order] == [1, 2, 3, 4, 5, 6]
+    assert aa.level_of("memory") == aa.level_of("bugs") == aa.level_of("file") == 5
+
+
+def _standing(tmp_path):
+    f = tmp_path / "global.md"
+    f.write_text("# Language\n\nWrite files in English.\n\n## Standing approval\n\nDo the in-project step, then report it.\n")
+    return f, [(str(f), "## Standing approval\n\nDo the in-project step, then report it.")]
+
+
+def test_mark_delegation_flags_only_the_standing_section(tmp_path):
+    f, standing = _standing(tmp_path)
+    inside = aa.Reference("file", "Do the in-project step, then report it.", path=str(f), decision=True, checked=True)
+    other = aa.Reference("file", "Write files in English.", path=str(f), decision=True, checked=True)
+    a = answer_with(inside, other)
+    aa.mark_delegation(a, standing, str(tmp_path))
+    assert inside.delegation is True and other.delegation is False
+    assert aa.source_class("file", str(f), True, other.delegation) == "decision"
+
+
+def test_delegation_only_excludes_unless_the_question_is_an_ender_or_another_source_backs_it(tmp_path):
+    d = aa.Reference("file", "Do the in-project step", path="g.md", checked=True, delegation=True)
+    assert aa.delegation_only(answer_with(d), q(text="Keep going?")) == aa.DELEGATION_ONLY
+    assert aa.delegation_only(answer_with(d), q(text="Kész vagyok. Van még valami?")) is None
+    taught = aa.Reference("file", "Mindig mehet", path=".claude/rules/auto-answer-taught.md", checked=True)
+    assert aa.delegation_only(answer_with(d, taught), q(text="Keep going?")) is None
+    failed = aa.Reference("operator", "go on", checked=False)
+    assert aa.delegation_only(answer_with(d, failed), q(text="Keep going?")) == aa.DELEGATION_ONLY
+
+
+def test_operator_quote_is_dated_by_its_newest_matching_turn():
+    ref = aa.Reference("operator", "the release colour is TEAL")
+    turns = ["the release colour is TEAL", "something else", "yes — the release colour is TEAL"]
+    aa.check_references(answer_with(ref), turns, "/", [100.0, 200.0, 300.0], dating=True)
+    assert ref.checked and ref.dated == 300.0 and ref.dated_by == "transcript"
+
+
+def test_date_excerpt_uses_git_time_then_mtime_for_an_uncommitted_line(tmp_path):
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t", "GIT_COMMITTER_DATE": "1764201600 +0000", "GIT_AUTHOR_DATE": "1764201600 +0000"}
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    f = tmp_path / "rules.md"
+    f.write_text("# rules\n\nreleases wait for the owner's yes\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "rules.md"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-q", "-m", "r"], check=True, env=env)
+    assert aa.date_excerpt(f, "releases wait for the owner's yes") == (1764201600.0, "git")
+    f.write_text("# rules\n\nreleases wait for the owner's yes\nnew line not committed\n")
+    when, by = aa.date_excerpt(f, "new line not committed")
+    assert by == "mtime" and when == f.stat().st_mtime
+    assert aa.date_excerpt(f, "releases wait for the owner's yes") == (1764201600.0, "git")
+
+
+def test_citation_view_carries_level_and_date(tmp_path):
+    v = aa.citation_view({"kind": "file", "path": "x.md", "quote": "q", "checked": True, "delegation": True,
+                          "dated": 1764201600.0, "dated_by": "git"}, str(tmp_path), lambda p, c: "x.md")
+    assert v["source"] == "delegation" and v["level"] == 6 and v["dated"] == 1764201600.0 and v["dated_by"] == "git"
+
+
+def test_the_prompt_states_the_precedence():
+    prompt = aa.build_prompt(aa.KIND_ASK, [q()], [], [])
+    i = [prompt.index(f"  {n}.") for n in range(1, 7)]
+    assert i == sorted(i) and "newer statement wins" in prompt and "abstain and name the conflict" in prompt
+
+
+def test_decide_dates_every_checked_reference_and_marks_the_delegation(tmp_path):
+    """decider-source-precedence: the wiring — decide() dates and marks, not only the helpers."""
+    f, _ = _standing(tmp_path)
+    out = reply(references=[{"kind": "operator", "quote": "the release color is TEAL"},
+                            {"kind": "decision", "path": str(f), "quote": "Do the in-project step, then report it."}])
+    d, seen = run_decide(tmp_path, out, config={aa.KEY_STANDING: f"{f}#Standing approval"})
+    op, dele = d.answers["Q1"].references
+    assert op.checked and op.dated_by == "transcript" and op.dated is not None and op.dated < ASKED
+    assert dele.checked and dele.delegation is True and dele.dated_by == "mtime"
+    assert "PRECEDENCE of the sources" in seen["prompt"]

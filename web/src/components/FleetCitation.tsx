@@ -16,7 +16,7 @@
 import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 
-import { checkSentence, SOURCE_MEANING, sourceWord } from '../lib/fleetRelayBoard'
+import { checkSentence, levelLine, SOURCE_MEANING, sourceWord } from '../lib/fleetRelayBoard'
 import type { DetailReference } from '../lib/fleetRelayTeach'
 
 export default function FleetCitation({ citation, index, onClose, onOpenFile }: {
@@ -55,6 +55,7 @@ export default function FleetCitation({ citation, index, onClose, onOpenFile }: 
                 {citation.line !== null && <>:{citation.line}</>}</span>}
             </div>
             <div className="text-xs text-fg-muted">{SOURCE_MEANING[citation.source] ?? 'A source the decider cited.'}</div>
+            <div className="text-xs text-fg-strong" data-fleet-citation-level={citation.level}>{levelLine(citation)}</div>
           </div>
           <button type="button" onClick={onClose} title="Close (Esc)"
                   className="rounded border border-surface-line px-2 py-0.5 text-fg-muted hover:text-fg-strong"

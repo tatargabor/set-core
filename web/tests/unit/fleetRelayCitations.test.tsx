@@ -7,12 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 
 import FleetRelayBoard from '../../src/components/FleetRelayBoard'
-import { checkSentence, citationLabel, projectFileOf } from '../../src/lib/fleetRelayBoard'
+import { byPrecedence, checkSentence, citationLabel, levelLine, projectFileOf, shortDate } from '../../src/lib/fleetRelayBoard'
 import type { WaitingQuestion } from '../../src/lib/fleetRelay'
 import type { DetailReference } from '../../src/lib/fleetRelayTeach'
 
 const ref = (over: Partial<DetailReference> = {}): DetailReference => ({
   kind: 'file', quote: 'releases wait for the owner', path: 'CLAUDE.md', source: 'decision', decision: true,
+  level: 3, dated: null, dated_by: '',
   checked: true, check_reason: '', in_tree: true, line: 2, end: 2, first: 1,
   context: ['intro', 'releases wait for the owner', 'end'], locate_note: '', ...over,
 })
@@ -57,7 +58,7 @@ const detail = {
       references: [
         ref(),
         ref({ kind: 'operator', source: 'operator', path: null, decision: false, checked: false,
-              check_reason: 'not in an operator turn before the question', in_tree: false, line: null, end: null,
+              check_reason: 'not in an operator turn before the question', in_tree: false, line: null, end: null, level: 1,
               first: null, context: [], quote: 'ship it today please' }),
       ],
     }],
@@ -83,16 +84,17 @@ describe('FleetRelayBoard citations', () => {
     const view = await board()
     expect(view.container.querySelector('[data-fleet-relay-why]')?.textContent).toContain('the owner decides releases')
     const chips = [...view.container.querySelectorAll('[data-fleet-relay-citation]')]
-    expect(chips.map(c => c.getAttribute('data-fleet-relay-citation'))).toEqual(['checked', 'failed'])
-    expect(chips[0].textContent).toContain('[1] decision · CLAUDE.md')
-    expect(chips[1].className).toContain('line-through')
+    // Authority first: your words (level 1) before the recorded decision (level 3), failed or not.
+    expect(chips.map(c => c.getAttribute('data-fleet-relay-citation'))).toEqual(['failed', 'checked'])
+    expect(chips[1].textContent).toContain('[2] decision · CLAUDE.md')
+    expect(chips[0].className).toContain('line-through')
   })
 
   it('opens the popup in context; Esc closes the popup and never reaches the board', async () => {
     const view = await board()
     const boardEsc = vi.fn()
     document.addEventListener('keydown', boardEsc)
-    fireEvent.click(view.container.querySelectorAll('[data-fleet-relay-citation]')[0])
+    fireEvent.click(view.container.querySelectorAll('[data-fleet-relay-citation]')[1])
     const ctx = document.querySelector('[data-fleet-citation-context]')
     expect(ctx?.textContent).toContain('releases wait for the owner')
     expect(document.querySelector('[data-fleet-citation-check]')?.getAttribute('data-fleet-citation-check')).toBe('ok')
@@ -105,7 +107,7 @@ describe('FleetRelayBoard citations', () => {
   it('"open in file view" opens the project file at the quoted line', async () => {
     const open = vi.fn()
     const view = await board(open)
-    fireEvent.click(view.container.querySelectorAll('[data-fleet-relay-citation]')[0])
+    fireEvent.click(view.container.querySelectorAll('[data-fleet-relay-citation]')[1])
     fireEvent.click(document.querySelector('[data-fleet-citation-open]')!)
     expect(open).toHaveBeenCalledWith('/w/proj', 'CLAUDE.md', 2)
     expect(document.querySelector('[data-fleet-citation]')).toBeNull()
@@ -113,9 +115,31 @@ describe('FleetRelayBoard citations', () => {
 
   it('a failed citation opens too, saying it did not check out', async () => {
     const view = await board()
-    fireEvent.click(view.container.querySelectorAll('[data-fleet-relay-citation]')[1])
+    fireEvent.click(view.container.querySelectorAll('[data-fleet-relay-citation]')[0])
     expect(document.querySelector('[data-fleet-citation-check]')?.getAttribute('data-fleet-citation-check')).toBe('failed')
     expect(document.querySelector('[data-fleet-citation-quote]')?.textContent).toBe('ship it today please')
     expect(document.querySelector('[data-fleet-citation-open]')).toBeNull()
+  })
+})
+
+
+describe('precedence (decider-source-precedence)', () => {
+  const at = (iso: string) => Date.parse(iso) / 1000
+  it('orders by level, then newest first, undated last', () => {
+    const refs = [
+      ref({ quote: 'delegation', source: 'delegation', level: 6, dated: at('2026-11-30T10:00:00Z') }),
+      ref({ quote: 'old rule', source: 'taught', level: 2, dated: at('2026-11-20T10:00:00Z') }),
+      ref({ quote: 'undated rule', source: 'taught', level: 2, dated: null }),
+      ref({ quote: 'new rule', source: 'taught', level: 2, dated: at('2026-11-27T10:00:00Z') }),
+    ]
+    expect(byPrecedence(refs).map(r => r.quote)).toEqual(['new rule', 'old rule', 'undated rule', 'delegation'])
+  })
+
+  it('puts the date on the chip and the level in the popup line', () => {
+    const r = ref({ source: 'taught', level: 2, path: '.claude/rules/auto-answer-taught.md', dated: at('2026-11-27T10:00:00Z'), dated_by: 'git' })
+    expect(shortDate(r.dated)).toBe('11-27')
+    expect(citationLabel(r, 0)).toBe('[1] taught rule · 11-27 · auto-answer-taught.md')
+    expect(levelLine(r)).toBe('level 2 of 6 · taught rule · 2026-11-27, dated by git')
+    expect(levelLine(ref({ level: 6, source: 'delegation' }))).toBe('level 6 of 6 · standing delegation · not dated')
   })
 })

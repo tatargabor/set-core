@@ -639,3 +639,15 @@ def test_the_pending_record_and_the_log_keep_the_deciders_reason_and_a_failed_re
     assert [x["checked"] for x in q["references"]] == [True, False]
     assert q["references"][1]["reason"] == "excerpt not in the file"
     assert r.records()[0]["note"] == "the operator chose TEAL for the release"
+
+
+def test_an_answer_resting_only_on_the_standing_delegation_is_proposed_not_written(tmp_path):
+    """decider-source-precedence: authority first — the delegation alone never writes."""
+    refs = [aa.Reference("file", "Do the in-project step, then report it.", path="~/.claude/CLAUDE.md",
+                         decision=True, checked=True, delegation=True)]
+    d = aa.Decision({"Q1": answer(refs=refs)}, {}, "fork", [], {}, "anthropic/x")
+    r = Relay(tmp_path, d, events={30: lambda rl: qr.waiting_path(SID, rl.base).unlink()})
+    out = r.work()
+    assert out["Q1"] != "written" and r.answer_text() is None
+    rec = r.records()[0]
+    assert rec["reason"] == aa.DELEGATION_ONLY and rec["references"][0]["delegation"] is True
