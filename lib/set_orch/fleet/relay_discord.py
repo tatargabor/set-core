@@ -179,9 +179,24 @@ def carded(rec: Dict[str, Any]) -> bool:
     return rec_mode(rec) in (MODE_BOARD, MODE_FORUM)
 
 
+#: The decider's first line on a forwarded question (`auto_answer_worker.headline`): kept on the
+#: card, but in a post's name only its mark — the name is what the forum list shows.
+_HEADLINE = re.compile(r"^\s*(🔴 YOU DECIDE|🤖 AUTO) — [^\n]*\n\s*\n")
+_NO_AUTO = re.compile(r"\[no-auto\]\s*", re.I)
+
+
 def post_title(question: Any) -> str:
-    """A forum post's name: the question on one line, cut to Discord's 100 characters."""
-    line = " ".join(_text(question).split()) or "a question"
+    """A forum post's name: the question on one line, cut to Discord's 100 characters.
+
+    Measured on the first live forum post (2026-12-01): its name was the decider's banner
+    "🔴 YOU DECIDE — the auto-answer will not answer this (…)", the same on every such post.
+    The banner becomes its mark, and the `[no-auto]` marker is dropped from the name."""
+    text = _text(question)
+    mark = ""
+    m = _HEADLINE.match(text)
+    if m:
+        mark, text = m.group(1).split()[0] + " ", text[m.end():]
+    line = mark + (" ".join(_NO_AUTO.sub("", text).split()) or "a question")
     return line if len(line) <= THREAD_NAME_LIMIT else line[:THREAD_NAME_LIMIT - 1] + "…"
 
 

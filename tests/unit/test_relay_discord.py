@@ -1574,3 +1574,14 @@ def test_the_forum_tag_match_ignores_case(tmp_path):
     d.tags.append({"id": "8888888888", "name": "Demo-Project"})
     forum_posted(tmp_path, d)
     assert not any(c[0] == "add_tag" for c in d.calls)
+
+
+
+def test_a_post_title_keeps_the_decider_mark_not_its_banner():
+    """Measured on the first live forum post: the name was the decider's banner, on every post."""
+    banner = "🔴 YOU DECIDE — the auto-answer will not answer this (never auto-answered: marker [no-auto])\n\n"
+    assert rd.post_title(banner + "[no-auto] Ship the zebra today?") == "🔴 Ship the zebra today?"
+    auto = "🤖 AUTO — «Yes» will be answered at 23:40 unless you answer first\n\n"
+    assert rd.post_title(auto + "Merge it?") == "🤖 Merge it?"
+    assert rd.post_title("Plain question\nsecond line") == "Plain question second line"
+    assert len(rd.post_title(banner + "x" * 300)) == 100
