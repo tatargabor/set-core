@@ -64,7 +64,13 @@ KEY_LINGER = "relay_discord.board_linger_s"
 KEY_NOTIFY_TTL = "relay_discord.notify_ttl_s"
 KEY_NOTIFY_CHANNEL = "relay_discord.notify_channel_id"
 KEY_GUILD = "relay_discord.guild_id"
-MODE_BOARD, MODE_LOG = "board", "log"
+MODE_BOARD, MODE_LOG, MODE_FORUM = "board", "log", "forum"
+#: relay-discord-forum-board: Discord's limits and the channel type, read from its docs 2026-12-01.
+CHANNEL_TYPE_FORUM = 15
+THREAD_NAME_LIMIT = 100
+FORUM_ARCHIVE_MINUTES = 10080
+TAG_NAME_LIMIT = 20
+FORUM_TAG_MAX = 20
 DEFAULT_LINGER_S = 120.0
 DEFAULT_NOTIFY_TTL_S = 3600.0
 EMBED_TITLE_LIMIT = 256
@@ -157,13 +163,30 @@ def missing(get: Getter = local_config.get, token: Optional[str] = None) -> List
 
 
 def mode(get: Getter = local_config.get) -> str:
-    """`board` unless the machine says exactly `log` — board is what the owner asked for."""
-    return MODE_LOG if _text(get(KEY_MODE)).lower() == MODE_LOG else MODE_BOARD
+    """`log` and `forum` as written; anything else is `board` — board is what the owner asked for."""
+    value = _text(get(KEY_MODE)).lower()
+    return value if value in (MODE_LOG, MODE_FORUM) else MODE_BOARD
 
 
 def rec_mode(rec: Dict[str, Any]) -> str:
     """The mode a post was made in. A record from before board mode existed was a plain message."""
-    return MODE_BOARD if rec.get("mode") == MODE_BOARD else MODE_LOG
+    return rec["mode"] if rec.get("mode") in (MODE_BOARD, MODE_FORUM) else MODE_LOG
+
+
+def carded(rec: Dict[str, Any]) -> bool:
+    """Board and forum posts are cards: state by editing, an end after the linger."""
+    return rec_mode(rec) in (MODE_BOARD, MODE_FORUM)
+
+
+def post_title(question: Any) -> str:
+    """A forum post's name: the question on one line, cut to Discord's 100 characters."""
+    line = " ".join(_text(question).split()) or "a question"
+    return line if len(line) <= THREAD_NAME_LIMIT else line[:THREAD_NAME_LIMIT - 1] + "…"
+
+
+def project_of(source: Any) -> str:
+    """The asking project from the envelope's `source` ("<project> · <session>"), tag-sized."""
+    return _text(source).split(" · ")[0].strip()[:TAG_NAME_LIMIT]
 
 
 def seconds(get: Getter, key: str, default: float) -> float:
@@ -336,6 +359,7 @@ def load_board(base: Optional[Path] = None) -> Dict[str, Any]:
         data, unreadable = {}, True
     data.setdefault("channels", {})
     data.setdefault("notifications", [])
+    data.setdefault("forums", {})
     if unreadable:
         # Saving an empty board over it would forget the header id (a second header) and every
         # notification's expiry; left alone, a person can repair or remove the file (review W3).
@@ -612,6 +636,44 @@ class Discord:
             raise
         return True
 
+    def start_post(self, forum_id: str, name: str, embed: Optional[Dict[str, Any]] = None,
+                   content: str = "", tags: Optional[List[str]] = None) -> Dict[str, Any]:
+        """A forum post: the thread and its starter message, which has the thread's id."""
+        message: Dict[str, Any] = {"content": content[:MESSAGE_LIMIT], "allowed_mentions": {"parse": []}}
+        if embed is not None:
+            message["embeds"] = [embed]
+        body: Dict[str, Any] = {"name": name[:THREAD_NAME_LIMIT], "auto_archive_duration": FORUM_ARCHIVE_MINUTES,
+                                "message": message}
+        if tags:
+            body["applied_tags"] = tags[:5]
+        return self.call("POST", f"/channels/{forum_id}/threads", body)
+
+    def close_post(self, thread_id: str, name: str) -> str:
+        """Rename, archive and lock a forum post: "locked", "archived" (lock refused) or "gone".
+
+        Locking needs Manage Threads; the creator may archive without it, so a 403 is retried
+        once without the lock (Discord docs, threads topic, read 2026-12-01)."""
+        for body, result in (({"name": name[:THREAD_NAME_LIMIT], "archived": True, "locked": True}, "locked"),
+                             ({"name": name[:THREAD_NAME_LIMIT], "archived": True}, "archived")):
+            try:
+                self.call("PATCH", f"/channels/{thread_id}", body)
+                return result
+            except DiscordError as exc:
+                if exc.status == 404:
+                    return "gone"
+                if exc.status != 403 or result == "archived":
+                    raise
+        return "archived"
+
+    def forum_tags(self, forum_id: str) -> List[Dict[str, Any]]:
+        return list((self.channel(forum_id) or {}).get("available_tags") or [])
+
+    def add_forum_tag(self, forum_id: str, name: str, existing: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Append one tag to the forum's tags (Manage Channels); returns the forum's tags after it."""
+        tags = [{k: t[k] for k in ("id", "name", "moderated", "emoji_id", "emoji_name") if k in t} for t in existing]
+        out = self.call("PATCH", f"/channels/{forum_id}", {"available_tags": [*tags, {"name": name}]}) or {}
+        return list(out.get("available_tags") or [])
+
     def pin(self, channel_id: str, message_id: str) -> None:
         """The current pins route; the older `/pins/<id>` one when this API answers 404/405 to it."""
         try:
@@ -679,8 +741,9 @@ def post(payload: str, kind: str, w: World) -> int:
         return 4
     channel = _text(w.get(KEY_CHANNEL))
     d = w.discord()
-    board = mode(w.get) == MODE_BOARD
-    carded = False
+    m = mode(w.get)
+    board, forum = m == MODE_BOARD, m == MODE_FORUM
+    cards_posted = False
     for e in entries:
         cid, key = _text(e.get("id")), _text(e.get("key"))
         options = [str(o) for o in e.get("optionsList") or []]
@@ -697,31 +760,73 @@ def post(payload: str, kind: str, w: World) -> int:
                "message_id": "", "options": options, "multi": multi,
                "question": _text(e.get("question")), "source": _text(e.get("source")),
                "answer_dir": _text(e.get("valasz_tar")) or str((w.base or qr.state_dir()) / "answers"),
-               "posted": w.now(), "state": "open", "mode": MODE_BOARD if board else MODE_LOG}
+               "posted": w.now(), "state": "open", "mode": m}
         try:
-            msg = d.send_card(channel, card_embed(rec)) if board else d.send(channel, message_text(e, kind))
+            if forum:
+                # One forum post per question; its starter message has the thread's id, so the
+                # record addresses the thread as both channel and message (forum-board D2).
+                tag = _forum_tag(d, channel, project_of(e.get("source")), w)
+                rec["title"] = post_title(e.get("question"))
+                msg = d.start_post(channel, rec["title"], card_embed(rec), tags=[tag] if tag else None)
+                rec["forum_id"], rec["channel_id"] = channel, str(msg["id"])
+            elif board:
+                msg = d.send_card(channel, card_embed(rec))
+            else:
+                msg = d.send(channel, message_text(e, kind))
         except DiscordError as exc:
-            if carded:
+            if cards_posted:
                 _refresh_headers(w, d)
             logger.warning("relay discord post [%s#%s]: not posted (%s)", cid, key, exc.status)
             return 3
         rec["message_id"] = str(msg["id"])
-        if board:
+        if board or forum:
             rec["card_hash"] = _digest(card_embed(rec))
-            carded = True
+            cards_posted = cards_posted or board
         save_record(rec, w.base)
         for n, emoji in enumerate([*NUMBERS[:len(options)], *((CLOSE,) if multi else ()), DEFER]):
             if n:
                 d.sleep(REACTION_GAP_S)
             try:
-                d.react(channel, rec["message_id"], emoji)
+                d.react(rec["channel_id"], rec["message_id"], emoji)
             except DiscordError as exc:  # a missing reaction still leaves the reply path
                 logger.warning("relay discord post [%s#%s]: reaction not added (%s)", cid, key, exc.status)
         logger.info("relay discord post [%s#%s]: posted (%d option(s)%s%s)", cid, key, len(options),
-                    ", multi" if multi else "", ", card" if board else "")
-    if carded:
+                    ", multi" if multi else "", ", card" if board else ", forum post" if forum else "")
+    if cards_posted:
         _refresh_headers(w, d)
     return 0
+
+
+def _forum_tag(d: Discord, forum_id: str, name: str, w: World) -> Optional[str]:
+    """The forum's tag for the asking project: found, made when allowed, or None — never an error."""
+    if not name:
+        return None
+    with _BoardLock(w.base):
+        board = load_board(w.base)
+        st = board["forums"].setdefault(forum_id, {})
+        cached = (st.get("tags") or {}).get(name)
+        if cached:
+            return cached
+        try:
+            tags = d.forum_tags(forum_id)
+            found = next((str(t["id"]) for t in tags if t.get("name") == name), None)
+            if not found and not st.get("tags_refused") and len(tags) < FORUM_TAG_MAX:
+                try:
+                    tags = d.add_forum_tag(forum_id, name, tags)
+                    found = next((str(t["id"]) for t in tags if t.get("name") == name), None)
+                except DiscordError as exc:
+                    if exc.status != 403:
+                        raise
+                    logger.warning("relay discord: the bot may not add tags to forum %s (Manage Channels); "
+                                   "posts go out without a project tag", forum_id)
+                    st["tags_refused"] = True
+        except DiscordError as exc:
+            logger.warning("relay discord: forum %s tags not read (%s); the post goes out untagged", forum_id, exc.status)
+            found = None
+        if found:
+            st.setdefault("tags", {})[name] = found
+        save_board(board, w.base)
+        return found
 
 
 def notify(payload: str, w: World) -> int:
@@ -737,21 +842,30 @@ def notify(payload: str, w: World) -> int:
         return 4
     agent = _text(env.get("agent")) or _text(env.get("project")) or "an agent"
     text = f"🔔 **{agent}** — {_text(env.get('message')) or 'needs you at its terminal'}"
-    board = mode(w.get) == MODE_BOARD
+    m = mode(w.get)
+    board = m in (MODE_BOARD, MODE_FORUM)
     own = _text(w.get(KEY_NOTIFY_CHANNEL))
-    # Board mode: a notification is an event, not a question — it goes to its own channel and
-    # stays, or onto the board with an expiry so the board keeps only what still waits.
+    # Board and forum mode: a notification is an event, not a question — it goes to its own
+    # channel and stays, or onto the board with an expiry so the board keeps only what still waits.
     channel = own if board and own.isdigit() else _text(w.get(KEY_CHANNEL))
+    as_post = m == MODE_FORUM and channel != own
     try:
-        msg = w.discord().send(channel, text)
+        if as_post:
+            # Nothing can be sent directly in a forum: the notification is a short post.
+            msg = w.discord().start_post(channel, f"🔔 {agent}"[:THREAD_NAME_LIMIT], content=text)
+        else:
+            msg = w.discord().send(channel, text)
     except DiscordError as exc:
         logger.warning("relay discord notify: not posted (%s)", exc.status)
         return 3
     if board and channel != own:
+        entry = {"channel": str(msg["id"]) if as_post else channel, "message_id": str(msg["id"]),
+                 "expires": w.now() + seconds(w.get, KEY_NOTIFY_TTL, DEFAULT_NOTIFY_TTL_S)}
+        if as_post:
+            entry.update(thread=True, title=agent)
         with _BoardLock(w.base):
             b = load_board(w.base)
-            b["notifications"].append({"channel": channel, "message_id": str(msg["id"]),
-                                       "expires": w.now() + seconds(w.get, KEY_NOTIFY_TTL, DEFAULT_NOTIFY_TTL_S)})
+            b["notifications"].append(entry)
             save_board(b, w.base)
     logger.info("relay discord notify: posted%s", " (expires from the board)" if board and channel != own else "")
     return 0
@@ -766,8 +880,9 @@ def _reply(d: Discord, rec: Dict[str, Any], text: str) -> None:
 
 def _end(rec: Dict[str, Any], state: str, w: World, how: str = "") -> None:
     rec.update(state=state, ended=w.now(), how=how)
-    if rec_mode(rec) == MODE_BOARD:
-        # The final state stays readable for the linger, then the sweep deletes the card.
+    if carded(rec):
+        # The final state stays readable for the linger, then the sweep deletes the card
+        # (board) or archives the post (forum).
         rec["delete_after"] = rec["ended"] + seconds(w.get, KEY_LINGER, DEFAULT_LINGER_S)
     save_record(rec, w.base)
 
@@ -967,7 +1082,7 @@ def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set],
             save_record(rec, w.base)
         verdict = decide(rec["options"], bool(rec.get("multi")), reactions,
                          replies.get(rec["message_id"], []), allowed, bot_id)
-        if verdict.state != "answer" and rec_mode(rec) == MODE_BOARD:
+        if verdict.state != "answer" and carded(rec):
             # The card shows the CURRENT state: a removed ❌ or a fixed reaction goes back to open.
             state = verdict.state if verdict.state in ("defer", "unclear") else "open"
             _ack(d, rec, w, state, None, how=verdict.how if state == "unclear" else "")
@@ -1072,10 +1187,15 @@ def poll(w: World) -> Dict[str, int]:
     for rec in [*open_recs, *lingering]:
         scan.setdefault(rec["channel_id"], []).append(rec)
     for channel, recs in scan.items():
+        # A forum post is its own thread: every message in it answers its card, reply or not
+        # (forum-board D3); the starter is the card itself.
+        thread = channel if any(rec_mode(r) == MODE_FORUM for r in recs) else ""
         try:
             after = str(min(int(r["message_id"]) for r in recs) - 1)
             for m in d.messages_after(channel, after):
-                ref = _text((m.get("message_reference") or {}).get("message_id"))
+                if thread and _text(m.get("id")) == thread:
+                    continue
+                ref = thread or _text((m.get("message_reference") or {}).get("message_id"))
                 author = _text((m.get("author") or {}).get("id"))
                 if not ref:
                     text = _text(m.get("content"))
@@ -1154,7 +1274,7 @@ def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
     now = w.now()
     records = load_records(w.base)
     board = load_board(w.base)
-    due = [r for r in records if rec_mode(r) == MODE_BOARD and r.get("state") in ("answered", "closed")
+    due = [r for r in records if carded(r) and r.get("state") in ("answered", "closed")
            and not r.get("deleted") and float(r.get("delete_after") or 0) <= now and r.get("message_id")]
     expired = [n for n in board["notifications"] if float(n.get("expires") or 0) <= now]
     if not due and not expired and not _headers_due(w, records, board):
@@ -1163,7 +1283,7 @@ def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
         # Re-read under the lock: `post` or `notify` may have changed both since the check.
         records = load_records(w.base)
         board = load_board(w.base)
-        due = [r for r in records if rec_mode(r) == MODE_BOARD and r.get("state") in ("answered", "closed")
+        due = [r for r in records if carded(r) and r.get("state") in ("answered", "closed")
                and not r.get("deleted") and float(r.get("delete_after") or 0) <= now and r.get("message_id")]
         expired = [n for n in board["notifications"] if float(n.get("expires") or 0) <= now]
         try:
@@ -1173,6 +1293,9 @@ def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
             return
         for rec in due:
             tag = f"{rec['id']}#{rec['key']}"
+            if rec_mode(rec) == MODE_FORUM:
+                _archive_post(d, rec, board, w, tag, bump)
+                continue
             try:
                 d.delete(rec["channel_id"], rec["message_id"])
             except DiscordError as exc:
@@ -1207,7 +1330,10 @@ def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
         for n in board["notifications"]:
             if n in expired:
                 try:
-                    d.delete(_text(n.get("channel")), _text(n.get("message_id")))
+                    if n.get("thread"):
+                        d.close_post(_text(n.get("channel")), f"🔔 {_text(n.get('title'))}"[:THREAD_NAME_LIMIT])
+                    else:
+                        d.delete(_text(n.get("channel")), _text(n.get("message_id")))
                     bump("notification-expired")
                     continue
                 except DiscordError as exc:
@@ -1216,6 +1342,31 @@ def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
         board["notifications"] = kept
         save_board(board, w.base)
         _refresh_headers(w, d, locked=True)
+
+
+def _archive_post(d: Discord, rec: Dict[str, Any], board: Dict[str, Any], w: World, tag: str,
+                  bump: Callable[..., None]) -> None:
+    """Forum: rename the ended post with its outcome, archive and lock it (forum-board D4)."""
+    mark = "✅" if rec.get("state") == "answered" else "🔒"
+    name = f"{mark} {rec.get('title') or post_title(rec.get('question'))}"
+    if len(name) > THREAD_NAME_LIMIT:
+        name = name[:THREAD_NAME_LIMIT - 1] + "…"
+    try:
+        result = d.close_post(rec["channel_id"], name)
+    except DiscordError as exc:
+        logger.warning("relay discord [%s]: post not archived this run (%s)", tag, exc.status)
+        bump("archive-failed")
+        return
+    if result == "archived":
+        st = board["forums"].setdefault(_text(rec.get("forum_id")), {})
+        if not st.get("lock_refused"):
+            logger.warning("relay discord: the bot may not lock posts in forum %s (Manage Threads); "
+                           "posts are archived unlocked", rec.get("forum_id"))
+        st["lock_refused"] = True
+    rec["deleted"] = rec["archived"] = w.now()
+    save_record(rec, w.base)
+    logger.info("relay discord [%s]: post archived (%s)", tag, result)
+    bump("archived")
 
 
 def _board_channels(records: List[Dict[str, Any]], board: Dict[str, Any]) -> List[str]:
@@ -1422,6 +1573,17 @@ def setup(args: argparse.Namespace, w: World, *, set_value: Callable[[str, Any],
         if _text(ch.get("guild_id")):
             # The board header's jump links name the server (relay-discord-card-board).
             set_value(KEY_GUILD, _text(ch.get("guild_id")))
+        # The channel type decides between board and forum: a board pointed at a forum would
+        # fail every post, since nothing can be sent directly in a forum (forum-board D7).
+        is_forum = ch.get("type") == CHANNEL_TYPE_FORUM
+        if is_forum and mode(w.get) != MODE_FORUM:
+            set_value(KEY_MODE, MODE_FORUM)
+            out(f"✓ the channel is a forum: {KEY_MODE} = {MODE_FORUM} (one post per question)")
+        elif is_forum:
+            out(f"· the channel is a forum: {KEY_MODE} stays {MODE_FORUM}")
+        elif mode(w.get) == MODE_FORUM:
+            set_value(KEY_MODE, MODE_BOARD)
+            out(f"✓ the channel is a text channel, not a forum: {KEY_MODE} = {MODE_BOARD}")
     except DiscordError as exc:
         out(f"✗ Discord refused: {exc} — check the token, and that the bot is in the channel's server")
         return 1
@@ -1500,6 +1662,17 @@ def status(w: World, out: Callable[[str], None] = print, systemctl: Callable[...
                               for s in ("open", "answered", "closed")))
     m = mode(w.get)
     out(f"mode: {m}" + ("" if m == MODE_BOARD else " (every post and reply stays in the channel)"))
+    forum_recs = [r for r in recs if rec_mode(r) == MODE_FORUM]
+    if m == MODE_FORUM or forum_recs:
+        fb = load_board(w.base)
+        out(f"forum: {sum(1 for r in forum_recs if r.get('state') == 'open')} open post(s), "
+            f"{sum(1 for r in forum_recs if r.get('state') in ('answered', 'closed') and not r.get('deleted'))} "
+            "waiting for archiving")
+        for fid, st in sorted(fb["forums"].items()):
+            refused = [what for what, flag in (("locking posts", st.get("lock_refused")),
+                                               ("adding tags", st.get("tags_refused"))) if flag]
+            out(f"forum {fid}: " + (f"refused: {', '.join(refused)} — posts archived unlocked / untagged"
+                                    if refused else "no refusals"))
     board_recs = [r for r in recs if rec_mode(r) == MODE_BOARD]
     if m == MODE_BOARD or board_recs:
         now = w.now()
@@ -1620,6 +1793,14 @@ header listing them; an answered or closed card shows its final state for
 relay_discord.board_linger_s (120 s), then is deleted. Notifications go to
 relay_discord.notify_channel_id, or expire from the board after relay_discord.notify_ttl_s.
 set-config set relay_discord.mode log keeps every post and reply in the channel instead.
+
+forum mode: give setup a FORUM channel's id and it switches to forum mode by itself. Each
+question is then one forum post (title = the question, tag = the project); every message you
+write in the post counts as an answer, reply or not; an ended post is renamed ✅/🔒, archived
+and locked after the linger. Bot permissions on the forum: View Channel, Send Messages, Send
+Messages in Threads, Read Message History, Add Reactions, Embed Links, Manage Threads (to lock),
+Manage Channels (to add project tags; without it posts go out untagged). A private forum: add
+the bot to the forum's own permissions too.
 """
 
 

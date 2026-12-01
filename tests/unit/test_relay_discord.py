@@ -19,6 +19,7 @@ from set_orch.fleet import relay_discord as rd
 
 CHANNEL, ME, BOT, STRANGER = "1111111111", "2222222222", "9999999999", "3333333333"
 GUILD = "4444444444"
+FORUM = "5555555555"
 NOW = 1_800_000_000.0
 QUESTION = "Should the zebra-banner-7Q ship today?"
 
@@ -49,11 +50,12 @@ class FakeDiscord(rd.Discord):
         self.fail_after = fail_after
         self.gone = set()
         self.calls, self.pinned, self.no_manage = [], set(), False
+        self.threads, self.tags, self.no_manage_channels = {}, [], False
 
     def _new(self, channel, content, ref=None, author=BOT):
         self.next_id += 1
         mid = str(self.next_id)
-        self.messages[mid] = {"id": mid, "content": content, "author": {"id": author},
+        self.messages[mid] = {"id": mid, "content": content, "author": {"id": author}, "channel_id": channel,
                               **({"message_reference": {"message_id": ref}} if ref else {})}
         return self.messages[mid]
 
@@ -86,13 +88,49 @@ class FakeDiscord(rd.Discord):
         return list(self.reactions.get(message_id, {}).get(emoji, []))
 
     def messages_after(self, channel_id, after, pages=rd.REPLY_PAGES):
-        return [m for k, m in sorted(self.messages.items(), key=lambda kv: int(kv[0])) if int(k) > int(after)]
+        return [m for k, m in sorted(self.messages.items(), key=lambda kv: int(kv[0]))
+                if int(k) > int(after) and m.get("channel_id") in (None, channel_id)]
 
     def me(self):
         return {"id": BOT, "username": "relay-bot"}
 
     def channel(self, channel_id):
-        return {"id": channel_id, "guild_id": GUILD}
+        if channel_id == FORUM:
+            return {"id": channel_id, "guild_id": GUILD, "type": 15, "available_tags": list(self.tags)}
+        return {"id": channel_id, "guild_id": GUILD, "type": 0}
+
+    # forum mode (relay-discord-forum-board)
+    def start_post(self, forum_id, name, embed=None, content="", tags=None):
+        self.calls.append(("start_post", forum_id))
+        m = self._new(None, content)
+        m["channel_id"] = m["id"]                     # the starter has the thread's id
+        if embed is not None:
+            m["embeds"] = [embed]
+        self.threads[m["id"]] = {"name": name, "forum": forum_id, "tags": list(tags or []),
+                                 "archived": False, "locked": False}
+        return {"id": m["id"], "name": name}
+
+    def close_post(self, thread_id, name):
+        self.calls.append(("close", thread_id))
+        t = self.threads.get(thread_id)
+        if t is None:
+            return "gone"
+        t.update(name=name, archived=True, locked=not self.no_manage)
+        return "archived" if self.no_manage else "locked"
+
+    def forum_tags(self, forum_id):
+        return list(self.tags)
+
+    def add_forum_tag(self, forum_id, name, existing):
+        self.calls.append(("add_tag", name))
+        if self.no_manage_channels:
+            raise rd.DiscordError(403, "PATCH")
+        self.next_id += 1
+        self.tags.append({"id": str(self.next_id), "name": name})
+        return list(self.tags)
+
+    def user_posts_in(self, thread_id, text, user=ME):
+        return self._new(thread_id, text, None, author=user)
 
     # board mode (relay-discord-card-board): cards, edits, deletes, pins — with the refusals a
     # bot without Manage Messages meets, and a call log so a test can count requests.
@@ -1203,3 +1241,228 @@ def test_board_two_reactions_show_unclear_on_the_card(tmp_path):
     e = card(d, rec)
     assert "Not taken as an answer: more than one option" in e["description"]
     assert e["color"] == rd.CARD_COLOURS["unclear"] and not replies_posted(d)
+
+
+
+# ============================================================================= forum mode
+# relay-discord-forum-board: one forum post per question, every message in it answers,
+# ended posts renamed, archived and locked.
+
+def forum_config(**over):
+    return config(**{rd.KEY_MODE: "forum", rd.KEY_CHANNEL: FORUM, **over})
+
+
+def forum_posted(tmp_path, d=None, get=None, **kw):
+    d = d or FakeDiscord()
+    w = board_world(tmp_path, d, get=get or forum_config())
+    assert rd.post(envelope(tmp_path, **kw), "ask", w) == 0
+    recs = sorted(rd.load_records(tmp_path), key=lambda r: r["key"])
+    return d, w, recs[0]
+
+
+def forum_world(tmp_path, d, now=NOW, get=None, **kw):
+    return board_world(tmp_path, d, now=now, get=get or forum_config(), **kw)
+
+
+def test_forum_mode_is_taken_as_written():
+    """AC-12 (mode)"""
+    assert rd.mode(Store({rd.KEY_MODE: "forum"})) == "forum"
+    assert rd.rec_mode({"mode": "forum"}) == "forum" and rd.carded({"mode": "forum"})
+    assert not rd.carded({})
+
+
+def test_a_question_becomes_a_forum_post(tmp_path):
+    """AC-3, AC-12, AC-5"""
+    d, w, rec = forum_posted(tmp_path)
+    assert len(d.threads) == 1
+    tid, t = next(iter(d.threads.items()))
+    assert t["name"] == QUESTION and t["forum"] == FORUM
+    assert d.messages[tid]["embeds"][0]["footer"]["text"].endswith("#Q1") and d.messages[tid]["content"] == ""
+    assert set(d.reactions[tid]) == {"1️⃣", "2️⃣", "❌"}
+    assert rec["mode"] == "forum" and rec["channel_id"] == rec["message_id"] == tid and rec["forum_id"] == FORUM
+    assert [x["name"] for x in d.tags] == ["demo-project"] and t["tags"] == [d.tags[0]["id"]]
+    assert not any(c[0] == "pin" for c in d.calls), "no header in forum mode"
+    assert "channels" in rd.load_board(tmp_path) and rd.load_board(tmp_path)["channels"] == {}
+
+
+def test_a_long_question_title_is_cut(tmp_path):
+    """AC-4"""
+    env = json.loads(envelope(tmp_path))
+    env["questions"][0]["question"] = "word " * 60
+    d = FakeDiscord()
+    assert rd.post(json.dumps(env), "ask", forum_world(tmp_path, d)) == 0
+    t = next(iter(d.threads.values()))
+    assert len(t["name"]) == 100 and t["name"].endswith("…")
+    assert ("word " * 60).strip() in d.messages[next(iter(d.threads))]["embeds"][0]["description"]
+
+
+def test_an_existing_tag_is_reused(tmp_path):
+    d = FakeDiscord()
+    d.tags.append({"id": "8888888888", "name": "demo-project"})
+    forum_posted(tmp_path, d)
+    env = json.loads(envelope(tmp_path))
+    env["questions"][0]["key"] = "Q2"
+    assert rd.post(json.dumps(env), "ask", forum_world(tmp_path, d)) == 0
+    assert not any(c[0] == "add_tag" for c in d.calls)
+    assert all(t["tags"] == ["8888888888"] for t in d.threads.values())
+
+
+def test_refused_tags_leave_the_post_untagged(tmp_path, caplog):
+    """AC-6"""
+    d = FakeDiscord()
+    d.no_manage_channels = True
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        d, w, rec = forum_posted(tmp_path, d)
+        env = json.loads(envelope(tmp_path))
+        env["questions"][0]["key"] = "Q2"
+        assert rd.post(json.dumps(env), "ask", w) == 0
+    assert all(t["tags"] == [] for t in d.threads.values())
+    assert sum("may not add tags" in r.message for r in caplog.records) == 1
+    assert sum(1 for c in d.calls if c[0] == "add_tag") == 1, "refused once, not asked again"
+    lines = []
+    rd.status(w, out=lines.append, systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    assert any("refused: adding tags" in ln for ln in lines)
+
+
+def test_a_plain_message_in_the_post_answers(tmp_path):
+    """AC-7"""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_posts_in(rec["channel_id"], "2, after lunch")
+    assert rd.poll(w)["answered"] == 1
+    assert json.loads(rd.answer_path(rec).read_text())["valasz"] == "No — after lunch"
+    assert "Recorded" in d.messages[rec["message_id"]]["embeds"][0]["description"]
+    assert not replies_posted(d)
+
+
+def test_a_message_in_another_post_does_not_answer_this_one(tmp_path):
+    d, w, rec = forum_posted(tmp_path, n=2)
+    other = [r for r in rd.load_records(tmp_path) if r["key"] == "Q2"][0]
+    waiting(tmp_path)
+    d.user_posts_in(other["channel_id"], "1")
+    counts = rd.poll(w)
+    assert counts == {"answered": 1, "wait": 1}
+    assert not rd.answer_path(rec).exists() and rd.answer_path(other).exists()
+
+
+def test_an_answered_post_is_renamed_archived_and_locked_after_the_linger(tmp_path):
+    """AC-8"""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    assert d.threads[rec["channel_id"]]["archived"] is False, "the final state shows during the linger"
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("archived") == 1
+    t = d.threads[rec["channel_id"]]
+    assert t["archived"] and t["locked"] and t["name"] == f"✅ {QUESTION}"
+    r = rd.load_records(tmp_path)[0]
+    assert r["archived"] == NOW + 121 and r["deleted"]
+    assert rec["message_id"] in d.messages, "a forum post is archived, never deleted"
+    rd.poll(forum_world(tmp_path, d, now=NOW + 300))
+    assert sum(1 for c in d.calls if c[0] == "close") == 1
+
+
+def test_a_closed_post_is_marked_with_a_lock(tmp_path):
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    t = NOW + rd.GRACE_S + 1
+    rd.poll(forum_world(tmp_path, d, now=t))
+    rd.poll(forum_world(tmp_path, d, now=t + 121))
+    assert d.threads[rec["channel_id"]]["name"].startswith("🔒 ")
+
+
+def test_a_refused_lock_archives_unlocked(tmp_path, caplog):
+    """AC-9"""
+    d, w, rec = forum_posted(tmp_path)
+    d.no_manage = True
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    t = d.threads[rec["channel_id"]]
+    assert t["archived"] and not t["locked"]
+    assert sum("may not lock posts" in r.message for r in caplog.records) == 1
+    lines = []
+    rd.status(w, out=lines.append, systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    assert any("refused: locking posts" in ln for ln in lines)
+
+
+def test_a_held_late_answer_keeps_its_post_open(tmp_path):
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    d.user_posts_in(rec["channel_id"], "ship it")
+    records = tmp_path / "records"
+    records.mkdir()
+    lw = forum_world(tmp_path, d, now=NOW + 3600, fleet=lambda: [], records=records, type_line=lambda *a: None)
+    assert rd.poll(lw) == {"late-held": 1}
+    assert d.threads[rec["channel_id"]]["archived"] is False
+
+
+def test_a_forum_notification_is_a_post_archived_after_the_ttl(tmp_path):
+    """AC-10"""
+    d = FakeDiscord()
+    assert rd.notify(json.dumps({"agent": "demo", "message": "stuck"}), forum_world(tmp_path, d)) == 0
+    tid, t = next(iter(d.threads.items()))
+    assert t["name"] == "🔔 demo" and "stuck" in d.messages[tid]["content"]
+    rd.poll(forum_world(tmp_path, d, now=NOW + 3599))
+    assert not t["archived"]
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 3601)).get("notification-expired") == 1
+    assert t["archived"] and rd.load_board(tmp_path)["notifications"] == []
+
+
+def test_status_names_the_forum_without_question_text(tmp_path):
+    """AC-11"""
+    d, w, rec = forum_posted(tmp_path)
+    lines = []
+    rd.status(w, out=lines.append, systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    text = "\n".join(lines)
+    assert "mode: forum" in text and "forum: 1 open post(s), 0 waiting for archiving" in text
+    assert "board:" not in text and QUESTION not in text
+
+
+def test_setup_picks_forum_mode_for_a_forum_channel(tmp_path):
+    """AC-1"""
+    get = Store({"question_relay.command": "/usr/local/bin/set-auto-answer", "question_relay.audience": "DEV"})
+    code, out, _ = run_setup(tmp_path, get, channel=FORUM)
+    assert code == 0, out
+    assert get[rd.KEY_MODE] == "forum" and "is a forum" in out
+
+
+def test_setup_moves_forum_mode_off_a_text_channel(tmp_path):
+    """AC-2"""
+    get = Store({"question_relay.command": "/usr/local/bin/set-auto-answer", "question_relay.audience": "DEV",
+                 rd.KEY_MODE: "forum"})
+    code, out, _ = run_setup(tmp_path, get)
+    assert code == 0, out
+    assert get[rd.KEY_MODE] == "board" and "not a forum" in out
+
+
+def test_setup_keeps_log_mode_on_a_text_channel(tmp_path):
+    get = Store({"question_relay.command": "/usr/local/bin/set-auto-answer", "question_relay.audience": "DEV",
+                 rd.KEY_MODE: "log"})
+    code, out, _ = run_setup(tmp_path, get)
+    assert code == 0 and get[rd.KEY_MODE] == "log"
+
+
+def test_the_forum_rest_calls_hit_the_right_routes_with_the_right_bodies():
+    """1.2: the fake replaces these methods, so the real routes and payloads are held here."""
+    rec = Recorder((201, b'{"id": "90", "name": "q"}'), (200, b"{}"), (403, b"{}"), (200, b"{}"), (404, b"{}"),
+                   (200, b'{"available_tags": [{"id": "1", "name": "a"}, {"id": "2", "name": "b"}]}'))
+    d = rd.Discord("t", opener=rec, sleep=lambda s: None)
+    assert d.start_post(FORUM, "q", {"title": "x"}, tags=["7"])["id"] == "90"
+    assert d.close_post("90", "✅ q") == "locked"
+    assert d.close_post("91", "✅ q") == "archived", "a refused lock archives without it"
+    assert d.close_post("92", "🔒 q") == "gone"
+    tags = d.add_forum_tag(FORUM, "b", [{"id": "1", "name": "a", "moderated": False}])
+    assert [t["name"] for t in tags] == ["a", "b"]
+    assert rec.reqs[0] == ("POST", f"/channels/{FORUM}/threads",
+                           {"name": "q", "auto_archive_duration": 10080, "applied_tags": ["7"],
+                            "message": {"content": "", "allowed_mentions": {"parse": []}, "embeds": [{"title": "x"}]}})
+    assert rec.reqs[1] == ("PATCH", "/channels/90", {"name": "✅ q", "archived": True, "locked": True})
+    assert rec.reqs[2] == ("PATCH", "/channels/91", {"name": "✅ q", "archived": True, "locked": True})
+    assert rec.reqs[3] == ("PATCH", "/channels/91", {"name": "✅ q", "archived": True})
+    assert rec.reqs[4] == ("PATCH", "/channels/92", {"name": "🔒 q", "archived": True, "locked": True})
+    assert rec.reqs[5] == ("PATCH", f"/channels/{FORUM}",
+                           {"available_tags": [{"id": "1", "name": "a", "moderated": False}, {"name": "b"}]})
