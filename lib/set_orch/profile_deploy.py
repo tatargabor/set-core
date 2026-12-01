@@ -3,6 +3,7 @@ from __future__ import annotations
 """Deploy template files from a project type package into a target project."""
 
 import hashlib
+import logging
 import shutil
 import warnings
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ try:
 except ImportError:
     yaml = None  # type: ignore[assignment]
 
-from .deploy_ledger import DeployLedger
+from .deploy_ledger import DeployLedger, sha256_file
 from .module_install import perform_announcement, read_install_record
 from .module_declaration import (
     DeclarationError,
@@ -24,6 +25,8 @@ from .module_declaration import (
     validate_declaration,
 )
 from .profile_types import ProjectType
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -71,7 +74,7 @@ class FileOutcome:
     `set-project init`'s output in a change about something else.
 
     `action` is one of: `deployed`, `overwritten`, `unchanged`, `merged`, `skipped`,
-    `warning`. `reason` is the parenthetical the engine already states, verbatim, so
+    `retired`, `warning`. `reason` is the parenthetical the engine already states, verbatim, so
     the vocabulary has exactly one owner.
     """
     action: str
@@ -436,6 +439,71 @@ def deploy_templates(
     return messages
 
 
+def _retire_declared(
+    retired: Tuple[str, ...],
+    template_dir: Path,
+    target_dir: Path,
+    ledger: "DeployLedger",
+    dry_run: bool,
+    messages: List[str],
+    outcomes: Optional[List[FileOutcome]],
+) -> None:
+    """Remove the untouched copies of files the module no longer ships (module-retired-paths).
+
+    The ledger decides, exactly as for an overwrite: a copy whose bytes still equal the hash
+    recorded when set-core wrote it was never touched by the project and goes. An edited copy,
+    or one the ledger never recorded, is the project's and stays, with a warning that says
+    which. Removal FORGETS the key rather than tombstoning it: a tombstone means the project
+    deleted the file, and here the module did.
+    """
+    for rel_tpl in retired:
+        dst = _target_path(rel_tpl, target_dir)
+        key = ledger.rel_key(dst)
+        rel = str(dst.relative_to(target_dir))
+        if key in ledger.declared_this_pass:
+            # A parent template, an optional module or another spelling of the same target
+            # ships it in this run: removing it would undo that write on every init.
+            logger.warning("profile_deploy: retired %s kept — still shipped in this run", rel)
+            _outcome(outcomes, messages, action="warning", path=rel,
+                     reason="retired, but still shipped in this run", dry_run=dry_run,
+                     message=f"  Kept (retired, but still shipped in this run): {rel}")
+            continue
+        if not dst.exists():
+            if not dry_run:
+                ledger.forget(key)
+            continue
+        known = ledger.files.get(key)
+        if known is None:
+            logger.warning("profile_deploy: retired %s kept — unknown provenance", rel)
+            _outcome(outcomes, messages, action="warning", path=rel,
+                     reason="retired, unknown provenance", dry_run=dry_run,
+                     message=f"  Kept (retired, unknown provenance): {rel}")
+            continue
+        if sha256_file(dst) != known:
+            logger.warning("profile_deploy: retired %s kept — locally edited", rel)
+            _outcome(outcomes, messages, action="warning", path=rel,
+                     reason="retired, locally edited", dry_run=dry_run,
+                     message=f"  Kept (retired, locally edited): {rel}")
+            continue
+        if dry_run:
+            _outcome(outcomes, messages, action="retired", path=rel, dry_run=True,
+                     reason="would remove (retired)",
+                     message=f"  Would remove (retired): {rel}")
+            continue
+        try:
+            dst.unlink()
+        except OSError as exc:
+            logger.warning("profile_deploy: cannot remove retired %s: %s", rel, exc)
+            _outcome(outcomes, messages, action="warning", path=rel,
+                     reason=f"retired, cannot remove: {exc}",
+                     message=f"  Kept (retired, cannot remove): {rel}")
+            continue
+        ledger.forget(key)
+        logger.info("profile_deploy: removed retired %s (untouched since deploy)", rel)
+        _outcome(outcomes, messages, action="retired", path=rel, reason="retired",
+                 message=f"  Removed (retired): {rel}")
+
+
 def _deploy_single_template(
     template_dir: Path,
     target_dir: Path,
@@ -472,6 +540,8 @@ def _deploy_single_template(
         ledger = DeployLedger.load(target_dir)
 
     file_entries, warns = _resolve_file_list(template_dir, manifest, modules)
+    ledger.declared_this_pass.update(
+        ledger.rel_key(_target_path(e.path, target_dir)) for e in file_entries)
 
     for w in warns:
         _outcome(outcomes, messages, action="warning", reason=w,
@@ -616,6 +686,10 @@ def _deploy_single_template(
             reason="identical" if verb.startswith("Unchanged") else None,
             message=f"  {verb}: {rel}",
         )
+
+    if manifest is not None and decl.retired:
+        _retire_declared(decl.retired, template_dir, target_dir, ledger, dry_run,
+                         messages, outcomes)
 
     # The announcement runs after the files, and only for a module that asked for one. It
     # is the same call on every path that announces, rather than a behaviour one entry point

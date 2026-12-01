@@ -150,6 +150,9 @@ class InstallReport:
     module: str
     written: list[str] = field(default_factory=list)
     skipped: list[Skip] = field(default_factory=list)
+    #: Retired files this run removed (module-retired-paths). A removal is a change, so it
+    #: counts against `changed_nothing` exactly as a write does.
+    removed: list[str] = field(default_factory=list)
 
     def skip(self, path: str, reason: str) -> None:
         self.skipped.append(Skip(path=path, reason=reason))
@@ -158,15 +161,20 @@ class InstallReport:
     def wrote(self, path: str) -> None:
         self.written.append(path)
 
+    def remove(self, path: str) -> None:
+        self.removed.append(path)
+
     @property
     def changed_nothing(self) -> bool:
-        return not self.written
+        return not self.written and not self.removed
 
     def as_lines(self) -> list[str]:
         """Every skip named with its reason, and an explicit line when nothing was written."""
         lines: list[str] = []
         for p in self.written:
             lines.append(f"wrote    {p}")
+        for p in self.removed:
+            lines.append(f"removed  {p} — retired, untouched since deploy")
         for s in self.skipped:
             lines.append(f"skipped  {s.path} — {s.reason}")
         if self.changed_nothing:
@@ -397,6 +405,8 @@ def install_module(
             report.skip(outcome.path or "(manifest)", outcome.reason or "manifest warning")
         elif outcome.action in ("deployed", "overwritten", "merged", "announced"):
             report.wrote(outcome.path or "(announcement)")
+        elif outcome.action == "retired" and not outcome.dry_run:
+            report.remove(outcome.path or "?")
         elif outcome.action == "unchanged":
             # Present and byte-identical. Not a write, and saying it was would make a
             # no-op read as a change; not silence either, because "nothing happened to

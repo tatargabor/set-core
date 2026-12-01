@@ -124,6 +124,10 @@ class DeployLedger:
         self._git_deleted: Optional[FrozenSet[str]] = None
         self._git_asked = False
         self._ignored_cache: Dict[str, bool] = {}
+        #: Keys some declaration in THIS deploy pass ships (parent and leaf share the
+        #: ledger). A retired path among them is never removed: it would be written and
+        #: removed again on every run. Not persisted.
+        self.declared_this_pass: Set[str] = set()
 
     # ── loading ──────────────────────────────────────────────────────────────
 
@@ -260,6 +264,16 @@ class DeployLedger:
         self.tombstones.add(key)
         self.files.pop(key, None)
         self._dirty = True
+
+    def forget(self, key: str) -> bool:
+        """Drop a path's recorded hash WITHOUT tombstoning it: the framework stopped
+        shipping the file (a retirement), which is not the project removing it."""
+        if key not in self.files:
+            return False
+        self.files.pop(key, None)
+        self._dirty = True
+        logger.info("deploy_ledger: forgot %s — retired, no longer shipped", key)
+        return True
 
     def untombstone(self, key: str) -> bool:
         """Explicit restore path: allow a tombstoned file to deploy again."""

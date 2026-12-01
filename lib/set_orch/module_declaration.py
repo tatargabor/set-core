@@ -65,6 +65,7 @@ E_GUARD_INAPPLICABLE = "guard-cannot-be-applied"
 E_NO_VERSION = "no-version-declared"
 E_NO_PATH = "file-entry-without-a-path"
 E_MISSING_REQUIREMENT = "required-module-absent"
+E_RETIRED_AND_DEPLOYED = "retired-and-deployed"
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,9 @@ class ModuleDeclaration:
     #: Set when the module must be announced in the project's agent instruction file.
     announce: Optional["Announcement"] = None
     source: Optional[Path] = None
+    #: Template-relative paths the module used to deploy and no longer ships. The deploy
+    #: removes an untouched copy of each and keeps an edited one (module-retired-paths).
+    retired: tuple[str, ...] = ()
 
     def file_paths(self) -> list[str]:
         return [f.path for f in self.files]
@@ -177,6 +181,7 @@ def load_declaration(
         requires=tuple(str(r) for r in (manifest.get("requires") or [])),
         executable=tuple(str(e) for e in (manifest.get("executable") or [])),
         source=source,
+        retired=tuple(str(r) for r in (manifest.get("retired") or []) if isinstance(r, (str, int)) and str(r)),
     )
     logger.debug(
         "load_declaration(%s): version=%r files=%d requires=%s executable=%d",
@@ -284,6 +289,17 @@ def validate_declaration(
                     "take effect",
                     path=f.path,
                 ))
+
+    # A path both installed and retired would be written and then removed by the same run,
+    # or removed and written again by the next one, depending on order: refuse it.
+    for r in decl.retired:
+        if r in decl.file_paths():
+            errors.append(DeclarationError(
+                E_RETIRED_AND_DEPLOYED,
+                "is declared as an installed file AND as retired; a retired path is one the "
+                "module no longer ships",
+                path=r,
+            ))
 
     for e in decl.executable:
         if e in decl.file_paths():

@@ -1,0 +1,10 @@
+## 1. Implementation
+
+- [x] 1.1 `ModuleDeclaration.retired` parsed from the manifest's top-level `retired:` list. `validate_declaration` refuses a path that is both deployed and retired, as `retired-and-deployed` (`lib/set_orch/module_declaration.py`, core) [REQ: a-file-a-module-stops-shipping-is-retired-through-its-declaration-and-only-an-untouched-copy-is-removed]
+- [x] 1.2 The retirement pass in `_deploy_single_template`: untouched → remove + forget; edited → keep + warn; unknown → keep + warn; absent → forget quietly; dry run → report only. Outcome action `retired` (`lib/set_orch/profile_deploy.py`, core) [REQ: a-file-a-module-stops-shipping-is-retired-through-its-declaration-and-only-an-untouched-copy-is-removed]
+- [x] 1.3 Tests for every scenario, through `_deploy_single_template` (the function both `set-project init` and `install_module` call) against a temp project with a real ledger: `tests/unit/test_module_retired_paths.py`, 7 pass; with the four source files stashed by pathspec all 7 fail (mutation checked: `_retire_declared` count 0, restored 2). The neighbouring suites: 253 passed, 1 failed (`test_fleet_api.py::test_a_rename_carries_the_record_and_the_layout`, which fails the same way with the change stashed, so it is pre-existing). `InstallReport` gained `removed`, so a removal is not reported as "changed nothing" [REQ: a-file-a-module-stops-shipping-is-retired-through-its-declaration-and-only-an-untouched-copy-is-removed]
+- [x] 1.4 Verify finding (openspec-verifier, sonnet): a leaf retiring what its parent (`inherits`) ships, or a retired spelling of a deployed target, would write and remove the file on every init. Fixed by `DeployLedger.declared_this_pass`: a path any declaration in the run ships is kept. Two tests; with the guard mutated to `if False:` both fail, restored both pass (9 passed) [REQ: a-file-a-module-stops-shipping-is-retired-through-its-declaration-and-only-an-untouched-copy-is-removed]
+
+## 2. Rollout
+
+- [ ] 2.1 Tell the type's owner the commit, so it can list its renamed rule under `retired:` [REQ: a-file-a-module-stops-shipping-is-retired-through-its-declaration-and-only-an-untouched-copy-is-removed]
