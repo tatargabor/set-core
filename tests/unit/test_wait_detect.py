@@ -341,11 +341,25 @@ def test_a_declared_waiting_on_turn_is_self_without_the_classifier_b281(tmp_path
 
 
 @pytest.mark.parametrize("message", [
-    "WAITING ON: the build.\nNEED INPUT: monthly or yearly plan?",
     "Status first.\nWAITING ON: the build.",
+    "The fleet runs two agents.\n\n**WAITING ON:** the box1 walk and the two workers.",
+    "Done with the gate.\n> WAITING ON: the desk's bus reply",
+])
+def test_waiting_on_on_any_line_is_self_like_keep_going_reads_it_b300(tmp_path, message):
+    """B-300, measured 2026-12-02: keep-going lets a turn stop on a `WAITING ON:` line anywhere
+    (its STOP_MARK, prefix decoration allowed); this detector read only the first line, so a turn
+    with the marker on its second line was sent back to re-ask the owner, twice."""
+    spy = Spy("WAITING")
+    assert wd.decide(stop_input(message), get=config(), classifier=spy, env={}, base=tmp_path) is None
+    assert spy.calls == []
+
+
+@pytest.mark.parametrize("message", [
+    "WAITING ON: the build.\nNEED INPUT: monthly or yearly plan?",
+    "Status.\nWAITING ON: the build.\n**NEED INPUT:** monthly or yearly plan?",
     "I am not WAITING ON: anything, tell me \"done\".",
 ])
-def test_waiting_on_decides_only_as_the_first_line_and_never_beside_need_input(tmp_path, message):
+def test_waiting_on_never_decides_beside_need_input_or_mid_sentence(tmp_path, message):
     spy = Spy("WAITING")
     assert wd.decide(stop_input(message), get=config(), classifier=spy, env={}, base=tmp_path)["decision"] == "block"
     assert spy.calls == [message]

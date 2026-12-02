@@ -192,21 +192,27 @@ STANDING_WATCH = re.compile(r"\bsac(?:\.mjs)?\b.*\bwait\b")
 
 #: B-281: the reload marker of a non-owner wait (set-claude-handoff 15945c9, B-277). By that
 #: contract `WAITING ON:` names a process, agent or bus notice and `NEED INPUT:` the owner's question.
-WAITING_ON_LINE = re.compile(r"^\s*WAITING ON:", re.MULTILINE)
-NEED_INPUT_LINE = re.compile(r"^\s*NEED INPUT:", re.MULTILINE)
+#: B-300: the same shape keep-going's STOP_MARK accepts (any line, a markdown prefix such as
+#: `**` or `> ` allowed). The two hooks read one marker; when this one was narrower (first
+#: line only), a turn keep-going let stop with `WAITING ON:` on its second line was sent back
+#: here to re-ask the owner a question it did not have.
+WAITING_ON_LINE = re.compile(r"^[\s>*_`-]*WAITING ON\s*:", re.MULTILINE | re.IGNORECASE)
+NEED_INPUT_LINE = re.compile(r"^[\s>*_`-]*NEED INPUT\s*:", re.MULTILINE | re.IGNORECASE)
 
 
 def declares_non_owner_wait(message: str) -> bool:
-    """True when the turn's FIRST non-empty line is `WAITING ON:` and no line is `NEED INPUT:`.
+    """True when a line starts with `WAITING ON:` and no line starts with `NEED INPUT:`.
 
     Measured 2026-11-29: a reloaded session ended "WAITING ON: the fleet desks' bus replies and
     the first real 🔴 question …", its only background task was the standing inbox watch, and the
     classifier said WAITING, so the session was told to re-ask the owner a question it did not
     have. The marker is the agent's own declaration, so it decides without the classifier; a
     `NEED INPUT:` line anywhere still goes to the classifier, because then the owner IS asked.
+
+    Any line, not only the first (B-300, measured 2026-12-02): keep-going accepts the marker on
+    any line, and a turn whose marker sat on its second line was re-asked twice.
     """
-    first = next((line for line in message.splitlines() if line.strip()), "")
-    return bool(WAITING_ON_LINE.match(first)) and not NEED_INPUT_LINE.search(message)
+    return bool(WAITING_ON_LINE.search(message)) and not NEED_INPUT_LINE.search(message)
 
 
 def own_background_work(hook_input: Dict[str, Any]) -> list:
