@@ -178,3 +178,17 @@ def test_register_through_the_other_spelling_is_idempotent(env, tmp_path):
     (Path(env["SET_CONFIG_DIR"]) / "projects.json").write_text(json.dumps(reg))
     r = sp(env, "register", "--name", "corpus", "--path", str(repo))
     assert r.returncode == 0 and "nothing to do" in r.stdout + r.stderr, r.stdout + r.stderr
+
+
+def test_init_dry_run_in_an_unregistered_repo_writes_nothing(env, tmp_path):
+    """B-301: `init --dry-run` in an unregistered repo wrote it to projects.json (and set it
+    as default), and its `openspec init` step wrote openspec/ and .claude/ into the repo."""
+    repo = data_repo(tmp_path, "fresh")
+    before = registry(env)
+    r = sp(env, "init", "--dry-run", cwd=repo)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert registry(env) == before, "a dry run must not touch the registry"
+    assert "Would register 'fresh'" in r.stdout
+    assert "registered" not in r.stdout.replace("Would register", ""), r.stdout
+    untouched(repo)
+    assert not (repo / "openspec").exists(), "openspec init must not run under --dry-run"

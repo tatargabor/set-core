@@ -993,6 +993,17 @@ cmd_init() {
             echo "Use --name to specify a different name."
             exit 1
         fi
+    elif [[ "$DRY_RUN" == "true" ]]; then
+        # A dry run must not touch the registry (B-301, measured 2026-12-02: init
+        # --dry-run in an unregistered repo wrote it to projects.json and said so).
+        local current_default
+        current_default=$(get_default_project)
+        if [[ -z "$current_default" || "$current_default" == "null" ]]; then
+            info "Would register '$name' and set it as default (dry run — registry not changed)"
+        else
+            info "Would register '$name' (dry run — registry not changed)"
+        fi
+        echo "  Path: $git_root"
     else
         # Add project to registry
         local timestamp
@@ -1092,7 +1103,10 @@ cmd_init() {
 
     # Initialize OpenSpec if available and not already initialized
     if command -v openspec &>/dev/null; then
-        if [[ ! -d "$git_root/openspec" ]]; then
+        if [[ ! -d "$git_root/openspec" && "$DRY_RUN" == "true" ]]; then
+            # `openspec init` writes openspec/ and its own .claude/ skills and commands (B-301).
+            info "  Would initialize OpenSpec (dry run — openspec init not run)"
+        elif [[ ! -d "$git_root/openspec" ]]; then
             if (cd "$git_root" && openspec init --tools claude 2>&1 | sed 's/^/    /'); then
                 success "  Initialized OpenSpec"
             else
