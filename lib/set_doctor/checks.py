@@ -741,61 +741,72 @@ def run_modules(ctx: Context, decls: dict, registry: dict, workers: int = 8) -> 
 def run_all(ctx: Context, workers: int = 8) -> list:
     from set_doctor import modules as m
 
-    checks: list = []
-    checks += check_install(ctx)
-    checks += check_checkout(ctx)
-    checks += check_tools(ctx)
-    checks += check_mcp_probe(ctx)
+    # B-304: the module doctors depend on the declarations and the registry only, never on the
+    # sac doctor or on the machine checks, so they start FIRST and run beside everything else.
+    # Started after the sac doctor, the slowest module waited for it, and the whole run was the
+    # two in series (measured 80 s + 172 s), past the watchdog probe's budget.
     decls: dict = {}
-    module_skip = None
-    if ctx.child:
-        module_skip = "module doctors are run by the parent set-doctor"
-        checks.append(Check("modules", "modules", "skip", f"{m.CHILD_ENV}=1 — {module_skip}"))
-        sac_by_path = None
-    else:
-        decls, problems = m.load_declarations(ctx.env)
-        checks += problems
-        sac_decl = decls.get("sac") if decls.get("sac") and decls["sac"].contract != m.CONTRACT else None
-        sac_by_path, sac_check = sac_doctor(ctx, sac_decl)
-        checks.append(sac_check)
-    checks.append(check_relay(ctx))
-    checks.append(check_watchdog(ctx))
-    claude_projects = load_claude_projects(ctx)
+    decl_problems: list = []
+    if not ctx.child:
+        decls, decl_problems = m.load_declarations(ctx.env)
     reg_path, registry = load_registry(ctx)
     if registry is None:
-        checks.append(Check("project", "registry", "fail", f"the project registry is unreadable: {reg_path}",
-                            sh(f"python3 -m json.tool {reg_path}")))
+        reg_checks = [Check("project", "registry", "fail", f"the project registry is unreadable: {reg_path}",
+                            sh(f"python3 -m json.tool {reg_path}"))]
         registry = {}
     elif not registry:
-        checks.append(Check("project", "registry", "warn", f"no project registered ({reg_path})",
-                            sh("cd <project> && set-project init")))
+        reg_checks = [Check("project", "registry", "warn", f"no project registered ({reg_path})",
+                            sh("cd <project> && set-project init"))]
     else:
-        checks.append(Check("project", "registry", "ok", f"{len(registry)} project(s) in {reg_path}"))
+        reg_checks = [Check("project", "registry", "ok", f"{len(registry)} project(s) in {reg_path}")]
     names = [n for n in sorted(registry) if not ctx.project_glob or fnmatch.fnmatch(n, ctx.project_glob)]
     names, archived = archived_entries(registry, names, ctx.project_glob)
     if archived:
-        checks.append(archived_check(archived))
+        reg_checks.append(archived_check(archived))
     names, gone = stale_entries(registry, names)
     if gone:
-        checks.append(stale_check(gone))
-    kb_decl = decls.get("set-kb")
-    kb_command = None
-    if kb_decl is not None and kb_decl.contract != m.CONTRACT:
-        if m.installed(kb_decl, ctx.env):
-            kb_command = kb_decl.command
+        reg_checks.append(stale_check(gone))
+    alive = {n: e for n, e in registry.items() if n not in gone and n not in archived}
+    mod_pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        mod_future = mod_pool.submit(run_modules, ctx, decls, alive, workers) if decls and not ctx.child else None
+        checks: list = []
+        checks += check_install(ctx)
+        checks += check_checkout(ctx)
+        checks += check_tools(ctx)
+        checks += check_mcp_probe(ctx)
+        module_skip = None
+        if ctx.child:
+            module_skip = "module doctors are run by the parent set-doctor"
+            checks.append(Check("modules", "modules", "skip", f"{m.CHILD_ENV}=1 — {module_skip}"))
+            sac_by_path = None
         else:
-            checks.append(m.not_installed(kb_decl))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        alive = {n: e for n, e in registry.items() if n not in gone and n not in archived}
-        mod_future = pool.submit(run_modules, ctx, decls, alive, workers) if decls and not ctx.child else None
-        for cs in pool.map(lambda n: check_project(ctx, n, registry[n], claude_projects, sac_by_path,
-                                                   kb_command, module_skip, registry), names):
-            checks += cs
+            checks += decl_problems
+            sac_decl = decls.get("sac") if decls.get("sac") and decls["sac"].contract != m.CONTRACT else None
+            sac_by_path, sac_check = sac_doctor(ctx, sac_decl)
+            checks.append(sac_check)
+        checks.append(check_relay(ctx))
+        checks.append(check_watchdog(ctx))
+        claude_projects = load_claude_projects(ctx)
+        checks += reg_checks
+        kb_decl = decls.get("set-kb")
+        kb_command = None
+        if kb_decl is not None and kb_decl.contract != m.CONTRACT:
+            if m.installed(kb_decl, ctx.env):
+                kb_command = kb_decl.command
+            else:
+                checks.append(m.not_installed(kb_decl))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for cs in pool.map(lambda n: check_project(ctx, n, registry[n], claude_projects, sac_by_path,
+                                                       kb_command, module_skip, registry), names):
+                checks += cs
         if mod_future is not None:
             wanted = set(names)
             # --project narrows the report, not the module's run: a record about a project the
             # glob excludes is left out, the same as that project's own checks.
             checks += [c for c in mod_future.result() if not c.project or c.project in wanted]
+    finally:
+        mod_pool.shutdown(wait=True)
     checks += check_provider(ctx)
     checks += check_github(ctx)
     for c in checks:

@@ -691,13 +691,35 @@ def probe_service_health(ctx: Context) -> List[Finding]:
 # ---------------------------------------------------------------------------------------
 
 DOCTOR_TIMEOUT_S = 240
+#: B-304: the doctor kills a module doctor at its declared `timeout_s` and reports that as a
+#: record, so its own worst case is the longest declaration plus the rest of the run. A probe
+#: budget below that gave up before the doctor did (240 s against an `aiplus` module of 300 s).
+DOCTOR_MARGIN_S = 60
+#: The tick's unit has TimeoutStartSec=600 and the other probes run in the same tick.
+DOCTOR_TIMEOUT_MAX_S = 480
+
+
+def doctor_budget(env: Optional[Dict[str, str]] = None) -> int:
+    """Seconds the probe waits for `set-doctor --json`: past the longest module declaration."""
+    try:
+        from set_doctor import modules as m
+
+        decls, _ = m.load_declarations(dict(env if env is not None else os.environ))
+        longest = max((int(d.timeout_s) for d in decls.values()), default=0)
+    except Exception as exc:  # noqa: BLE001 — a broken declaration must not blind the probe
+        logger.warning("watchdog: doctor-delta could not read module declarations (%s), budget %ss",
+                       type(exc).__name__, DOCTOR_TIMEOUT_S)
+        return DOCTOR_TIMEOUT_S
+    return min(DOCTOR_TIMEOUT_MAX_S, max(DOCTOR_TIMEOUT_S, longest + DOCTOR_MARGIN_S))
 
 
 def _doctor_records() -> List[Dict[str, Any]]:
     # B-294: this call runs inside a tick, so the tick itself is proof the watchdog ticks.
     env = dict(os.environ, SET_WATCHDOG_TICK_AT=repr(time.time()))
+    budget = doctor_budget(env)
+    logger.debug("watchdog: doctor-delta runs set-doctor --json with a %ss budget", budget)
     res = subprocess.run(["set-doctor", "--json"], capture_output=True, text=True,
-                         timeout=DOCTOR_TIMEOUT_S, env=env)
+                         timeout=budget, env=env)
     data = json.loads(res.stdout)
     return [r for r in data.get("checks") or [] if isinstance(r, dict)]
 

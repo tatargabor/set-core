@@ -354,3 +354,39 @@ def test_a_hook_wired_twice(tmp_path):
     assert ok.status == "ok"
     assert dup.status == "warn" and "session-start runs from 2 carriers" in dup.detail
     assert "settings.json:portable" in dup.detail and "plugin x@1:portable:plugin" in dup.detail
+
+
+# ── B-304: module doctors run beside the sac doctor ─────────────────────────
+
+
+def stamp_script(bindir: Path, name: str, report: dict, stamps: Path, sleep: float) -> str:
+    """A fake doctor that records when it started and when it finished."""
+    p = bindir / name
+    p.write_text("\n".join([
+        f"#!{sys.executable}", "import json, sys, time",
+        f"open({str(stamps)!r}, 'a').write('{name} start %r\\n' % time.time())",
+        f"time.sleep({sleep})",
+        f"open({str(stamps)!r}, 'a').write('{name} end %r\\n' % time.time())",
+        f"sys.stdout.write({json.dumps(report)!r})"]) + "\n")
+    p.chmod(0o755)
+    return name
+
+
+def test_a_module_doctor_starts_before_the_sac_doctor_finishes_b304(box, monkeypatch):
+    """Started after the sac doctor, the slowest module waited for it and the run took both in
+    series (measured 80 s + 172 s), past the watchdog probe's budget."""
+    ctx, tmp, ddir, bindir = box
+    from set_doctor import checks as ck
+
+    proj = git_init(tmp / "proj")
+    (tmp / "cfg" / "projects.json").write_text(json.dumps({"projects": {"proj": {"path": str(proj)}}}))
+    stamps = tmp / "stamps"
+    declare(ddir, "sac", [stamp_script(bindir, "slow-sac", SAC_REPORT(str(proj), verdict="ok"), stamps, 1.5)],
+            contract=m.SAC_CONTRACT)
+    declare(ddir, "example", [stamp_script(bindir, "slow-mod", doctor1(
+        {"section": "x", "name": "thing", "status": "ok", "detail": "fine"}), stamps, 1.5)])
+    quiet_machine(monkeypatch, ck)
+    checks = ck.run_all(ctx)
+    t = {" ".join(ln.split()[:2]): float(ln.split()[2]) for ln in stamps.read_text().splitlines()}
+    assert t["slow-mod start"] < t["slow-sac end"], "the module doctor waited for the sac doctor"
+    assert by(checks, name="thing", module="example") and by(checks, section="bus", name="sac")

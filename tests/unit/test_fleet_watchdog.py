@@ -980,3 +980,21 @@ def test_permission_park_a_new_parked_call_is_told_again():
 def test_permission_park_bound_is_configurable():
     out, sent = _park(_parked(tool_elapsed_seconds=900), get=cfg(watchdog__permission_park__bound_s="3600"))
     assert sent == {"seat": [], "owner": []}
+
+
+def test_doctor_budget_outlasts_the_longest_module_declaration_b304(tmp_path):
+    """The probe gave up at 240 s while set-doctor waits up to a module's declared 300 s."""
+    from set_orch.fleet_watchdog import probes as P
+
+    ddir = tmp_path / "doctors.d"
+    ddir.mkdir()
+    env = {"HOME": str(tmp_path), "SET_CONFIG_DIR": str(tmp_path)}
+    assert P.doctor_budget(env) == P.DOCTOR_TIMEOUT_S
+
+    def declare(timeout_s):
+        (ddir / "slow.json").write_text(json.dumps({"module": "slow", "command": ["x"], "contract": "doctor/1",
+                                                    "install": "x", "timeout_s": timeout_s}))
+    declare(300)
+    assert P.doctor_budget(env) == 300 + P.DOCTOR_MARGIN_S
+    declare(5000)
+    assert P.doctor_budget(env) == P.DOCTOR_TIMEOUT_MAX_S
