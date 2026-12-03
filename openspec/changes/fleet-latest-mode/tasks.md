@@ -58,6 +58,8 @@ The user asked why the freshest agents were not at the front (*"miért nem a leg
 - [x] 7.2 Unit tests: a poll with no write moves nothing and returns the same array; a write into a shown agent moves it to the front; a newcomer leads and the oldest leaves; two writes in one poll lead most recent first. All three new cases fail against the previous `update` [REQ: a-poll-moves-only-what-was-written-into-and-a-switch-re-ranks]
 - [x] 7.3 Page tests: AC-6/AC-7 rewritten (no-write poll, write to front, newcomer leads), AC-8 re-ranks from a backfilled strip, the two-digit count test discriminates through a backfill. AC-6/AC-7 fail against the previous `update` [REQ: a-poll-moves-only-what-was-written-into-and-a-switch-re-ranks]
 - [ ] 7.4 Visual check on the live dashboard: write into a shown agent and into one outside the set, and see each come to the front after the next poll [REQ: a-poll-moves-only-what-was-written-into-and-a-switch-re-ranks]
+  - SEEN 2026-12-03 on the rebuilt dashboard (21 agents, latest mode on): after a load the strip is in recency order (video-fal 228 s, itline-ai-studio-pinvent 245 s, set-core-desk 553 s, …), and over 45 s of polls with no new write a watcher on `data-fleet-agent-tab` logged zero order changes.
+  - NOT SEEN live: a write moving its agent to the front. That needs a message written into a real agent, which a check should not send. Held by the unit and page tests; stays open until somebody watches it happen.
 
 ## Acceptance Criteria (from spec scenarios)
 
