@@ -452,6 +452,145 @@ def probe_relay_hold(ctx: Context, home: Optional[str] = None) -> List[Finding]:
 
 
 # ---------------------------------------------------------------------------------------
+# permission-park
+# ---------------------------------------------------------------------------------------
+
+#: A fleet agent whose one tool call has waited this long on a permission prompt is parked.
+#: Measured 2026-12-02/03 in a consumer project: two fleet agents sat ~26 h each on a
+#: permission prompt (state=working, runtime_status=waiting, tool_elapsed_seconds 93897)
+#: and nothing woke anybody.
+PERMISSION_PARK_S = 10 * 60
+#: Two readings of one parked call land within this many seconds of the same start.
+_SAME_CALL_S = 120
+_PARK_SENDER = "set-watchdog"
+
+
+def _sac_json(argv: List[str], timeout: int = 30) -> Optional[Dict[str, Any]]:
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}
+    env["SET_AGENT_NAME"] = _PARK_SENDER
+    try:
+        done = subprocess.run(["sac", *argv], capture_output=True, text=True, timeout=timeout, env=env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("watchdog permission-park: sac %s raised %s", argv[0], type(exc).__name__)
+        return None
+    if done.returncode != 0:
+        logger.warning("watchdog permission-park: sac %s exited %s", argv[0], done.returncode)
+        return None
+    # `sac send` prints a "sac: …" notice line before its JSON (measured): parse from the brace.
+    text = done.stdout or ""
+    start = text.find("{")
+    try:
+        data = json.loads(text[start:]) if start >= 0 else None
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def seat_liveness() -> Dict[str, str]:
+    """seat -> `live` | `gone` | `unknown`, from `sac agents --json`. Empty when unreadable."""
+    data = _sac_json(["agents", "--json"]) or {}
+    out: Dict[str, str] = {}
+    for agent in data.get("agents") or []:
+        for seat in agent.get("seats") or []:
+            if seat.get("seat"):
+                out[str(seat["seat"])] = str(seat.get("liveness") or "unknown")
+    return out
+
+
+def tell_seat(seat: str, text: str) -> bool:
+    """One addressed FACT to `seat`: it wakes that seat. True when the bus took it."""
+    sent = _sac_json(["send", "FACT", text, "--to", seat])
+    return bool(sent and sent.get("ts"))
+
+
+def tell_owner(agent: Dict[str, Any], text: str, home: Optional[str] = None) -> bool:
+    """The owner's question relay, as a one-way notification. True when it went out."""
+    from ..fleet import question_relay as qr
+    # No transcript_path: the text already names the pending call, and notify() would
+    # append the same summary a second time.
+    hook_input: Dict[str, Any] = {"session_id": agent.get("session_id"), "message": text,
+                                  "cwd": agent.get("cwd") or agent.get("project_root")}
+    try:
+        if not qr.readiness()["enabled"]:
+            return False
+        return qr.notify(hook_input) is None
+    except Exception as exc:  # noqa: BLE001 — a notify that fails is reported as a finding
+        logger.warning("watchdog permission-park: relay notify raised %s", type(exc).__name__)
+        return False
+
+
+def pending_call(agent: Dict[str, Any], home: Optional[str] = None) -> str:
+    """What the prompt is about: the newest tool_use's summary, as the relay shows it."""
+    from ..fleet import question_relay as qr
+    cwd, sid = agent.get("cwd") or agent.get("project_root"), agent.get("session_id")
+    if not (isinstance(cwd, str) and cwd and sid):
+        return str(agent.get("tool") or "?")
+    try:
+        text = qr.enrich_message({"message": "", "transcript_path": str(transcript_path(cwd, str(sid), home))})
+    except Exception as exc:  # noqa: BLE001 — the tool name is the honest fallback
+        logger.warning("watchdog permission-park: transcript of %s unreadable (%s)", sid, type(exc).__name__)
+        text = ""
+    text = " ".join(str(text).split())
+    return text[:240] or str(agent.get("tool") or "?")
+
+
+def probe_permission_park(ctx: Context, home: Optional[str] = None, *, liveness=seat_liveness,
+                          to_seat=tell_seat, to_owner=tell_owner, what=pending_call) -> List[Finding]:
+    """A fleet agent held on a permission prompt past a bound wakes the seat that started it.
+
+    Parked = the log has one outstanding non-question tool call (`state` working) and the
+    runtime's own record says `waiting` — the shape of a permission prompt. The notice goes
+    once per parked call: an addressed FACT to the agent's `parent` seat when that seat is
+    live, else the owner's question relay. Only a notice that reached nobody is a finding.
+    """
+    ok, payload = fleet_payload(ctx)
+    if not ok:
+        return [unmeasured("permission-park", "fleet payload", payload)]
+    bound = _int(ctx.get, "watchdog.permission_park.bound_s", PERMISSION_PARK_S)
+    told: Dict[str, float] = ctx.state("permission-park").setdefault("told", {})
+    live, out = set(), []
+    seats: Optional[Dict[str, str]] = None
+    for agent in live_agents(payload):
+        sid = str(agent["session_id"])
+        live.add(sid)
+        elapsed = agent.get("tool_elapsed_seconds")
+        if (agent.get("runtime_status") != "waiting" or agent.get("state") != "working"
+                or not isinstance(elapsed, (int, float)) or elapsed < bound):
+            continue
+        started = ctx.now - float(elapsed)
+        prior = told.get(sid)
+        if isinstance(prior, (int, float)) and abs(prior - started) <= _SAME_CALL_S:
+            continue                       # this call was already reported
+        name = agent.get("name") or agent.get("terminal_label") or sid[:8]
+        minutes = int(elapsed // 60)
+        call = what(agent, home)
+        seat = ((agent.get("parent") or {}).get("seat")) or None
+        text = (f"Fleet agent '{name}' ({agent.get('project')}) has waited {minutes} min on a "
+                f"permission prompt: {call}. Allow or deny it in its terminal (fleet dock), or stop it.")
+        delivered = None
+        if seat:
+            if seats is None:
+                seats = liveness()
+            if seats.get(seat) == "live" and to_seat(seat, text):
+                delivered = f"seat {seat}"
+        if delivered is None and to_owner(agent, text, home):
+            delivered = "owner relay"
+        if delivered:
+            told[sid] = started
+            logger.info("watchdog permission-park: %s (%s) parked %d min on %s; told %s",
+                        name, sid[:8], minutes, agent.get("tool"), delivered)
+            continue
+        out.append(Finding("permission-park", "warn", f"session:{sid}",
+                           f"fleet agent parked {minutes} min on a permission prompt; nobody could be told",
+                           {"project": agent.get("project"), "tool": agent.get("tool"), "minutes": minutes,
+                            "parent_seat": seat, "parent_live": (seats or {}).get(seat) if seat else None},
+                           owner_hint=agent.get("project") or "set-core"))
+    for gone in [s for s in told if s not in live]:
+        told.pop(gone, None)
+    return out
+
+
+# ---------------------------------------------------------------------------------------
 # service-health
 # ---------------------------------------------------------------------------------------
 
@@ -691,6 +830,7 @@ def probe_provider_refusal(ctx: Context) -> List[Finding]:
 register(Probe("wake-storm", 600, probe_wake_storm, "idle sessions woken by the bus without a human prompt"))
 register(Probe("auto-clear-miss", 300, probe_auto_clear_miss, "sessions above the auto-clear threshold that never clear"))
 register(Probe("relay-hold", 300, probe_relay_hold, "relayed questions held past a bound"))
+register(Probe("permission-park", 300, probe_permission_park, "fleet agents held on a permission prompt; their requester is told"))
 register(Probe("service-health", 300, probe_service_health, "set-web, the owner, the bus, failed and inactive units"))
 register(Probe("provider-refusal", 600, probe_provider_refusal, "a model provider refusing requests (balance, rate limit)"))
 register(Probe("doctor-delta", 1800, probe_doctor_delta, "new fail records in set-doctor --json, module doctors included"))

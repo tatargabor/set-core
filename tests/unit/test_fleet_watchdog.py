@@ -901,3 +901,82 @@ def test_doctor_delta_tells_the_doctor_a_tick_is_running(monkeypatch):
     from set_orch.fleet_watchdog import probes as _P
     assert _P._doctor_records() == []
     assert float(seen["SET_WATCHDOG_TICK_AT"]) > 0
+
+
+# --- permission-park -----------------------------------------------------------------
+
+def _parked(**over):
+    a = {"kind": "interactive", "session_id": "sess-park-1", "cwd": "/nowhere", "project": "proj",
+         "name": "q171", "state": "working", "runtime_status": "waiting", "tool": "Bash",
+         "tool_elapsed_seconds": 93897, "parent": {"seat": "proj#coord", "source": "recorded"}}
+    a.update(over)
+    return {"projects": [{"name": "proj", "agents": [a]}]}
+
+
+def _park(payload, states=None, now=NOW, seats=None, seat_ok=True, owner_ok=True, get=None):
+    sent = {"seat": [], "owner": []}
+
+    def to_seat(seat, text):
+        sent["seat"].append((seat, text))
+        return seat_ok
+
+    def to_owner(agent, text, home=None):
+        sent["owner"].append(text)
+        return owner_ok
+
+    c = Context(now=now, get=get or cfg(), cache={"fleet": (True, payload)}, states=states if states is not None else {})
+    out = P.probe_permission_park(c, liveness=lambda: dict(seats or {"proj#coord": "live"}),
+                                  to_seat=to_seat, to_owner=to_owner, what=lambda a, h=None: "Bash: git branch -D x")
+    return out, sent
+
+
+def test_permission_park_tells_the_live_requester_once_per_call():
+    states = {}
+    out, sent = _park(_parked(), states)
+    assert out == [] and sent["owner"] == []
+    assert [s for s, _ in sent["seat"]] == ["proj#coord"]
+    text = sent["seat"][0][1]
+    assert "q171" in text and "1564 min" in text and "git branch -D x" in text
+    # Five minutes later the same call is still parked: no second notice.
+    out, sent = _park(_parked(tool_elapsed_seconds=93897 + 300), states, now=NOW + 300)
+    assert out == [] and sent == {"seat": [], "owner": []}
+
+
+def test_permission_park_falls_back_to_the_owner_relay_when_the_requester_is_gone():
+    out, sent = _park(_parked(), seats={"proj#coord": "gone"})
+    assert out == [] and sent["seat"] == [] and len(sent["owner"]) == 1
+
+
+def test_permission_park_without_a_requester_goes_to_the_owner_relay():
+    out, sent = _park(_parked(parent={"seat": None, "source": "unknown"}))
+    assert sent["seat"] == [] and len(sent["owner"]) == 1 and out == []
+
+
+def test_permission_park_that_reaches_nobody_is_a_finding():
+    out, sent = _park(_parked(), seats={"proj#coord": "gone"}, owner_ok=False)
+    assert [f.probe for f in out] == ["permission-park"] and out[0].severity == "warn"
+    assert "git branch" not in json.dumps(out[0].evidence), "the finding carries shape, not the command"
+
+
+@pytest.mark.parametrize("over", [
+    {"tool_elapsed_seconds": 300},                          # under the bound
+    {"runtime_status": "busy"},                             # running, not prompted
+    {"state": "asking", "tool": "AskUserQuestion"},         # a question: the relay owns it
+    {"tool_elapsed_seconds": None},
+])
+def test_permission_park_ignores_what_is_not_a_parked_call(over):
+    out, sent = _park(_parked(**over))
+    assert out == [] and sent == {"seat": [], "owner": []}
+
+
+def test_permission_park_a_new_parked_call_is_told_again():
+    states = {}
+    _park(_parked(), states)
+    # The first call was answered; a new call parks 2 h later and passes the bound.
+    out, sent = _park(_parked(tool_elapsed_seconds=900), states, now=NOW + 7200)
+    assert len(sent["seat"]) == 1
+
+
+def test_permission_park_bound_is_configurable():
+    out, sent = _park(_parked(tool_elapsed_seconds=900), get=cfg(watchdog__permission_park__bound_s="3600"))
+    assert sent == {"seat": [], "owner": []}
