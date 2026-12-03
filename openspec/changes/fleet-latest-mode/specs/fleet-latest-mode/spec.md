@@ -1,7 +1,7 @@
 ## IN SCOPE
 - A latest-mode toggle and an agent-count control in the fleet header
 - Selecting the N agents a person most recently wrote into, across every project
-- Tiles that a poll does not move, and a re-rank when the reader switches agents
+- Tiles that a poll moves only when their agent was written into, and a re-rank when the reader switches agents
 - The project column's selection and the tiles' project naming while the mode is on
 - Mutual exclusion with PM mode
 - The human-input measurement reaching beyond the bounded transcript tail
@@ -50,22 +50,38 @@ agents that exist and SHALL NOT render empty slots.
 - **WHEN** the reader sets the count to 5 and 12 agents exist
 - **THEN** exactly 5 agents are shown
 
-### Requirement: A poll moves nothing, and a switch re-ranks
+### Requirement: A poll moves only what was written into, and a switch re-ranks
 
-While the mode is on, a poll SHALL NOT change a tile's position because its agent's recency
-changed. An agent that newly enters the most-recent N on a poll SHALL take the slot of the shown
-agent with the oldest recency, and no other tile SHALL move; an agent that disappears SHALL free its
-slot. When the reader switches the enlarged agent, the mode SHALL re-order all its agents most
-recent first.
+While the mode is on, the front tile SHALL be the agent most recently written into. On a poll,
+every shown agent more recent than the agent at the front — written into since the previous poll,
+whether already shown or newly entering the most-recent N — SHALL move to the front, most recent
+first, and every other tile SHALL keep its relative order. A newcomer that makes the set exceed N
+SHALL push out the shown agent with the oldest recency; an agent that disappears SHALL free its
+slot, and an older agent that fills a freed slot SHALL take that slot rather than the front. A poll
+in which nobody was written into SHALL move no tile. When the reader switches the enlarged agent,
+the mode SHALL re-order all its agents most recent first.
 
-#### Scenario: Writing into a tile does not move it
-- **WHEN** the reader writes into the third tile and a poll arrives
+Changed 2026-12-03 at the user's request (*"az új vagy frissen beírt agent kerüljön a 0.
+helyre"*); it replaced "a poll moves nothing", chosen 2026-10-23 because a full re-rank on every
+poll moved tiles at moments unrelated to anything the reader did. A write is something the reader
+did, so its agent moving to the front is not that jump.
+
+#### Scenario: A poll with no new write moves nothing
+- **WHEN** a poll arrives and nobody was written into since the previous one
 - **THEN** every tile keeps its position
 
-#### Scenario: A newcomer replaces the least recent
-- **WHEN** the reader writes into an agent that is not shown
-- **THEN** after the next poll that agent takes the slot of the shown agent with the oldest recency
-- **AND** no other tile changes position
+#### Scenario: Writing into a tile moves it to the front
+- **WHEN** the reader writes into the third tile and a poll arrives
+- **THEN** that tile is first and the other tiles keep their relative order
+
+#### Scenario: A newcomer leads and the least recent leaves
+- **WHEN** the reader writes into an agent that is not shown and the strip is full
+- **THEN** after the next poll that agent is first, the shown agent with the oldest recency is gone
+- **AND** the remaining tiles keep their relative order
+
+#### Scenario: A backfill does not jump ahead
+- **WHEN** a shown agent disappears and an older agent enters the most-recent N
+- **THEN** the older agent takes the freed slot, not the front
 
 #### Scenario: A switch re-ranks
 - **WHEN** the reader switches the enlarged agent to another tab

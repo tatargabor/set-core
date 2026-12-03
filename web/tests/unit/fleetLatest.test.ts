@@ -48,19 +48,33 @@ describe('the selection', () => {
 describe('the placement is stable', () => {
   const four = [agent(1, 10), agent(2, 20), agent(3, 30), agent(4, 40)]
 
-  it('typing into a shown agent moves nothing', () => {
+  it('a poll in which nobody was written into moves nothing, and returns the same array', () => {
     const slots = initial(four, 4)
-    // Agent 3 is now the most recent of all.
-    const after = update(slots, [agent(1, 15), agent(2, 25), agent(3, 0), agent(4, 45)], 4)
+    // Every age grew by the same 5 s: the ranking is unchanged.
+    const after = update(slots, [agent(1, 15), agent(2, 25), agent(3, 35), agent(4, 45)], 4)
     expect(after).toEqual([1, 2, 3, 4])
-    // And it is the same array, so state holding it does not re-render.
+    // The same array, so state holding it does not re-render.
     expect(after).toBe(slots)
   })
 
-  it('a newcomer takes the slot of the oldest shown agent, and only that one', () => {
+  it('typing into a shown agent moves it to the front; the rest keep their order', () => {
+    // 2026-12-03: "az új vagy frissen beírt agent kerüljön a 0. helyre".
+    const slots = initial(four, 4)
+    // Agent 3 is now the most recent of all.
+    const after = update(slots, [agent(1, 15), agent(2, 25), agent(3, 0), agent(4, 45)], 4)
+    expect(after).toEqual([3, 1, 2, 4])
+  })
+
+  it('a newcomer goes to the front and the oldest shown agent leaves', () => {
     const slots = initial(four, 4)
     const after = update(slots, [...four, agent(9, 0)], 4)
-    expect(after).toEqual([1, 2, 3, 9])
+    expect(after).toEqual([9, 1, 2, 3])
+  })
+
+  it('two written into within one poll lead the strip most recent first', () => {
+    const slots = initial(four, 4) // [1, 2, 3, 4]
+    const after = update(slots, [agent(1, 15), agent(2, 25), agent(3, 35), agent(4, 2), agent(9, 0)], 4)
+    expect(after).toEqual([9, 4, 1, 2])
   })
 
   it('the oldest is the one replaced even when it is not last', () => {

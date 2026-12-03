@@ -85,6 +85,24 @@ away within that window ranks it by its previous message.
 *Rejected:* re-ranking on every poll (with or without a pointer hold) — the moves are not tied to the
 reader's own act. Animating the moves — the motion would still arrive at unrelated moments.
 
+**Amended 2026-12-03 — the newest leads.** Asked: *"miért nem a legelején vannak a legfrissebbek?"*,
+then *"az új vagy frissen beírt agent kerüljön a 0. helyre"*. Measured before the change: the agent
+written into a minute earlier sat in the 7th slot, having taken an evicted agent's slot. Now `update`
+moves every agent more recent than the front tile to the front, most recent first, and leaves the rest
+in their relative order; a backfill (an older agent filling a freed slot) keeps that slot. The front is
+therefore always the most recent agent shown, which is what makes "more recent than the front" mean
+"written into since the last poll".
+
+```
+update(slots, agents, n)      → as above, then: agents ranked ahead of the previous front tile move
+                                to the front in recency order; everything else keeps its order.
+```
+
+*The cost, accepted by the user:* part of the 2026-10-23 jump returns — a write into ANY agent
+(including one somebody else wrote into) moves it to the front at the next poll. What stays out is
+the full re-sort: a poll with no new write moves nothing, and no tile ever moves except to make room
+for one that was written into.
+
 ### D4. Mutual exclusion with PM mode lives in the page, not the server
 
 PM mode's `enabled` is owned by the server; latest mode is browser state. Turning latest mode on

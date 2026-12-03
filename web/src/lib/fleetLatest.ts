@@ -12,14 +12,18 @@
  *  - **the selection** is by `last_human_input_seconds`, smallest first, and an
  *    agent with no measured value comes after every measured one — absent means
  *    *no message from you found*, never *a long time ago*;
- *  - **the order changes when the reader switches agents, never because a
- *    poll arrived**. A poll only patches the slots in place (`update`): a gone
- *    agent leaves, a newcomer takes the least recent slot, nothing else moves.
- *    Switching the enlarged agent re-ranks everything (`initial`), so the one
- *    just left — the one just written into — comes to the front, as alt-tab
- *    does. Decided by the user on 2026-10-23, after a live re-rank on every
- *    poll (asked for the same day: *"latest tabok kellene frissüljenek nem csak
- *    amikor megnyitom"*) jumped at moments unrelated to anything they did.
+ *  - **the front tile is always the agent most recently written into, and
+ *    nothing else is re-sorted by a poll**. A poll patches the slots (`update`):
+ *    a gone agent leaves, a backfill takes the least recent slot, and an agent
+ *    written into since the last poll — a newcomer or one already shown — moves
+ *    to the front while every other tile keeps its order. Switching the
+ *    enlarged agent re-ranks everything (`initial`). History: on 2026-10-23 the
+ *    user chose "a poll moves nothing" after a live re-rank on every poll
+ *    jumped at moments unrelated to anything they did; on 2026-12-03 they asked
+ *    for the newest to lead the strip (*"miért nem a legelején vannak a
+ *    legfrissebbek?"*, then *"az új vagy frissen beírt agent kerüljön a 0.
+ *    helyre"*). A write is something the reader did, so moving its agent to the
+ *    front is not the unrelated jump the first decision removed.
  */
 
 import type { FleetAgent, FleetProject } from './fleetTypes'
@@ -120,8 +124,12 @@ export function initial(agents: readonly FleetAgent[], n: number): number[] {
  *
  * - an agent that left the fleet frees its slot;
  * - an agent that is now within the most recent `n` but not shown takes a free
- *   slot, or else the slot of the shown agent with the OLDEST recency — and
- *   only that one tile changes;
+ *   slot, or else the slot of the shown agent with the OLDEST recency;
+ * - every agent more recent than the agent at the front — one written into
+ *   since the last answer, shown or newly entered — moves to the front, most
+ *   recent first; the remaining tiles keep their relative order. The front is
+ *   therefore always the most recent agent shown, so a backfill (an older agent
+ *   filling a freed slot) never jumps ahead;
  * - a smaller `n` drops the oldest shown agents, a larger one lets the next
  *   most recent in;
  * - a slot nobody can fill is removed rather than drawn empty.
@@ -169,7 +177,15 @@ export function update(slots: readonly number[], agents: readonly FleetAgent[], 
     if (victim >= 0) next[victim] = pid
   }
 
-  const result = next.filter((p): p is number => p !== null)
+  const placed = next.filter((p): p is number => p !== null)
+  // The front tile before this answer's entrants: the first surviving agent
+  // that was already shown. Anything ranked ahead of it was written into since.
+  const lead = slots.find(p => byPid.has(p))
+  const leadRank = lead === undefined ? Infinity : (rankOf.get(lead) ?? Infinity)
+  const front = placed.filter(p => (rankOf.get(p) ?? Infinity) < leadRank)
+    .sort((x, y) => (rankOf.get(x) ?? 0) - (rankOf.get(y) ?? 0))
+  const frontSet = new Set(front)
+  const result = [...front, ...placed.filter(p => !frontSet.has(p))]
   const same = result.length === slots.length && result.every((p, i) => p === slots[i])
   return same ? (slots as number[]) : result
 }

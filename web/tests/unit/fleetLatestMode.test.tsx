@@ -171,21 +171,23 @@ describe('which agents it shows', () => {
     fireEvent.change(q(container, '[data-fleet-latest-count]')!, { target: { value: '3' } })
     fireEvent.keyDown(q(container, '[data-fleet-latest-count]')!, { key: 'Enter' })
     await waitFor(() => expect(tilePids(container)).toEqual([2, 4, 1]))
-    // Agent 1 becomes the most recent; a pass through count 1 would put it first.
+    // Agent 4 leaves and an older agent 5 backfills its slot, so the strip is
+    // NOT in recency order: [2, 5, 1] against a ranking of 2, 1, 5. A pass
+    // through count 1 would drop to [2] and refill in recency order.
     body = fleet([
-      { name: 'p', agents: [agent(1, 'p', 0)] },
+      { name: 'p', agents: [agent(1, 'p', 300)] },
       { name: 'q', agents: [agent(2, 'q', 15)] },
-      { name: 'r', agents: [agent(3, 'r', null), agent(4, 'r', 65)] },
+      { name: 'r', agents: [agent(3, 'r', null)] },
+      { name: 's', agents: [agent(5, 's', 400)] },
     ])
     const polls = calls.filter(c => c.includes('/api/fleet/agents')).length
     await act(async () => { vi.advanceTimersByTime(5100) })
     await waitFor(() => expect(calls.filter(c => c.includes('/api/fleet/agents')).length).toBeGreaterThan(polls))
-    // The new answer is on screen: agent 1's tile now says it was written just now.
-    await waitFor(() => expect(q(container, '[data-fleet-tile-head="1"] [data-fleet-latest-recency]')!.textContent).toMatch(/you: 0s|you: now|you: 0/))
+    await waitFor(() => expect(tilePids(container)).toEqual([2, 5, 1]))
     fireEvent.change(q(container, '[data-fleet-latest-count]')!, { target: { value: '1' } })
     fireEvent.change(q(container, '[data-fleet-latest-count]')!, { target: { value: '12' } })
     await act(async () => { vi.advanceTimersByTime(800) })
-    await waitFor(() => expect(tilePids(container)).toEqual([2, 4, 1, 3]))
+    await waitFor(() => expect(tilePids(container)).toEqual([2, 5, 1, 3]))
   })
 
   it('AC-9: two agents with the same name are told apart by their project', async () => {
@@ -201,10 +203,12 @@ describe('which agents it shows', () => {
   })
 })
 
-describe('a poll moves nothing; a switch re-ranks', () => {
-  /* Chosen by the user on 2026-10-23, after a re-rank on every poll jumped at
-     moments unrelated to anything they did: the order changes where the reader
-     acted — on a switch of the enlarged agent — and nowhere else. */
+describe('a poll moves only what was written into; a switch re-ranks', () => {
+  /* 2026-10-23 the user chose "a poll moves nothing", after a re-rank on every
+     poll jumped at moments unrelated to anything they did. 2026-12-03 they
+     asked for the newest at the front: "az új vagy frissen beírt agent kerüljön
+     a 0. helyre". So a poll moves exactly the agents written into since the
+     last one, to the front, and nothing else; a switch still re-ranks. */
   const poll = async () => {
     const before = calls.filter(c => c.includes('/api/fleet/agents')).length
     await act(async () => { vi.advanceTimersByTime(5100) })
@@ -213,55 +217,68 @@ describe('a poll moves nothing; a switch re-ranks', () => {
   const tabPids = (c: HTMLElement) =>
     [...c.querySelectorAll('[data-fleet-agent-tab]')].map(e => Number(e.getAttribute('data-fleet-agent-tab')))
 
-  it('AC-6 / AC-7: a poll that reorders recency moves nothing; a newcomer takes the oldest slot', async () => {
+  it('AC-6 / AC-7: an agent written into moves to the front; a newcomer leads and the oldest leaves', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     const { container } = await ready()
     await turnOn(container)
     fireEvent.change(q(container, '[data-fleet-latest-count]')!, { target: { value: '3' } })
     await waitFor(() => expect(tilePids(container)).toEqual([2, 4, 1]))
 
-    // The reader writes into the third tile: agent 1 is now the most recent.
+    // A poll in which nobody was written into: every age grew, nothing moves.
     body = fleet([
-      { name: 'p', agents: [agent(1, 'p', 0)] },
+      { name: 'p', agents: [agent(1, 'p', 305)] },
       { name: 'q', agents: [agent(2, 'q', 15)] },
       { name: 'r', agents: [agent(3, 'r', null), agent(4, 'r', 65)] },
     ])
     await poll()
-    await waitFor(() => expect(q(container, '[data-fleet-tile-head="1"] [data-fleet-latest-recency]')!.textContent).toMatch(/you: 0s|you: now|you: 0/))
+    await act(async () => { vi.advanceTimersByTime(50) })
     expect(tilePids(container)).toEqual([2, 4, 1])
 
-    // Then into agent 3, which is not shown: it takes agent 4's slot (the oldest).
+    // The reader writes into the third tile: agent 1 goes to the front, the
+    // other two keep their order.
     body = fleet([
-      { name: 'p', agents: [agent(1, 'p', 5)] },
+      { name: 'p', agents: [agent(1, 'p', 0)] },
       { name: 'q', agents: [agent(2, 'q', 20)] },
-      { name: 'r', agents: [agent(3, 'r', 0), agent(4, 'r', 70)] },
+      { name: 'r', agents: [agent(3, 'r', null), agent(4, 'r', 70)] },
     ])
     await poll()
-    await waitFor(() => expect(tilePids(container)).toEqual([2, 3, 1]))
+    await waitFor(() => expect(tilePids(container)).toEqual([1, 2, 4]))
+
+    // Then into agent 3, which is not shown: it leads, agent 4 (the oldest) leaves.
+    body = fleet([
+      { name: 'p', agents: [agent(1, 'p', 5)] },
+      { name: 'q', agents: [agent(2, 'q', 25)] },
+      { name: 'r', agents: [agent(3, 'r', 0), agent(4, 'r', 75)] },
+    ])
+    await poll()
+    await waitFor(() => expect(tilePids(container)).toEqual([3, 1, 2]))
   })
 
   it('AC-8: switching the enlarged agent re-ranks the strip, most recent first', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     const { container } = await ready()
     await turnOn(container)
+    fireEvent.change(q(container, '[data-fleet-latest-count]')!, { target: { value: '3' } })
+    await waitFor(() => expect(tilePids(container)).toEqual([2, 4, 1]))
     await waitFor(() => expect(q(container, '[data-tile-controls="2"] [data-tile-control="enlarge"]')).toBeTruthy())
     fireEvent.click(q(container, '[data-tile-controls="2"] [data-tile-control="enlarge"]')!)
-    await waitFor(() => expect(tabPids(container)).toEqual([2, 4, 1, 3]))
+    await waitFor(() => expect(tabPids(container)).toEqual([2, 4, 1]))
 
-    // Agent 1 is written into elsewhere; the poll leaves the strip alone.
+    // Agent 4 leaves; the older agent 5 backfills its slot without jumping
+    // ahead, so the strip is [2, 5, 1] against a ranking of 2, 1, 5.
     body = fleet([
-      { name: 'p', agents: [agent(1, 'p', 0)] },
+      { name: 'p', agents: [agent(1, 'p', 300)] },
       { name: 'q', agents: [agent(2, 'q', 15)] },
-      { name: 'r', agents: [agent(3, 'r', null), agent(4, 'r', 65)] },
+      { name: 'r', agents: [agent(3, 'r', null)] },
+      { name: 's', agents: [agent(5, 's', 400)] },
     ])
     await poll()
-    await act(async () => { vi.advanceTimersByTime(50) })
-    expect(tabPids(container)).toEqual([2, 4, 1, 3])
+    await waitFor(() => expect(tabPids(container)).toEqual([2, 5, 1]))
 
-    // The reader switches to agent 4: now the strip is re-ranked.
-    fireEvent.click(q(container, '[data-fleet-agent-tab="4"]')!)
-    await waitFor(() => expect(tabPids(container)).toEqual([1, 2, 4, 3]))
-    expect(q(container, '[data-fleet-agent-tab-active="on"]')!.getAttribute('data-fleet-agent-tab')).toBe('4')
+    // The reader switches to agent 1: now the strip is re-ranked.
+    fireEvent.click(q(container, '[data-fleet-agent-tab="1"]')!)
+    await waitFor(() => expect(tabPids(container)).toEqual([2, 1, 5]))
+    expect(q(container, '[data-fleet-agent-tab-active="on"]')!.getAttribute('data-fleet-agent-tab')).toBe('1')
   })
 
   it('after a re-rank the active tab is still the agent it was, and Ctrl+→ steps from its NEW place', async () => {
@@ -283,7 +300,8 @@ describe('a poll moves nothing; a switch re-ranks', () => {
     const press = (k: 'ArrowLeft' | 'ArrowRight') =>
       act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: k, ctrlKey: true, bubbles: true, cancelable: true })) })
     press('ArrowRight')
-    // 4 was second; the switch re-ranks to [1, 2, 4, 3] and 4 stays active, now third.
+    // The poll already put agent 1 (written into) first: [1, 2, 4, 3], with 2
+    // still active, now second. → goes to 4, and 4 stays active after the switch.
     await waitFor(() => expect(tabPids(container)).toEqual([1, 2, 4, 3]))
     expect(active()).toBe('4')
     press('ArrowRight')
