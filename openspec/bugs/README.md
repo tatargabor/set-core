@@ -68,6 +68,12 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-302 — `set-fleet-mandate done` accepts a done line that claims a message was sent when the agent sent none, then stops the agent, so the claimed result is lost with its session
+- **state:** open.
+- **reported:** 2026-12-03 by a consumer project's coordinator over the bus (two FACTs, 11:40 and 11:41): two fresh `sonnet` review agents posted `[done] … GO, 5 minor findings sent to requester on the bus` 30 s after start; no findings message exists, and stop-on-done removed both sessions.
+- **measured:** 2026-12-03 in the bus store: each agent's seat wrote exactly ONE file on the whole bus (`channels/<dm room>/<seat>.md`), holding only the `[done]` line (11:39:04 and 11:40:03). `mandate_cli.py` `done` computes `already_reported(record, requester)` and uses it only to choose `--quiet`; a done whose agent never addressed the requester proceeds to `store.end` and `_stop_label` all the same. The reporter's first observation adds that the first agent acted before its instruct brief arrived (instruct outcome at-turn-end), which is a second, separate shape.
+- **fixed when:** a `done` whose agent never addressed its requester, and whose line refers to a result sent elsewhere ("sent", "on the bus", "findings"), is refused or carries the result itself — a test holds that such a done does not stop the agent — and a decision is recorded on whether a start with a pending instruct holds "begin now" until the brief lands.
+
 ### B-301 — `set-project init --dry-run` in an unregistered repository registered it, set it as default, and ran `openspec init` in it
 - **state:** fixed 2026-12-03 (this commit). `cmd_init` (`bin/set-project`) prints "Would register '<name>' [and set it as default] (dry run — registry not changed)" in place of the registry write, and "Would initialize OpenSpec (dry run — openspec init not run)" in place of `openspec init`. Every other init step was already `DRY_RUN`-aware. Test: `test_init_dry_run_in_an_unregistered_repo_writes_nothing` (`tests/unit/test_set_project_register.py`) fails with `bin/set-project` reverted (registry gained the entry) and passes with the fix; file: 12 passed.
 - **reported:** 2026-12-02 by a consumer-family coordinator over the bus: `init --project-type aiplus --dry-run` in a scratch repo printed "Project '<name>' registered" and wrote it to `projects.json`.
