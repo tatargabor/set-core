@@ -405,6 +405,32 @@ def test_a_waiting_engagement_and_a_failed_one_are_counted(env, monkeypatch):
     assert {p["name"]: p["expanded"] for p in out["projects"]}["idle"] is True
 
 
+def test_an_open_request_whose_asker_is_gone_is_orphaned_not_waiting(env, monkeypatch):
+    """B-303: the header said 3 waiting for days while none of the askers was alive."""
+    _open_engagement(monkeypatch)
+    _bus_reply(env, "dm-alpha--beta", "alpha#aaaaaaaa", f"## {REQ_TS} — REQUEST → beta#0000dddd")
+    monkeypatch.setattr(engagement, "waiting_seconds", lambda: 0.0)   # overdue
+    # The asker alpha#aaaaaaaa is not among the live agents.
+    out = _map(monkeypatch, _row(8, project="alpha", label="alpha-other", seat="alpha#bbbbbbbb"))
+    rel = [r for r in out["relations"] if r["type"] == "engagement"]
+    assert len(rel) == 1 and rel[0]["state"] == "open"
+    assert rel[0]["orphaned"] is True and rel[0]["waiting"] is False
+    assert out["counts"]["waiting"] == 0 and out["counts"]["orphaned"] == 1
+
+
+def test_an_unread_inventory_does_not_orphan_a_waiting_request(env, monkeypatch):
+    _open_engagement(monkeypatch)
+    _bus_reply(env, "dm-alpha--beta", "alpha#aaaaaaaa", f"## {REQ_TS} — REQUEST → beta#0000dddd")
+    monkeypatch.setattr(engagement, "waiting_seconds", lambda: 0.0)
+
+    def unreadable(include_oneshot=False):
+        raise OSError("inventory down")
+    monkeypatch.setattr(fleet_api, "fleet_agents", unreadable)
+    out = fm.fleet_map()
+    assert out["sources"]["inventory"] is False
+    assert out["counts"]["waiting"] == 1 and out["counts"]["orphaned"] == 0
+
+
 def test_an_answered_engagement_leaves_the_map(env, monkeypatch):
     _open_engagement(monkeypatch)
     _bus_reply(env, "dm-alpha--beta", "beta#0000dddd", f"## {ANS_TS} — ANSWER (re: {REQ_TS})")

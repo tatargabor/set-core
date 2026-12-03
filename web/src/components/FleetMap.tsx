@@ -65,6 +65,7 @@ const MARKER_STROKE: Record<Exclude<EdgeMarker, null>, string> = {
   waiting: '#fbbf24',
   failed: '#f87171',
   unmeasured: '#878a98',
+  orphaned: '#5b606b',
 }
 
 const STATE_DOT: Record<string, string> = {

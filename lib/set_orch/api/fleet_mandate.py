@@ -672,6 +672,19 @@ def _usage_of(row: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _asker_gone(e: Dict[str, Any], live_seats: Dict[str, Any], *, measured: bool) -> bool:
+    """An OPEN request whose asking session is no longer among the live agents (B-303).
+
+    Such a request was counted as "waiting" for days: the number said somebody waits
+    for a reply, and nobody did. Only a session seat (`<project>#<id>`) can be judged
+    gone — a bare seat such as a timer service is never in the inventory, so its absence
+    says nothing — and only when the inventory was actually read: an unread inventory
+    is unmeasured, not empty.
+    """
+    asker = e.get("asker") or ""
+    return bool(measured and e.get("state") == "open" and "#" in asker and asker not in live_seats)
+
+
 @router.get("/api/fleet/map")
 def fleet_map() -> Dict[str, Any]:
     """Projects, their live agents with mandates, and three kinds of relation.
@@ -738,18 +751,22 @@ def fleet_map() -> Dict[str, Any]:
         })
 
     relations: List[Dict[str, Any]] = []
-    waiting = failed = held = 0
+    waiting = failed = held = orphaned = 0
     for e in shown:
+        gone = _asker_gone(e, by_seat, measured=sources["inventory"] is True)
         held += 1 if e["state"] == "held" else 0
-        waiting += 1 if e["waiting"] else 0
+        waiting += 1 if e["waiting"] and not gone else 0
         failed += 1 if e["state"] == "failed" else 0
+        orphaned += 1 if gone else 0
         relations.append({
             "type": "engagement", "id": e["id"],
             "from_seat": e["asker"], "from_pid": (by_seat.get(e["asker"] or "") or {}).get("pid"),
             "to_project": e["project"], "to_seat": e["desk_seat"],
             "to_pid": (by_seat.get(e["desk_seat"] or "") or {}).get("pid"),
             "kind": e["kind"], "subject": e["subject"], "state": e["state"],
-            "reason": e["reason"], "age_seconds": e["age_seconds"], "waiting": e["waiting"],
+            "reason": e["reason"], "age_seconds": e["age_seconds"],
+            # B-303: nobody waits for the reply of an asker who is gone.
+            "waiting": e["waiting"] and not gone, "orphaned": gone,
             # fleet-ask-batch: a held request says when it goes out.
             "hold_mode": e.get("hold_mode"), "hold_until": e.get("hold_until"),
         })
@@ -770,7 +787,8 @@ def fleet_map() -> Dict[str, Any]:
     return {
         "projects": projects,
         "relations": relations,
-        "counts": {"no_mandate": no_mandate, "waiting": waiting, "failed": failed, "held": held},
+        "counts": {"no_mandate": no_mandate, "waiting": waiting, "failed": failed, "held": held,
+                   "orphaned": orphaned},
         "sources": sources,
         "generated_at": time.time(),
     }

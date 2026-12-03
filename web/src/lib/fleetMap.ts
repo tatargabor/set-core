@@ -72,6 +72,8 @@ export interface EngagementRelation {
   reason: string | null
   age_seconds: number | null
   waiting: boolean
+  /** B-303: an open request whose asking session is no longer live — nobody waits for it. */
+  orphaned?: boolean
   /** fleet-ask-batch: a held request — why it is held and when it goes out (epoch seconds). */
   hold_mode?: string | null
   hold_until?: number | null
@@ -99,7 +101,7 @@ export type MapRelation = EngagementRelation | StartedRelation | FlowRelation
 export interface MapPayload {
   projects: MapProject[]
   relations: MapRelation[]
-  counts: { no_mandate: number; waiting: number; failed: number }
+  counts: { no_mandate: number; waiting: number; failed: number; orphaned?: number }
   sources: { inventory: boolean; mandates: boolean; bus: boolean; roles: 'ok' | 'none' | 'unreadable' | string }
   generated_at?: number
 }
@@ -138,7 +140,7 @@ export type MapNode = Box & (
   | { id: string; type: 'idle'; names: string[] }
 )
 
-export type EdgeMarker = 'waiting' | 'failed' | 'unmeasured' | null
+export type EdgeMarker = 'waiting' | 'failed' | 'unmeasured' | 'orphaned' | null
 
 export type Point = [number, number]
 
@@ -375,9 +377,10 @@ type RawEdge = Omit<MapEdge, 'points' | 'labelAt'>
 function engagementEdge(rel: EngagementRelation, source: string, target: string): RawEdge {
   const marker: EdgeMarker = rel.state === 'failed' ? 'failed'
     : rel.state === 'unmeasured' ? 'unmeasured'
-      : rel.waiting ? 'waiting' : null
+      : rel.orphaned ? 'orphaned'
+        : rel.waiting ? 'waiting' : null
   const ageText = rel.age_seconds === null || rel.age_seconds === undefined ? 'age unknown' : age(rel.age_seconds)
-  const word = marker === 'waiting' ? 'waiting' : rel.state
+  const word = marker === 'waiting' || marker === 'orphaned' ? marker : rel.state
   const detail = [
     `${rel.from_seat ?? 'an unnamed asker'} → ${rel.to_project}${rel.to_seat ? ` (desk ${rel.to_seat})` : ''}`,
     `${rel.kind}${rel.subject ? ` — ${rel.subject}` : ''}`,
@@ -385,6 +388,10 @@ function engagementEdge(rel: EngagementRelation, source: string, target: string)
     `age: ${ageText}`,
   ]
   if (marker === 'waiting') detail.push('No linked reply has arrived within the waiting bound.')
+  if (marker === 'orphaned') {
+    detail.push('The session that asked is no longer among the live agents, so nobody is waiting for the reply. ' +
+      'It is not counted as waiting.')
+  }
   if (rel.state === 'held') {
     const when = typeof rel.hold_until === 'number'
       ? new Date(rel.hold_until * 1000).toLocaleString() : 'an unknown time'

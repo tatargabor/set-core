@@ -125,6 +125,16 @@ describe('relations', () => {
     expect(failed.detail.join('\n')).toContain('not-on-bus')
   })
 
+  /** B-303: a request whose asker is gone is drawn as orphaned, not as waiting. */
+  it('marks an orphaned engagement as orphaned, without the warning sign', () => {
+    const m = layoutMap(payload({ projects: TWO, relations: [
+      engagement({ id: 'e-o', waiting: false, orphaned: true, age_seconds: 4000 }),
+    ] }))
+    const e = m.edges.find(x => x.id === 'e:e-o')!
+    expect(e).toMatchObject({ marker: 'orphaned', label: 'orphaned · 67m' })
+    expect(e.detail.join('\n')).toContain('nobody is waiting for the reply')
+  })
+
   /** An unreadable bus must not look like an open request, or like a waiting one. */
   it('marks an unmeasured engagement as unmeasured', () => {
     const m = layoutMap(payload({
