@@ -989,7 +989,9 @@ def test_doctor_budget_outlasts_the_longest_module_declaration_b304(tmp_path):
     ddir = tmp_path / "doctors.d"
     ddir.mkdir()
     env = {"HOME": str(tmp_path), "SET_CONFIG_DIR": str(tmp_path)}
-    assert P.doctor_budget(env) == P.DOCTOR_TIMEOUT_S
+    from set_doctor.checks import SAC_DOCTOR_TIMEOUT_S
+
+    assert P.doctor_budget(env) == max(P.DOCTOR_TIMEOUT_S, SAC_DOCTOR_TIMEOUT_S + P.DOCTOR_MARGIN_S)
 
     def declare(timeout_s):
         (ddir / "slow.json").write_text(json.dumps({"module": "slow", "command": ["x"], "contract": "doctor/1",

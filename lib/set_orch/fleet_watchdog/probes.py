@@ -703,9 +703,11 @@ def doctor_budget(env: Optional[Dict[str, str]] = None) -> int:
     """Seconds the probe waits for `set-doctor --json`: past the longest module declaration."""
     try:
         from set_doctor import modules as m
+        from set_doctor.checks import SAC_DOCTOR_TIMEOUT_S
 
         decls, _ = m.load_declarations(dict(env if env is not None else os.environ))
-        longest = max((int(d.timeout_s) for d in decls.values()), default=0)
+        # The built-in sac adapter is not a declaration, but it bounds the run the same way.
+        longest = max([int(d.timeout_s) for d in decls.values()] + [SAC_DOCTOR_TIMEOUT_S])
     except Exception as exc:  # noqa: BLE001 — a broken declaration must not blind the probe
         logger.warning("watchdog: doctor-delta could not read module declarations (%s), budget %ss",
                        type(exc).__name__, DOCTOR_TIMEOUT_S)

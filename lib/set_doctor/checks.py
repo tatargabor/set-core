@@ -68,6 +68,11 @@ class Context:
         return self.env.get(CHILD_ENV, "") == "1"
 
 
+#: B-304: `sac doctor --json` took 100–118 s at load average 45 (set-agent-comm's measurement:
+#: 90 s holds to about load 30 after its 26ce0e3; 150 s is its recommended margin above that).
+SAC_DOCTOR_TIMEOUT_S = 150
+
+
 def run(cmd, cwd=None, timeout=60, env=None) -> tuple:
     """(rc, stdout, stderr); rc is None when the command could not run or timed out."""
     try:
@@ -553,7 +558,7 @@ def sac_doctor(ctx: Context, decl=None) -> tuple:
             return None, Check("bus", "sac", "fail", "the `sac` launcher is not on PATH",
                                sh("node <set-agent-comm checkout>/bin/sac.mjs setup"), module="sac")
         cmd = [sac, "doctor", "--json"]
-    rc, so, se = run(cmd, timeout=90, env=child_env(ctx.env))
+    rc, so, se = run(cmd, timeout=SAC_DOCTOR_TIMEOUT_S, env=child_env(ctx.env))
     try:
         d = json.loads(so)
     except ValueError:
