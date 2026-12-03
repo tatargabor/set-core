@@ -68,6 +68,12 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-303 — the relation map counts an `open` engagement as "waiting" for days after neither its asker nor any desk is among the live agents, so the header's "waiting" number reports people waiting who are gone
+- **state:** open.
+- **reported:** 2026-12-03 by the user, from a screenshot of the map: "ez még aktuális? elhaltak is benne vannak?"
+- **measured:** 2026-12-03, `curl -s localhost:7400/api/fleet/map`: payload age 0 s, agent nodes come from the live inventory (`fleet_agents(include_oneshot=False)`, 10 s cache, `api/fleet_mandate.py` `_listing_for_map`), so the boxes are current. The three engagements counted as `waiting` are 6237, 2663 and 2642 minutes old (4.3 d, 44 h, 44 h); all three have `from_pid` and `to_pid` null — the asker seat is not among the map's live agents and no desk holds them. `failed` edges leave after `FAILED_VISIBLE_SECONDS` (3600 s); `open` ones have no such bound (`fleet_map`, the `shown` filter keeps every `open`/`resolving`/`unmeasured`/`held`).
+- **fixed when:** an `open` engagement whose asker is not live (and past an age bound to be decided) is no longer counted in `counts.waiting` and is drawn as orphaned — or is closed by the sweep — with a test on `fleet_map` that holds a dead-asker `open` engagement out of the waiting count.
+
 ### B-302 — `set-fleet-mandate done` accepts a done line that claims a message was sent when the agent sent none, then stops the agent, so the claimed result is lost with its session
 - **state:** open.
 - **reported:** 2026-12-03 by a consumer project's coordinator over the bus (two FACTs, 11:40 and 11:41): two fresh `sonnet` review agents posted `[done] … GO, 5 minor findings sent to requester on the bus` 30 s after start; no findings message exists, and stop-on-done removed both sessions.
