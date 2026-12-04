@@ -235,6 +235,25 @@ def _load(path: str) -> Tuple[Dict[str, Any], bool]:
         raise RosterUnreadable(str(exc))
 
 
+def _move_aside(path: str, now: float) -> Optional[str]:
+    """Keep an unparsable roster under a dated name beside it. Returns the new path.
+
+    The entries in it are the only record of sessions nobody else remembers (an agent
+    with no mandate), so a parse error must not be the end of them. A failed move is
+    logged and the caller goes on: refusing to write would stop the roster for good.
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    target = f"{path}.unreadable-{stamp}"
+    try:
+        os.replace(path, target)
+    except OSError as exc:
+        logger.error("fleet roster: could not move the unreadable %s aside (%s); "
+                     "it will be overwritten", path, type(exc).__name__)
+        return None
+    logger.warning("fleet roster: moved the unreadable roster aside to %s", target)
+    return target
+
+
 def _write_atomically(payload: Dict[str, Any], path: str) -> None:
     """Temp file then rename — never opened for writing in the expression that reads it."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -362,7 +381,11 @@ def record(
         document, _ = _load(path)
     except RosterUnreadable:
         # A file we cannot parse is replaced rather than appended to. Keeping it
-        # would mean every future write fails on the same bad bytes.
+        # would mean every future write fails on the same bad bytes. But it is
+        # MOVED ASIDE first, never overwritten (B-307): measured 2026-12-04, an
+        # unparsable roster was replaced in place and every session id it held
+        # was gone, although most of it was still readable up to the bad byte.
+        _move_aside(path, now)
         document = dict(EMPTY, projects={})
 
     added = updated = skipped = 0

@@ -306,6 +306,24 @@ def test_a_corrupt_file_is_replaced_rather_than_fatal(tmp_path):
     assert roster.read("proj", path=p)["entries"][0]["session_id"] == "S1"
 
 
+def test_a_corrupt_file_is_moved_aside_not_overwritten_b307(tmp_path):
+    """B-307. The bytes of an unparsable roster stay recoverable: measured
+    2026-12-04, an in-place replace lost every session id the file still held.
+    """
+    p = _path(tmp_path)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    bad = '{"projects": {"proj": {"S-OLD": {"label": "kept"}}, '
+    Path(p).write_text(bad)
+
+    roster.record([FakeAgent(pid=42, cwd="/home/x/proj", session_id="S1", project_name="proj")],
+                  path=p, now=1000.0)
+
+    aside = sorted(Path(p).parent.glob("fleet-roster.json.unreadable-*"))
+    assert len(aside) == 1
+    assert aside[0].read_text() == bad
+    assert roster.read("proj", path=p)["entries"][0]["session_id"] == "S1"
+
+
 def test_record_raises_on_an_unwritable_store(tmp_path):
     """The caller decides whether discovery's answer survives a write failure.
     Swallowing HERE would put the decision in the wrong place — a future caller
