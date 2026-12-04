@@ -1,0 +1,452 @@
+"""fleet-close-record — the closing record every fleet close writes, held in both directions.
+
+Each requirement of the capability has at least one test that fails without its wiring.
+"""
+
+import json
+import logging
+import os
+import stat
+from types import SimpleNamespace
+
+import pytest
+
+from set_orch.fleet import close_record as CR
+from set_orch.fleet import mandate, mandate_cli
+
+
+@pytest.fixture(autouse=True)
+def _state(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("SET_AGENT_COMM_DIR", str(tmp_path / "bus"))
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+
+
+def _seat(text, at="2026-12-04T01:00:00Z"):
+    return SimpleNamespace(focus_text=text, focus_at=at)
+
+
+def _mandate(**over):
+    rec = {"id": "m-1", "kind": "desk", "cwd": "/nowhere", "scope": {"paths": [], "change": None},
+           "session_ids": ["S1"], "declared_at": 1000.0, "unit": "set-agent-p-desk.scope"}
+    rec.update(over)
+    return rec
+
+
+# --------------------------------------------------------------------------- #
+# Requirement: every close writes a closing record
+# --------------------------------------------------------------------------- #
+
+def test_a_quiet_desk_records_its_focus_its_answers_and_its_requests():
+    engagements = [
+        {"id": "e-1", "desk_mandate": "m-1", "state": "answered", "answer_ts": "T1"},
+        {"id": "e-2", "desk_mandate": "m-1", "state": "answered", "answer_ts": "T2"},
+        {"id": "e-3", "desk_mandate": "m-other", "state": "open"},
+    ]
+    rec = CR.build("desk-quiet", mandate=_mandate(), seats={"S1": _seat("closing the review")},
+                   engagements=engagements, now=2000.0)
+    assert rec["focus"] == {"value": {"text": "closing the review", "at": "2026-12-04T01:00:00Z"}}
+    assert rec["requests"]["value"]["held"] == 2 and rec["requests"]["value"]["answered"] == 2
+    assert rec["requests"]["value"]["waiting"] == []
+    assert rec["report"] == {"value": {"answers": ["T1", "T2"]}}
+    assert rec["reason"] == "desk-quiet" and rec["session_id"] == "S1"
+    assert "cause" not in rec
+
+
+def test_an_unreadable_registry_is_a_stated_absence_not_a_blank():
+    rec = CR.build("desk-quiet", mandate=_mandate(), seats=None, engagements=[])
+    assert rec["focus"] == {"unmeasured": "registry-unreadable"}
+
+
+def test_no_declared_focus_is_said_and_nothing_is_derived_from_the_label():
+    rec = CR.build("stopped", mandate=_mandate(label="reviewing-the-docs"), seats={}, engagements=[])
+    assert rec["focus"] == {"unmeasured": "no-focus-declared"}
+    assert "reviewing" not in json.dumps(rec)
+
+
+def test_every_field_is_a_value_or_an_unmeasured_reason():
+    rec = CR.build("ended", mandate=_mandate(), seats=None, engagements=None,
+                   cause={"unmeasured": "cause-unmeasured"})
+    for field in ("focus", "report", "requests", "open_work", "cause"):
+        assert set(rec[field]) in ({"value"}, {"unmeasured"}), field
+
+
+def test_a_builder_that_breaks_does_not_stop_the_close(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("source on fire")
+    monkeypatch.setattr(CR, "_requests", boom)
+    rec = CR.build("desk-quiet", mandate=_mandate(), seats={}, engagements=[])
+    assert rec["focus"] == {"unmeasured": "build-failed"}
+
+
+# --------------------------------------------------------------------------- #
+# Requirement: open work only from a declared scope
+# --------------------------------------------------------------------------- #
+
+def test_open_work_is_copied_from_the_change_the_scope_names(tmp_path):
+    tasks = tmp_path / "openspec" / "changes" / "x" / "tasks.md"
+    tasks.parent.mkdir(parents=True)
+    tasks.write_text("- [x] a\n- [ ] b\n- [ ] c\n  - [X] d\n- [ ] e\n")
+    rec = CR.build("work-idle", mandate=_mandate(cwd=str(tmp_path), scope={"paths": [], "change": "x"}),
+                   seats={}, engagements=[])
+    assert rec["open_work"] == {"value": {"change": "x", "unticked": 3, "ticked": 2}}
+
+
+def test_a_scope_with_paths_only_declares_no_open_work(tmp_path):
+    rec = CR.build("work-idle", mandate=_mandate(cwd=str(tmp_path), scope={"paths": ["a.py"], "change": None}),
+                   seats={}, engagements=[])
+    assert rec["open_work"] == {"unmeasured": "not-declared"}
+
+
+# --------------------------------------------------------------------------- #
+# Requirement: an ended mandate names its measured cause
+# --------------------------------------------------------------------------- #
+
+def _show(owner_mono_usec=None, scope=None):
+    def show(unit, props):
+        if unit == CR.OWNER_UNIT:
+            return None if owner_mono_usec is None else {
+                "ExecMainStartTimestampMonotonic": str(owner_mono_usec)}
+        return scope
+    return show
+
+
+def test_an_owner_restart_is_named_from_the_2026_12_04_timings():
+    # Wall 10 000 s = mono 500 s. The owner started at wall 9 990 (mono 490 s), the agent long
+    # before; the end came 4 s after the owner started — the shape measured that night.
+    cause = CR.measure_cause(unit="u.scope", agent_started_at=5000.0, ended_at=9994.0,
+                             show=_show(owner_mono_usec=490_000_000), clock=lambda: 10000.0,
+                             mono=lambda: 500.0)
+    assert cause["value"]["cause"] == "owner-restart"
+    assert cause["value"]["owner_started_at"] == pytest.approx(9990.0)
+
+
+def test_an_owner_that_started_before_the_agent_is_not_the_cause():
+    cause = CR.measure_cause(unit=None, agent_started_at=9995.0, ended_at=9999.0,
+                             show=_show(owner_mono_usec=490_000_000), clock=lambda: 10000.0,
+                             mono=lambda: 500.0)
+    assert cause == {"unmeasured": "cause-unmeasured"}
+
+
+def test_a_loaded_inactive_scope_carries_its_result_and_names_no_guess():
+    cause = CR.measure_cause(unit="u.scope", agent_started_at=1.0, ended_at=10.0,
+                             show=_show(scope={"LoadState": "loaded", "ActiveState": "inactive",
+                                               "Result": "signal"}),
+                             clock=lambda: 10.0, mono=lambda: 10.0)
+    assert cause == {"value": {"cause": "scope-exited", "result": "signal"}}
+
+
+def test_nothing_readable_is_unmeasured_never_blank():
+    cause = CR.measure_cause(unit="u.scope", agent_started_at=1.0, ended_at=10.0,
+                             show=lambda unit, props: None)
+    assert cause == {"unmeasured": "cause-unmeasured"}
+
+
+# --------------------------------------------------------------------------- #
+# The mandate store carries it — each close path
+# --------------------------------------------------------------------------- #
+
+def test_end_stores_the_closing_record():
+    store = mandate.MandateStore()
+    rec = store.create(kind="desk", goal="g", project="p", cwd="/x", label="p-desk")
+    store.end(rec["id"], "desk-quiet", closing={"reason": "desk-quiet", "focus": {"value": 1}})
+    assert store.get(rec["id"])["ended"]["closing"]["focus"] == {"value": 1}
+
+
+def test_end_missing_stores_a_record_for_each_gone_mandate_and_survives_a_broken_builder():
+    clock = [1000.0]
+    store = mandate.MandateStore(clock=lambda: clock[0])
+    a = store.create(kind="desk", goal="g", project="p", cwd="/x", label="a", unit="a.scope")
+    b = store.create(kind="desk", goal="g", project="p", cwd="/x", label="b", unit="b.scope")
+    clock[0] = 2000.0
+
+    def closing_for(record, at):
+        if record["id"] == b["id"]:
+            raise RuntimeError("broken")
+        return {"reason": "ended", "at": at}
+    ended = store.end_missing([], unit_alive=lambda unit: False, closing_for=closing_for)
+    assert set(ended) == {a["id"], b["id"]}
+    assert store.get(a["id"])["ended"]["closing"] == {"reason": "ended", "at": 2000.0}
+    assert "closing" not in store.get(b["id"])["ended"]
+    assert store.get(b["id"])["ended"]["reason"] == "ended"
+
+
+def test_the_done_step_writes_the_done_line_into_the_closing_record(monkeypatch):
+    store = mandate.MandateStore()
+    monkeypatch.setattr(mandate_cli, "_post_to_requester", lambda who, text, quiet=False: None)
+    monkeypatch.setattr(mandate_cli, "_stop_label", lambda label: None)
+    monkeypatch.setattr(CR, "_read_seats", lambda: {})
+    rec = store.create(kind="work", goal="g", project="p", cwd="/x/p", label="p-1",
+                       unit="set-agent-p-1.scope", requested_by="other#abcd1234")
+    monkeypatch.setenv(mandate.ENV_MANDATE, rec["id"])
+    assert mandate_cli.main(["done", "answered all three"]) == 0
+    closing = store.get(rec["id"])["ended"]["closing"]
+    assert closing["report"] == {"value": {"done_line": "answered all three"}}
+    assert closing["reason"] == "agent-done"
+
+
+def test_the_desk_sweep_records_before_it_stops(monkeypatch):
+    from set_orch.api import fleet_mandate as api
+    store = mandate.MandateStore()
+    rec = store.create(kind="desk", goal="g", project="p", cwd="/x", label="p-desk")
+    order = []
+    monkeypatch.setattr(api, "_live_rows", lambda: [{
+        "mandate": mandate.public(store.get(rec["id"])), "population": "started-here",
+        "terminal_label": "p-desk", "session_id": "S1", "pid": 1, "seat": "p#s1",
+        "last_movement_seconds": 99999}])
+    monkeypatch.setattr(api.fleet_desk, "sweep_decision", lambda row, **k: (api.fleet_desk.STOP, "quiet"))
+    monkeypatch.setattr(api.fleet_engagement, "refresh", lambda store: None)
+    monkeypatch.setattr(api.close_record, "for_mandate",
+                        lambda reason, mid, session_id=None: order.append(("record", reason, session_id))
+                        or {"reason": reason})
+
+    class Owner:
+        def stop(self, label):
+            order.append(("stop", label))
+            return {"found": True}
+    monkeypatch.setattr(api, "OwnerClient", lambda *a, **k: Owner())
+    api.sweep_desks()
+    assert order == [("record", "desk-quiet", "S1"), ("stop", "p-desk")]
+    assert store.get(rec["id"])["ended"]["closing"] == {"reason": "desk-quiet"}
+
+
+def test_the_work_sweep_records_before_it_stops(monkeypatch):
+    from set_orch.api import fleet_work as api
+    from set_orch.api import fleet_mandate
+    store = mandate.MandateStore()
+    rec = store.create(kind="work", goal="g", project="p", cwd="/x", label="p-1",
+                       requested_by="o#1")
+    order = []
+    monkeypatch.setattr(fleet_mandate, "_live_rows", lambda: [{
+        "mandate": mandate.public(store.get(rec["id"])), "terminal_label": "p-1",
+        "session_id": "S2", "pid": 2}])
+    monkeypatch.setattr(api.work_close, "is_work_agent", lambda row: True)
+    monkeypatch.setattr(api.work_close, "decision", lambda row, bound: (api.work_close.STOP, "idle"))
+    monkeypatch.setattr(api.close_record, "for_mandate",
+                        lambda reason, mid, session_id=None: order.append(("record", reason, session_id))
+                        or {"reason": reason})
+
+    class Owner:
+        def stop(self, label):
+            order.append(("stop", label))
+            return {"found": True}
+    monkeypatch.setattr(api, "OwnerClient", lambda *a, **k: Owner())
+    api.sweep_work_agents()
+    assert order == [("record", "work-idle", "S2"), ("stop", "p-1")]
+    assert store.get(rec["id"])["ended"]["closing"] == {"reason": "work-idle"}
+
+
+def test_the_stop_route_records_before_it_stops_and_takes_the_idle_close_reason(monkeypatch):
+    from set_orch.api import fleet as api
+    store = mandate.MandateStore()
+    rec = store.create(kind="desk", goal="g", project="p", cwd="/x", label="p-desk")
+    order = []
+    monkeypatch.setattr(api.close_record, "build",
+                        lambda reason, mandate=None, **k: order.append(("record", reason)) or {"reason": reason})
+
+    class Owner:
+        def stop(self, label):
+            order.append(("stop", label))
+            return {"found": True, "population": "started-here", "gone": True}
+    monkeypatch.setattr(api, "OwnerClient", lambda *a, **k: Owner())
+    api.fleet_stop_agent("p-desk", reason="idle-close")
+    assert order == [("record", "idle-close"), ("stop", "p-desk")]
+    ended = store.get(rec["id"])["ended"]
+    assert ended["reason"] == "stopped" and ended["closing"] == {"reason": "idle-close"}
+
+
+def test_the_stop_route_refuses_an_unknown_reason():
+    from fastapi import HTTPException
+    from set_orch.api import fleet as api
+    with pytest.raises(HTTPException) as exc:
+        api.fleet_stop_agent("p-desk", reason="because")
+    assert exc.value.status_code == 400
+
+
+def test_idle_close_asks_the_stop_route_as_idle_close():
+    from set_orch.fleet import idle_close
+    import inspect
+    assert "stop?reason=idle-close" in inspect.getsource(idle_close.run)
+
+
+# --------------------------------------------------------------------------- #
+# Requirement: an agent with no mandate still leaves a record
+# --------------------------------------------------------------------------- #
+
+def _row(sid="S9", label="op-agent", mandate_=None):
+    return {"session_id": sid, "terminal_label": label, "project": "p", "cwd": "/x/p",
+            "mandate": mandate_}
+
+
+def test_an_agent_with_no_mandate_measured_gone_is_returned():
+    watch = CR.GoneWatch()
+    assert watch.observe([_row()], unit_alive=lambda u: True, unit_of=lambda l: l, now=1.0) == []
+    gone = watch.observe([], unit_alive=lambda u: False, unit_of=lambda l: l, now=2.0)
+    assert [(g["session_id"], g["label"], g["reason"]) for g in gone] == [("S9", "op-agent", "gone")]
+
+
+def test_a_gap_in_one_listing_records_nothing_and_is_watched_again():
+    watch = CR.GoneWatch(patience=600)
+    watch.observe([_row()], unit_alive=lambda u: True, unit_of=lambda l: l, now=1.0)
+    assert watch.observe([], unit_alive=lambda u: True, unit_of=lambda l: l, now=2.0) == []
+    assert watch.observe([], unit_alive=lambda u: None, unit_of=lambda l: l, now=3.0) == []
+    gone = watch.observe([], unit_alive=lambda u: False, unit_of=lambda l: l, now=4.0)
+    assert len(gone) == 1
+
+
+def test_agents_with_a_mandate_or_without_a_label_are_not_watched():
+    watch = CR.GoneWatch()
+    watch.observe([_row(mandate_={"id": "m"}), _row(sid="S8", label=None)],
+                  unit_alive=lambda u: False, unit_of=lambda l: l, now=1.0)
+    assert watch.observe([], unit_alive=lambda u: False, unit_of=lambda l: str(l), now=2.0) == []
+
+
+def test_a_close_that_was_asked_for_keeps_its_reason():
+    watch = CR.GoneWatch()
+    watch.observe([_row()], unit_alive=lambda u: True, unit_of=lambda l: l, now=1.0)
+    watch.expect("op-agent", "idle-close", now=1.5)
+    gone = watch.observe([], unit_alive=lambda u: False, unit_of=lambda l: l, now=2.0)
+    assert gone[0]["reason"] == "idle-close"
+
+
+def test_the_listing_writes_a_close_for_a_gone_agent_with_no_mandate(monkeypatch):
+    from set_orch.api import fleet as api
+    monkeypatch.setattr(api, "_GONE_WATCH", CR.GoneWatch())
+    monkeypatch.setattr(api.fleet_mandate, "unit_alive", lambda unit: False)
+    monkeypatch.setattr(CR, "_read_seats", lambda: {"S9": _seat("half way through")})
+    api._settle_unmandated([{"agents": [_row()]}])
+    api._settle_unmandated([{"agents": []}])
+    closes = list(CR.CloseStore().closes().values())
+    assert len(closes) == 1
+    c = closes[0]
+    assert (c["session_id"], c["label"], c["reason"]) == ("S9", "op-agent", "gone")
+    assert c["focus"]["value"]["text"] == "half way through"
+
+
+# --------------------------------------------------------------------------- #
+# Requirement: flags
+# --------------------------------------------------------------------------- #
+
+def test_a_quiet_desk_with_a_waiting_request_is_flagged_unanswered():
+    rec = CR.build("desk-quiet", mandate=_mandate(), seats={},
+                   engagements=[{"id": "e-1", "desk_mandate": "m-1", "state": "open"}])
+    assert CR.flagged(rec) == ["unanswered"]
+
+
+def test_a_clean_done_is_not_flagged():
+    rec = CR.build("agent-done", mandate=_mandate(kind="work"), seats={}, done_line="did it",
+                   engagements=[{"id": "e-1", "desk_mandate": "m-1", "state": "answered", "answer_ts": "T"}])
+    assert CR.flagged(rec) == []
+
+
+@pytest.mark.parametrize("reason", ["ended", "stopped", "work-idle", "idle-close", "gone"])
+def test_a_cut_close_is_flagged(reason):
+    assert CR.flagged({"reason": reason, "requests": {"unmeasured": "none-held"}}) == ["cut"]
+
+
+def test_replaced_is_not_flagged_on_its_reason_and_no_mandate_is():
+    assert CR.flagged({"reason": "replaced", "requests": {"unmeasured": "none-held"}}) == []
+    assert CR.flagged({"reason": "desk-quiet"}, had_mandate=False) == ["cut"]
+
+
+# --------------------------------------------------------------------------- #
+# The store, and the never-logged rule
+# --------------------------------------------------------------------------- #
+
+def test_the_close_store_is_owner_only_and_dismissals_are_stored():
+    store = CR.CloseStore()
+    cid = store.add(label="a", project="p", cwd="/x", record={"at": 1e12, "reason": "gone"})
+    assert stat.S_IMODE(os.stat(store.path).st_mode) == 0o600
+    assert store.dismiss([cid, cid]) == 1
+    assert cid in CR.CloseStore().dismissed()
+
+
+def test_closing_text_is_never_logged(caplog, monkeypatch):
+    caplog.set_level(logging.DEBUG)
+    secret = "focus naming SecretClient Ltd"
+    store = mandate.MandateStore()
+    rec = store.create(kind="desk", goal="g", project="p", cwd="/x", label="p-desk")
+    closing = CR.build("desk-quiet", mandate=store.get(rec["id"]), session_id="S1",
+                       seats={"S1": _seat(secret)}, engagements=[])
+    store.end(rec["id"], "desk-quiet", closing=closing)
+    CR.CloseStore().add(label="a", project="p", cwd="/x", record=closing)
+    assert closing["focus"]["value"]["text"] == secret
+    assert "SecretClient" not in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# Requirement: the fleet screen lists closes until the owner dismisses them
+# --------------------------------------------------------------------------- #
+
+@pytest.fixture
+def listed(monkeypatch, tmp_path):
+    from set_orch.api import fleet_mandate as api
+    from set_orch.fleet import discovery
+    import time as _time
+    NOW = _time.time()
+    store = mandate.MandateStore()
+    clean = store.create(kind="work", goal="g", project="p", cwd="/x/p", label="clean",
+                         requested_by="o#1")
+    store.end(clean["id"], "agent-done", closing={
+        "at": NOW - 10, "reason": "agent-done", "session_id": "S-clean",
+        "report": {"value": {"done_line": "x"}}, "requests": {"unmeasured": "none-held"}})
+    cut = store.create(kind="desk", goal="g", project="p", cwd="/x/p", label="cut")
+    store.end(cut["id"], "ended", closing={"at": NOW - 30, "reason": "ended", "session_id": "S-cut",
+                                           "requests": {"unmeasured": "none-held"}})
+    old = store.create(kind="desk", goal="g", project="p", cwd="/x/p", label="old")
+    store.end(old["id"], "desk-quiet")          # ended before closing records existed
+    agent = CR.CloseStore().add(label="op", project="p", cwd="/x/p",
+                                record={"at": NOW - 20, "reason": "gone", "session_id": "S-gone"})
+    monkeypatch.setattr(discovery, "session_log_index",
+                        lambda *a, **k: {"S-clean": "/t/S-clean.jsonl", "S-gone": "/t/S-gone.jsonl"})
+    return api, {"clean": clean["id"], "cut": cut["id"], "old": old["id"], "agent": agent}
+
+
+def test_closes_are_listed_flagged_first_and_newest_first(listed):
+    api, ids = listed
+    out = api.fleet_closes()
+    assert [r["id"] for r in out["closes"]] == [ids["agent"], ids["cut"], ids["clean"]]
+    assert ids["old"] not in [r["id"] for r in out["closes"]]
+    assert out["counts"] == {"shown": 3, "flagged": 2, "dismissed": 0}
+    by = {r["id"]: r for r in out["closes"]}
+    assert by[ids["agent"]]["flags"] == ["cut"] and by[ids["clean"]]["flags"] == []
+
+
+def test_resumability_is_read_from_the_transcripts_at_read_time(listed):
+    api, ids = listed
+    by = {r["id"]: r for r in api.fleet_closes()["closes"]}
+    assert by[ids["clean"]]["resumable"] is True
+    assert by[ids["cut"]]["resumable"] is False
+    assert by[ids["cut"]]["resume_problem"] == "its transcript is gone"
+
+
+def test_a_dismissal_is_server_side_and_hides_the_close_everywhere(listed):
+    api, ids = listed
+    assert api.fleet_closes_dismiss(api.DismissBody(ids=[ids["cut"]])) == {"dismissed": 1}
+    assert ids["cut"] not in [r["id"] for r in api.fleet_closes()["closes"]]
+    assert ids["cut"] in [r["id"] for r in api.fleet_closes(include_dismissed=True)["closes"]]
+    assert api.fleet_closes_dismiss(api.DismissBody(all=True)) == {"dismissed": 2}
+    assert api.fleet_closes()["closes"] == []
+
+
+def test_resume_puts_the_roster_entry_back_and_restores_that_session(listed, monkeypatch):
+    from set_orch.fleet import restore as fleet_restore
+    from set_orch.fleet import roster
+    api, ids = listed
+    seen = {}
+    monkeypatch.setattr(api.fleet_api, "_known_roots", lambda: {"/x/p"})
+    monkeypatch.setattr(fleet_restore, "restore",
+                        lambda project, keys=None, **k: seen.update(project=project, keys=keys)
+                        or {"started": keys})
+    api.fleet_closes_resume(ids["agent"])
+    assert seen == {"project": "p", "keys": ["S-gone"]}
+    held = roster._load(roster.default_roster_path())[0]["projects"]["p"]
+    assert held["S-gone"]["label"] == "op" and held["S-gone"]["cwd"] == "/x/p"
+
+
+def test_a_close_without_a_transcript_is_refused_not_attempted(listed):
+    from fastapi import HTTPException
+    api, ids = listed
+    with pytest.raises(HTTPException) as exc:
+        api.fleet_closes_resume(ids["cut"])
+    assert exc.value.status_code == 409

@@ -547,6 +547,32 @@ def projects(*, path: Optional[str] = None) -> List[Dict[str, Any]]:
     return out
 
 
+def ensure_entry(project: str, session_id: str, *, label: Optional[str], cwd: Optional[str],
+                 last_seen: Optional[float] = None, path: Optional[str] = None) -> bool:
+    """Put back one session the roster no longer holds. Returns True when it was added.
+
+    For a close the fleet recorded elsewhere (fleet-close-record): its session id survived
+    in the closing record, and the roster entry is what the restore route resumes from.
+    Identity and timestamps only, the same fields `record` writes. An entry already held is
+    left exactly as it is.
+    """
+    path = path or default_roster_path()
+    try:
+        document, _ = _load(path)
+    except RosterUnreadable:
+        return False
+    entries = document.setdefault("projects", {}).setdefault(project, {})
+    if session_id in entries:
+        return False
+    seen = float(last_seen if last_seen is not None else _now())
+    entries[session_id] = {"session_id": session_id, "label": label, "cwd": cwd,
+                           "project": project, "kind": "interactive",
+                           "first_seen": seen, "last_seen": seen}
+    _write_atomically(document, path)
+    logger.info("fleet roster: put back %s under %s (from a closing record)", session_id, project)
+    return True
+
+
 def forget(project: str, key: str, *, path: Optional[str] = None) -> bool:
     """Drop one entry. Returns whether it was there."""
     path = path or default_roster_path()

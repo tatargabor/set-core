@@ -56,8 +56,10 @@ reason is the only honest absence.
 When `end_missing` ends a mandate, the builder reads:
 - the owner service's `ExecMainStartTimestamp` and `NRestarts`. An owner that started after
   the mandate's agent and within the grace window of the end is cause `owner-restart`;
-- the agent scope's `Result` and `ActiveState`, if the unit is still loaded. These give
-  `scope-stopped` (stopped from outside) or `scope-exited` (the agent process ended on its own).
+- the agent scope's `Result` and `ActiveState`, if the unit is still loaded. A loaded,
+  inactive scope gives `scope-exited` with its `Result` carried as it is. *Revised at
+  implementation:* the plan had a separate `scope-stopped`, but the unit cannot tell a stop
+  from outside from an exit of its own, so naming either one would be a guess.
 
 When neither can be read, the cause is `unmeasured`. The 2026-12-04 incident would have read
 `owner-restart`: the owner was started at 02:06:57 and the ends came at 02:07:01–06.
@@ -87,6 +89,11 @@ request went to the new desk) are not flagged.
 The resume action calls the existing restore route with the session id. It is offered only
 when the transcript exists at read time. That is the roster's own rule: resumability is
 computed when the record is read, never stored.
+
+**8. The gone-watch is in memory.** It remembers the fleet-started agents with no mandate
+seen in the previous listing. A dashboard restart forgets them, so an agent that vanishes
+while the dashboard is down is not recorded. That limit is stated, not silent. Persisting
+the watch list would cost a write on every poll.
 
 ## Risks / Trade-offs
 

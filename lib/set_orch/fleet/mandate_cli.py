@@ -284,7 +284,10 @@ def _done(args: argparse.Namespace) -> int:
         print(f"not done: the line did not reach {requester} ({why_not}). Nothing was ended "
               "or stopped.", file=sys.stderr)
         return 1
-    store.end(mandate_id, "agent-done")
+    from . import close_record
+    store.end(mandate_id, "agent-done",
+              closing=close_record.build("agent-done", mandate=record, done_line=line,
+                                         session_id=os.environ.get("CLAUDE_CODE_SESSION_ID") or None))
     logger.info("set-fleet-mandate done: %s ended agent-done, stopping %s", mandate_id, label)
     how = (f"quietly — you already addressed them at {reported_at}" if reported_at else "")
     print(f"told {requester}{(' ' + how) if how else ''}; mandate {mandate_id} ended (agent-done); "

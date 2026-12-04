@@ -1,0 +1,473 @@
+"""What the fleet records when it closes an agent (capability `fleet-close-record`).
+
+Layer 1 (abstract). A mandate's `ended` used to hold `{at, reason}` and nothing else, and an
+agent with no mandate left nothing at all once the runtime deleted its session record. So
+after a night of closes nobody could tell which work had finished and which had been cut
+(measured 2026-12-04: 108 closes in 14 hours, none recording how far its agent got).
+
+## The record is taken AT the close
+
+Every close path builds the record before it stops the agent, or, for a mandate ended
+because its agent is gone, at the moment it is ended. Afterwards the facts are gone: the seat's
+focus is replaced by its next session, and the scope unit is garbage-collected. A record
+assembled later would look as precise as one taken at the time, and would not be.
+
+## Every field is a measurement or an explicit absence
+
+`{"value": …}` or `{"unmeasured": "<reason>"}`, never blank. A blank field reads as
+"nothing was there", which is the false-absence class. Nothing is derived from a label, a
+directory or a transcript: the focus is what the agent declared, the report is what it
+said or what the engagement store recorded, and open work is copied only from a scope that
+names an OpenSpec change.
+
+## Log the shape, never the text
+
+A focus sentence or a done line is the operator's or an agent's own words, and may name a
+client. Log lines carry ids, reasons and flags only.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import logging
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional
+
+from .mandate import atomic_write_json
+
+logger = logging.getLogger(__name__)
+
+#: The reasons a close can carry. The mandate reasons, plus the two that need no mandate.
+#: `idle-close`: the idle sweep closed an interactive agent. `gone`: an agent with no
+#: mandate left the listing and its scope was measured gone.
+CLOSE_REASONS = ("stopped", "ended", "desk-quiet", "agent-done", "work-idle", "replaced",
+                 "idle-close", "gone")
+
+#: Reasons that always flag a close: the work was cut rather than finished.
+CUT_REASONS = ("ended", "stopped", "work-idle", "idle-close", "gone")
+
+#: Engagement states in which the requester is still waiting.
+WAITING_STATES = ("resolving", "open", "held")
+
+#: An owner that started at most this long before the end is the cause of it.
+OWNER_RESTART_WINDOW_SECONDS = 900.0
+
+#: Per-source budget. A close is never refused, nor held longer than this per source.
+SOURCE_TIMEOUT_SECONDS = 5.0
+
+OWNER_UNIT = "set-agent-owner.service"
+
+RETENTION_SECONDS = 30 * 24 * 3600
+VERSION = 1
+
+__all__ = [
+    "CLOSE_REASONS", "CUT_REASONS", "build", "for_mandate", "measure_cause", "flagged", "CloseStore",
+    "default_store_path", "value", "unmeasured",
+]
+
+
+def value(v: Any) -> Dict[str, Any]:
+    return {"value": v}
+
+
+def unmeasured(reason: str) -> Dict[str, Any]:
+    return {"unmeasured": reason}
+
+
+# -- the sources ------------------------------------------------------------------------
+
+
+def _focus(session_id: Optional[str], seats: Any) -> Dict[str, Any]:
+    if not session_id:
+        return unmeasured("no-session-id")
+    if seats is None:
+        return unmeasured("registry-unreadable")
+    seat = seats.get(session_id)
+    text = getattr(seat, "focus_text", None) if seat is not None else None
+    if not text:
+        return unmeasured("no-focus-declared")
+    return value({"text": text, "at": getattr(seat, "focus_at", None)})
+
+
+def _requests(mandate: Optional[Mapping[str, Any]], engagements: Any) -> Dict[str, Any]:
+    if mandate is None:
+        return unmeasured("no-mandate")
+    if engagements is None:
+        return unmeasured("engagements-unreadable")
+    held = [e for e in engagements if e.get("desk_mandate") == mandate.get("id")]
+    if not held:
+        return unmeasured("none-held")
+    waiting = [e["id"] for e in held if e.get("state") in WAITING_STATES]
+    answered = [e for e in held if e.get("state") == "answered"]
+    return value({
+        "held": len(held),
+        "answered": len(answered),
+        "waiting": waiting,
+        "answers": [e.get("answer_ts") for e in answered if e.get("answer_ts")],
+    })
+
+
+def _report(done_line: Optional[str], requests: Dict[str, Any]) -> Dict[str, Any]:
+    if done_line and done_line.strip():
+        return value({"done_line": done_line.strip()})
+    answers = (requests.get("value") or {}).get("answers") or []
+    if answers:
+        return value({"answers": answers})
+    return unmeasured("no-report")
+
+
+_UNTICKED = re.compile(r"^\s*-\s\[ \]", re.MULTILINE)
+_TICKED = re.compile(r"^\s*-\s\[[xX]\]", re.MULTILINE)
+
+
+def _open_work(mandate: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    scope = (mandate or {}).get("scope") or {}
+    change = scope.get("change") if isinstance(scope, dict) else None
+    if not change:
+        return unmeasured("not-declared")
+    cwd = (mandate or {}).get("cwd")
+    if not cwd:
+        return unmeasured("no-cwd")
+    tasks = Path(cwd) / "openspec" / "changes" / str(change) / "tasks.md"
+    try:
+        text = tasks.read_text(encoding="utf-8")
+    except OSError:
+        return unmeasured("change-not-found")
+    return value({"change": change, "unticked": len(_UNTICKED.findall(text)),
+                  "ticked": len(_TICKED.findall(text))})
+
+
+# -- the cause of an `ended` ------------------------------------------------------------
+
+
+def _systemctl_show(unit: str, props: Iterable[str]) -> Optional[Dict[str, str]]:
+    """`systemctl --user show` as a dict, or None when it cannot be asked."""
+    if not shutil.which("systemctl"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "show", unit, "-p", ",".join(props)],
+            capture_output=True, text=True, timeout=SOURCE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("fleet close record: systemctl show %s failed (%s)", unit, type(exc).__name__)
+        return None
+    if proc.returncode != 0:
+        return None
+    out: Dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        key, _, val = line.partition("=")
+        out[key.strip()] = val.strip()
+    return out
+
+
+def _mono_to_wall(usec: str, *, now: float, mono_now: float) -> Optional[float]:
+    try:
+        n = int(usec)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0:
+        return None
+    return now - (mono_now - n / 1e6)
+
+
+def measure_cause(*, unit: Optional[str], agent_started_at: Optional[float], ended_at: float,
+                  show: Callable[[str, Iterable[str]], Optional[Dict[str, str]]] = _systemctl_show,
+                  clock: Callable[[], float] = time.time,
+                  mono: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+    """Why an agent whose mandate is `ended` is gone, measured from two units.
+
+    `owner-restart`: the agent owner started after the agent and at most
+    OWNER_RESTART_WINDOW_SECONDS before the end. An agent's terminal is held by the owner,
+    so an owner that died took the agent with it (measured 2026-12-04: the owner started
+    at 02:06:57, the three ends came 4 to 9 s later).
+    `scope-exited`: the agent's scope is still loaded and no longer active. Its systemd
+    `Result` is carried as it is, because "stopped from outside" and "exited on its own"
+    cannot be told apart from the unit alone, and naming one of them would be a guess.
+    Anything else is `unmeasured`: the cause is never left blank and never guessed.
+    """
+    now, mono_now = clock(), mono()
+    owner = show(OWNER_UNIT, ("ExecMainStartTimestampMonotonic",))
+    if owner is not None:
+        started = _mono_to_wall(owner.get("ExecMainStartTimestampMonotonic", ""),
+                                now=now, mono_now=mono_now)
+        if (started is not None and agent_started_at is not None and started > agent_started_at
+                and 0 <= ended_at - started <= OWNER_RESTART_WINDOW_SECONDS):
+            return value({"cause": "owner-restart", "owner_started_at": started})
+    if unit:
+        scope = show(unit, ("LoadState", "ActiveState", "Result"))
+        if scope and scope.get("LoadState") == "loaded" and scope.get("ActiveState") in (
+                "inactive", "failed"):
+            return value({"cause": "scope-exited", "result": scope.get("Result") or None})
+    return unmeasured("cause-unmeasured")
+
+
+# -- the builder ------------------------------------------------------------------------
+
+
+def _read_seats() -> Any:
+    try:
+        from . import instruct
+        return instruct.read_seats(timeout=SOURCE_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001 — an unreadable registry is a stated absence
+        logger.warning("fleet close record: the bus registry could not be read (%s)",
+                       type(exc).__name__)
+        return None
+
+
+def _read_engagements() -> Any:
+    try:
+        from .engagement import EngagementStore
+        return list(EngagementStore().all().values())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fleet close record: the engagement store could not be read (%s)",
+                       type(exc).__name__)
+        return None
+
+
+_UNSET: Any = object()
+
+
+def build(reason: str, *, mandate: Optional[Mapping[str, Any]] = None,
+          session_id: Optional[str] = None, done_line: Optional[str] = None,
+          unit: Optional[str] = None, seats: Any = _UNSET, engagements: Any = _UNSET,
+          cause: Optional[Dict[str, Any]] = None, now: Optional[float] = None) -> Dict[str, Any]:
+    """The closing record for one close. Never raises: a source that fails is `unmeasured`.
+
+    `seats` and `engagements` may be passed in, so a caller closing several agents in one
+    round reads each source once. `cause` is measured by the caller for an `ended`
+    (it needs the end time); left None for an `ended`, it is measured here.
+    """
+    now = time.time() if now is None else now
+    try:
+        if session_id is None and mandate is not None:
+            ids = mandate.get("session_ids") or []
+            session_id = ids[-1] if ids else None
+        if seats is _UNSET:
+            seats = _read_seats()
+        if engagements is _UNSET:
+            engagements = _read_engagements() if mandate is not None else None
+        requests = _requests(mandate, engagements)
+        record: Dict[str, Any] = {
+            "at": now,
+            "reason": reason,
+            "session_id": session_id,
+            "focus": _focus(session_id, seats),
+            "report": _report(done_line, requests),
+            "requests": requests,
+            "open_work": _open_work(mandate),
+        }
+        if reason == "ended":
+            record["cause"] = cause if cause is not None else measure_cause(
+                unit=unit or (mandate or {}).get("unit"),
+                agent_started_at=(mandate or {}).get("declared_at"), ended_at=now)
+        return record
+    except Exception as exc:  # noqa: BLE001 — the close must go ahead whatever this does
+        logger.error("fleet close record: building the record for a %s close failed (%s)",
+                     reason, type(exc).__name__)
+        return {"at": now, "reason": reason, "session_id": session_id,
+                "focus": unmeasured("build-failed"), "report": unmeasured("build-failed"),
+                "requests": unmeasured("build-failed"), "open_work": unmeasured("build-failed")}
+
+
+def for_mandate(reason: str, mandate_id: Optional[str], *, session_id: Optional[str] = None,
+                done_line: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """The record for a mandate known by id: reads the full record, then builds. Never raises."""
+    if not mandate_id:
+        return None
+    try:
+        from .mandate import MandateStore
+        mandate = MandateStore().get(mandate_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fleet close record: mandate %s could not be read (%s)", mandate_id,
+                       type(exc).__name__)
+        mandate = None
+    return build(reason, mandate=mandate, session_id=session_id, done_line=done_line)
+
+
+def flagged(record: Mapping[str, Any], *, had_mandate: bool = True) -> List[str]:
+    """Why a close needs the owner's attention. Empty when it does not.
+
+    `unanswered`: a request it held is still waiting. `cut`: the reason says the work was
+    cut rather than finished, or the agent had no mandate at all.
+    """
+    why: List[str] = []
+    requests = record.get("requests") or {}
+    if (requests.get("value") or {}).get("waiting"):
+        why.append("unanswered")
+    if record.get("reason") in CUT_REASONS or not had_mandate:
+        why.append("cut")
+    return why
+
+
+# -- the store for closes that have no mandate, and for dismissals ----------------------
+
+
+def default_store_path() -> str:
+    """Per-user STATE directory, beside the mandate store — machine-local, never a repo."""
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return os.path.join(base, "set-core", "fleet-closes.json")
+
+
+class CloseStoreUnreadable(RuntimeError):
+    """The store exists and could not be parsed."""
+
+
+class CloseStore:
+    """Closing records of agents with no mandate, and the set of dismissed close ids.
+
+    A mandate's closing record lives in the mandate; this file holds what has no mandate
+    to live in. Dismissals of both kinds live here, server-side, so every screen sees them.
+    """
+
+    def __init__(self, path: Optional[str] = None, *, clock: Callable[[], float] = time.time) -> None:
+        self.path = path or default_store_path()
+        self._clock = clock
+
+    def _load(self) -> Dict[str, Any]:
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                import json
+                raw = json.load(fh)
+        except FileNotFoundError:
+            return {"version": VERSION, "closes": {}, "dismissed": {}}
+        except (OSError, ValueError) as exc:
+            raise CloseStoreUnreadable(str(exc)) from exc
+        if not isinstance(raw, dict):
+            raise CloseStoreUnreadable("not an object")
+        closes = raw.get("closes") if isinstance(raw.get("closes"), dict) else {}
+        dismissed = raw.get("dismissed") if isinstance(raw.get("dismissed"), dict) else {}
+        return {"version": VERSION, "closes": closes, "dismissed": dismissed}
+
+    @contextlib.contextmanager
+    def _mutate(self) -> Iterator[Dict[str, Any]]:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                try:
+                    doc = self._load()
+                except CloseStoreUnreadable:
+                    aside = f"{self.path}.unreadable-{int(self._clock())}"
+                    with contextlib.suppress(OSError):
+                        os.replace(self.path, aside)
+                    logger.warning("fleet close record: unreadable store moved aside to %s", aside)
+                    doc = {"version": VERSION, "closes": {}, "dismissed": {}}
+                yield doc
+                now = self._clock()
+                pruned = [k for k, r in doc["closes"].items()
+                          if now - float(r.get("at") or now) > RETENTION_SECONDS]
+                for k in pruned:
+                    del doc["closes"][k]
+                    doc["dismissed"].pop(k, None)
+                for k in [k for k, at in doc["dismissed"].items()
+                          if now - float(at or now) > RETENTION_SECONDS]:
+                    del doc["dismissed"][k]
+                if pruned:
+                    logger.info("fleet close record: pruned %d close(s) past retention", len(pruned))
+                atomic_write_json(doc, self.path)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def add(self, *, label: Optional[str], project: Optional[str], cwd: Optional[str],
+            record: Dict[str, Any]) -> str:
+        close_id = "c-" + secrets.token_hex(6)
+        with self._mutate() as doc:
+            doc["closes"][close_id] = {"id": close_id, "label": label, "project": project,
+                                       "cwd": cwd, **record}
+        logger.info("fleet close record: %s recorded (reason=%s, no mandate)", close_id,
+                    record.get("reason"))
+        return close_id
+
+    def closes(self) -> Dict[str, Dict[str, Any]]:
+        return dict(self._load()["closes"])
+
+    def dismissed(self) -> Dict[str, float]:
+        return dict(self._load()["dismissed"])
+
+    def dismiss(self, ids: Iterable[str]) -> int:
+        ids = list(dict.fromkeys(str(i) for i in ids if i))
+        if not ids:
+            return 0
+        with self._mutate() as doc:
+            now = self._clock()
+            fresh = [i for i in ids if i not in doc["dismissed"]]
+            for i in fresh:
+                doc["dismissed"][i] = now
+        logger.info("fleet close record: %d close(s) dismissed", len(fresh))
+        return len(fresh)
+
+
+# -- agents with no mandate that disappear ----------------------------------------------
+
+
+class GoneWatch:
+    """Notices a fleet-started agent with no mandate leaving the listing.
+
+    Measured 2026-12-04: 13 of the 20 agents killed by an owner restart had no mandate, and
+    their only trace was a roster that was emptied hours later. This keeps, in memory, the
+    session-carrying rows that have a terminal label and no mandate. When one is missing from
+    a listing, its scope is MEASURED: absence from one listing is a gap, not a zero (the rule
+    `MandateStore.end_missing` already follows). Only a scope measured gone yields a close; a
+    live or unmeasurable one is carried to the next round, for at most `patience` seconds.
+
+    In memory only: a dashboard restart forgets what it had seen, so an agent that vanished
+    while the dashboard was down is not recorded. That is a stated limit, not a silent one.
+    """
+
+    def __init__(self, *, patience: float = 600.0) -> None:
+        self.patience = patience
+        self._seen: Dict[str, Dict[str, Any]] = {}
+        #: label -> (reason, at): a close the caller made on purpose, so its disappearance is
+        #: recorded under that reason rather than as `gone`.
+        self._expected: Dict[str, tuple] = {}
+
+    def expect(self, label: Optional[str], reason: str, *, now: Optional[float] = None) -> None:
+        if label:
+            self._expected[label] = (reason, time.time() if now is None else now)
+
+    def observe(self, rows: Iterable[Mapping[str, Any]], *,
+                unit_alive: Callable[[str], Optional[bool]],
+                unit_of: Callable[[str], str],
+                now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Returns `[{session_id, label, project, cwd, reason, last_seen}]` measured gone."""
+        now = time.time() if now is None else now
+        current: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            sid, label = row.get("session_id"), row.get("terminal_label")
+            if not sid or not label or row.get("mandate"):
+                continue
+            current[str(sid)] = {"session_id": str(sid), "label": label,
+                                 "project": row.get("project"), "cwd": row.get("cwd"),
+                                 "last_seen": now}
+        gone: List[Dict[str, Any]] = []
+        carried: Dict[str, Dict[str, Any]] = {}
+        for sid, info in self._seen.items():
+            if sid in current:
+                continue
+            try:
+                live = unit_alive(unit_of(info["label"]))
+            except Exception as exc:  # noqa: BLE001 — unmeasured, never gone
+                logger.warning("fleet close record: scope of %s unmeasurable (%s)",
+                               info["label"], type(exc).__name__)
+                live = None
+            if live is False:
+                reason, at = self._expected.pop(info["label"], ("gone", None))
+                gone.append({**info, "reason": reason})
+            elif now - float(info["last_seen"]) <= self.patience:
+                carried[sid] = info
+            else:
+                logger.info("fleet close record: %s left the listing %.0f s ago and its scope "
+                            "is still %s; no longer watched", info["label"],
+                            now - float(info["last_seen"]), "alive" if live else "unmeasured")
+        self._seen = {**carried, **current}
+        for label in [k for k, (_, at) in self._expected.items() if now - at > self.patience]:
+            del self._expected[label]
+        return gone

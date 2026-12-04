@@ -581,10 +581,19 @@ class TakeoverWatch:
             held = self.mandates.get(record["desk_mandate"]) or {}
             sessions = held.get("session_ids") or []
             from_session = sessions[-1] if sessions else None
+        closing = None
+        if record.get("desk_mandate"):
+            from . import close_record
+            try:
+                engagements = list(self.engagements.all().values())
+            except Exception:  # noqa: BLE001 — an unreadable store is a stated absence
+                engagements = None
+            closing = close_record.build("replaced", mandate=self.mandates.get(record["desk_mandate"]),
+                                         session_id=from_session, engagements=engagements)
         if row is not None:
             self.stop(row["terminal_label"])
         if record.get("desk_mandate"):
-            self.mandates.end(record["desk_mandate"], "replaced")
+            self.mandates.end(record["desk_mandate"], "replaced", closing=closing)
         takeover = {
             "room": record.get("room"), "ts": record.get("ts"), "asker": record.get("asker"),
             "from_seat": record.get("desk_seat"), "from_session": from_session,

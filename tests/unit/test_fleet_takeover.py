@@ -356,3 +356,16 @@ def test_the_desk_clock_of_a_released_hold_starts_at_the_release():
     assert decide(held, row(last_movement_seconds=5)) == (tk.NONE, "moving")
     assert decide(eng(sent_at=NOW - 30_000), row(last_movement_seconds=5)) == (tk.INTERRUPT, "past-ceiling")
     assert "open for 1 min" in tk.interrupt_line(held, "past-ceiling", now=NOW)
+
+
+def test_a_replaced_desk_leaves_a_closing_record_with_its_waiting_request(tmp_path, monkeypatch):
+    """fleet-close-record: the replaced desk's record holds the request it was holding."""
+    from set_orch.fleet import close_record
+    monkeypatch.setattr(close_record, "_read_seats", lambda: {})
+    f = Fakes(tmp_path)
+    f.watch([]).run()
+    closing = f.mandates.get(f.old_mandate)["ended"]["closing"]
+    assert closing["reason"] == "replaced"
+    assert set(closing) >= {"focus", "report", "requests", "open_work"}
+    # Read BEFORE the handover moved the request to the new desk.
+    assert closing["requests"]["value"]["waiting"] == [f.eid]

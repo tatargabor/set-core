@@ -50,6 +50,7 @@ from ..fleet.discovery import (
 )
 from ..fleet import scopes as fleet_scopes
 from ..fleet import tmux_view as fleet_tmux_view
+from ..fleet import close_record
 from ..fleet import mandate as fleet_mandate
 from ..fleet import desk as fleet_desk
 from ..fleet import engagement as fleet_engagement
@@ -214,9 +215,36 @@ def _settle_mandates(grouped: List[Dict[str, Any]],
         if gone:
             # The unit is measured before a mandate is ended: a listing that missed a live
             # agent is a gap, not an absence (fleet-engagement-takeover, measurements M0).
-            store.end_missing(alive.keys(), unit_alive=fleet_mandate.unit_alive)
+            store.end_missing(alive.keys(), unit_alive=fleet_mandate.unit_alive,
+                              closing_for=lambda record, at: close_record.build(
+                                  "ended", mandate=record, now=at))
     except Exception as exc:  # noqa: BLE001 — a listing must not fail on its bookkeeping
         logger.warning("fleet api: the mandate store was not updated (%s)", type(exc).__name__)
+
+
+#: fleet-close-record: the fleet-started agents with no mandate seen in the last listing.
+_GONE_WATCH = close_record.GoneWatch()
+
+
+def _settle_unmandated(grouped: List[Dict[str, Any]]) -> None:
+    """Record a closing record for every agent with no mandate that is measured gone."""
+    try:
+        rows = [row for group in grouped for row in (group.get("agents") or [])]
+        from ..fleet import scopes
+        gone = _GONE_WATCH.observe(rows, unit_alive=fleet_mandate.unit_alive,
+                                   unit_of=scopes.unit_name)
+        if not gone:
+            return
+        seats = close_record._read_seats()
+        store = close_record.CloseStore()
+        for info in gone:
+            record = close_record.build(info["reason"], session_id=info["session_id"],
+                                        seats=seats, engagements=None)
+            store.add(label=info["label"], project=info["project"], cwd=info["cwd"],
+                      record=record)
+    except Exception as exc:  # noqa: BLE001 — a listing must not fail on its bookkeeping
+        logger.warning("fleet api: closes of agents with no mandate not recorded (%s)",
+                       type(exc).__name__)
 
 
 def _attach_desk_forecasts(grouped: List[Dict[str, Any]]) -> None:
@@ -939,6 +967,7 @@ def fleet_agents(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
         })
 
     _settle_mandates(grouped, mandates)
+    _settle_unmandated(grouped)
     _attach_desk_forecasts(grouped)
 
     tally = _state_tally(states)
@@ -1743,19 +1772,38 @@ def _owner_carries_mandates() -> bool:
         return False
 
 
-def _end_mandate_of(label: str, reason: str) -> None:
+def _closing_of(label: str, reason: str) -> Optional[Dict[str, Any]]:
+    """The closing record for the open mandate under a label, built BEFORE its stop.
+
+    An agent with no mandate gets none here; the listing's gone-watch records it under
+    `reason` instead of `gone`, because this close was asked for. Never raises.
+    """
+    _GONE_WATCH.expect(label, reason)
+    try:
+        held = fleet_mandate.open_by_label(fleet_mandate.MandateStore().all(), label)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fleet api: the mandate of %s could not be read (%s)", label,
+                       type(exc).__name__)
+        return None
+    if held is None:
+        return None
+    return close_record.build(reason, mandate=held)
+
+
+def _end_mandate_of(label: str, reason: str,
+                    closing: Optional[Dict[str, Any]] = None) -> None:
     """End the open mandate recorded under a label. Never fails the act that called it."""
     try:
         store = fleet_mandate.MandateStore()
         held = fleet_mandate.open_by_label(store.all(), label)
         if held is not None:
-            store.end(held["id"], reason)
+            store.end(held["id"], reason, closing=closing)
     except Exception as exc:  # noqa: BLE001 — the agent IS stopped
         logger.warning("fleet api: the mandate of %s was not ended (%s)", label, type(exc).__name__)
 
 
 @router.post("/api/fleet/agents/{label}/stop")
-def fleet_stop_agent(label: str) -> Dict[str, Any]:
+def fleet_stop_agent(label: str, reason: str = "stopped") -> Dict[str, Any]:
     """Stop an agent the framework started. Never a consequence of closing a view.
 
     Addressed by label rather than by pid: the pid is what the *scope* currently
@@ -1774,6 +1822,11 @@ def fleet_stop_agent(label: str) -> Dict[str, Any]:
     place the guarantee existed, which is the same defect this module's route
     ordering had.
     """
+    # fleet-close-record: the idle sweep says it is the closer, so the record says so too.
+    # The mandate itself ends `stopped` either way — `idle-close` is not a mandate reason.
+    if reason not in ("stopped", "idle-close"):
+        raise HTTPException(status_code=400, detail=f"unknown stop reason {reason!r}")
+    closing = _closing_of(label, reason)
     try:
         result = OwnerClient().stop(label)
     except OwnerUnavailable as exc:
@@ -1791,7 +1844,7 @@ def fleet_stop_agent(label: str) -> Dict[str, Any]:
         "fleet api: stopped agent %s (%s, gone=%s)",
         label, result.get("population"), result.get("gone"),
     )
-    _end_mandate_of(label, "stopped")
+    _end_mandate_of(label, "stopped", closing)
     return result
 
 

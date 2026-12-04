@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict
 
+from ..fleet import close_record
 from ..fleet import mandate as fleet_mandate
 from ..fleet import work_close
 from ..fleet.owner_client import OwnerClient, OwnerClientError, OwnerUnavailable
@@ -39,6 +40,8 @@ def sweep_work_agents() -> Dict[str, Any]:
         if verdict != work_close.STOP:
             out["kept"].append({"label": label, "why": why})
             continue
+        closing = close_record.for_mandate("work-idle", row["mandate"]["id"],
+                                           session_id=row.get("session_id"))
         try:
             result = OwnerClient().stop(label)
         except (OwnerUnavailable, OwnerClientError) as exc:
@@ -47,7 +50,7 @@ def sweep_work_agents() -> Dict[str, Any]:
             out["kept"].append({"label": label, "why": "stop-failed"})
             continue
         if result.get("found"):
-            fleet_mandate.MandateStore().end(row["mandate"]["id"], "work-idle")
+            fleet_mandate.MandateStore().end(row["mandate"]["id"], "work-idle", closing=closing)
             logger.info("fleet work sweep: stopped %s (pid %s, mandate %s) after %.0f s without movement",
                         label, row.get("pid"), row["mandate"]["id"],
                         float(row.get("last_movement_seconds") or 0))

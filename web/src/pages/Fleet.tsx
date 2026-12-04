@@ -47,6 +47,7 @@ import FleetRelay from '../components/FleetRelay'
 import FleetAutoAnswer, { FleetAutoAnswerMark } from '../components/FleetAutoAnswer'
 import { publishAgentNames } from '../lib/fleetAutoAnswer'
 import FleetIdleClose from '../components/FleetIdleClose'
+import FleetCloses from '../components/FleetCloses'
 import FleetWatchdog from '../components/FleetWatchdog'
 import FleetSplitter from '../components/FleetSplitter'
 import { useFileListings } from '../hooks/useFileListings'
@@ -3976,6 +3977,8 @@ export default function Fleet() {
         {/* The nightly auto-close of agents with no input from the owner: its switch, and how
             many agents the next run will close riding on it. */}
         <FleetIdleClose />
+        {/* fleet-close-record: what closed since the owner last dismissed it, flagged first. */}
+        <FleetCloses />
         {/*
           ONE count, and it says which projects it is counting — raised
           2026-08-19. The header said `12 agent · 6 projektben` while the column

@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 
+from ..fleet import close_record
 from ..fleet import desk as fleet_desk
 from ..fleet import engagement as fleet_engagement
 from ..fleet import mandate as fleet_mandate
@@ -404,6 +405,8 @@ def sweep_desks() -> Dict[str, Any]:
         if decision != fleet_desk.STOP or not label:
             out["kept"].append({"label": label, "why": why})
             continue
+        closing = close_record.for_mandate("desk-quiet", held.get("id"),
+                                           session_id=row.get("session_id"))
         try:
             result = OwnerClient().stop(label)
         except (OwnerUnavailable, OwnerClientError) as exc:
@@ -412,7 +415,7 @@ def sweep_desks() -> Dict[str, Any]:
             out["kept"].append({"label": label, "why": "stop-failed"})
             continue
         if result.get("found"):
-            fleet_mandate.MandateStore().end(held["id"], "desk-quiet")
+            fleet_mandate.MandateStore().end(held["id"], "desk-quiet", closing=closing)
             logger.info("fleet desk sweep: stopped %s (pid %s) after %.0f s without movement",
                         label, row.get("pid"), float(row.get("last_movement_seconds") or 0))
             out["stopped"].append(label)
@@ -792,3 +795,125 @@ def fleet_map() -> Dict[str, Any]:
         "sources": sources,
         "generated_at": time.time(),
     }
+
+
+# --------------------------------------------------------------------------- #
+# fleet-close-record: the closes the owner has not dismissed yet
+# --------------------------------------------------------------------------- #
+
+def _close_rows(*, now: Optional[float] = None) -> Dict[str, Any]:
+    """Every close carrying a closing record, flagged first, newest first within each group.
+
+    Mandates ended before closing records existed carry none and are not listed: the list
+    shows what was measured at a close, and an old `{at, reason}` has nothing to show.
+    Resumability is computed here, at read time, and never stored (the roster's own rule).
+    """
+    from ..fleet import discovery
+    now = time.time() if now is None else now
+    measured = {"mandates": True, "closes": True}
+    try:
+        mandates = fleet_mandate.MandateStore().all()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fleet closes: the mandate store could not be read (%s)", type(exc).__name__)
+        mandates, measured["mandates"] = {}, False
+    store = close_record.CloseStore()
+    try:
+        agent_closes, dismissed = store.closes(), store.dismissed()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fleet closes: the close store could not be read (%s)", type(exc).__name__)
+        agent_closes, dismissed, measured["closes"] = {}, {}, False
+    logs = discovery.session_log_index()
+
+    def row(close_id: str, source: str, closing: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
+        sid = closing.get("session_id")
+        had_mandate = source == "mandate"
+        out = {
+            "id": close_id, "source": source, "at": closing.get("at"),
+            "reason": closing.get("reason"), "session_id": sid,
+            "focus": closing.get("focus"), "report": closing.get("report"),
+            "requests": closing.get("requests"), "open_work": closing.get("open_work"),
+            "cause": closing.get("cause"),
+            "flags": close_record.flagged(closing, had_mandate=had_mandate),
+            "resumable": bool(sid and sid in logs),
+            "resume_problem": None if sid and sid in logs else (
+                "no session id was recorded" if not sid else "its transcript is gone"),
+            "dismissed": close_id in dismissed,
+        }
+        out.update(extra)
+        return out
+
+    rows: List[Dict[str, Any]] = []
+    for m in mandates.values():
+        ended = m.get("ended") or {}
+        closing = ended.get("closing")
+        if not isinstance(closing, dict):
+            continue
+        rows.append(row(m["id"], "mandate", closing, mandate_id=m["id"], kind=m.get("kind"),
+                        label=m.get("label"), project=m.get("project"), cwd=m.get("cwd"),
+                        goal=m.get("goal"), requested_by=m.get("requested_by"),
+                        ended_reason=ended.get("reason")))
+    for c in agent_closes.values():
+        rows.append(row(c["id"], "agent", c, mandate_id=None, kind=None, label=c.get("label"),
+                        project=c.get("project"), cwd=c.get("cwd"), goal=None,
+                        requested_by=None, ended_reason=None))
+    rows = [r for r in rows if now - float(r.get("at") or now) <= close_record.RETENTION_SECONDS]
+    rows.sort(key=lambda r: (0 if r["flags"] else 1, -float(r.get("at") or 0)))
+    return {"rows": rows, "measured": measured}
+
+
+@router.get("/api/fleet/closes")
+def fleet_closes(include_dismissed: bool = False) -> Dict[str, Any]:
+    """The closes since the owner last dismissed them — flagged first."""
+    data = _close_rows()
+    rows = data["rows"] if include_dismissed else [r for r in data["rows"] if not r["dismissed"]]
+    return {"closes": rows, "measured": data["measured"],
+            "counts": {"shown": len(rows), "flagged": sum(1 for r in rows if r["flags"]),
+                       "dismissed": sum(1 for r in data["rows"] if r["dismissed"])}}
+
+
+class DismissBody(BaseModel):
+    """Which closes to dismiss: `ids`, or `all` for every one currently listed."""
+
+    model_config = ConfigDict(extra="forbid")
+    ids: Optional[List[str]] = None
+    all: bool = False
+
+
+@router.post("/api/fleet/closes/dismiss")
+def fleet_closes_dismiss(body: DismissBody) -> Dict[str, Any]:
+    if body.all:
+        ids = [r["id"] for r in _close_rows()["rows"] if not r["dismissed"]]
+    else:
+        ids = list(body.ids or [])
+    if not ids:
+        return {"dismissed": 0}
+    return {"dismissed": close_record.CloseStore().dismiss(ids)}
+
+
+@router.post("/api/fleet/closes/{close_id}/resume")
+def fleet_closes_resume(close_id: str) -> Dict[str, Any]:
+    """Resume a closed session through the roster restore — putting its entry back first.
+
+    The entry may be missing from the roster (B-307 emptied it once); the closing record
+    still holds the session id, which is all a restore needs.
+    """
+    from ..fleet import restore as fleet_restore
+    from ..fleet import roster
+    match = next((r for r in _close_rows()["rows"] if r["id"] == close_id), None)
+    if match is None:
+        raise HTTPException(status_code=404, detail=f"no close {close_id} is recorded")
+    if not match["resumable"]:
+        raise HTTPException(status_code=409, detail=f"cannot resume: {match['resume_problem']}")
+    if not match.get("project"):
+        raise HTTPException(status_code=409, detail="cannot resume: the close names no project")
+    sid = match["session_id"]
+    roster.ensure_entry(match["project"], sid, label=match.get("label"), cwd=match.get("cwd"),
+                        last_seen=match.get("at"))
+    try:
+        answer = fleet_restore.restore(match["project"], keys=[sid],
+                                       known_roots=fleet_api._known_roots(),
+                                       mandates=fleet_mandate.MandateStore())
+    except OwnerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    logger.info("fleet closes: resume of %s attempted (session %s)", close_id, sid)
+    return answer

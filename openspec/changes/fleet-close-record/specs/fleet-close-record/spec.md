@@ -50,13 +50,18 @@ mandate's declared scope names that change. Otherwise it SHALL be `unmeasured` w
 
 When a mandate is ended `ended` because its agent is gone, the closing record SHALL hold a `cause`.
 The cause is `owner-restart` when the agent owner service started after the agent did, and within
-the grace window before the end. It is `scope-stopped` when the agent's scope unit is still loaded
-and was stopped from outside. It is `scope-exited` when the agent process ended on its own. When
-none of these can be measured, the cause is `unmeasured`. The cause SHALL never be left blank.
+the grace window before the end. It is `scope-exited`, carrying the unit's systemd `Result` as it
+is, when the agent's scope unit is still loaded and no longer active: the unit alone cannot tell a
+stop from outside from an exit of its own, so neither is named. When none of these can be measured,
+the cause is `unmeasured`. The cause SHALL never be left blank or guessed.
 
 #### Scenario: The owner was restarted
 - **WHEN** the owner service started at T, and three mandates whose agents started before T are ended within the grace window after T
 - **THEN** each of the three records has cause `owner-restart`
+
+#### Scenario: The scope is still loaded
+- **WHEN** no owner restart explains the end, and the agent's scope is loaded and inactive with `Result=signal`
+- **THEN** the cause is `scope-exited` with result `signal`
 
 #### Scenario: Nothing about the end can be read
 - **WHEN** the owner's start time and the scope's unit state both cannot be read

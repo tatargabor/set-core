@@ -162,7 +162,7 @@ def run(base_url: str = DEFAULT_BASE_URL, *, threshold_s: float, dry_run: bool =
             continue
         label = urllib.parse.quote(str(agent["terminal_label"]), safe="")
         try:
-            answer = http("POST", f"{base}/api/fleet/agents/{label}/stop")
+            answer = http("POST", f"{base}/api/fleet/agents/{label}/stop?reason=idle-close")
         except urllib.error.HTTPError as exc:
             failed.append({**row, "error": f"HTTP {exc.code}"})
             logger.warning("fleet idle-close: stop %s refused (HTTP %s)", row["label"], exc.code)

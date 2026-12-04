@@ -370,7 +370,8 @@ class MandateStore:
         logger.info("fleet mandate: %s delivered: False -> True", mandate_id)
         return True
 
-    def end(self, mandate_id: str, reason: str) -> Optional[Dict[str, Any]]:
+    def end(self, mandate_id: str, reason: str, *,
+            closing: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """Mark a mandate ended. Never 'fulfilled' — that is not this record's claim to make."""
         if reason not in END_REASONS:
             raise MandateError(f"unknown end reason: {reason!r}", "unknown-reason")
@@ -380,7 +381,12 @@ class MandateStore:
                 return None
             if record["ended"] is None:
                 record["ended"] = {"at": self._clock(), "reason": reason}
-                logger.info("fleet mandate: %s ended: None -> %s", mandate_id, reason)
+                if closing is not None:
+                    # fleet-close-record: what the closer measured at the close. Text,
+                    # so never logged — the line below carries the id and reason only.
+                    record["ended"]["closing"] = closing
+                logger.info("fleet mandate: %s ended: None -> %s (closing record: %s)",
+                            mandate_id, reason, "yes" if closing is not None else "no")
             return dict(record)
 
     def resume(self, session_id: str, *, label: Optional[str], unit: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -422,7 +428,9 @@ class MandateStore:
         return dict(record)
 
     def end_missing(self, alive_ids: Iterable[str], *, grace_seconds: float = 120.0,
-                    unit_alive: Optional[Callable[[str], Optional[bool]]] = None) -> List[str]:
+                    unit_alive: Optional[Callable[[str], Optional[bool]]] = None,
+                    closing_for: Optional[Callable[[Dict[str, Any], float], Optional[Dict[str, Any]]]] = None,
+                    ) -> List[str]:
         """End every open, started mandate whose agent is gone. Returns the ids ended.
 
         `alive_ids` are the mandates joined to a live agent in the round just measured. A
@@ -475,11 +483,25 @@ class MandateStore:
                 "alive" if live else "unmeasured")
         if not gone:
             return []
+        # fleet-close-record: the closing records are built BEFORE the store is locked —
+        # they read the bus registry and the units, and no process call may run while the
+        # lock is held. A builder that fails leaves the end itself untouched.
+        closings: Dict[str, Optional[Dict[str, Any]]] = {}
+        if closing_for is not None:
+            for record in candidates(self._load()):
+                if record["id"] in gone:
+                    try:
+                        closings[record["id"]] = closing_for(record, now)
+                    except Exception as exc:  # noqa: BLE001 — the end goes ahead regardless
+                        logger.warning("fleet mandate: closing record for %s failed (%s)",
+                                       record["id"], type(exc).__name__)
         ended: List[str] = []
         with self._mutate() as records:
             for record in candidates(records):
                 if record["id"] in gone:
                     record["ended"] = {"at": now, "reason": "ended"}
+                    if closings.get(record["id"]) is not None:
+                        record["ended"]["closing"] = closings[record["id"]]
                     ended.append(record["id"])
         if ended:
             logger.info("fleet mandate: %d mandate(s) ended — their agents are gone", len(ended))
