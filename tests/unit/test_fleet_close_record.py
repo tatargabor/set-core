@@ -167,7 +167,9 @@ def test_end_missing_stores_a_record_for_each_gone_mandate_and_survives_a_broken
     ended = store.end_missing([], unit_alive=lambda unit: False, closing_for=closing_for)
     assert set(ended) == {a["id"], b["id"]}
     assert store.get(a["id"])["ended"]["closing"] == {"reason": "ended", "at": 2000.0}
-    assert "closing" not in store.get(b["id"])["ended"]
+    # A broken builder still leaves a record, one that says so — never none (verify W3).
+    assert store.get(b["id"])["ended"]["closing"]["focus"] == {"unmeasured": "build-failed"}
+    assert store.get(b["id"])["ended"]["closing"]["cause"] == {"unmeasured": "build-failed"}
     assert store.get(b["id"])["ended"]["reason"] == "ended"
 
 
@@ -450,3 +452,68 @@ def test_a_close_without_a_transcript_is_refused_not_attempted(listed):
     with pytest.raises(HTTPException) as exc:
         api.fleet_closes_resume(ids["cut"])
     assert exc.value.status_code == 409
+
+
+# --------------------------------------------------------------------------- #
+# Verify findings, 2026-12-04
+# --------------------------------------------------------------------------- #
+
+def test_a_gone_agent_with_no_mandate_records_its_measured_cause(monkeypatch):
+    """C1: the no-mandate record holds a cause; an owner restart is named from first_seen."""
+    from set_orch.api import fleet as api
+    seen = {}
+
+    def fake_cause(*, unit, agent_started_at, ended_at, **k):
+        seen.update(unit=unit, started=agent_started_at)
+        return {"value": {"cause": "owner-restart", "owner_started_at": 5.0}}
+    watch = CR.GoneWatch()
+    monkeypatch.setattr(api, "_GONE_WATCH", watch)
+    monkeypatch.setattr(api.fleet_mandate, "unit_alive", lambda unit: False)
+    monkeypatch.setattr(api.close_record, "measure_cause", fake_cause)
+    monkeypatch.setattr(CR, "_read_seats", lambda: {})
+    api._settle_unmandated([{"agents": [_row()]}])
+    first = watch._seen["S9"]["first_seen"]
+    api._settle_unmandated([{"agents": []}])
+    c = next(iter(CR.CloseStore().closes().values()))
+    assert c["cause"] == {"value": {"cause": "owner-restart", "owner_started_at": 5.0}}
+    assert seen["started"] == first and seen["unit"].endswith(".scope")
+
+
+def test_first_seen_is_kept_across_listings():
+    watch = CR.GoneWatch()
+    watch.observe([_row()], unit_alive=lambda u: True, unit_of=lambda l: l, now=1.0)
+    watch.observe([_row()], unit_alive=lambda u: True, unit_of=lambda l: l, now=9.0)
+    assert watch._seen["S9"]["first_seen"] == 1.0 and watch._seen["S9"]["last_seen"] == 9.0
+
+
+def test_a_no_mandate_close_asked_for_names_the_request_as_its_cause(monkeypatch):
+    from set_orch.api import fleet as api
+    watch = CR.GoneWatch()
+    monkeypatch.setattr(api, "_GONE_WATCH", watch)
+    monkeypatch.setattr(api.fleet_mandate, "unit_alive", lambda unit: False)
+    monkeypatch.setattr(CR, "_read_seats", lambda: {})
+    api._settle_unmandated([{"agents": [_row()]}])
+    watch.expect("op-agent", "idle-close")
+    api._settle_unmandated([{"agents": []}])
+    c = next(iter(CR.CloseStore().closes().values()))
+    assert c["cause"] == {"value": {"cause": "closed-on-request:idle-close"}}
+
+
+def test_a_failed_request_is_unanswered_and_a_withdrawn_one_is_not():
+    """W2: a request that failed left its asker without an answer; one withdrawn did not."""
+    failed = CR.build("desk-quiet", mandate=_mandate(), seats={},
+                      engagements=[{"id": "e-1", "desk_mandate": "m-1", "state": "failed"}])
+    assert CR.flagged(failed) == ["unanswered"]
+    assert failed["requests"]["value"]["waiting"] == []
+    withdrawn = CR.build("desk-quiet", mandate=_mandate(), seats={},
+                         engagements=[{"id": "e-1", "desk_mandate": "m-1", "state": "withdrawn"}])
+    assert CR.flagged(withdrawn) == []
+
+
+def test_a_record_written_before_unanswered_existed_still_flags_on_waiting():
+    assert CR.flagged({"reason": "desk-quiet", "requests": {"value": {"waiting": ["e-1"]}}}) == ["unanswered"]
+
+
+def test_a_close_with_no_mandate_id_still_gets_a_record():
+    rec = CR.for_mandate("work-idle", None, session_id="S1")
+    assert rec["focus"] == {"unmeasured": "no-mandate-id"} and rec["session_id"] == "S1"

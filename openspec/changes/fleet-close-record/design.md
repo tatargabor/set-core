@@ -64,6 +64,11 @@ When `end_missing` ends a mandate, the builder reads:
 When neither can be read, the cause is `unmeasured`. The 2026-12-04 incident would have read
 `owner-restart`: the owner was started at 02:06:57 and the ends came at 02:07:01–06.
 
+**3a. The agent's start, as the cause measurement sees it.** For a mandate, the start is its
+`declared_at`, which is a few seconds before the process starts. For an agent with no mandate,
+it is the time the gone-watch first saw it, which is later than the real start. Both shift
+the comparison in the same direction: they can miss an owner restart, but never invent one.
+
 **4. Agents with no mandate get a record keyed on the session id.**
 The fleet listing already sees every agent with its session id. When an agent with no mandate
 leaves the listing and its scope is measured gone (the same rule as `end_missing`: an absence

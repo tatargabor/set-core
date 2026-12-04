@@ -495,6 +495,8 @@ class MandateStore:
                     except Exception as exc:  # noqa: BLE001 — the end goes ahead regardless
                         logger.warning("fleet mandate: closing record for %s failed (%s)",
                                        record["id"], type(exc).__name__)
+                        from .close_record import failed_record
+                        closings[record["id"]] = failed_record("ended", "build-failed", now=now)
         ended: List[str] = []
         with self._mutate() as records:
             for record in candidates(records):

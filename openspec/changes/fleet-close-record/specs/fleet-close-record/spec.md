@@ -71,7 +71,9 @@ the cause is `unmeasured`. The cause SHALL never be left blank or guessed.
 
 When an agent that carries no mandate leaves the fleet listing, and its scope is measured gone, the
 fleet SHALL write a closing record keyed on its session id. The record holds the label, project,
-session id, cause and focus, and it is kept outside the mandate store. An agent absent from one
+session id, cause and focus, and it is kept outside the mandate store. The cause is measured as for an
+ended mandate, with the time the fleet first saw the agent standing in for its start; a close the fleet
+was asked for (a stop, the idle sweep) names that request as its cause. An agent absent from one
 listing but measured alive, or unmeasurable, SHALL get no record.
 
 #### Scenario: An operator-started agent dies with the owner
@@ -103,7 +105,8 @@ when the session's transcript exists at read time. Resumability SHALL never be s
 
 ### Requirement: A close that cut work or left a requester unanswered is flagged
 
-A closing record SHALL be flagged when it holds a request that is not `answered`. It SHALL also be
+A closing record SHALL be flagged when it holds a request that got no answer: one still `resolving`,
+`open` or `held`, or one that `failed`. A request its asker `withdrew` does not flag it. It SHALL also be
 flagged when its reason is `ended`, `stopped`, `work-idle` or `idle-close`, or when the agent had no
 mandate. An `agent-done` record with a report, a `desk-quiet` record with every request answered, and
 a `replaced` record SHALL NOT be flagged on their reason alone.
@@ -111,6 +114,10 @@ a `replaced` record SHALL NOT be flagged on their reason alone.
 #### Scenario: A desk closed with a request still open
 - **WHEN** a desk is ended `desk-quiet` while one of its held requests is not `answered`
 - **THEN** its record is flagged as leaving a requester without a linked reply
+
+#### Scenario: A request that failed
+- **WHEN** a desk is ended `desk-quiet` and the one request it held is `failed`
+- **THEN** its record is flagged as leaving a requester without a linked reply; had the asker withdrawn it instead, it would not be
 
 #### Scenario: A clean done
 - **WHEN** a work agent ends `agent-done` with a done line and its one request answered

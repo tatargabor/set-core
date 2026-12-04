@@ -56,6 +56,11 @@ CUT_REASONS = ("ended", "stopped", "work-idle", "idle-close", "gone")
 #: Engagement states in which the requester is still waiting.
 WAITING_STATES = ("resolving", "open", "held")
 
+#: States in which the requester got no answer, and did not take the request back: the
+#: waiting ones plus `failed` (verify finding, 2026-12-04 — a failed request left unflagged is
+#: the quiet direction). `withdrawn` is the asker's own act and is not "left unanswered".
+UNANSWERED_STATES = WAITING_STATES + ("failed",)
+
 #: An owner that started at most this long before the end is the cause of it.
 OWNER_RESTART_WINDOW_SECONDS = 900.0
 
@@ -68,7 +73,7 @@ RETENTION_SECONDS = 30 * 24 * 3600
 VERSION = 1
 
 __all__ = [
-    "CLOSE_REASONS", "CUT_REASONS", "build", "for_mandate", "measure_cause", "flagged", "CloseStore",
+    "CLOSE_REASONS", "CUT_REASONS", "build", "for_mandate", "failed_record", "measure_cause", "flagged", "CloseStore",
     "default_store_path", "value", "unmeasured",
 ]
 
@@ -105,11 +110,13 @@ def _requests(mandate: Optional[Mapping[str, Any]], engagements: Any) -> Dict[st
     if not held:
         return unmeasured("none-held")
     waiting = [e["id"] for e in held if e.get("state") in WAITING_STATES]
+    unanswered = [e["id"] for e in held if e.get("state") in UNANSWERED_STATES]
     answered = [e for e in held if e.get("state") == "answered"]
     return value({
         "held": len(held),
         "answered": len(answered),
         "waiting": waiting,
+        "unanswered": unanswered,
         "answers": [e.get("answer_ts") for e in answered if e.get("answer_ts")],
     })
 
@@ -264,24 +271,40 @@ def build(reason: str, *, mandate: Optional[Mapping[str, Any]] = None,
             "requests": requests,
             "open_work": _open_work(mandate),
         }
-        if reason == "ended":
-            record["cause"] = cause if cause is not None else measure_cause(
+        if cause is not None:
+            record["cause"] = cause
+        elif reason in ("ended", "gone"):
+            # Nobody asked for this close, so its cause has to be measured.
+            record["cause"] = measure_cause(
                 unit=unit or (mandate or {}).get("unit"),
                 agent_started_at=(mandate or {}).get("declared_at"), ended_at=now)
         return record
     except Exception as exc:  # noqa: BLE001 — the close must go ahead whatever this does
         logger.error("fleet close record: building the record for a %s close failed (%s)",
                      reason, type(exc).__name__)
-        return {"at": now, "reason": reason, "session_id": session_id,
-                "focus": unmeasured("build-failed"), "report": unmeasured("build-failed"),
-                "requests": unmeasured("build-failed"), "open_work": unmeasured("build-failed")}
+        return failed_record(reason, "build-failed", now=now, session_id=session_id)
+
+
+def failed_record(reason: str, why: str, *, now: Optional[float] = None,
+                  session_id: Optional[str] = None) -> Dict[str, Any]:
+    """A closing record whose every field says why it could not be measured.
+
+    Stored where a builder broke, so the close still has a record and still reaches the list:
+    an end with no record is skipped by the list, and a cut close would then vanish.
+    """
+    gap = unmeasured(why)
+    record = {"at": time.time() if now is None else now, "reason": reason, "session_id": session_id,
+              "focus": gap, "report": gap, "requests": gap, "open_work": gap}
+    if reason in ("ended", "gone"):
+        record["cause"] = gap
+    return record
 
 
 def for_mandate(reason: str, mandate_id: Optional[str], *, session_id: Optional[str] = None,
                 done_line: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """The record for a mandate known by id: reads the full record, then builds. Never raises."""
     if not mandate_id:
-        return None
+        return failed_record(reason, "no-mandate-id", session_id=session_id)
     try:
         from .mandate import MandateStore
         mandate = MandateStore().get(mandate_id)
@@ -300,7 +323,9 @@ def flagged(record: Mapping[str, Any], *, had_mandate: bool = True) -> List[str]
     """
     why: List[str] = []
     requests = record.get("requests") or {}
-    if (requests.get("value") or {}).get("waiting"):
+    held = requests.get("value") or {}
+    # `unanswered` is newer than `waiting`; a record written before it carries only `waiting`.
+    if held.get("unanswered", held.get("waiting")):
         why.append("unanswered")
     if record.get("reason") in CUT_REASONS or not had_mandate:
         why.append("cut")
@@ -444,9 +469,13 @@ class GoneWatch:
             sid, label = row.get("session_id"), row.get("terminal_label")
             if not sid or not label or row.get("mandate"):
                 continue
+            # `first_seen` stands in for the agent's start when its cause is measured: an agent
+            # the owner took down was seen before the owner restarted. It is LATER than the real
+            # start, so it can only miss an owner restart, never invent one.
+            first = (self._seen.get(str(sid)) or {}).get("first_seen", now)
             current[str(sid)] = {"session_id": str(sid), "label": label,
                                  "project": row.get("project"), "cwd": row.get("cwd"),
-                                 "last_seen": now}
+                                 "first_seen": first, "last_seen": now}
         gone: List[Dict[str, Any]] = []
         carried: Dict[str, Dict[str, Any]] = {}
         for sid, info in self._seen.items():

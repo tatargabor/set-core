@@ -238,8 +238,15 @@ def _settle_unmandated(grouped: List[Dict[str, Any]]) -> None:
         seats = close_record._read_seats()
         store = close_record.CloseStore()
         for info in gone:
+            if info["reason"] == "gone":
+                cause = close_record.measure_cause(unit=scopes.unit_name(info["label"]),
+                                                   agent_started_at=info.get("first_seen"),
+                                                   ended_at=time.time())
+            else:
+                # Closed on request (stopped, idle-close): the request IS the cause.
+                cause = close_record.value({"cause": f"closed-on-request:{info['reason']}"})
             record = close_record.build(info["reason"], session_id=info["session_id"],
-                                        seats=seats, engagements=None)
+                                        seats=seats, engagements=None, cause=cause)
             store.add(label=info["label"], project=info["project"], cwd=info["cwd"],
                       record=record)
     except Exception as exc:  # noqa: BLE001 — a listing must not fail on its bookkeeping
