@@ -517,3 +517,49 @@ def test_a_record_written_before_unanswered_existed_still_flags_on_waiting():
 def test_a_close_with_no_mandate_id_still_gets_a_record():
     rec = CR.for_mandate("work-idle", None, session_id="S1")
     assert rec["focus"] == {"unmeasured": "no-mandate-id"} and rec["session_id"] == "S1"
+
+
+def test_a_stop_whose_mandate_cannot_be_read_still_leaves_a_record(monkeypatch):
+    """Re-verify W1: the end may succeed on the second read; it must not end without a record."""
+    from set_orch.api import fleet as api
+
+    class Unreadable:
+        def all(self):
+            raise OSError("store busy")
+    monkeypatch.setattr(api.fleet_mandate, "MandateStore", lambda *a, **k: Unreadable())
+    rec = api._closing_of("p-desk", "stopped")
+    assert rec["focus"] == {"unmeasured": "mandate-unreadable"} and rec["reason"] == "stopped"
+
+
+def test_a_close_whose_write_failed_is_written_on_the_next_round(monkeypatch):
+    """Re-verify W2: a failed write handed the close back instead of losing it."""
+    from set_orch.api import fleet as api
+    monkeypatch.setattr(api, "_GONE_WATCH", CR.GoneWatch())
+    monkeypatch.setattr(api.fleet_mandate, "unit_alive", lambda unit: False)
+    monkeypatch.setattr(CR, "_read_seats", lambda: {})
+    real_add = CR.CloseStore.add
+    calls = []
+
+    def flaky(self, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("disk full")
+        return real_add(self, **kw)
+    monkeypatch.setattr(CR.CloseStore, "add", flaky)
+    api._settle_unmandated([{"agents": [_row()]}])
+    api._settle_unmandated([{"agents": []}])          # write fails
+    assert CR.CloseStore().closes() == {}
+    api._settle_unmandated([{"agents": []}])          # retried
+    closes = list(CR.CloseStore().closes().values())
+    assert [(c["session_id"], c["reason"]) for c in closes] == [("S9", "gone")]
+
+
+def test_an_unreadable_mandate_store_is_not_reported_as_no_mandate(monkeypatch):
+    from set_orch.fleet import mandate as M
+
+    class Unreadable:
+        def get(self, mid):
+            raise OSError("busy")
+    monkeypatch.setattr(M, "MandateStore", lambda *a, **k: Unreadable())
+    rec = CR.for_mandate("work-idle", "m-1")
+    assert rec["requests"] == {"unmeasured": "mandate-unreadable"}

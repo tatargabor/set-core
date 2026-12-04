@@ -247,8 +247,13 @@ def _settle_unmandated(grouped: List[Dict[str, Any]]) -> None:
                 cause = close_record.value({"cause": f"closed-on-request:{info['reason']}"})
             record = close_record.build(info["reason"], session_id=info["session_id"],
                                         seats=seats, engagements=None, cause=cause)
-            store.add(label=info["label"], project=info["project"], cwd=info["cwd"],
-                      record=record)
+            try:
+                store.add(label=info["label"], project=info["project"], cwd=info["cwd"],
+                          record=record)
+            except Exception as exc:  # noqa: BLE001 — hand it back, so the next round retries
+                logger.warning("fleet api: close of %s not written (%s); retried next round",
+                               info["label"], type(exc).__name__)
+                _GONE_WATCH.requeue(info)
     except Exception as exc:  # noqa: BLE001 — a listing must not fail on its bookkeeping
         logger.warning("fleet api: closes of agents with no mandate not recorded (%s)",
                        type(exc).__name__)
@@ -1791,7 +1796,8 @@ def _closing_of(label: str, reason: str) -> Optional[Dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001
         logger.warning("fleet api: the mandate of %s could not be read (%s)", label,
                        type(exc).__name__)
-        return None
+        # The end may still succeed on a later read; it must not end without a record.
+        return close_record.failed_record(reason, "mandate-unreadable")
     if held is None:
         return None
     return close_record.build(reason, mandate=held)

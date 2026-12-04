@@ -311,7 +311,8 @@ def for_mandate(reason: str, mandate_id: Optional[str], *, session_id: Optional[
     except Exception as exc:  # noqa: BLE001
         logger.warning("fleet close record: mandate %s could not be read (%s)", mandate_id,
                        type(exc).__name__)
-        mandate = None
+        # A read failure is not "no mandate": say which it was.
+        return failed_record(reason, "mandate-unreadable", session_id=session_id)
     return build(reason, mandate=mandate, session_id=session_id, done_line=done_line)
 
 
@@ -457,6 +458,19 @@ class GoneWatch:
     def expect(self, label: Optional[str], reason: str, *, now: Optional[float] = None) -> None:
         if label:
             self._expected[label] = (reason, time.time() if now is None else now)
+
+    def requeue(self, info: Dict[str, Any]) -> None:
+        """Hand back a close whose record could not be written; the next round returns it again.
+
+        The scope is already measured gone, so the next `observe` measures it gone again and
+        returns it — with the reason it had. Without this, a failed write lost the close for good.
+        """
+        sid = info.get("session_id")
+        if not sid:
+            return
+        self._seen[str(sid)] = {k: v for k, v in info.items() if k != "reason"}
+        if info.get("reason") and info["reason"] != "gone":
+            self._expected[info["label"]] = (info["reason"], time.time())
 
     def observe(self, rows: Iterable[Mapping[str, Any]], *,
                 unit_alive: Callable[[str], Optional[bool]],

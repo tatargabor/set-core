@@ -24,5 +24,5 @@
 ## 4. Close-out
 
 - [x] 4.1 Log lines carry ids, reasons and flags only (a test that greps the record's text out of captured logs) [REQ: closing-records-are-never-logged]
-- [ ] 4.2 `openspec validate fleet-close-record --strict`; verify; archive
+- [x] 4.2 `openspec validate fleet-close-record --strict`; verify; archive
 - [x] 4.3 Reply to the requesting project with the shipped commit
