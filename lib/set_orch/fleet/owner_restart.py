@@ -103,6 +103,77 @@ def snapshot(agents: Sequence[Dict[str, Any]], records: Dict[int, Dict[str, Any]
     return rows
 
 
+def owner_main_pid(run: Callable[..., Any] = subprocess.run) -> Optional[int]:
+    """The owner service's main pid from systemd, or None when it is not running."""
+    try:
+        done = run(["systemctl", "--user", "show", "-p", "MainPID", "--value", OWNER_UNIT],
+                   capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = (getattr(done, "stdout", "") or "").strip()
+    return int(value) if value.isdigit() and int(value) > 0 else None
+
+
+def held_tty_indexes(pid: int, proc: str = "/proc") -> set:
+    """The pty numbers whose MASTER `pid` holds open (`/dev/ptmx` fds, `tty-index` in fdinfo)."""
+    found = set()
+    try:
+        fds = os.listdir(f"{proc}/{pid}/fd")
+    except OSError:
+        return found
+    for fd in fds:
+        try:
+            if os.readlink(f"{proc}/{pid}/fd/{fd}") != "/dev/ptmx":
+                continue
+            with open(f"{proc}/{pid}/fdinfo/{fd}") as fh:
+                for line in fh:
+                    if line.startswith("tty-index:"):
+                        found.add(int(line.split(":", 1)[1].strip()))
+        except (OSError, ValueError) as exc:   # an fd that closed while being read
+            logger.debug("owner-restart: fd %s of pid %s: %s", fd, pid, exc)
+            continue
+    return found
+
+
+def agents_from_process(owner_pid: int, *, list_scopes: Optional[Callable[[], Sequence[Any]]] = None,
+                        proc: str = "/proc") -> List[Dict[str, Any]]:
+    """What a HUNG owner holds, read from the kernel instead of asked over its socket (B-306).
+
+    An agent is held when a process in a `set-agent-*` scope has the slave side of a pty
+    whose master the owner process holds as its stdin. A scope the owner does not hold (a
+    headless run, an agent started elsewhere) survives an owner restart and is left out, so
+    it is never restored twice.
+    """
+    if list_scopes is None:
+        from . import scopes
+        list_scopes = scopes.list_scopes
+    ttys = held_tty_indexes(owner_pid, proc)
+    agents: List[Dict[str, Any]] = []
+    if not ttys:
+        return agents
+    for scope in list_scopes():
+        for pid in getattr(scope, "pids", None) or []:
+            try:
+                stdin = os.readlink(f"{proc}/{pid}/fd/0")
+            except OSError:
+                continue
+            if not stdin.startswith("/dev/pts/"):
+                continue
+            try:
+                index = int(stdin.rsplit("/", 1)[1])
+            except ValueError:
+                continue
+            if index not in ttys:
+                continue
+            try:
+                cwd = os.readlink(f"{proc}/{pid}/cwd")
+            except OSError:
+                cwd = ""
+            agents.append({"label": scope.label, "pid": pid, "cwd": cwd})
+            break
+    return agents
+
+
 def busy(rows: Sequence[Dict[str, Any]], caller_pid: Optional[int] = None) -> List[Dict[str, Any]]:
     """Held sessions not at a prompt. An unknown status counts as busy — the safe side.
 
@@ -167,8 +238,10 @@ def wait_for(predicate: Callable[[], bool], bound: float, *, clock: Callable[[],
 
 
 def restart_owner(run: Callable[..., Any] = subprocess.run) -> bool:
+    # 180 s: a hung owner ignores SIGTERM and is killed only at systemd's 90 s stop
+    # timeout (measured 2026-12-04), so 120 s left too little room for the start.
     done = run(["systemctl", "--user", "restart", OWNER_UNIT], capture_output=True, text=True,
-               timeout=120)
+               timeout=180)
     ok = getattr(done, "returncode", 1) == 0
     logger.info("owner-restart: systemctl restart %s → rc=%s", OWNER_UNIT,
                 getattr(done, "returncode", None))
@@ -356,8 +429,18 @@ def plan_main(args: argparse.Namespace) -> int:
     try:
         agents = OwnerClient().list_agents()
     except Exception as exc:
-        print(f"the agent owner cannot be reached: {exc}", file=sys.stderr)
-        return 3
+        # A hung owner is exactly the owner that needs restarting, and a plain
+        # `systemctl restart` ends every held agent with no record of what to bring
+        # back (B-306, 2026-12-04: 20 agents lost). Read the holdings from the kernel.
+        pid = owner_main_pid()
+        if pid is None:
+            print(f"the agent owner cannot be reached ({exc}) and is not running", file=sys.stderr)
+            return 3
+        agents = agents_from_process(pid)
+        logger.warning("owner-restart: owner pid %s does not answer (%s); %d held agent(s) "
+                       "read from its terminals", pid, type(exc).__name__, len(agents))
+        print(f"the agent owner does not answer ({exc}); read what pid {pid} holds from its "
+              f"terminals instead")
     rows = snapshot(agents, discovery._load_session_records(discovery.SESSION_RECORD_DIR),
                     project_registry.load_projects())
     print(f"{len(rows)} session(s) held by the owner:")

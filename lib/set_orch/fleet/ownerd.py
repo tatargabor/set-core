@@ -36,6 +36,7 @@ import argparse
 import asyncio
 import base64
 import errno
+import faulthandler
 import json
 import logging
 import os
@@ -1021,9 +1022,37 @@ class OwnerDaemon:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self._request_stop, sig)
+        self._arm_stall_dump(loop)
         async with self._server:
             await self._stopping.wait()
         await self.shutdown()
+
+    #: How long the loop may go without a tick before every thread's stack is dumped.
+    STALL_DUMP_S = 60.0
+    #: How often the loop re-arms that timer. Well under STALL_DUMP_S, so a busy but
+    #: live loop never trips it.
+    STALL_TICK_S = 10.0
+
+    def _arm_stall_dump(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Dump every thread's stack to stderr (the journal) when the loop stops ticking (B-306).
+
+        Measured 2026-12-04: the owner's main thread sat at 100 % CPU for 20 minutes with
+        a full accept queue and a silent journal; the stop timed out and SIGKILL took the
+        process, and with it the only evidence of where it was spinning. `faulthandler`'s
+        timer runs in C on its own thread, so it fires even while the loop is stuck in a
+        Python or C loop, and `kill -USR1` dumps on demand. Stacks only: no data, no
+        terminal content.
+        """
+        try:
+            faulthandler.register(signal.SIGUSR1, all_threads=True)
+        except (AttributeError, ValueError, RuntimeError) as exc:
+            logger.warning("fleet owner: SIGUSR1 stack dump unavailable: %s", exc)
+
+        def tick() -> None:
+            faulthandler.dump_traceback_later(self.STALL_DUMP_S, repeat=False)
+            loop.call_later(self.STALL_TICK_S, tick)
+
+        tick()
 
     def _request_stop(self, sig: signal.Signals) -> None:
         held = len(self.owner.owned())
@@ -1080,6 +1109,7 @@ class OwnerDaemon:
             os.unlink(self.socket_path)
         except OSError as exc:
             logger.debug("fleet owner: unlinking %s: %s", self.socket_path, exc)
+        faulthandler.cancel_dump_traceback_later()
         logger.info("fleet owner: stopped")
 
 

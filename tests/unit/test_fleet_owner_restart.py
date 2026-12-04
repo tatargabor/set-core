@@ -224,3 +224,85 @@ def test_the_report_is_durable_and_status_reads_it(tmp_path, monkeypatch, capsys
     assert orr.latest_report(tmp_path) == report
     monkeypatch.setattr(orr, "STATE_DIR", tmp_path)
     assert orr.main(["--status"]) == 0 and "woken" in capsys.readouterr().out
+
+
+# -- B-306: a hung owner is read from the kernel, not asked over its socket -------------
+
+
+def _fake_proc(tmp_path, owner_pid, owner_ttys, procs):
+    """A /proc tree: the owner holds /dev/ptmx masters; each proc has fd/0 and cwd links."""
+    import os
+    base = tmp_path / "proc"
+    (base / str(owner_pid) / "fd").mkdir(parents=True)
+    (base / str(owner_pid) / "fdinfo").mkdir()
+    for i, tty in enumerate(owner_ttys):
+        fd = str(8 + i)
+        os.symlink("/dev/ptmx", base / str(owner_pid) / "fd" / fd)
+        (base / str(owner_pid) / "fdinfo" / fd).write_text(f"pos:\t0\nflags:\t02\ntty-index:\t{tty}\n")
+    os.symlink("/dev/null", base / str(owner_pid) / "fd" / "3")
+    for pid, (stdin, cwd) in procs.items():
+        (base / str(pid) / "fd").mkdir(parents=True)
+        os.symlink(stdin, base / str(pid) / "fd" / "0")
+        os.symlink(cwd, base / str(pid) / "cwd")
+    return str(base)
+
+
+def _scope(unit, pids):
+    from set_orch.fleet.scopes._types import Scope
+    return Scope(unit=unit, pid=pids[0] if pids else None, cgroup="", active=True, pids=pids)
+
+
+def test_a_hung_owner_holds_exactly_the_scopes_on_its_ptys(tmp_path):
+    proc = _fake_proc(tmp_path, 900, [0, 3], {
+        201: ("/dev/pts/0", "/w/alpha"),
+        202: ("socket:[1]", "/w/alpha"),       # headless: not on any pty
+        203: ("/dev/pts/7", "/w/beta"),        # on a pty the owner does NOT hold
+        204: ("/dev/pts/3", "/w/beta/sub"),
+    })
+    scopes = [_scope("set-agent-a.scope", [201]), _scope("set-agent-headless.scope", [202]),
+              _scope("set-agent-other.scope", [203]), _scope("set-agent-b.scope", [204])]
+    agents = orr.agents_from_process(900, list_scopes=lambda: scopes, proc=proc)
+    assert agents == [{"label": "a", "pid": 201, "cwd": "/w/alpha"},
+                      {"label": "b", "pid": 204, "cwd": "/w/beta/sub"}]
+
+
+def test_an_owner_holding_no_pty_holds_nothing(tmp_path):
+    proc = _fake_proc(tmp_path, 900, [], {201: ("/dev/pts/0", "/w/alpha")})
+    assert orr.agents_from_process(900, list_scopes=lambda: [_scope("set-agent-a.scope", [201])],
+                                   proc=proc) == []
+
+
+def test_an_unanswering_owner_is_snapshotted_from_its_process(monkeypatch, tmp_path, capsys):
+    """Before B-306 this returned 3 and left only a plain restart, which lost every agent."""
+    launched = []
+    _plan_env(monkeypatch, ["idle"], launched=launched)
+
+    class Hung:
+        def list_agents(self):
+            raise OSError("Resource temporarily unavailable")
+
+    import set_orch.fleet.owner_client as oc
+    monkeypatch.setattr(oc, "OwnerClient", lambda: Hung())
+    monkeypatch.setattr(orr, "owner_main_pid", lambda: 900)
+    monkeypatch.setattr(orr, "agents_from_process",
+                        lambda pid: [{"label": "s0", "pid": 100, "cwd": "/w/alpha"}])
+    monkeypatch.setattr(orr, "STATE_DIR", tmp_path)
+    assert orr.main([]) == 0 and len(launched) == 1
+    snap = json.loads(next(tmp_path.iterdir()).read_text())
+    assert [(r["label"], r["session_id"], r["restorable"]) for r in snap["rows"]] == [("s0", "S0", True)]
+    assert "does not answer" in capsys.readouterr().out
+
+
+def test_an_owner_that_is_not_running_refuses(monkeypatch, tmp_path):
+    launched = []
+    _plan_env(monkeypatch, ["idle"], launched=launched)
+
+    class Gone:
+        def list_agents(self):
+            raise OSError("Connection refused")
+
+    import set_orch.fleet.owner_client as oc
+    monkeypatch.setattr(oc, "OwnerClient", lambda: Gone())
+    monkeypatch.setattr(orr, "owner_main_pid", lambda: None)
+    monkeypatch.setattr(orr, "STATE_DIR", tmp_path)
+    assert orr.main([]) == 3 and launched == []

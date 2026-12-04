@@ -1594,7 +1594,8 @@ def fleet_start_agent(body: StartAgentBody) -> Dict[str, Any]:
         raise HTTPException(
             status_code=503,
             detail="the agent owner service is older than this request and cannot carry a "
-                   "mandate; restart it (systemctl --user restart set-agent-owner) and try again")
+                   "mandate; restart it with set-fleet-owner-restart (it restores the held agents) "
+                   "and try again")
 
     # EVERY framework start gets an id, goal or not: a mandate declared later
     # takes that id and is found by the agent's own session-start hook.

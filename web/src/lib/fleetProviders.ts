@@ -249,7 +249,7 @@ export function providerMark(
         `reports it is running ${measured}. Two sources disagree: the record says what ` +
         'was requested, the measurement says what is running, and the measurement wins. ' +
         'A stale agent-owner service silently drops a provider it does not understand — ' +
-        'restart it with: systemctl --user restart set-agent-owner',
+        'restart it with: set-fleet-owner-restart (a plain systemctl restart ends every held agent)',
     }
   }
   const label = p.model ? `${p.provider} · ${shortModel(p.model)}` : p.provider

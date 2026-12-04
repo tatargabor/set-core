@@ -162,7 +162,7 @@ class OwnerClient:
             raise OwnerClientError(
                 f"the agent owner service is older than this request and would "
                 f"silently drop {because}; restart it "
-                "(systemctl --user restart set-agent-owner) and try again",
+                "with set-fleet-owner-restart (it restores the held agents) and try again",
                 "owner-too-old",
             )
 
