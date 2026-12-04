@@ -9,8 +9,9 @@ TBD - created by archiving change fleet-work-agent-done. Update Purpose after ar
 
 `set-fleet-mandate done "<line>"` SHALL be accepted only from an agent whose mandate is open, of kind
 `work`, and whose requester is recorded. In that order, it SHALL post the line to the requester seat on
-the bus, mark the mandate ended with the reason `agent-done`, and stop the agent's own label through the
-fleet's stop route. If the post fails, nothing SHALL be ended or stopped, and the failure SHALL be printed.
+the bus, mark the mandate ended with the reason `agent-done` and with a closing record whose `report` is
+the done line, and stop the agent's own label through the fleet's stop route. If the post fails, nothing
+SHALL be ended or stopped, and the failure SHALL be printed.
 
 When one of the agent's own seats has already written an entry addressed to the requester at or after the
 mandate was declared, the line SHALL be posted as a quiet closer (delivered, waking nobody). The decision
@@ -19,7 +20,7 @@ waking.
 
 #### Scenario: The work is over
 - **WHEN** an agent-requested `work` agent runs `set-fleet-mandate done "answered the three questions"`
-- **THEN** the requester seat receives the line, the mandate is ended with reason `agent-done`, the agent's label is stopped, and the roster still lists the session as resumable
+- **THEN** the requester seat receives the line, the mandate is ended with reason `agent-done` and a closing record whose report is that line, the agent's label is stopped, and the roster still lists the session as resumable
 
 #### Scenario: The agent already reported to the requester
 - **WHEN** the agent's own seat sent an entry addressed to the requester after the mandate was declared, then runs the done step
