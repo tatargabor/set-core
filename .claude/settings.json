@@ -8,6 +8,11 @@
             "type": "command",
             "command": "set-hook-relay-supersede",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "set-hook-recall-correction",
+            "timeout": 5
           }
         ]
       }
@@ -29,6 +34,11 @@
           {
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-heavy-run\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "set-hook-heavy-run",
             "timeout": 10
           }
         ]
@@ -113,6 +123,11 @@
             "command": "set-hook-continue-relay",
             "timeout": 3700,
             "asyncRewake": true
+          },
+          {
+            "type": "command",
+            "command": "set-hook-handback",
+            "timeout": 10
           }
         ]
       },
