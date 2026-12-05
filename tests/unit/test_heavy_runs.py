@@ -659,3 +659,41 @@ def test_hooks_run_here_with_the_host_named_in_their_environment(tmp_path):
     host = hr.Host(name="box", ssh="box-ssh", before=f'echo "$SET_HEAVY_HOST $SET_HEAVY_SSH" > {out}; echo noise')
     hr.host_hook(host, "before")
     assert out.read_text().strip() == "box box-ssh"
+
+
+# --------------------------------------------------------------------------- worktrees outside the checkout
+
+def _repo_with_outside_worktree(tmp_path):
+    main = tmp_path / "code" / "proj"
+    main.mkdir(parents=True)
+    g = lambda *a: subprocess.run(["git", "-C", str(main), *a], check=True, capture_output=True)
+    g("init", "-q")
+    g("-c", "user.name=t", "-c", "user.email=t@t.invalid", "commit", "-q", "--allow-empty", "-m", "seed")
+    wt = tmp_path / "cache" / "proj" / "wt-feature"
+    wt.parent.mkdir(parents=True)
+    g("worktree", "add", "-q", "-b", "feature", str(wt))
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({"projects": {"the-project": {"path": str(main)}}}))
+    return main, wt, registry
+
+
+def test_a_worktree_outside_the_checkout_runs_as_its_project(tmp_path):
+    # Measured 2026-12-05: such a worktree ran as "wt-…", so the project's opt-in never applied
+    # and every run stayed on the saturated machine while a free host waited.
+    main, wt, registry = _repo_with_outside_worktree(tmp_path)
+    assert hr.project_name(str(main), registry) == "the-project"
+    assert hr.project_name(str(wt), registry) == "the-project"
+
+
+def test_each_tree_of_a_project_gets_its_own_synced_copy(tmp_path):
+    main, wt, registry = _repo_with_outside_worktree(tmp_path)
+    assert hr.tree_name("the-project", str(main), registry) == "the-project"
+    assert hr.tree_name("the-project", str(wt), registry) == "the-project--wt-feature"
+
+
+def test_an_unregistered_tree_keeps_its_directory_name(tmp_path):
+    main, wt, _ = _repo_with_outside_worktree(tmp_path)
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({"projects": {}}))
+    assert hr.project_name(str(wt), empty) == "wt-feature"
+    assert hr.tree_name("wt-feature", str(wt), empty) == "wt-feature"

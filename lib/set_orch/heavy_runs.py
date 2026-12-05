@@ -372,8 +372,8 @@ def repo_root(cwd: str, run=subprocess.run) -> Optional[str]:
     return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
 
 
-def project_name(root: str, registry: Optional[Path] = None) -> str:
-    """The registered name of the project at `root`, else the directory name."""
+def _registered(root: str, registry: Optional[Path] = None) -> Optional[str]:
+    """The registered name whose path is exactly `root`, else None."""
     registry = registry or Path.home() / ".config" / "set-core" / "projects.json"
     try:
         data = json.loads(registry.read_text())
@@ -385,7 +385,48 @@ def project_name(root: str, registry: Optional[Path] = None) -> str:
                 return str(name)
     except (OSError, ValueError, AttributeError):
         logger.debug("heavy runs: project registry unreadable; using the directory name")
+    return None
+
+
+def main_checkout(root: str, run=subprocess.run) -> Optional[str]:
+    """The main checkout a worktree belongs to (the parent of git's common dir), else None."""
+    try:
+        res = run(["git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                  capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    common = res.stdout.strip() if res.returncode == 0 else ""
+    return os.path.dirname(common.rstrip("/")) if common else None
+
+
+def project_name(root: str, registry: Optional[Path] = None, run=subprocess.run) -> str:
+    """The registered name of the project at `root` — or of the main checkout a worktree of it
+    belongs to, wherever the worktree lives — else the directory name.
+
+    Measured 2026-12-05: worktrees kept outside the checkout (a cache directory) ran under their
+    own directory name, so the project's opt-in, platforms and prepare never applied and every
+    run stayed on this machine while a free host waited."""
+    name = _registered(root, registry)
+    if name:
+        return name
+    main = main_checkout(root, run=run)
+    if main and os.path.realpath(main) != os.path.realpath(root):
+        name = _registered(main, registry)
+        if name:
+            return name
     return os.path.basename(os.path.realpath(root))
+
+
+def tree_name(project: str, root: str, registry: Optional[Path] = None, run=subprocess.run) -> str:
+    """The synced tree's name on a host: the project's own for its checkout, and `<project>--<dir>`
+    for a worktree of it, so two worktrees never share one synced copy."""
+    base = os.path.basename(os.path.realpath(root))
+    if base == project or _registered(root, registry):
+        return project
+    main = main_checkout(root, run=run)
+    if not main or os.path.realpath(main) == os.path.realpath(root):
+        return project  # a checkout of its own, not a worktree
+    return f"{project}--{base}"
 
 
 def lock_hash(root: str, names: Sequence[str]) -> str:
@@ -569,8 +610,8 @@ def _ssh(host: Host, command: str) -> List[str]:
     return ["ssh", *SSH_OPTS, host.ssh, command]
 
 
-def remote_dir(host: Host, project: str) -> str:
-    return f"{host.root.rstrip('/')}/{project}"
+def remote_dir(host: Host, project: str, root: Optional[str] = None) -> str:
+    return f"{host.root.rstrip('/')}/{tree_name(project, root) if root else project}"
 
 
 def ignored_list(root: str, run=subprocess.run) -> List[str]:
@@ -610,7 +651,7 @@ def executor_command(host: Host, rules: ProjectRules, rdir: str, rel: str, text:
 
 
 def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
-    rdir = remote_dir(host, project)
+    rdir = remote_dir(host, project, root)
     made = run(_ssh(host, f"mkdir -p {shlex.quote(rdir)}"), capture_output=True, text=True, timeout=30)
     if made.returncode != 0:
         raise TransportError(f"could not create {rdir} on {host.name} (exit {made.returncode})")
@@ -684,7 +725,7 @@ def ensure_image(host: Host, project: str, root: str, rules: ProjectRules, run=s
             raise TransportError(f"could not ship the base definition to {host.name} (exit {shipped.returncode})")
         _build(host, base_tag, f'docker build -q -t {shlex.quote(base_tag)} "{_home_path(bdir)}"',
                "the base image", run, popen)
-    rdir = remote_dir(host, project)
+    rdir = remote_dir(host, project, root)
     context = os.path.dirname(rules.dockerfile) or "."
     _build(host, tag, f"docker build -q -t {shlex.quote(tag)} --build-arg SET_BASE={shlex.quote(base_tag)} "
                       f'-f "{_home_path(rdir)}/{rules.dockerfile}" "{_home_path(rdir)}/{context}"',
@@ -697,7 +738,7 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
     """Run the project's prepare on the host when the lockfiles changed. True when it ran."""
     if not rules.prepare:
         return False
-    rdir = remote_dir(host, project)
+    rdir = remote_dir(host, project, root)
     # The prepare command is part of the key: a changed prepare must run even on an unchanged lockfile.
     # The image is part of it too: a rebuilt image (another Python, other libraries) must re-prepare.
     key = hashlib.sha256((lock_hash(root, rules.prepare_key) + "\0" + rules.prepare + "\0" + (image or "")
@@ -849,7 +890,7 @@ def _run_remote_inner(host: Host, project: str, root: str, rel: str, argv: Seque
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED
     tag = run_tag(project)
-    cmd = executor_command(host, rules, remote_dir(host, project), rel, shell_text(argv), name=tag, image=image)
+    cmd = executor_command(host, rules, remote_dir(host, project, root), rel, shell_text(argv), name=tag, image=image)
     try:
         return run_grouped(host, tag, cmd, run=run, popen=popen, limit=limit)
     except RunLimit:

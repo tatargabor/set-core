@@ -68,6 +68,21 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-319 — a worktree kept outside its checkout ran as its own unregistered project, so heavy runs from it never offloaded
+- **state:** fixed 2026-12-05 (this commit): `heavy_runs.project_name` falls back to the main checkout (the parent of git's common dir) when the tree's own path is not registered; `tree_name` gives every other tree of a project its own synced copy on a host (`<project>--<dir>`). Tests: `test_a_worktree_outside_the_checkout_runs_as_its_project`, `test_each_tree_of_a_project_gets_its_own_synced_copy`, `test_an_unregistered_tree_keeps_its_directory_name`.
+- **reported:** 2026-12-05 by set-core's own session, while the owner reported this machine at load 48–60 with box2 idle.
+- **measured:** the heavy-run ledger recorded `"project": "wt-record-access"`, `where: local`, for a consumer's worktree under a cache directory. That consumer is opted in, but the runner looked its opt-in up under the worktree's directory name and found none.
+- **fail direction:** closed for the machine: every run from such a worktree stayed local, whatever the load.
+- **fixed when:** a run from such a worktree resolves to the registered project. Held by the tests above.
+
+### B-318 — the heavy-run gate reads a lagging load average, so direct heavy runs started within a minute of each other all see room and pile up
+- **state:** open. The two consumer-side holes measured the same day are asked of their owners: the apply-cycle runs its gates as subprocesses that no hook sees, and one consumer has no run image, so it qualifies for no docker host.
+- **reported:** 2026-12-05 by the owner: this machine at load 48, then 60, while box2 was idle.
+- **measured:** 15:24, load 52.9 on 32 cores. An agent's direct `timeout 3600 node --test` was admitted by `set-hook-heavy-run`, which allows below saturation (design D7 of `offload-heavy-runs`). Saturation is `load1 / cores > 0.75`, and load1 is a one-minute average: several 31-way `node --test` runs started within that minute all saw room. Minutes later the two measures disagreed by a factor of five: `/proc/loadavg` 29.12, `procs_running` 6.
+- **fail direction:** open for the machine: the gate admits exactly the burst it exists to stop.
+- **fix direction (not decided):** an instantaneous measure beside load1 (the runnable count from `/proc/stat`, or the count of running heavy-pattern processes) would see the burst. Routing EVERY direct heavy command through the runner would be blunter: a one-second targeted test would wait behind full suites for a slot. That trade-off is the decision to make. Either way it changes the spec requirement "The agent gate steers a direct heavy command only while the machine is saturated", so it is a change, not a fix.
+- **fixed when:** two direct heavy commands issued within the same minute on an idle machine are not both admitted, without a single targeted test having to wait for a slot.
+
 ### B-317 — the permission relay's carrier left its waiting record behind when a signal landed during the verdict pass
 - **state:** fixed 2026-12-05 (this commit): `question_relay.permission` opens the `try:` whose `finally:` clears the record as soon as the record exists, so the verdict pass is inside it. Test `test_a_signal_during_the_verdict_pass_still_removes_the_record` failed on the old code (the record existed after the SystemExit) and passes with the fix; `tests/unit/test_permission_relay.py`: 23 passed.
 - **reported:** 2026-12-05 by set-core's own session, from a paired full-suite run on a Linux docker host.
