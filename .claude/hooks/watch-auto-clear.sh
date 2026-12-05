@@ -63,7 +63,7 @@
 # Usage:
 #   watch-auto-clear.sh --dir <projectRoot> [--interval SEC] [--threshold N] [--freshness SEC]
 #     [--background-work-blocks true|false] [--started-after ISO] [--gate PATH] [--dry-run]
-#     [--auto-continue PROMPT] [--continue-delay SEC] [--autopilot]
+#     [--auto-continue PROMPT] [--continue-delay SEC] [--continue-wait SEC] [--autopilot]
 #     [--compact-on-background true|false] [--compact-threshold N] [--log-max-kb KB] [--helper-timeout SEC]
 #
 #   --started-after ISO|wired   drop sessions whose process started before this moment. Omitted:
@@ -124,7 +124,7 @@ ARM_NUDGE="true"; NUDGE_RATIO=""; IDLE_MINUTES=""; IDLE_FLOOR=""; ARMED_IDLE_FLO
 WARM_MISSED=" "   # sessions whose missed warm window was logged (a string set: macOS bash 3.2 has no -A)
 DIR=""; INTERVAL=60; THRESHOLD=""; FRESHNESS=""; BG="false"; AFTER=""; AFTER_GIVEN=0; STAMP_MODE=0; WIRED_MS=""; GATE=""; DRY=0; LOG_MAX_KB=""
 HELPER_TIMEOUT=30
-CONTINUE_PROMPT=""; CONTINUE_DELAY=20; AUTOPILOT=0; COMPACT_BG="false"; COMPACT_THRESHOLD=""
+CONTINUE_PROMPT=""; CONTINUE_DELAY=20; CONTINUE_WAIT=120; AUTOPILOT=0; COMPACT_BG="false"; COMPACT_THRESHOLD=""
 COMPACT_CONTINUE="Continue after an automatic /compact (compact-on-background): your background agents are still running and will notify you. Re-read your own handoff file in full, then continue its CURRENT next step - a later UPDATE section supersedes earlier next steps, and a step marked done is never redone. Write a fresh handoff before the context fills again."
 DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): read the reloaded handoff file in full - it is THIS session's own thread. Continue with its CURRENT next step - a later UPDATE section supersedes the original next-steps list, and a step marked done is never redone. A project-level goal or plan file is context, not a work queue: never take over a step or lane another session owns. Stop and wait only at a decision that the thread's recorded human direction does not already answer - ask it on its own line starting with NEED INPUT: so the keep-going hook lets the stop through."
 # After a WARM-IDLE clear the session was not working: its turn had ended in a wait. Continuing
@@ -150,6 +150,7 @@ while [ $# -gt 0 ]; do
     --auto-continue) CONTINUE_PROMPT="$2"; shift 2;;
     --idle-continue) IDLE_CONTINUE_PROMPT="$2"; shift 2;;
     --continue-delay) CONTINUE_DELAY="$2"; shift 2;;
+    --continue-wait) CONTINUE_WAIT="$2"; shift 2;;
     --autopilot) AUTOPILOT=1; shift;;
     --compact-on-background) COMPACT_BG="$2"; shift 2;;
     --compact-threshold) COMPACT_THRESHOLD="$2"; shift 2;;
@@ -778,13 +779,37 @@ continue_gate() { # $1 = pid, $2 = the cleared session id, $3 = tree
   printf '%s' "$fresh"
 }
 
+# set-core B-308 (measured 2026-12-01T22:19:01Z on a fleet seat, owner-reported 2026-12-05): the
+# continue was checked ONCE, --continue-delay after the clear. The fresh session's SessionStart
+# chain can run up to 40 s before the TUI draws its input row, so presence read "unknown", the
+# continue was held — and nothing ever retried it: the session loaded its handoff and sat idle
+# until a human came back. Now a missing fresh id or an undrawn input row is waited out, every
+# 10 s for up to --continue-wait seconds (default 120). A row a human is typing in still holds
+# at once: their prompt is the fresh session's first prompt.
+continue_ready() { # $1 = tmux|owner, $2 = pane or label, $3 = pid, $4 = cleared sid; sets CONTINUE_WHY
+  local waited=0 fresh state
+  while :; do
+    fresh=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$3.json" 2>/dev/null)
+    if [ -n "$fresh" ] && [ "$fresh" != "$4" ]; then
+      if [ "$1" = tmux ]; then state=$(presence_tmux "$2"); else state=$(presence_owner "$2"); fi
+      safe_to_type "$state" && { [ "$waited" -gt 0 ] && log "CONTINUE ready  after ${waited}s → $2"; return 0; }
+      if [ "$state" != "unknown" ]; then CONTINUE_WHY="presence=$state — a human is at the keyboard"; return 1; fi
+      CONTINUE_WHY="presence=unknown (no input row drawn) for ${waited}s"
+    else
+      CONTINUE_WHY="no fresh session id on pid $3 after the clear of $4 for ${waited}s"
+    fi
+    [ "$waited" -ge "$CONTINUE_WAIT" ] && return 1
+    sleep 10
+    waited=$((waited + 10))
+  done
+}
+
 continue_tmux() { # $1 = pane, $2 = pid, $3 = cleared sid, $4 = tree
   [ -n "$CONTINUE_PROMPT" ] || return 0
   sleep "$CONTINUE_DELAY"
-  local fresh state
+  local fresh
+  continue_ready tmux "$1" "$2" "$3" || { log "CONTINUE held  $CONTINUE_WHY → pane $1"; return 0; }
   fresh=$(continue_gate "$2" "$3" "$4") || return 0
-  state=$(presence_tmux "$1")
-  safe_to_type "$state" || { log "CONTINUE held  presence=$state in pane $1 — a human is at the keyboard"; return 0; }
   local text; text=$(continue_text "$4" "$3")
   typed "$4" continue "$text" "$fresh" "$2"
   tmux send-keys -t "$1" -l "$text"
@@ -796,10 +821,9 @@ continue_tmux() { # $1 = pane, $2 = pid, $3 = cleared sid, $4 = tree
 continue_owner() { # $1 = fleet label, $2 = pid, $3 = cleared sid, $4 = tree
   [ -n "$CONTINUE_PROMPT" ] || return 0
   sleep "$CONTINUE_DELAY"
-  local fresh state
+  local fresh
+  continue_ready owner "$1" "$2" "$3" || { log "CONTINUE held  $CONTINUE_WHY → fleet agent $1"; return 0; }
   fresh=$(continue_gate "$2" "$3" "$4") || return 0
-  state=$(presence_owner "$1")
-  safe_to_type "$state" || { log "CONTINUE held  presence=$state on fleet agent $1 — a human is at the keyboard"; return 0; }
   local text; text=$(continue_text "$4" "$3")
   typed "$4" continue "$text" "$fresh" "$2"
   fleet_write "$1" "$text" || { log "CONTINUE FAILED  owner-write of the prompt to $1"; return 0; }
