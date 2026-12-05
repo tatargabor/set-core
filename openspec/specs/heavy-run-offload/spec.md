@@ -21,7 +21,6 @@ Heavy commands (test suites, coverage, builds) run through one machine-level run
 
 ## Requirements
 
-
 ### Requirement: A heavy run runs locally only while this machine has room
 `set-run-heavy -- <command>` SHALL run the command in the current directory on this machine when
 a local slot is free and the machine is not saturated. Saturated means any of: load average over
@@ -101,23 +100,25 @@ the tree no longer holds is deleted on the host, while ignored paths the host's 
 `heavy_runs.prepare_key`) differs from the last prepare on that host, the runner SHALL run the
 prepare command there first. It SHALL run the command in the same relative directory, through
 the host's `executor`: `native` runs it in a login shell; `docker` runs it with
-`docker run --rm`, the project's `heavy_runs.image`, the synced tree bind-mounted as the working
-directory. It SHALL stream stdout and stderr and exit with the command's exit code. It SHALL NOT
+`docker run --rm` in the project's run image — the image built from the project's own Dockerfile
+when it has one, else the project's `heavy_runs.image` — with the synced tree bind-mounted as the
+working directory, as the caller's uid and with `HOME=/tmp`, the host's `/etc/passwd` and `/etc/group` mounted read-only (so that uid resolves to a name), under an init process and a name the runner can stop it by. It SHALL stream stdout and stderr and exit with the command's exit code. It SHALL NOT
 forward the caller's environment; a host entry's `env` (facts of that host, e.g. where its browser
-is) SHALL be set for every run there. The prepare SHALL be keyed by the lockfile hash AND the
-prepare command, recorded beside the synced tree (inside it `rsync --delete` would remove it). A failure to sync, prepare or start SHALL fall back to the
-local decision (a slot or waiting) and be named on stderr, never reported as a pass.
+is) SHALL be set for every run there. The prepare SHALL be keyed by the lockfile hash, the
+prepare command AND the run image's tag, recorded beside the synced tree (inside it `rsync --delete` would remove it). A failure to sync, build, prepare or start — a host's `before` hook refusing included — SHALL be
+named on stderr, never reported as a pass, and the run SHALL be decided again without that host:
+the next registered host that qualifies and has room, else the local decision (a slot or waiting).
 
 #### Scenario: uncommitted work is tested
 - **WHEN** the caller has an uncommitted edit and a new untracked test file
 - **THEN** the host runs the command against both
 
 #### Scenario: a docker host
-- **WHEN** the host's executor is `docker` and the project's image is set
+- **WHEN** the host's executor is `docker` and the project has a run image
 - **THEN** the command runs in a container of that image with the synced tree as its working directory
 
 #### Scenario: a docker host without an image
-- **WHEN** the host's executor is `docker` and the project sets no `heavy_runs.image`
+- **WHEN** the host's executor is `docker` and the project has neither its own Dockerfile nor a `heavy_runs.image`
 - **THEN** that host does not qualify for the project
 
 #### Scenario: the remote exit code is the result
@@ -126,22 +127,34 @@ local decision (a slot or waiting) and be named on stderr, never reported as a p
 
 #### Scenario: shipping fails
 - **WHEN** the rsync over ssh fails
-- **THEN** the run falls back to the local decision and the failure is named on stderr
+- **THEN** the run is decided again without that host and the failure is named on stderr
+
+#### Scenario: the first host is booked, a second one is free
+- **WHEN** the first qualifying host's `before` hook refuses and a second registered host qualifies with room
+- **THEN** the run goes to the second host
 
 ### Requirement: The agent gate steers a direct heavy command only while the machine is saturated
 `set-hook-heavy-run`, as a `PreToolUse` hook on Bash, SHALL refuse a command that starts a
 recognised heavy run (test runners and coverage runs named in `heavy_runs.patterns`, with
-built-in defaults) and is not already run through `set-run-heavy`, only while this machine is
-saturated; the refusal SHALL tell the agent the exact command to run instead. Below saturation, or
-for any other command, it SHALL allow. Any failure inside the gate SHALL allow.
+built-in defaults) and is not already run through `set-run-heavy`, while this machine is
+saturated, and always while `heavy_runs.prefer` is `remote`; the refusal SHALL tell the agent the
+exact command to run instead. Under `remote` it steers every project's direct heavy command, an opted-out one
+included: the runner then runs that one here within the local slots, so the preference also bounds
+the machine's concurrent heavy runs. The refusal SHALL name the preference as its reason, never
+claim an idle machine is saturated. Below saturation with `heavy_runs.prefer` `local`, or for any other
+command, it SHALL allow. Any failure inside the gate SHALL allow.
 
 #### Scenario: saturated, direct test run
 - **WHEN** the machine is saturated and an agent runs `npm test`
 - **THEN** the call is refused with `set-run-heavy -- npm test` as the way to run it
 
 #### Scenario: room on the machine
-- **WHEN** the machine has room and an agent runs `npm test`
+- **WHEN** the machine has room, `heavy_runs.prefer` is `local`, and an agent runs `npm test`
 - **THEN** the call runs unchanged
+
+#### Scenario: the machine prefers a host
+- **WHEN** `heavy_runs.prefer` is `remote` and an agent runs `npm test` on an idle machine
+- **THEN** the call is refused with `set-run-heavy -- npm test` as the way to run it
 
 ### Requirement: Every run leaves a shape-only ledger entry
 Each run SHALL append one line to a machine-local ledger: time, project, where it ran (`local`
@@ -184,3 +197,77 @@ because the command may still run on the host.
 #### Scenario: no limit
 - **WHEN** `heavy_runs.max_run_s` is 0
 - **THEN** the run is never stopped for its duration
+
+### Requirement: A project builds its own run image on a base set-core provides
+set-core SHALL provide a base run image definition containing a Linux userland with `git`,
+`bash`, `curl`, CA certificates and `uv`, and nothing specific to one project's language version
+or framework. A project MAY commit its own Dockerfile — at `heavy_runs.dockerfile` when set, else
+`.set-run-image/Dockerfile` — which receives the base image through the build argument
+`SET_BASE`. Before a run on a docker host, the runner SHALL resolve the project's image tag
+`set-heavy-<project>:<hash>`, where the hash covers every file in the Dockerfile's directory and the
+base tag `set-heavy-base:<hash of the base definition>`, and SHALL build on the host only what the
+host does not already have: the base (its definition sent over the connection, no context), then
+the project image from its directory in the synced tree. An unchanged definition SHALL cost no
+build. A project's Dockerfile SHALL take precedence over `heavy_runs.image`. The build SHALL run
+under the prepare's time limit and stop path, and a failed or stopped build SHALL be a transport
+failure, never a pass.
+
+#### Scenario: first run on a host
+- **WHEN** a project with `.set-run-image/Dockerfile` runs on a docker host that has neither image
+- **THEN** the host builds the base, then the project image, and the run uses the project image
+
+#### Scenario: nothing changed
+- **WHEN** the same project runs again with the same Dockerfile directory and base definition
+- **THEN** nothing is built
+
+#### Scenario: the project changed its Dockerfile
+- **WHEN** a file in the Dockerfile's directory changed since the last run
+- **THEN** the project image is built again under a new tag, the base is not rebuilt, and the prepare runs again
+
+#### Scenario: a build fails
+- **WHEN** the project image fails to build on the host
+- **THEN** the run falls back to the local decision and the failure is named on stderr
+
+### Requirement: A host can make room before a run and give it back after
+A host entry MAY carry a `before` and an `after` command, run in `bash` on the machine that runs
+`set-run-heavy` — where external state such as a booking lives — with `SET_HEAVY_HOST` and
+`SET_HEAVY_SSH` set and their output on stderr; they reach the host themselves. `before` SHALL run before anything else of the run there; a non-zero exit
+or a timeout (600 s) SHALL mean the host refuses this run. `after` SHALL run once `before` has
+started, whatever happened next — a refusal, a failure, a stop or an interrupt included — so both
+commands must be idempotent; a failing `after` SHALL be named on stderr and SHALL NOT change the
+run's exit code. What the commands do (for example shutting down a VM the host runs, when an
+external booking says it is free) belongs to the host, not to set-core.
+
+#### Scenario: the host makes room
+- **WHEN** a host's `before` exits 0
+- **THEN** the run proceeds there and `after` runs when it ends
+
+#### Scenario: the host is booked
+- **WHEN** a host's `before` exits non-zero
+- **THEN** nothing of the run starts there, `after` still runs, and the run is decided again without that host
+
+### Requirement: A machine may send heavy runs to a host first
+`heavy_runs.prefer`, machine-local, SHALL be `local` (the default) or `remote`. With `local` the
+runner SHALL decide as it always has: this machine first while it has room, then a host. With
+`remote`, for a project that opted in and a tree that may leave, the runner SHALL try the
+registered hosts first in their order, with the same qualification, slots and load limits, and
+SHALL run on this machine only when no host qualifies or has room, still bounded by
+`heavy_runs.local_slots` and the saturation limits; otherwise it SHALL wait. A project that has not
+opted in, a `--local` run, and a tree that cannot leave SHALL be decided exactly as with `local`.
+The runner's notice SHALL say which rule sent the run out.
+
+#### Scenario: a free host is preferred
+- **WHEN** `heavy_runs.prefer` is `remote`, the project opted in, this machine has room and the first host has a free slot and load per core 0.1
+- **THEN** the run goes to that host and the notice says this machine sends heavy runs to a host first
+
+#### Scenario: the hosts are full
+- **WHEN** `heavy_runs.prefer` is `remote` and every host's slots are held, and this machine has a free local slot and room
+- **THEN** the run runs on this machine
+
+#### Scenario: a project that may not leave
+- **WHEN** `heavy_runs.prefer` is `remote` and the project has not opted in
+- **THEN** the run is decided as with `local`: here when there is room, otherwise it waits
+
+#### Scenario: the default is unchanged
+- **WHEN** `heavy_runs.prefer` is unset and this machine has room
+- **THEN** the run runs on this machine
