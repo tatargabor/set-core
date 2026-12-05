@@ -724,3 +724,51 @@ def test_an_unregistered_tree_keeps_its_directory_name(tmp_path):
     empty.write_text(json.dumps({"projects": {}}))
     assert hr.project_name(str(wt), empty) == "wt-feature"
     assert hr.tree_name("wt-feature", str(wt), empty) == "wt-feature"
+
+
+# --------------------------------------------------------------------------- prefer remote (change heavy-run-prefer-remote)
+
+def test_a_machine_that_prefers_remote_sends_an_idle_run_to_a_free_host(tmp_path):
+    """AC-1."""
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"))
+    assert d.where == "host" and d.host.name == "mini" and d.why == hr.PREFER_WHY
+    d.slot.release()
+
+
+def test_with_every_host_full_the_run_stays_here(tmp_path):
+    """AC-2."""
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"))
+    assert d.where == "local"
+    d.slot.release(); held.release()
+
+
+def test_a_project_that_may_not_leave_is_decided_as_before(tmp_path):
+    """AC-3: no opt-in → here when there is room, otherwise it waits (never stuck on a host)."""
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], platforms="darwin"))
+    assert d.where == "local"
+    d.slot.release()
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], platforms="darwin"), machine=busy)
+    assert d.where == "wait" and "not opted in" in d.why
+
+
+def test_the_default_still_runs_here_while_there_is_room(tmp_path):
+    """AC-4."""
+    d = decide(tmp_path, cfg(hosts=[HOST], offload="true", platforms="darwin"))
+    assert d.where == "local"
+    d.slot.release()
+
+
+def test_a_local_only_run_ignores_the_preference(tmp_path):
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"), local_only=True)
+    assert d.where == "local"
+    d.slot.release()
+
+
+def test_the_gate_steers_every_direct_heavy_command_while_the_machine_prefers_a_host():
+    """AC-5: on an idle machine too."""
+    get = cfg(prefer="remote")
+    assert hr.saturated(get, machine=roomy, base=None) == hr.PREFER_WHY
+    refusal = hr.gate("npm test", get=get, sat=lambda: hr.saturated(get, machine=roomy))
+    assert refusal and "set-run-heavy -- 'npm test'" in refusal
+    assert hr.gate("npm test", get=cfg(), sat=lambda: None) is None

@@ -87,6 +87,8 @@ RUN_GROUPS = ".set-heavy-runs"
 SSH_OPTS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
 #: rsync exits that mean "something changed while copying" (partial transfer / vanished files).
 RSYNC_RETRY = (23, 24)
+#: The runner's notice, and the gate's reason, while `heavy_runs.prefer` is `remote`.
+PREFER_WHY = "this machine sends heavy runs to a host first (heavy_runs.prefer remote)"
 PROBE_TIMEOUT_S = 10
 #: Kept BESIDE the synced tree, not in it: `rsync --delete` removes what the tree does not hold, so a
 #: mark inside it vanished on every sync and every run re-ran the prepare (measured 2026-12-05).
@@ -461,23 +463,17 @@ def host_qualifies(host: Host, rules: ProjectRules) -> Optional[str]:
     return None
 
 
-def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
-           machine: Callable[[], Machine] = measure_machine,
-           probe: Callable[[Host], Optional[float]] = probe_host,
-           base: Optional[Path] = None, can_offload: bool = True, root: Optional[str] = None,
-           skip: Sequence[str] = ()) -> Decision:
-    base = base or state_dir()
-    m = machine()
-    why = pressure(m, get)
-    if why is None:
-        slot = take_slot(base / "local", int(_num(get, "local_slots")))
-        if slot is not None:
-            return Decision("local", slot=slot)
-        why = f"all {int(_num(get, 'local_slots'))} local slots are held"
-    if local_only or not can_offload:
-        return Decision("wait", why=why + ("" if local_only else "; not a git tree, so it cannot leave"))
-    rules = project_rules(project, get, root)
-    reasons = []
+def prefers_remote(get: Getter = local_config.get) -> bool:
+    """`heavy_runs.prefer remote`: this machine sends heavy runs to a host first (change
+    heavy-run-prefer-remote). Owner, 2026-12-05: if it runs faster there, run it there by default,
+    and here only when there is no room there; each machine decides for itself."""
+    return str(get(K + "prefer", default="local") or "local").strip().lower() == "remote"
+
+
+def _host_decision(rules: "ProjectRules", why: str, get: Getter, probe: Callable[[Host], Optional[float]],
+                   base: Path, skip: Sequence[str]) -> Tuple[Optional[Decision], List[str]]:
+    """The first registered host that qualifies and has room, else None and the reasons."""
+    reasons: List[str] = []
     for host in hosts(get):
         if host.name in skip:
             reasons.append(f"{host.name}: refused or failed this run")
@@ -495,7 +491,38 @@ def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
             slot.release()
             reasons.append(f"{host.name}: " + ("unreachable" if load is None else f"load per core {load:.2f}"))
             continue
-        return Decision("host", why=why, slot=slot, host=host)
+        return Decision("host", why=why, slot=slot, host=host), reasons
+    return None, reasons
+
+
+def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
+           machine: Callable[[], Machine] = measure_machine,
+           probe: Callable[[Host], Optional[float]] = probe_host,
+           base: Optional[Path] = None, can_offload: bool = True, root: Optional[str] = None,
+           skip: Sequence[str] = ()) -> Decision:
+    base = base or state_dir()
+    rules = None
+    reasons: List[str] = []
+    if prefers_remote(get) and not local_only and can_offload:
+        rules = project_rules(project, get, root)
+        if rules.offload:
+            d, reasons = _host_decision(rules, PREFER_WHY, get, probe, base, skip)
+            if d is not None:
+                return d
+    m = machine()
+    why = pressure(m, get)
+    if why is None:
+        slot = take_slot(base / "local", int(_num(get, "local_slots")))
+        if slot is not None:
+            return Decision("local", slot=slot)
+        why = f"all {int(_num(get, 'local_slots'))} local slots are held"
+    if local_only or not can_offload:
+        return Decision("wait", why=why + ("" if local_only else "; not a git tree, so it cannot leave"))
+    if rules is None or not reasons:
+        rules = rules or project_rules(project, get, root)
+        d, reasons = _host_decision(rules, why, get, probe, base, skip)
+        if d is not None:
+            return d
     if not reasons:
         reasons.append("no host is registered (heavy_runs.hosts)" if rules.offload
                        else "the project has not opted in (heavy_runs.offload)")
@@ -949,7 +976,8 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
                     "run_s": round(clock() - began, 1), "exit": code}, base)
             return code
         if d.where == "host":
-            print(f"set-run-heavy: this machine is busy ({d.why}); running on {d.host.name}", file=sys.stderr)
+            lead = d.why if d.why == PREFER_WHY else f"this machine is busy ({d.why})"
+            print(f"set-run-heavy: {lead}; running on {d.host.name}", file=sys.stderr)
             began = clock()
             try:
                 code = remote(d.host, project, root, rel, argv, project_rules(project, get, root),
@@ -981,6 +1009,8 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
 
 def saturated(get: Getter = local_config.get, machine: Callable[[], Machine] = measure_machine,
               base: Optional[Path] = None) -> Optional[str]:
+    if prefers_remote(get):
+        return PREFER_WHY
     why = pressure(machine(), get)
     if why:
         return why
