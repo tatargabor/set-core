@@ -69,7 +69,7 @@ consumer's name, path, or content.
 ## Open
 
 ### B-323 — with the auto-answer off for an agent, a relayed question shows on the board with no text and no answer buttons
-- **state:** open
+- **state:** closed 2026-12-05 — fixed in 602e86f7 (+ dist 9d4cd4a5): the off path keeps the questions in a record with outcome `off` and no verdict. Python tests: 2 new, both fail with the call removed; 107 relay tests and 27 board tests pass. Looked at live by the owner on the next relayed question from an agent that is off (19:1x): the board showed the text and the buttons.
 - **reported:** 2026-12-05 by the owner, with a screenshot of the relay board: one row, "auto off for this agent", "The decider has no record of this call (2 question(s)), so its text is only on the channel or in the terminal" (*„megint allnak döntések sorban auto relay amit nem latok de megis varakozik"*).
 - **measured:** the row was `relay-6e754a4f-d359df9a`, handed over 18:27:02 (`relay.log`), released to the terminal from the fleet at 18:31:35 and answered there. `auto_answer_worker.outbound` takes the switch-off path for an agent that is off (`aa.agent_off`) and forwards the envelope unchanged, so no `auto-answer/<call>.json` is written; the board's detail reads the question text and options ONLY from that record. The waiting record (`question_relay._relay` → `waiting/<sid>.json`) holds the count, not the text. The same holds when the auto-answer is off as a whole.
 - **fail direction:** false absence: a question that waits on the owner is on the board without the question, so it cannot be read or answered there, only at a terminal.
