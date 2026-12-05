@@ -886,6 +886,23 @@ def _web_journal(since: float) -> List[str]:
     return res.stdout.splitlines()
 
 
+def web_started_at() -> Optional[float]:
+    """When the running set-web entered `active`, as epoch seconds; None when unreadable.
+
+    Measured on the first live tick (2026-12-05 11:02): without it the probe counted tracebacks of
+    the process a restart had already replaced, and restarted a healthy set-web again."""
+    # `--timestamp=unix` is refused by this machine's systemd ("Invalid value: unix"), so the
+    # monotonic entry time is turned into wall time with the clock's own offset.
+    try:
+        res = _systemctl("show", WEB_UNIT, "-p", "ActiveEnterTimestampMonotonic")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"ActiveEnterTimestampMonotonic=(\d+)", res.stdout or "")
+    if not m or int(m.group(1)) == 0:
+        return None
+    return time.time() - time.monotonic() + int(m.group(1)) / 1e6
+
+
 def resolve_failures(lines: List[str]) -> Tuple[int, Optional[str]]:
     """(unhandled resolve-route errors, the last exception class seen after one) — shape only."""
     count, last = 0, None
@@ -902,9 +919,11 @@ def resolve_failures(lines: List[str]) -> Tuple[int, Optional[str]]:
     return count, last
 
 
-def probe_dashboard_errors(ctx: Context, journal=_web_journal) -> List[Finding]:
+def probe_dashboard_errors(ctx: Context, journal=None, started=None) -> List[Finding]:
+    journal = journal or _web_journal          # resolved at call time, so a test's patch reaches it
+    started = started or web_started_at
     state = ctx.state("dashboard-errors")
-    since = max(float(state.get("checked_until") or 0), ctx.now - DASHBOARD_WINDOW_S)
+    since = max(float(state.get("checked_until") or 0), ctx.now - DASHBOARD_WINDOW_S, started() or 0)
     try:
         lines = journal(since)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -928,7 +947,10 @@ def probe_dashboard_errors(ctx: Context, journal=_web_journal) -> List[Finding]:
         why = f"{DASHBOARD_RESTARTS_PER_DAY} restarts already today"
     if why is None:
         try:
-            res = _systemctl("restart", WEB_UNIT)
+            # --no-block: set-web can take longer to stop than this call's 15 s bound. Measured on
+            # the first live tick: the restart happened, the call timed out, and the probe recorded
+            # no restart — so no cooldown, and the next tick could restart it again.
+            res = _systemctl("restart", "--no-block", WEB_UNIT)
             ok = res.returncode == 0
         except (OSError, subprocess.TimeoutExpired) as exc:
             ok, why = False, f"restart raised {type(exc).__name__}"

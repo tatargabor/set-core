@@ -1033,6 +1033,7 @@ RESOLVE_TB = [
 def _dash(monkeypatch, lines, *, get=None, restart_code=0):
     calls = []
     monkeypatch.setattr(P, "_systemctl", lambda *a: calls.append(a) or subprocess.CompletedProcess(a, restart_code, "", ""))
+    monkeypatch.setattr(P, "web_started_at", lambda: None)
     c = Context(now=NOW, get=get or cfg())
     return c, calls, (lambda since: lines)
 
@@ -1041,7 +1042,7 @@ def test_dashboard_errors_restarts_set_web_on_repeated_resolve_failures(monkeypa
     """B-310: every set-fleet-ask failed with a bare 500; the watchdog's own dispatch path was the broken one."""
     c, calls, journal = _dash(monkeypatch, RESOLVE_TB * 3)
     [f] = P.probe_dashboard_errors(c, journal=journal)
-    assert calls == [("restart", "set-web.service")]
+    assert calls == [("restart", "--no-block", "set-web.service")]
     assert f.severity == "fail" and f.subject == "unit:set-web.service" and f.owner_hint == "set-core"
     assert f.evidence["resolve_errors"] == 3 and f.evidence["exception"] == "ImportError" and f.evidence["restarted"] is True
     assert "from-import" not in json.dumps(f.evidence), "the exception's message is content, never evidence"
@@ -1094,3 +1095,20 @@ def test_dashboard_errors_does_not_recount_a_window_it_already_read(monkeypatch)
     c.now += 300
     P.probe_dashboard_errors(c, journal=lambda since: seen.append(since) or [])
     assert seen[1] == NOW, "the second read starts where the first ended"
+
+
+def test_dashboard_errors_never_counts_errors_of_a_process_already_replaced(monkeypatch):
+    """Measured on the first live tick (11:02): tracebacks from before the 10:57 restart restarted a healthy set-web."""
+    seen = []
+    c, calls, _ = _dash(monkeypatch, [])
+    P.probe_dashboard_errors(c, journal=lambda since: seen.append(since) or [], started=lambda: NOW - 60)
+    assert seen == [NOW - 60] and calls == []
+
+
+def test_web_started_at_reads_the_unit_s_active_enter_time(monkeypatch):
+    mono_now = P.time.monotonic()
+    monkeypatch.setattr(P, "_systemctl", lambda *a: subprocess.CompletedProcess(
+        a, 0, f"ActiveEnterTimestampMonotonic={int((mono_now - 120) * 1e6)}\n", ""))
+    assert abs(P.web_started_at() - (P.time.time() - 120)) < 2
+    monkeypatch.setattr(P, "_systemctl", lambda *a: subprocess.CompletedProcess(a, 0, "ActiveEnterTimestampMonotonic=0\n", ""))
+    assert P.web_started_at() is None
