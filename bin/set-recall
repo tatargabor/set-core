@@ -35,15 +35,20 @@ def _when(ts: float) -> str:
 
 
 def cmd_candidates(a) -> int:
-    gs = cd.groups(include_decided=a.all)
+    gs = cd.groups(include_decided=a.all, include_single=a.all)
+    hidden = 0 if a.all else len(cd.groups(include_single=True)) - len(gs)
+    note = (f"{hidden} one-off relay answer group(s) not shown (asked in one session only) — --all lists them"
+            if hidden else "")
     if not gs:
-        print("no recall candidates waiting")
+        print("no recall candidates waiting" + (f"; {note}" if note else ""))
         return 0
-    print(f"{len(gs)} candidate group(s), most recurrent first:")
+    print(f"{len(gs)} candidate group(s), most recurrent first (×N = sessions):")
     for g in gs:
         state = "" if g.state == "waiting" else f"  [{g.state}]"
         print(f"  {g.id}  ×{g.count}  {g.kind:12s} {g.project:28s} {_when(g.first)} → {_when(g.last)}{state}")
         print(f"      {g.excerpt}")
+    if note:
+        print(note)
     print("accept: set-recall accept <id> --capability --need … --use … | --taught;  dismiss: set-recall dismiss <id>")
     return 0
 
@@ -103,7 +108,7 @@ def cmd_dismiss(a) -> int:
     if g is None:
         return 1
     cd.record_decision("dismiss", g)
-    print(f"dismissed {g.id} ({g.count} candidate(s))")
+    print(f"dismissed {g.id} ({g.entries} candidate(s))")
     return 0
 
 
@@ -144,7 +149,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="set-recall", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("candidates", help="waiting rule candidates, most recurrent first")
-    p.add_argument("--all", action="store_true", help="include accepted and dismissed groups")
+    p.add_argument("--all", action="store_true", help="also accepted, dismissed and one-session relay-answer groups")
     p.set_defaults(fn=cmd_candidates)
     sub.add_parser("collect", help="queue hand-answered relayed questions").set_defaults(fn=cmd_collect)
     p = sub.add_parser("accept", help="accept a candidate group")

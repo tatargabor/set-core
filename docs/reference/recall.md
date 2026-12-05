@@ -55,6 +55,7 @@ the tool or says in one line why it cannot.
 
 ```bash
 set-recall candidates            # waiting groups, most recurrent first
+set-recall candidates --all      # also decided and one-session relay-answer groups
 set-recall collect               # add relayed questions the owner answered by hand
 set-recall accept <id> --capability --need "…" --use "…" [--how "…"] [--keywords a,b]
 set-recall accept <id> --taught [--question …] [--answer …] [--why …]
@@ -64,6 +65,10 @@ set-recall dismiss <id>
 The queue is `<data dir>/set-core/recall/candidates.jsonl`: machine-local, append-only, and
 mode 0600. Decisions are appended lines, so nothing is ever deleted. Groups form per project by
 token similarity and are ranked by count, because recurrence is what predicts a useful rule.
+The count is the number of distinct sessions: a question relayed twice in one session is one
+occurrence. A relay answer seen in only one session is a one-off decision, not a lesson, so the
+list and the doctor leave it out and say how many they left out. A correction shows from its
+first occurrence, because the owner correcting an agent is the signal itself.
 
 - `--capability` appends to the map and regenerates the role rules.
 - `--taught` writes the project's `.claude/rules/auto-answer-taught.md` through the relay's teach

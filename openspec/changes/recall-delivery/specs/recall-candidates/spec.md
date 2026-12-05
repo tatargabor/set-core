@@ -42,11 +42,19 @@ On a match the hook SHALL append a candidate to the machine-local queue outside 
 - **THEN** no candidate is queued for it
 
 ### Requirement: Candidates are ranked by recurrence
-`set-recall candidates` SHALL group candidates by project and normalised text similarity, and list the groups ordered by occurrence count, then by recency. Each group SHALL be shown with its count, its first and last time, and one short excerpt.
+`set-recall candidates` SHALL group candidates by project and normalised text similarity, and list the groups ordered by occurrence count, then by recency. A group's occurrence count SHALL be the number of distinct sessions among its entries, an entry without a session counting on its own, so a question relayed twice in one session is one occurrence. A `relay-answer` group seen in fewer than two sessions SHALL NOT be listed by default; the listing SHALL say how many such groups it left out, and `--all` SHALL list them. A `correction` group SHALL be listed from its first occurrence. Each group SHALL be shown with its count, its first and last time, and one short excerpt.
 
 #### Scenario: a recurring correction leads
 - **WHEN** three corrections about the same tool and one unrelated correction are queued
 - **THEN** the group of three is listed first with count 3
+
+#### Scenario: a question relayed twice in one session
+- **WHEN** the same relayed question was hand-answered twice in one session and never elsewhere
+- **THEN** its group has count 1, the default listing leaves it out and says one group was left out, and `--all` lists it
+
+#### Scenario: a question answered in two sessions
+- **WHEN** the same relayed question was hand-answered in two different sessions
+- **THEN** its group is listed with count 2
 
 ### Requirement: The owner accepts or dismisses a candidate
 `set-recall accept <id> --capability` SHALL append an entry, given as `--need`, `--use`, optional `--how` and `--keywords`, to the machine-local capability map and regenerate the role rules. `set-recall accept <id> --taught` SHALL write the candidate's question and answer through the existing taught-answers write path of the candidate's project. `set-recall dismiss <id>` SHALL mark the group dismissed. A decided group SHALL leave the waiting list and keep its record.
@@ -60,7 +68,7 @@ On a match the hook SHALL append a candidate to the machine-local queue outside 
 - **THEN** it no longer appears in `set-recall candidates` and its record stays in the queue marked dismissed
 
 ### Requirement: Waiting candidates are visible without asking
-The doctor SHALL print one informational line with the number of waiting candidate groups and the command that lists them. It SHALL print nothing when none are waiting.
+The doctor SHALL print one informational line with the number of waiting candidate groups the default listing shows, and the command that lists them. It SHALL print nothing when none are waiting.
 
 #### Scenario: candidates waiting
 - **WHEN** two groups are waiting

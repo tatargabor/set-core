@@ -55,6 +55,10 @@
 
 - [x] 7.7 Rollout found a fail-quiet deploy defect: the "already canonical" early return did not know the two new hooks, so 43 of 50 trees got nothing. Fixed, held by `tests/unit/test_deploy_hooks_recall.py` (fails 2/2 without the fix); redeployed and read back in all 50 trees [REQ: an-owner-correction-toward-existing-automation-is-recognised-in-the-same-turn]
 
+## 8. First live collect (2026-12-05)
+
+- [x] 8.1 `set-recall collect` on the live decision log queued 327 hand answers into 321 groups; the doctor reported 321 waiting. Measured: 0 groups recurred across sessions, and the six "×2" groups were each one session's question relayed twice. The count is now distinct sessions, and a one-session relay-answer group is left out of the default list and the doctor line (`--all` lists it, the list says how many it left out); corrections still show from the first one. Held by four tests in `tests/unit/test_recall_candidates.py`, three of which fail without the fix [REQ: candidates-are-ranked-by-recurrence]
+
 ## Acceptance Criteria (from spec scenarios)
 
 ### capability-map-comes-from-a-machine-local-file
@@ -81,6 +85,8 @@
 
 ### candidates-are-ranked-by-recurrence
 - [x] AC-11: WHEN three similar corrections and one other are queued THEN the group of three is first with count 3 [REQ: candidates-are-ranked-by-recurrence, scenario: a-recurring-correction-leads]
+- [x] AC-11a: WHEN one session relayed the same question twice THEN count 1, left out by default, listed with `--all` [REQ: candidates-are-ranked-by-recurrence, scenario: a-question-relayed-twice-in-one-session]
+- [x] AC-11b: WHEN the same question was answered in two sessions THEN listed with count 2 [REQ: candidates-are-ranked-by-recurrence, scenario: a-question-answered-in-two-sessions]
 
 ### the-owner-accepts-or-dismisses-a-candidate
 - [x] AC-12: WHEN accepted with `--capability` THEN the map gains the entry, roles regenerate, group accepted [REQ: the-owner-accepts-or-dismisses-a-candidate, scenario: accept-into-the-map]

@@ -131,6 +131,46 @@ def test_same_text_in_two_projects_is_two_groups(isolated):
     assert len(cd.groups(rows)) == 2
 
 
+def _relay(i, session, text="Which store account holds the test login?", answer="the store test account"):
+    return {"id": f"r{i}", "kind": "relay-answer", "project": "p", "session": session, "ts": i,
+            "text": text, "answer": answer}
+
+
+def test_a_question_relayed_twice_in_one_session_is_not_recurrence(isolated):
+    # Measured 2026-12-05: every "×2" group of the first live collect was one session's duplicate.
+    gs = cd.groups([_relay(1, "s1"), _relay(2, "s1")], include_single=True)
+    assert len(gs) == 1 and gs[0].count == 1 and gs[0].entries == 2
+    assert cd.groups([_relay(1, "s1"), _relay(2, "s1")]) == []
+
+
+def test_a_question_answered_in_two_sessions_waits(isolated):
+    gs = cd.groups([_relay(1, "s1"), _relay(2, "s2"), _relay(3, "s3", "Pick a banner colour", "A")])
+    assert [(g.count, g.kind) for g in gs] == [(2, "relay-answer")]
+
+
+def test_a_single_correction_still_waits(isolated):
+    rows = [{"id": "c1", "kind": "correction", "project": "p", "session": "s1", "ts": 1, "text": "ne viccelj"}]
+    assert [g.count for g in cd.groups(rows)] == [1]
+
+
+def test_doctor_and_list_count_only_recurring_groups(isolated):
+    import os
+    import subprocess
+    import sys
+    for r in (_relay(1, "s1"), _relay(2, "s1"), _relay(3, "s2", "Pick a banner colour", "A")):
+        cd._append(r)
+    assert cd.waiting_count() == 0
+    repo = Path(__file__).resolve().parents[2]
+    env = dict(os.environ, XDG_DATA_HOME=os.environ["XDG_DATA_HOME"], SET_CONFIG_DIR=os.environ["SET_CONFIG_DIR"])
+    run = lambda *a: subprocess.run([sys.executable, str(repo / "bin" / "set-recall"), *a],
+                                    capture_output=True, text=True, timeout=60, env=env).stdout
+    assert "candidates" not in run("doctor")
+    out = run("candidates")
+    assert out.startswith("no recall candidates waiting") and "2 one-off relay answer group(s)" in out
+    assert "2 candidate group(s)" in run("candidates", "--all")
+    assert cd.find_group("r3") is not None
+
+
 def test_accept_capability_appends_and_leaves_the_list(isolated):
     for i in range(2):
         cd._append({"id": f"c{i}", "kind": "correction", "project": "p", "ts": i, "text": "teszt fiók belépés kézzel"})
@@ -245,8 +285,9 @@ def _git_repo(path):
 def test_accept_taught_commits_through_relay_teach(isolated):
     import subprocess
     app = _git_repo(isolated / "app")
-    cd._append({"id": "r1", "kind": "relay-answer", "project": "app", "ts": 1, "text": "Which store account?",
-                "answer": "the store test account"})
+    for i in (1, 2):  # asked in two sessions, so it is a recurring candidate
+        cd._append({"id": f"r{i}", "kind": "relay-answer", "project": "app", "session": f"s{i}", "ts": i,
+                    "text": "Which store account?", "answer": "the store test account"})
     path = cd.accept_taught(cd.groups()[0], "Which store account?", "the store test account", project_path=str(app))
     assert path.name == "auto-answer-taught.md" and "the store test account" in path.read_text()
     log = subprocess.run(["git", "-C", str(app), "log", "--format=%s", "-1", "--", str(path)],
@@ -260,7 +301,9 @@ def test_refused_taught_commit_keeps_the_group_waiting(isolated):
     hook = app / ".git" / "hooks" / "pre-commit"
     hook.write_text("#!/bin/sh\nexit 1\n")
     hook.chmod(0o755)
-    cd._append({"id": "r1", "kind": "relay-answer", "project": "app", "ts": 1, "text": "q", "answer": "a"})
+    for i in (1, 2):
+        cd._append({"id": f"r{i}", "kind": "relay-answer", "project": "app", "session": f"s{i}", "ts": i,
+                    "text": "which store account", "answer": "the store test account"})
     with pytest.raises(cd.TaughtNotCommitted):
         cd.accept_taught(cd.groups()[0], "q", "a", project_path=str(app))
     assert cd.waiting_count() == 1

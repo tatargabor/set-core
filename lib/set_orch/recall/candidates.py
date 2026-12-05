@@ -35,6 +35,11 @@ logger = logging.getLogger(__name__)
 
 TEXT_LIMIT = 600
 SIMILARITY = 0.5
+# A relay answer is a lesson only when its question comes back in another session. Measured on
+# the first live collect (2026-12-05): 327 hand answers made 321 groups, and the six groups of
+# two were each one session's question relayed twice. Counted by entries, the doctor reported
+# 321 groups waiting, and none of them was a recurring lesson.
+RELAY_MIN_SESSIONS = 2
 
 # Measured on the owner's own corrections (B-313, 21 days of transcripts), matched on folded
 # text (lower case, no diacritics), so "miért kellek én" and "miert kellek en" are one pattern.
@@ -276,7 +281,17 @@ class Group:
 
     @property
     def count(self) -> int:
+        """Occurrences: distinct sessions. An entry without a session counts on its own."""
+        return len({m.get("session") or f"#{m.get('id')}" for m in self.members})
+
+    @property
+    def entries(self) -> int:
         return len(self.members)
+
+    @property
+    def recurring(self) -> bool:
+        """A correction is the owner's own signal and always counts; a relay answer must recur."""
+        return self.kind != "relay-answer" or self.count >= RELAY_MIN_SESSIONS
 
     @property
     def first(self) -> float:
@@ -293,8 +308,12 @@ class Group:
         return (str(m.get("text") or "")[:160] + tail[:100]).replace("\n", " ")
 
 
-def groups(records: Optional[List[dict]] = None, include_decided: bool = False) -> List[Group]:
-    """Candidates grouped per project and kind by token similarity, most recurrent first."""
+def groups(records: Optional[List[dict]] = None, include_decided: bool = False,
+           include_single: bool = False) -> List[Group]:
+    """Candidates grouped per project and kind by token similarity, most recurrent first.
+
+    A relay-answer group seen in a single session is left out unless ``include_single``.
+    """
     records = read_queue() if records is None else records
     decided: Dict[str, str] = {}
     for r in records:
@@ -322,11 +341,13 @@ def groups(records: Optional[List[dict]] = None, include_decided: bool = False) 
         g.state = "waiting" if "waiting" in states else ("accepted" if "accepted" in states else "dismissed")
     if not include_decided:
         out = [g for g in out if g.state == "waiting"]
-    return sorted(out, key=lambda g: (-g.count, -g.last))
+    if not include_single:
+        out = [g for g in out if g.recurring]
+    return sorted(out, key=lambda g: (-g.count, -g.entries, -g.last))
 
 
 def find_group(gid: str) -> Optional[Group]:
-    for g in groups(include_decided=True):
+    for g in groups(include_decided=True, include_single=True):
         if g.id == gid or any(m["id"] == gid for m in g.members):
             return g
     return None
