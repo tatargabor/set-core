@@ -851,10 +851,103 @@ def probe_provider_refusal(ctx: Context) -> List[Finding]:
     return out
 
 
+# ---------------------------------------------------------------------------------------
+# dashboard-errors (B-310)
+# ---------------------------------------------------------------------------------------
+
+#: B-310, measured 2026-12-05: set-web's process went bad overnight — `EngagementStore.open`
+#: raised ImportError at a `" ".join(value.split())` line on EVERY `desks/resolve`, so every
+#: `set-fleet-ask` failed with a bare 500 for hours. Agents fell back to a plain `sac send`,
+#: which opens no engagement, so no desk was woken; the chain of waiting sessions stopped. A
+#: restart cleared it at once. The watchdog cannot hand this to set-core through
+#: `set-fleet-ask` — that is the path that is broken — so it restarts set-web itself, bounded.
+WEB_UNIT = "set-web.service"
+#: Each unhandled exception in the resolve route leaves one traceback whose frame line ends so.
+RESOLVE_FRAME = re.compile(r"in fleet_resolve_desk\s*$")
+EXC_LINE = re.compile(r"^([A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt))\b")
+DASHBOARD_WINDOW_S = 900
+DASHBOARD_MIN_ERRORS = 2
+DASHBOARD_RESTART_COOLDOWN_S = 1800
+DASHBOARD_RESTARTS_PER_DAY = 3
+KEY_DASHBOARD_RESTART = "watchdog.restart_set_web"
+
+
+def _web_journal(since: float) -> List[str]:
+    res = subprocess.run(["journalctl", "--user", "-u", WEB_UNIT, "--since", f"@{int(since)}",
+                          "-o", "cat", "--no-pager"], capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        raise OSError(f"journalctl exit {res.returncode}")
+    return res.stdout.splitlines()
+
+
+def resolve_failures(lines: List[str]) -> Tuple[int, Optional[str]]:
+    """(unhandled resolve-route errors, the last exception class seen after one) — shape only."""
+    count, last = 0, None
+    pending = False
+    for line in lines:
+        if RESOLVE_FRAME.search(line):
+            count += 1
+            pending = True
+            continue
+        if pending:
+            m = EXC_LINE.match(line.strip())
+            if m:
+                last, pending = m.group(1)[:60], False
+    return count, last
+
+
+def probe_dashboard_errors(ctx: Context, journal=_web_journal) -> List[Finding]:
+    state = ctx.state("dashboard-errors")
+    since = max(float(state.get("checked_until") or 0), ctx.now - DASHBOARD_WINDOW_S)
+    try:
+        lines = journal(since)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [unmeasured("dashboard-errors", "journalctl set-web", type(exc).__name__)]
+    state["checked_until"] = ctx.now
+    count, exc_name = resolve_failures(lines)
+    if count < DASHBOARD_MIN_ERRORS:
+        return []
+    evidence: Dict[str, Any] = {"resolve_errors": count, "window_min": int((ctx.now - since) // 60),
+                                "exception": exc_name, "restarted": False}
+    day = time.strftime("%Y-%m-%d", time.localtime(ctx.now))
+    if state.get("day") != day:
+        state["day"], state["restarts"] = day, 0
+    enabled = str(ctx.get(KEY_DASHBOARD_RESTART, default="true")).lower() not in ("false", "0", "off", "no")
+    why = None
+    if not enabled:
+        why = f"{KEY_DASHBOARD_RESTART} is off"
+    elif ctx.now - float(state.get("last_restart") or 0) < DASHBOARD_RESTART_COOLDOWN_S:
+        why = "restarted less than 30 min ago"
+    elif int(state.get("restarts") or 0) >= DASHBOARD_RESTARTS_PER_DAY:
+        why = f"{DASHBOARD_RESTARTS_PER_DAY} restarts already today"
+    if why is None:
+        try:
+            res = _systemctl("restart", WEB_UNIT)
+            ok = res.returncode == 0
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            ok, why = False, f"restart raised {type(exc).__name__}"
+        if ok:
+            state["last_restart"] = ctx.now
+            state["restarts"] = int(state.get("restarts") or 0) + 1
+            evidence["restarted"] = True
+            logger.warning("watchdog dashboard-errors: %d unhandled desk-resolve errors (%s) — restarted %s "
+                           "(%d today)", count, exc_name, WEB_UNIT, state["restarts"])
+        elif why is None:
+            why = "systemctl restart failed"
+    if why:
+        evidence["held"] = why
+        logger.warning("watchdog dashboard-errors: %d unhandled desk-resolve errors (%s) — not restarted: %s",
+                       count, exc_name, why)
+    summary = (f"set-web failed {count} desk resolution(s) with {exc_name or 'an unhandled error'}; "
+               + ("restarted it" if evidence["restarted"] else f"not restarted ({why})"))
+    return [Finding("dashboard-errors", "fail", f"unit:{WEB_UNIT}", summary[:200], evidence, owner_hint="set-core")]
+
+
 register(Probe("wake-storm", 600, probe_wake_storm, "idle sessions woken by the bus without a human prompt"))
 register(Probe("auto-clear-miss", 300, probe_auto_clear_miss, "sessions above the auto-clear threshold that never clear"))
 register(Probe("relay-hold", 300, probe_relay_hold, "relayed questions held past a bound"))
 register(Probe("permission-park", 300, probe_permission_park, "fleet agents held on a permission prompt; their requester is told"))
 register(Probe("service-health", 300, probe_service_health, "set-web, the owner, the bus, failed and inactive units"))
 register(Probe("provider-refusal", 600, probe_provider_refusal, "a model provider refusing requests (balance, rate limit)"))
+register(Probe("dashboard-errors", 300, probe_dashboard_errors, "set-web failing set-fleet-ask (desk resolve); restarts it, bounded (B-310)"))
 register(Probe("doctor-delta", 1800, probe_doctor_delta, "new fail records in set-doctor --json, module doctors included"))

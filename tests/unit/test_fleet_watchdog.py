@@ -1000,3 +1000,78 @@ def test_doctor_budget_outlasts_the_longest_module_declaration_b304(tmp_path):
     assert P.doctor_budget(env) == 300 + P.DOCTOR_MARGIN_S
     declare(5000)
     assert P.doctor_budget(env) == P.DOCTOR_TIMEOUT_MAX_S
+
+
+# --------------------------------------------------------------------------- dashboard-errors (B-310)
+RESOLVE_TB = [
+    "Traceback (most recent call last):",
+    '  File "/x/lib/set_orch/api/fleet_mandate.py", line 222, in fleet_resolve_desk',
+    '  File "/x/lib/set_orch/fleet/engagement.py", line 306, in open',
+    "ImportError: from-import-* object has no __dict__ and no __all__",
+]
+
+
+def _dash(monkeypatch, lines, *, get=None, restart_code=0):
+    calls = []
+    monkeypatch.setattr(P, "_systemctl", lambda *a: calls.append(a) or subprocess.CompletedProcess(a, restart_code, "", ""))
+    c = Context(now=NOW, get=get or cfg())
+    return c, calls, (lambda since: lines)
+
+
+def test_dashboard_errors_restarts_set_web_on_repeated_resolve_failures(monkeypatch):
+    """B-310: every set-fleet-ask failed with a bare 500; the watchdog's own dispatch path was the broken one."""
+    c, calls, journal = _dash(monkeypatch, RESOLVE_TB * 3)
+    [f] = P.probe_dashboard_errors(c, journal=journal)
+    assert calls == [("restart", "set-web.service")]
+    assert f.severity == "fail" and f.subject == "unit:set-web.service" and f.owner_hint == "set-core"
+    assert f.evidence["resolve_errors"] == 3 and f.evidence["exception"] == "ImportError" and f.evidence["restarted"] is True
+    assert "from-import" not in json.dumps(f.evidence), "the exception's message is content, never evidence"
+
+
+def test_dashboard_errors_one_failure_is_not_enough(monkeypatch):
+    c, calls, journal = _dash(monkeypatch, RESOLVE_TB)
+    assert P.probe_dashboard_errors(c, journal=journal) == [] and calls == []
+
+
+def test_dashboard_errors_handled_refusals_do_not_count(monkeypatch):
+    """A 409/429 or the handled 'unmeasured' 500 logs a line, not a traceback through the route frame."""
+    lines = ["fleet mandate api: engagement e-1 — resolution raised KeyError"] * 5
+    c, calls, journal = _dash(monkeypatch, lines)
+    assert P.probe_dashboard_errors(c, journal=journal) == [] and calls == []
+
+
+def test_dashboard_errors_cooldown_and_daily_cap_hold_the_restart(monkeypatch):
+    c, calls, journal = _dash(monkeypatch, RESOLVE_TB * 2)
+    P.probe_dashboard_errors(c, journal=journal)
+    c.now += 600
+    c.state("dashboard-errors")["checked_until"] = 0
+    [f] = P.probe_dashboard_errors(c, journal=journal)
+    assert len(calls) == 1 and f.evidence["restarted"] is False and "30 min" in f.evidence["held"]
+    st = c.state("dashboard-errors")
+    st["last_restart"], st["restarts"] = 0, 3
+    [f] = P.probe_dashboard_errors(c, journal=journal)
+    assert len(calls) == 1 and "3 restarts already today" in f.evidence["held"]
+
+
+def test_dashboard_errors_switch_off_reports_without_restarting(monkeypatch):
+    c, calls, journal = _dash(monkeypatch, RESOLVE_TB * 2, get=cfg(**{P.KEY_DASHBOARD_RESTART: "false"}))
+    [f] = P.probe_dashboard_errors(c, journal=journal)
+    assert calls == [] and f.evidence["restarted"] is False
+
+
+def test_dashboard_errors_unreadable_journal_says_so(monkeypatch):
+    c, calls, _ = _dash(monkeypatch, [])
+
+    def broken(since):
+        raise OSError("journalctl exit 1")
+    [f] = P.probe_dashboard_errors(c, journal=broken)
+    assert f.severity == "warn" and calls == []
+
+
+def test_dashboard_errors_does_not_recount_a_window_it_already_read(monkeypatch):
+    seen = []
+    c, calls, _ = _dash(monkeypatch, [])
+    P.probe_dashboard_errors(c, journal=lambda since: seen.append(since) or [])
+    c.now += 300
+    P.probe_dashboard_errors(c, journal=lambda since: seen.append(since) or [])
+    assert seen[1] == NOW, "the second read starts where the first ended"
