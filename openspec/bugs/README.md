@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-324 — a heavy run offloaded from a git worktree found no git repository on the host
+- **state:** open
+- **reported:** 2026-12-05 ~19:10 by a consumer desk over the bus, measured twice: its project check and an apply-cycle group gate (one paid group run wasted) failed on the host with `fatal: not a git repository`. Workaround used there: `SETCORE_HEAVY_RUNS_PREFER=local`.
+- **measured:** verified on the host before entering: the synced copy of a worktree holds the worktree's `.git` FILE, `gitdir: <controller checkout>/.git/worktrees/<name>`, a path that does not exist on the host. `heavy_runs.sync` rsyncs the tree with its `.git` as-is; for a main checkout `.git` is a directory and travels whole, for a worktree only the pointer travels.
+- **fail direction:** closed (the run fails loudly), but every gate that calls git fails on the host, so a worktree's heavy runs cannot leave the machine.
+- **fixed when:** a run offloaded from a worktree runs `git rev-parse HEAD` and `git status` on the host and gets the worktree's HEAD and a clean status for a clean tree. A test that fails without the fix, and that live check.
+
 ### B-323 — with the auto-answer off for an agent, a relayed question shows on the board with no text and no answer buttons
 - **state:** closed 2026-12-05 — fixed in 602e86f7 (+ dist 9d4cd4a5): the off path keeps the questions in a record with outcome `off` and no verdict. Python tests: 2 new, both fail with the call removed; 107 relay tests and 27 board tests pass. Looked at live by the owner on the next relayed question from an agent that is off (19:1x): the board showed the text and the buttons.
 - **reported:** 2026-12-05 by the owner, with a screenshot of the relay board: one row, "auto off for this agent", "The decider has no record of this call (2 question(s)), so its text is only on the channel or in the terminal" (*„megint allnak döntések sorban auto relay amit nem latok de megis varakozik"*).
