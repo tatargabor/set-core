@@ -64,7 +64,9 @@ DEFAULT_PATTERNS = (
 EXIT_NO_WAIT = 75
 SSH_OPTS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
 PROBE_TIMEOUT_S = 10
-PREPARE_MARK = ".set-heavy-prepared"
+#: Kept BESIDE the synced tree, not in it: `rsync --delete` removes what the tree does not hold, so a
+#: mark inside it vanished on every sync and every run re-ran the prepare (measured 2026-12-05).
+PREPARE_MARKS = ".set-heavy-prepared"
 
 Getter = Callable[..., Any]
 
@@ -105,6 +107,10 @@ class Host:
     platform: str = "linux"
     slots: int = HOST_DEFAULTS["slots"]
     max_load_per_core: float = HOST_DEFAULTS["max_load_per_core"]
+    #: Facts of THIS host a run needs (e.g. where its browser is: `CHROME`). Set on the host for
+    #: every run; never the caller's environment. Measured 2026-12-05: a consumer's 523 browser
+    #: tests skipped on the macOS host until `CHROME` named its Chromium.
+    env: Dict[str, str] = field(default_factory=dict)
 
 
 def hosts(get: Getter = local_config.get) -> List[Host]:
@@ -132,7 +138,9 @@ def hosts(get: Getter = local_config.get) -> List[Host]:
                             platform=str(item.get("platform") or "linux").lower(),
                             slots=max(1, int(item.get("slots") or HOST_DEFAULTS["slots"])),
                             max_load_per_core=float(item.get("max_load_per_core")
-                                                    or HOST_DEFAULTS["max_load_per_core"])))
+                                                    or HOST_DEFAULTS["max_load_per_core"]),
+                            env={str(k): str(v) for k, v in (item.get("env") or {}).items()
+                                 if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))}))
         except (TypeError, ValueError):
             logger.warning("heavy runs: host %s has a bad number; skipped", item.get("name"))
     return out
@@ -447,9 +455,11 @@ def executor_command(host: Host, rules: ProjectRules, rdir: str, rel: str, text:
     work = f"{rdir}/{rel}".rstrip("/") if rel and rel != "." else rdir
     if host.executor == "docker":
         sub = "/w" + (f"/{rel}" if rel and rel != "." else "")
-        return (f'docker run --rm --user "$(id -u):$(id -g)" -v "$HOME/{rdir}:/w" -w {shlex.quote(sub)} '
+        envs = "".join(f"-e {shlex.quote(k + '=' + v)} " for k, v in sorted(host.env.items()))
+        return (f'docker run --rm --user "$(id -u):$(id -g)" -v "$HOME/{rdir}:/w" -w {shlex.quote(sub)} {envs}'
                 f"{shlex.quote(rules.image)} sh -c {shlex.quote(text)}")  # alpine images have no bash
-    return "bash -lc " + shlex.quote(f"cd {shlex.quote(work)} && {text}")
+    exports = "".join(f"export {k}={shlex.quote(v)}; " for k, v in sorted(host.env.items()))
+    return "bash -lc " + shlex.quote(f"{exports}cd {shlex.quote(work)} && {text}")
 
 
 def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
@@ -461,7 +471,11 @@ def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
         fh.write("\n".join(ignored_list(root, run=run)) + "\n")
         excludes = fh.name
     try:
-        res = run(["rsync", "-a", "--delete", "--exclude=/.git/", f"--exclude-from={excludes}",
+        # .git travels too (measured 2026-12-05: without it 12 of 2428 tests of a consumer failed
+        # remotely that pass here — they read HEAD, the ignore rules and the history). Its pack
+        # files rarely change, so rsync moves little after the first run. Lock files are a torn
+        # moment of a concurrent local git command, never state.
+        res = run(["rsync", "-a", "--delete", "--exclude=/.git/**.lock", f"--exclude-from={excludes}",
                    "-e", "ssh " + " ".join(SSH_OPTS), root.rstrip("/") + "/", f"{host.ssh}:{rdir}/"],
                   capture_output=True, text=True, timeout=1800)
     finally:
@@ -475,8 +489,10 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
     if not rules.prepare:
         return False
     rdir = remote_dir(host, project)
-    key = lock_hash(root, rules.prepare_key)
-    seen = run(_ssh(host, f"cat {shlex.quote(rdir + '/' + PREPARE_MARK)} 2>/dev/null"),
+    # The prepare command is part of the key: a changed prepare must run even on an unchanged lockfile.
+    key = hashlib.sha256((lock_hash(root, rules.prepare_key) + "\0" + rules.prepare).encode()).hexdigest()[:16]
+    mark = f"{host.root.rstrip('/')}/{PREPARE_MARKS}/{project}"
+    seen = run(_ssh(host, f"cat {shlex.quote(mark)} 2>/dev/null"),
                capture_output=True, text=True, timeout=30)
     if seen.returncode == 0 and seen.stdout.strip() == key:
         return False
@@ -484,7 +500,7 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
     done = run(_ssh(host, executor_command(host, rules, rdir, ".", rules.prepare)), timeout=3600)
     if done.returncode != 0:
         raise TransportError(f"prepare on {host.name} failed (exit {done.returncode})")
-    run(_ssh(host, f"printf %s {shlex.quote(key)} > {shlex.quote(rdir + '/' + PREPARE_MARK)}"),
+    run(_ssh(host, f"mkdir -p {shlex.quote(os.path.dirname(mark))} && printf %s {shlex.quote(key)} > {shlex.quote(mark)}"),
         capture_output=True, text=True, timeout=30)
     return True
 

@@ -85,7 +85,7 @@ SHALL live in machine-local configuration and SHALL NOT be read from the reposit
 An offloaded run SHALL execute on the host the exact tree the caller has: every file git tracks
 or would track (`git ls-files --cached --others --exclude-standard`) as it is in the working
 tree, uncommitted changes included. It SHALL sync the tree with `rsync -a --delete` over ssh into
-the host's per-project directory, excluding `.git` and exactly what git ignores
+the host's per-project directory, `.git` included (lock files excepted: tests read HEAD and history), excluding exactly what git ignores
 (`git ls-files --others --ignored --exclude-standard --directory`, anchored at the root): what
 the tree no longer holds is deleted on the host, while ignored paths the host's prepare produced
 (such as `node_modules`) are left there. It SHALL NOT push to any git remote. When the project sets
@@ -96,7 +96,9 @@ prepare command there first. It SHALL run the command in the same relative direc
 the host's `executor`: `native` runs it in a login shell; `docker` runs it with
 `docker run --rm`, the project's `heavy_runs.image`, the synced tree bind-mounted as the working
 directory. It SHALL stream stdout and stderr and exit with the command's exit code. It SHALL NOT
-forward the caller's environment. A failure to sync, prepare or start SHALL fall back to the
+forward the caller's environment; a host entry's `env` (facts of that host, e.g. where its browser
+is) SHALL be set for every run there. The prepare SHALL be keyed by the lockfile hash AND the
+prepare command, recorded beside the synced tree (inside it `rsync --delete` would remove it). A failure to sync, prepare or start SHALL fall back to the
 local decision (a slot or waiting) and be named on stderr, never reported as a pass.
 
 #### Scenario: uncommitted work is tested
