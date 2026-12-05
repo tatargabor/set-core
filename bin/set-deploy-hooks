@@ -209,7 +209,7 @@ _merge_hooks_additively() {
        --argjson purge "$purge" \
        --argjson strip "$strip" '
         # A tree may wire a base hook from its own bin/ ("$CLAUDE_PROJECT_DIR/bin/<name>")
-        # so it does not depend on ~/.local/bin (B-320). That is the same hook as the bare
+        # so it does not depend on ~/.local/bin (B-322). That is the same hook as the bare
         # name: matched as such, and the form the tree chose is kept.
         def canon:
             sub("^\"?\\$CLAUDE_PROJECT_DIR/bin/(?<n>[^\" ]+)\"?"; "\(.n)");
@@ -354,7 +354,7 @@ fi
 
 # Is <name> wired in <event> (in an entry with <matcher>, or any entry when matcher is '')?
 # The bare name and the project-bin form ("$CLAUDE_PROJECT_DIR/bin/<name>") count as the
-# same hook (B-320) — an exact-string check appended a bare twin to set-core's own tree.
+# same hook (B-322) — an exact-string check appended a bare twin to set-core's own tree.
 _has_hook() {
     jq -e --arg ev "$1" --arg m "$2" --arg n "$3" '
         .hooks[$ev][]? | select($m == "" or .matcher == $m) | .hooks[]?

@@ -1,4 +1,4 @@
-"""B-320: a tree that wires a base hook from its own `bin/` keeps that form on every deploy.
+"""B-322: a tree that wires a base hook from its own `bin/` keeps that form on every deploy.
 
 Measured 2026-12-05: set-core's own tree wired `"$CLAUDE_PROJECT_DIR/bin/set-hook-heavy-run"`
 so the hook could not depend on `~/.local/bin`, but the deploy matched hooks by exact command
