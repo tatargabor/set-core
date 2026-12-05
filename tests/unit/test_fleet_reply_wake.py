@@ -110,6 +110,34 @@ def test_the_asker_is_found_by_its_session_suffix_when_the_seat_is_not_on_the_ro
     assert len(typed) == 1 and store.get(eid)["asker_wake"] == "woken"
 
 
+def test_a_cleared_asker_is_found_by_the_pid_that_holds_its_seat_b325(store, tmp_path, monkeypatch):
+    """B-325, measured 2026-12-05: the seat keeps the session id it enrolled with, `/clear`
+    gives the process a new one, so seat and suffix both miss and the wake said `gone` for a
+    live session (11 of 13 wake outcomes that day). The bus registry's owner pid finds it.
+    The registry shape is the one on disk: agents[<agent>].seats[<seat>].owner."""
+    import json
+    (tmp_path / "registry.json").write_text(json.dumps(
+        {"agents": {"itline-ai-plus": {"agent": "itline-ai-plus", "seats": {
+            ASKER: {"session": "a03eae5f-1111", "owner": 4242}}}}}))
+    monkeypatch.setenv("SET_AGENT_COMM_DIR", str(tmp_path))
+    cleared = row(seat="itline-ai-plus#00000000#bcf727be", session_id="bcf727be-2222",
+                  pid=4242, project="itline-ai-plus")
+    eid = answered(store)
+    out, typed = run(store, [cleared])
+    assert len(typed) == 1 and store.get(eid)["asker_wake"] == "woken"
+
+
+def test_a_reused_pid_in_another_project_is_not_the_asker_b325(store, tmp_path, monkeypatch):
+    import json
+    (tmp_path / "registry.json").write_text(json.dumps(
+        {"agents": {"itline-ai-plus": {"seats": {ASKER: {"owner": 4242}}}}}))
+    monkeypatch.setenv("SET_AGENT_COMM_DIR", str(tmp_path))
+    other = row(seat="other#11111111", session_id="11111111-3333", pid=4242, project="other")
+    eid = answered(store)
+    out, typed = run(store, [other])
+    assert typed == [] and store.get(eid)["asker_wake"] == "gone"
+
+
 def test_the_line_carries_pointers_only(store):
     eid = answered(store)
     rec = dict(store.get(eid), subject="SECRET-SUBJECT-7Q", text="SECRET-BODY-7Q",

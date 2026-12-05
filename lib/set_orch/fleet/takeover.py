@@ -320,8 +320,39 @@ def _iso_epoch(value: Any) -> Optional[float]:
         return None
 
 
-def _asker_row(asker: Optional[str], rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """The live row of the asking seat: by seat name, else by its session-id suffix (D4)."""
+def seat_owner_pid(seat: Optional[str]) -> Optional[int]:
+    """The pid of the process that holds a bus seat, from the bus registry — or None.
+
+    B-325: a seat keeps the session id it enrolled with, while `/clear` gives the same
+    process a new session id. Seat name and session suffix then both miss the asker's row,
+    and the wake records `gone` for a live session. The registry's `owner` is the claude
+    process itself, which the row carries as `pid`. Only that number is read.
+    """
+    if not seat:
+        return None
+    from .channels import resolve_store_root
+    try:
+        import json
+        with open(resolve_store_root() / "registry.json", encoding="utf-8") as fh:
+            agents = json.load(fh).get("agents") or {}
+        # Shape on disk: agents[<agent name>].seats[<seat>].owner — the agent name is the
+        # seat's part before `#`, but every agent is searched so an alias cannot hide it.
+        record = next((a["seats"][seat] for a in agents.values()
+                       if isinstance(a, dict) and isinstance(a.get("seats"), dict)
+                       and isinstance(a["seats"].get(seat), dict)), {})
+    except (OSError, ValueError, AttributeError) as exc:
+        logger.warning("fleet reply wake: bus registry unreadable for the asker lookup (%s)",
+                       type(exc).__name__)
+        return None
+    owner = record.get("owner")
+    return owner if isinstance(owner, int) and not isinstance(owner, bool) and owner > 1 else None
+
+
+def _asker_row(asker: Optional[str], rows: List[Dict[str, Any]], *,
+               owner_pid: Callable[[Optional[str]], Optional[int]] = seat_owner_pid,
+               ) -> Optional[Dict[str, Any]]:
+    """The live row of the asking seat: by seat name, else by its session-id suffix (D4),
+    else by the pid that holds the seat (B-325: the session was cleared since it enrolled)."""
     if not asker:
         return None
     for row in rows:
@@ -331,6 +362,13 @@ def _asker_row(asker: Optional[str], rows: List[Dict[str, Any]]) -> Optional[Dic
     if len(suffix) >= 8:
         for row in rows:
             if str(row.get("session_id") or "").startswith(suffix):
+                return row
+    pid = owner_pid(asker)
+    if pid is not None:
+        project = engagement_mod.project_of(asker)
+        for row in rows:
+            # The project check guards against a reused pid naming another tree's process.
+            if row.get("pid") == pid and (not row.get("project") or row.get("project") == project):
                 return row
     return None
 
