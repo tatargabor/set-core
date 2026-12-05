@@ -48,6 +48,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import local_config
 from . import engagement as engagement_mod
+from .desk import DeskRefused
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,12 @@ DEFAULT_CPU_PERCENT = 5.0
 #: restart: every desk was unsampled, so every decision fell back to movement alone, which
 #: would interrupt a long test run that writes nothing to the transcript.
 PENDING = "pending"
+
+#: A desk start refused for one of these reasons fails the same way next round: the project is
+#: not registered, archived, not on the bus, never trusted, or its root is no place to start.
+#: B-326, measured 2026-12-05: five such requests were retried every minute for up to 6.5 days.
+#: `unmeasured` is not here — it may read differently next round.
+PERMANENT_REFUSALS = ("unknown-project", "archived", "start-location", "not-on-bus", "not-trusted")
 
 NONE = "none"
 INTERRUPT = "interrupt"
@@ -613,11 +620,24 @@ class TakeoverWatch:
         for record in self.engagements.list(state="open"):
             try:
                 out.append(self._one(record))
+            except DeskRefused as exc:
+                out.append(self._refused(record, exc))
             except Exception as exc:  # noqa: BLE001 — one engagement must not end the round
                 logger.warning("fleet takeover: engagement %s — the round raised %s",
                                record["id"], type(exc).__name__)
                 out.append({"id": record["id"], "decision": "error", "why": type(exc).__name__})
         return out
+
+    def _refused(self, record: Dict[str, Any], exc: DeskRefused) -> Dict[str, Any]:
+        """A refused desk start: permanent → the request fails with the reason; else retried."""
+        if exc.reason in PERMANENT_REFUSALS:
+            self.engagements.mark_refused(record["id"], exc.reason)
+            logger.warning("fleet takeover: %s failed — desk start refused for project %s (%s: %s)",
+                           record["id"], record.get("project"), exc.reason, exc.detail or exc.reason)
+            return {"id": record["id"], "decision": "failed", "why": exc.reason}
+        logger.warning("fleet takeover: engagement %s — desk start refused (%s: %s); next round",
+                       record["id"], exc.reason, exc.detail or exc.reason)
+        return {"id": record["id"], "decision": "error", "why": exc.reason}
 
     def _one(self, record: Dict[str, Any]) -> Dict[str, Any]:
         if _unclaimed(record):
@@ -676,15 +696,16 @@ class TakeoverWatch:
             "room": record.get("room"), "ts": record.get("ts"), "asker": record.get("asker"),
             "from_seat": None, "from_session": None, "engagement_id": record["id"],
         }
-        logger.info("fleet takeover: %s -> start (unclaimed for %.0f s; project %s has no live desk)",
-                    record["id"], now - started, record.get("project"))
         already = self._started.get(record["project"])
         if already is not None:
             self.engagements.assign_desk(record["id"], label=already.label, seat=already.seat,
                                          mandate_id=already.mandate_id)
             logger.info("fleet takeover: %s -> assign (desk %s started this round)", record["id"], already.label)
             return {**result, "decision": ASSIGN, "why": "started-this-round", "desk": already.label}
+        # B-326: logged after the start, so a refused start is never read as one.
         desk = self.start_desk(record["project"], requested_by=record.get("asker"), takeover=takeover)
+        logger.info("fleet takeover: %s -> start (unclaimed for %.0f s; project %s had no live desk)",
+                    record["id"], now - started, record.get("project"))
         self._started[record["project"]] = desk
         self.engagements.assign_desk(record["id"], label=desk.label, seat=desk.seat,
                                      mandate_id=desk.mandate_id)

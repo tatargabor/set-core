@@ -346,3 +346,55 @@ def test_the_desk_that_answered_first_is_still_recorded(tmp_path):
     w.run()
     rec = f.engagements.get(f.eid)
     assert rec["state"] == "answered" and rec["desk_seat"] == "beta#0000eeee"
+
+
+# -- B-326: a desk start refused for good ends the request instead of retrying it forever --
+
+
+def _refusing(f, reason):
+    from set_orch.fleet.desk import DeskRefused
+    w = f.watch([])
+    calls = []
+
+    def refuse(project, *, requested_by, takeover):
+        calls.append(project)
+        raise DeskRefused(reason, f"{project}: {reason}")
+
+    w.start_desk = refuse
+    return w, calls
+
+
+def test_a_permanently_refused_start_fails_the_request_with_its_reason_b326(tmp_path):
+    f = Fakes(tmp_path)
+    f.now = NOW + 300
+    w, calls = _refusing(f, "unknown-project")
+    out = w.run()
+    assert out[0] == {"id": f.eid, "decision": "failed", "why": "unknown-project"}
+    rec = f.engagements.get(f.eid)
+    assert rec["state"] == "failed" and rec["reason"] == "unknown-project"
+    # The next round does not try again.
+    f.now += 60
+    assert w.run() == [] and len(calls) == 1
+
+
+def test_an_unmeasured_refusal_stays_open_for_the_next_round_b326(tmp_path):
+    f = Fakes(tmp_path)
+    f.now = NOW + 300
+    w, calls = _refusing(f, "unmeasured")
+    out = w.run()
+    assert out[0] == {"id": f.eid, "decision": "error", "why": "unmeasured"}
+    assert f.engagements.get(f.eid)["state"] == "open"
+    f.now += 60
+    w.run()
+    assert len(calls) == 2
+
+
+def test_a_refused_start_is_not_logged_as_a_start_b326(tmp_path, caplog):
+    f = Fakes(tmp_path)
+    f.now = NOW + 300
+    w, _ = _refusing(f, "not-on-bus")
+    with caplog.at_level("INFO", logger="set_orch.fleet.takeover"):
+        w.run()
+    text = caplog.text
+    assert "-> start" not in text
+    assert "not-on-bus" in text

@@ -438,6 +438,13 @@ class EngagementStore:
         return self._transition(engagement_id, ("resolving",), state="failed",
                                 reason=reason, closed_at=self._clock())
 
+    def mark_refused(self, engagement_id: str, reason: str) -> Optional[Dict[str, Any]]:
+        """An open request whose desk can never be started ends `failed` with the reason (B-326)."""
+        if reason not in FAIL_CLASSES:
+            raise EngagementError(f"unknown failure class: {reason!r}", "unknown-reason")
+        return self._transition(engagement_id, ("open",), state="failed",
+                                reason=reason, closed_at=self._clock())
+
     def withdraw(self, engagement_id: str) -> Optional[Dict[str, Any]]:
         return self._transition(engagement_id, LIVE_STATES + ("held",), state="withdrawn",
                                 closed_at=self._clock())
