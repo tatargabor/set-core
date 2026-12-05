@@ -74,6 +74,15 @@ Nothing is read from the repository: a repository could otherwise send itself el
 common case costs one cheap measurement. Under saturation it refuses a direct heavy command
 with the exact `set-run-heavy -- <command>` to run instead; any error inside the gate allows.
 
+**D8 — A run has a time limit, and a stop is a process-group stop, remote included** (added
+2026-12-05, after a live run). A consumer's browser tests hung on the macOS host; the run held the
+host's slot with no end, and killing the runner left every remote worker running, because an ssh
+without a terminal passes no signal on. sshd starts each command as a new session's leader, so the
+remote tree shares one pgid; the runner records it beside the synced trees and stops it over a
+second connection. The alternative, `ssh -tt` (a terminal, so the hangup reaches the remote),
+was rejected: a pty rewrites the output (CRLF) and binds stdin. The default limit, 3600 s, is ten
+times the longest suite measured here (365 s); a project with a longer one sets its own.
+
 ## Risks / Trade-offs
 
 - [A remote run differs from a local one (platform, runtime version)] → platforms are declared

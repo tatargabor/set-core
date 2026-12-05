@@ -22,14 +22,17 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -47,6 +50,9 @@ DEFAULTS: Dict[str, Any] = {
     "local_slots": 2,
     "cpus_per_slot": 8,
     "wait_poll_s": 30,
+    #: A run that passes this many seconds is stopped (0 = no limit). Measured 2026-12-05: browser
+    #: tests that hung on a host held its slot with no end; per project with `--project`.
+    "max_run_s": 3600,
 }
 HOST_DEFAULTS: Dict[str, Any] = {"root": "set-offload", "executor": "native", "slots": 2,
                                  "max_load_per_core": 0.7}
@@ -62,6 +68,14 @@ DEFAULT_PATTERNS = (
     r"(^|[\s;&|(])(python3?\s+-m\s+)?pytest\b",
 )
 EXIT_NO_WAIT = 75
+EXIT_TIMEOUT = 124  # what timeout(1) returns
+EXIT_INTERRUPTED = 130
+STOP_GRACE_S = 10
+PREPARE_LIMIT_S = 3600
+#: Beside the synced trees: one file per running remote command holding its process group, so a
+#: stop reaches the whole remote tree. Measured 2026-12-05: killing the local runner left every
+#: remote test worker running — an ssh without a terminal does not pass the signal on.
+RUN_GROUPS = ".set-heavy-runs"
 SSH_OPTS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
 PROBE_TIMEOUT_S = 10
 #: Kept BESIDE the synced tree, not in it: `rsync --delete` removes what the tree does not hold, so a
@@ -78,6 +92,18 @@ def _num(get: Getter, key: str, project: Optional[str] = None) -> float:
     except (TypeError, ValueError):
         logger.warning("heavy runs: %s%s=%r is not a number; using %s", K, key, raw, DEFAULTS[key])
         return float(DEFAULTS[key])
+
+
+def run_limit(get: Getter, project: Optional[str] = None) -> Optional[float]:
+    """`heavy_runs.max_run_s` as a wait timeout: None for 0 (no limit) and for a value that is not
+    a positive finite number — a typo must not stop every run at once."""
+    value = _num(get, "max_run_s", project)
+    if value == 0:
+        return None
+    if not math.isfinite(value) or value < 0:
+        logger.warning("heavy runs: %smax_run_s=%r is not a positive number; no limit", K, value)
+        return None
+    return value
 
 
 def _truthy(value: Any) -> bool:
@@ -413,21 +439,99 @@ def shell_text(argv: Sequence[str]) -> str:
     return argv[0] if len(argv) == 1 else shlex.join(argv)
 
 
-def run_local(argv: Sequence[str], cpus: Optional[List[int]], popen=subprocess.Popen) -> int:
+def install_stop_signals() -> None:
+    """SIGTERM and SIGHUP stop a run the way Ctrl-C does, so the run's tree is stopped with it.
+
+    Without this a runner killed by its agent's session ended at once and left its command running."""
+    def stop(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+
+
+@contextmanager
+def shielded():
+    """A second Ctrl-C/TERM/HUP while a stop is under way must not abandon it half done."""
+    sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    try:
+        old = [signal.signal(s, signal.SIG_IGN) for s in sigs]
+    except ValueError:  # not the main thread: nothing to shield
+        yield
+        return
+    try:
+        yield
+    finally:
+        for s, h in zip(sigs, old):
+            signal.signal(s, h)
+
+
+def _limit_text(limit: Optional[float]) -> str:
+    return f"its limit of {limit:.0f} s (heavy_runs.max_run_s)"
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop_group(proc, grace: Optional[float] = None) -> None:
+    """TERM the process group the command leads; KILL it if any member is left after `grace`.
+
+    The group is polled, not the leader: the shell dies on TERM at once while a worker that
+    ignores TERM lives on, and waiting on the leader alone would never send it the KILL."""
+    grace = STOP_GRACE_S if grace is None else grace
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+        logger.info("heavy runs: sent SIGTERM to process group %d", pgid)
+    except ProcessLookupError:
+        pass
+    end = time.monotonic() + grace
+    while _group_alive(pgid) and time.monotonic() < end:
+        proc.poll()  # reap the leader so it does not linger as a zombie member
+        time.sleep(0.1)
+    if _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+            logger.warning("heavy runs: process group %d outlived SIGTERM by %s s; sent SIGKILL", pgid, grace)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        logger.warning("heavy runs: leader pid %d did not exit after SIGKILL", pgid)
+
+
+def run_local(argv: Sequence[str], cpus: Optional[List[int]], popen=subprocess.Popen,
+              limit: Optional[float] = None) -> int:
     def pin():
         if cpus and hasattr(os, "sched_setaffinity"):
             os.sched_setaffinity(0, cpus)
     args = ["bash", "-c", argv[0]] if len(argv) == 1 else list(argv)
     try:
-        proc = popen(args, preexec_fn=pin)
+        # Its own process group: a stop must reach the test workers, not only the shell.
+        proc = popen(args, preexec_fn=pin, start_new_session=True)
     except OSError as exc:
         print(f"set-run-heavy: cannot start the command ({type(exc).__name__})", file=sys.stderr)
         return 127
     try:
-        return proc.wait()
+        return proc.wait(timeout=limit or None)
+    except subprocess.TimeoutExpired:
+        with shielded():  # first: a second signal while stopping must not abandon the stop
+            print(f"set-run-heavy: the run passed {_limit_text(limit)}; stopping it", file=sys.stderr)
+            logger.warning("heavy runs: local run pid %d passed %s s; stopping its group", proc.pid, limit)
+            stop_group(proc)
+        return EXIT_TIMEOUT
     except KeyboardInterrupt:
-        proc.terminate()
-        return proc.wait()
+        with shielded():
+            logger.info("heavy runs: local run pid %d interrupted; stopping its group", proc.pid)
+            stop_group(proc)
+        return EXIT_INTERRUPTED
 
 
 class TransportError(Exception):
@@ -450,13 +554,24 @@ def ignored_list(root: str, run=subprocess.run) -> List[str]:
     return ["/" + p for p in res.stdout.split("\0") if p]
 
 
-def executor_command(host: Host, rules: ProjectRules, rdir: str, rel: str, text: str) -> str:
-    """The remote shell command that runs `text` in `rdir/rel` through the host's executor."""
+def _home_path(path: str) -> str:
+    """A host path for a double-quoted shell word: relative paths are under $HOME (as ssh and rsync
+    read them), an absolute one is itself — `$HOME//srv/x` would mount an empty directory."""
+    return path if path.startswith("/") else f"$HOME/{path}"
+
+
+def executor_command(host: Host, rules: ProjectRules, rdir: str, rel: str, text: str,
+                     name: Optional[str] = None) -> str:
+    """The remote shell command that runs `text` in `rdir/rel` through the host's executor.
+
+    `name` names the docker container so a stop can `docker kill` it; `--init` makes a signal the
+    container gets end the command instead of being ignored by a shell running as PID 1."""
     work = f"{rdir}/{rel}".rstrip("/") if rel and rel != "." else rdir
     if host.executor == "docker":
         sub = "/w" + (f"/{rel}" if rel and rel != "." else "")
         envs = "".join(f"-e {shlex.quote(k + '=' + v)} " for k, v in sorted(host.env.items()))
-        return (f'docker run --rm --user "$(id -u):$(id -g)" -v "$HOME/{rdir}:/w" -w {shlex.quote(sub)} {envs}'
+        named = f"--init --name {shlex.quote(name)} " if name else ""
+        return (f'docker run --rm {named}--user "$(id -u):$(id -g)" -v "{_home_path(rdir)}:/w" -w {shlex.quote(sub)} {envs}'
                 f"{shlex.quote(rules.image)} sh -c {shlex.quote(text)}")  # alpine images have no bash
     exports = "".join(f"export {k}={shlex.quote(v)}; " for k, v in sorted(host.env.items()))
     return "bash -lc " + shlex.quote(f"{exports}cd {shlex.quote(work)} && {text}")
@@ -484,7 +599,8 @@ def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
         raise TransportError(f"rsync to {host.name} failed (exit {res.returncode})")
 
 
-def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subprocess.run) -> bool:
+def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subprocess.run,
+            popen=subprocess.Popen) -> bool:
     """Run the project's prepare on the host when the lockfiles changed. True when it ran."""
     if not rules.prepare:
         return False
@@ -497,21 +613,119 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
     if seen.returncode == 0 and seen.stdout.strip() == key:
         return False
     print(f"set-run-heavy: preparing {project} on {host.name} (lockfiles changed)", file=sys.stderr)
-    done = run(_ssh(host, executor_command(host, rules, rdir, ".", rules.prepare)), timeout=3600)
-    if done.returncode != 0:
-        raise TransportError(f"prepare on {host.name} failed (exit {done.returncode})")
+    tag = run_tag(project) + "-prepare"
+    try:
+        code = run_grouped(host, tag, executor_command(host, rules, rdir, ".", rules.prepare, name=tag),
+                           run=run, popen=popen, limit=PREPARE_LIMIT_S)
+    except RunLimit:
+        raise TransportError(f"prepare on {host.name} passed {PREPARE_LIMIT_S} s and was stopped")
+    if code != 0:
+        raise TransportError(f"prepare on {host.name} failed (exit {code})")
     run(_ssh(host, f"mkdir -p {shlex.quote(os.path.dirname(mark))} && printf %s {shlex.quote(key)} > {shlex.quote(mark)}"),
         capture_output=True, text=True, timeout=30)
     return True
 
 
+def run_tag(project: str) -> str:
+    """A name for one remote run, valid as a file name and as a docker container name."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "-", project).strip("-.") or "run"
+    return f"set-heavy-{safe}-{os.getpid()}-{int(time.time())}"
+
+
+def grouped_command(host: Host, tag: str, cmd: str) -> str:
+    """`cmd` behind a record of its process group, removed when it ends — in bash, whatever the
+    login shell is.
+
+    sshd starts the command as the leader of a new session, so its pgid is the whole remote tree
+    (measured 2026-12-05 on macOS: zsh execs the `bash -lc`, every worker shares the pgid). A run
+    whose group cannot be recorded does not start: it could never be stopped."""
+    groups = _home_path(f"{host.root.rstrip('/')}/{RUN_GROUPS}")
+    mark = f'"{groups}/{tag}"'
+    script = (f'mkdir -p "{groups}" && ps -o pgid= -p $$ | tr -d " " > {mark} '
+              f'|| {{ echo "set-run-heavy: cannot record the run\'s process group on this host" >&2; exit 125; }}; '
+              f"{cmd}; rc=$?; rm -f {mark}; exit $rc")
+    return "bash -c " + shlex.quote(script)
+
+
+def stop_remote(host: Host, tag: str, run=subprocess.run, grace: Optional[float] = None) -> bool:
+    """TERM the recorded process group on the host; KILL it if any member is left after `grace`.
+    True when the host confirmed the stop."""
+    grace = STOP_GRACE_S if grace is None else grace
+    mark = f'"{_home_path(host.root.rstrip("/") + "/" + RUN_GROUPS)}/{tag}"'
+    dock = f"docker kill {shlex.quote(tag)} >/dev/null 2>&1; " if host.executor == "docker" else ""
+    ticks = max(1, int(grace * 10))
+    script = (f"{dock}g=$(cat {mark} 2>/dev/null); "
+              f'if [ -n "$g" ]; then kill -TERM -- -"$g" 2>/dev/null; '
+              f'for ((i = 0; i < {ticks}; i++)); do kill -0 -- -"$g" 2>/dev/null || break; sleep 0.1; done; '
+              f'kill -KILL -- -"$g" 2>/dev/null; fi; rm -f {mark}; exit 0')
+    # In bash, whatever the login shell: measured 2026-12-05, a group kill is spelled differently
+    # by dash (no `--`), macOS sh (no `-s TERM -<pgid>`), and bash/zsh — only bash is on every host.
+    try:
+        res = run(_ssh(host, "bash -c " + shlex.quote(script)), capture_output=True, text=True, timeout=grace + 30)
+        failed = None if res.returncode == 0 else f"exit {res.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        failed = type(exc).__name__
+    if failed:  # the script itself always exits 0: a failure is ssh's, the host was not reached
+        print(f"set-run-heavy: could not stop the run on {host.name} ({failed}); its process group "
+              f"is recorded in {host.root.rstrip('/')}/{RUN_GROUPS}/{tag} there", file=sys.stderr)
+        logger.warning("heavy runs: stop of %s on %s failed (%s)", tag, host.name, failed)
+        return False
+    logger.info("heavy runs: stopped run %s on %s", tag, host.name)
+    return True
+
+
+class RunLimit(Exception):
+    """A grouped remote command passed its limit and was stopped."""
+
+
+def run_grouped(host: Host, tag: str, cmd: str, *, run=subprocess.run, popen=subprocess.Popen,
+                limit: Optional[float] = None) -> int:
+    """Run `cmd` on the host with its process group recorded; its exit code.
+
+    Past `limit` the remote tree is stopped and RunLimit raised; an interrupt stops it and
+    re-raises; a lost connection (ssh's own exit 255) sends the stop too, because the command
+    may still run there (a command that itself exits 255 only costs a stop that finds nothing)."""
+    proc = popen(_ssh(host, grouped_command(host, tag, cmd)))
+    try:
+        code = proc.wait(timeout=limit or None)
+    except subprocess.TimeoutExpired:
+        with shielded():  # first: a second signal while stopping must not abandon the stop
+            print(f"set-run-heavy: the run on {host.name} passed {_limit_text(limit)}; stopping it", file=sys.stderr)
+            logger.warning("heavy runs: run %s on %s passed %s s; stopping it", tag, host.name, limit)
+            stop_remote(host, tag, run=run)
+            proc.terminate()
+            proc.wait()
+        raise RunLimit(tag)
+    except KeyboardInterrupt:
+        with shielded():
+            logger.info("heavy runs: run %s on %s interrupted; stopping it", tag, host.name)
+            stop_remote(host, tag, run=run)
+            proc.terminate()
+            proc.wait()
+        raise
+    if code == 255:
+        stop_remote(host, tag, run=run)
+    return code
+
+
 def run_remote(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
-               run=subprocess.run) -> int:
-    """Sync, prepare if needed, run; the command's exit code. TransportError before it started."""
+               run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
+    """Sync, prepare if needed, run; the command's exit code. TransportError before it started.
+
+    124 when the run passed `limit`, 130 when interrupted — the remote tree is stopped in both."""
     sync(host, project, root, run=run)
-    prepare(host, project, root, rules, run=run)
-    cmd = executor_command(host, rules, remote_dir(host, project), rel, shell_text(argv))
-    return run(_ssh(host, cmd)).returncode
+    try:
+        prepare(host, project, root, rules, run=run, popen=popen)
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+    tag = run_tag(project)
+    cmd = executor_command(host, rules, remote_dir(host, project), rel, shell_text(argv), name=tag)
+    try:
+        return run_grouped(host, tag, cmd, run=run, popen=popen, limit=limit)
+    except RunLimit:
+        return EXIT_TIMEOUT
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
 
 
 # --------------------------------------------------------------------------- ledger
@@ -547,7 +761,7 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
             logger.info("heavy runs: %s runs locally in slot %d", project, d.slot.index)
             began = clock()
             try:
-                code = local(argv, cpus)
+                code = local(argv, cpus, limit=run_limit(get, project))
             finally:
                 d.slot.release()
             record({"at": began, "project": project, "where": "local", "wait_s": round(began - start, 1),
@@ -557,7 +771,8 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
             print(f"set-run-heavy: this machine is busy ({d.why}); running on {d.host.name}", file=sys.stderr)
             began = clock()
             try:
-                code = remote(d.host, project, root, rel, argv, project_rules(project, get))
+                code = remote(d.host, project, root, rel, argv, project_rules(project, get),
+                              limit=run_limit(get, project))
             except (TransportError, OSError, subprocess.TimeoutExpired) as exc:
                 print(f"set-run-heavy: offload to {d.host.name} failed: {exc or type(exc).__name__}; "
                       f"back to the local decision", file=sys.stderr)

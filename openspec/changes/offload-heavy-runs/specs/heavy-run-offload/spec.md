@@ -144,3 +144,36 @@ contain the command text, its output or the environment.
 #### Scenario: an offloaded run is recorded
 - **WHEN** a run finishes on a host with exit code 0 after 40 seconds
 - **THEN** the ledger has one entry naming the host, 40 s and exit 0, and no command text
+
+### Requirement: A run is bounded in time, and a stop reaches its whole tree
+A run SHALL be stopped when it passes `heavy_runs.max_run_s` seconds (default 3600; per project
+with `--project`; 0 means no limit; a negative or non-finite value means no limit and is logged),
+and the runner SHALL exit 124 and say so on stderr. When the
+runner is interrupted — Ctrl-C, SIGTERM or SIGHUP — it SHALL stop the run and exit 130. A stop SHALL
+reach the command's whole process tree, not only its shell: a local run is started in its own
+process group and the group is sent TERM, then KILL if any member of the group — not only its
+leader — is left after a grace period. A remote run SHALL record
+its process group in a file beside the synced trees (`<root>/.set-heavy-runs/<run>`), removed when
+the command ends; a command whose group cannot be recorded SHALL NOT start (exit 125). A stop SHALL
+send TERM, then KILL if the group is not empty after the grace period, over a second ssh
+connection; the run and the stop SHALL run in `bash` whatever the host's login shell. A stop that
+cannot reach the host SHALL say so on stderr and name the record. The prepare command SHALL run the
+same way, with its own limit; a prepare stopped at it is a transport failure. A docker run SHALL be started with `--init` and a name, and
+a stop SHALL also `docker kill` it. When ssh itself fails (exit 255) the runner SHALL send the stop,
+because the command may still run on the host.
+
+#### Scenario: a hung remote run
+- **WHEN** a run on a host passes its limit
+- **THEN** the runner exits 124 and no process of that run is left on the host
+
+#### Scenario: the runner is terminated
+- **WHEN** the runner gets SIGTERM while its command runs on a host
+- **THEN** it exits 130 and no process of that run is left on the host, and the host slot is free
+
+#### Scenario: a local run's workers
+- **WHEN** a local run that started worker processes passes its limit
+- **THEN** the workers are stopped too, not only the shell that started them
+
+#### Scenario: no limit
+- **WHEN** `heavy_runs.max_run_s` is 0
+- **THEN** the run is never stopped for its duration

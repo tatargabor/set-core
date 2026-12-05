@@ -7,7 +7,9 @@
 
 With room here it runs in a local slot on its own CPU set. When this machine is saturated it
 offloads to a registered host the project opted into, or waits. Exit code = the command's;
-75 with --no-wait when there is no room. Configuration: `set-config set heavy_runs.<key> …`.
+75 with --no-wait when there is no room; 124 when the run passed heavy_runs.max_run_s (default
+3600 s, 0 = none) and was stopped; 130 when interrupted (Ctrl-C, SIGTERM, SIGHUP) — the whole
+command tree is stopped, on a host too. Configuration: `set-config set heavy_runs.<key> …`.
 """
 from __future__ import annotations
 
@@ -62,7 +64,12 @@ def main(argv: list) -> int:
     if not command:
         print("set-run-heavy: no command (usage: set-run-heavy [--local] [--no-wait] -- <command>)", file=sys.stderr)
         return 2
-    return hr.run_heavy(command, local_only=local_only, no_wait=no_wait)
+    hr.install_stop_signals()
+    try:
+        return hr.run_heavy(command, local_only=local_only, no_wait=no_wait)
+    except KeyboardInterrupt:  # interrupted while waiting for room: nothing of ours is running
+        print("set-run-heavy: interrupted", file=sys.stderr)
+        return hr.EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":
