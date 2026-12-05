@@ -811,11 +811,33 @@ def saturated(get: Getter = local_config.get, machine: Callable[[], Machine] = m
 RUNNER = re.compile(r"(^|[\s;&|(])set-run-heavy\b")
 
 
+_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+
+
+def without_heredoc_bodies(command: str) -> str:
+    """The command with every heredoc body removed: a body is data handed to a program, not a
+    command. Measured 2026-12-05: a handoff note and a spec file written through `cat <<'EOF'` were
+    refused because their text named a test runner."""
+    lines = command.split("\n")
+    out: List[str] = []
+    pending: List[str] = []
+    for line in lines:
+        if pending:
+            if line.strip() == pending[0]:
+                pending.pop(0)
+                out.append(line)
+            continue
+        out.append(line)
+        pending = [m.group(2) for m in _HEREDOC.finditer(line)]
+    return "\n".join(out)
+
+
 def gate(command: str, get: Getter = local_config.get, sat: Callable[[], Optional[str]] = None) -> Optional[str]:
     """The refusal text for a direct heavy command while the machine is saturated, else None."""
     if not command or RUNNER.search(command):
         return None
-    if not any(p.search(command) for p in patterns(get)):
+    code = without_heredoc_bodies(command)
+    if not any(p.search(code) for p in patterns(get)):
         return None
     why = (sat or (lambda: saturated(get)))()
     if not why:

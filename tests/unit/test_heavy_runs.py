@@ -245,6 +245,17 @@ def test_the_gate_lets_the_runner_and_light_commands_through():
     assert hr.gate("python -m pytest tests/unit -q", get=cfg(), sat=sat)
 
 
+def test_the_gate_ignores_heredoc_bodies_but_not_the_command_around_them():
+    """Measured 2026-12-05: two `cat <<'EOF'` writes were refused because the text named a test runner."""
+    sat = lambda: "busy"  # noqa: E731
+    note = "cat >> notes.md <<'EOF'\nran python -m pytest tests/unit; pytest-qt removed\nEOF\necho done"
+    assert hr.gate(note, get=cfg(), sat=sat) is None
+    two = "cat > a <<EOF\nnpm test\nEOF\ncat > b <<-\"END\"\n\tpytest\nEND"
+    assert hr.gate(two, get=cfg(), sat=sat) is None
+    after = "cat > a <<'EOF'\nnothing\nEOF\nnpm test"
+    assert hr.gate(after, get=cfg(), sat=sat)  # the command after the body is still a command
+
+
 def test_the_gate_script_fails_open_on_bad_input():
     root = Path(hr.__file__).parents[2]
     res = subprocess.run([str(root / "bin" / "set-hook-heavy-run")], input="not json", text=True, capture_output=True)
