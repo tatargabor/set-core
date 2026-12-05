@@ -733,6 +733,12 @@ def tracked_files(cwd):
     return [f for f in out.split("\0") if f]
 
 
+# How far around a match a `literal:` allow entry is looked for (B-315).
+# Line-local on purpose: on a long line the whole line would let one allowed
+# name silence an unrelated finding thousands of characters away.
+ALLOW_WINDOW = 160
+
+
 def _scan_pairs(pairs, path, checks, findings):
     """Match every check against (line number, text) pairs of one path.
 
@@ -746,9 +752,15 @@ def _scan_pairs(pairs, path, checks, findings):
         for label, rx in checks:
             m = rx.search(line)
             if m:
+                # `context` is the window a `literal:` allow entry is matched
+                # in. `text` is only the line's head, so on a long line an
+                # allowed name next to a match deep in the line was never seen
+                # (a one-line JSON bundle failed although its name was allowed).
                 findings.append({
                     "category": label, "file": path, "line": lineno,
                     "value": m.group(0), "text": line.strip()[:160],
+                    "context": line[max(0, m.start() - ALLOW_WINDOW):
+                                    m.end() + ALLOW_WINDOW],
                 })
                 break
 
@@ -1463,7 +1475,8 @@ def main():
                       if a.startswith("literal:")}
     if allow_literals:
         findings = [f for f in findings
-                    if not any(a in f["text"].lower() for a in allow_literals)]
+                    if not any(a in (f.get("context") or f["text"]).lower()
+                               for a in allow_literals)]
 
     # --- what actually blocks --------------------------------------------
     enforceable = [f for f in findings

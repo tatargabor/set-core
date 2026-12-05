@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-315 — a `literal:` allow entry was matched only against a line's first 160 characters, so it missed a name deep in a long line and could silence a far-away finding
+- **state:** fixed 2026-12-05 (this commit): a line finding carries a `context` window of 160 characters either side of its match, and a `literal:` entry is matched there. Findings without a line (paths, commit and tag messages) keep their old text. Tests `test_a_literal_is_seen_next_to_a_match_deep_in_a_long_line` and `test_on_a_long_line_a_far_away_literal_does_not_silence` both fail on the old scanner (2 failed) and pass with the fix. `tests/unit/test_leakscan.py`: 133 passed. `--tree` on set-core: 175 findings and 77 blocking with both the old and the new scanner.
+- **reported:** 2026-12-05 by a consumer desk over the bus. Verified in the code before entering: `_scan_pairs` stored `line.strip()[:160]` as `text`, and the allow filter matched `literal:` entries against `text`.
+- **measured:** by the reporter, a generated one-line JSON bundle (142 KB) carrying an allowed company name failed as env-marker although its `literal:` entry was present. Here, the first test reproduces it: a 600-character pad before the name.
+- **fail direction:** both. Closed: an allowed value deep in a long line blocked. Open: a literal in the first 160 characters silenced a finding anywhere in the line, up to 4 000 characters away. The second test holds the open half.
+- **fixed when:** a literal next to a match deep in a line silences it, and one far from the match does not. Held by the two tests above.
+
 ### B-314 — the heavy-run gate refused harmless commands whose heredoc BODY named a test runner
 - **state:** fixed 2026-12-05 (this commit): `heavy_runs.without_heredoc_bodies` drops every heredoc body before the gate matches; the command around the body is still matched. Test `test_the_gate_ignores_heredoc_bodies_but_not_the_command_around_them` fails with the stripping mutated away (1 failed) and passes with it; the file: 39 passed.
 - **reported:** 2026-12-05 by set-core's own session, twice within minutes, while the machine was saturated.

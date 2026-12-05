@@ -470,6 +470,27 @@ class TestDeliberateExceptionsAreRecorded:
         assert r.returncode == 1, "an unrelated literal opened the gate"
         assert "env-marker" in r.stderr
 
+    def test_a_literal_is_seen_next_to_a_match_deep_in_a_long_line(
+            self, identity_repo):
+        # B-315: the allow literal was matched only against the line's first
+        # 160 characters, so a one-line bundle carrying an allowed name past
+        # that point failed although the entry was written for it.
+        stage(identity_repo, "bundle.json",
+              '{"pad": "' + "x" * 600 + '", "by": "Ada Lovelace"}\n')
+        r = run_scan(identity_repo, "--staged", allow="literal:ada lovelace\n")
+        assert r.returncode == 0, r.stderr
+
+    def test_on_a_long_line_a_far_away_literal_does_not_silence(
+            self, identity_repo):
+        # The window stays line-LOCAL: an allowed phrase thousands of
+        # characters away from the match does not open the gate.
+        stage(identity_repo, "bundle.json",
+              '{"note": "a clean line", "pad": "' + "x" * 1500
+              + '", "by": "Ada Lovelace"}\n')
+        r = run_scan(identity_repo, "--staged", allow="literal:a clean line\n")
+        assert r.returncode == 1, "a literal far from the match opened the gate"
+        assert "env-marker" in r.stderr
+
 
 class TestAGapInTheEnvironmentIsAnnounced:
     def test_unset_git_identity_is_a_loud_partial_blindness_not_a_clean(
