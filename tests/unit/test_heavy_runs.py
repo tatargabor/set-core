@@ -8,6 +8,7 @@ under test. The live checks (Mac mini over ssh, Docker) are recorded in the chan
 from __future__ import annotations
 
 import json
+import re
 import os
 import subprocess
 import sys
@@ -379,6 +380,11 @@ def test_a_terminated_runner_stops_its_local_tree(tmp_path, monkeypatch):
     assert _wait_gone(_read_pid(pidf))
 
 
+def _registered_as(monkeypatch, name):
+    """The tree under test is the project's registered checkout, so its synced copy is `<name>`."""
+    monkeypatch.setattr(hr, "_registered", lambda root, registry=None: name)
+
+
 def _fake_host(tmp_path):
     """`ssh host CMD` replaced by a new session running CMD — what sshd does — with an absolute root."""
     host = hr.Host(name="mini", ssh="x", root=str(tmp_path / "offload"))
@@ -396,6 +402,7 @@ def _fake_host(tmp_path):
 def test_a_remote_run_past_its_limit_stops_the_remote_tree(tmp_path, monkeypatch, capsys):
     """Measured 2026-12-05: hung browser tests held a host with no end, and killing the runner
     left every remote worker running. The stop goes over a second connection to the recorded group."""
+    _registered_as(monkeypatch, "proj")  # the copy is the registered checkout's: offload/proj
     host, popen, run = _fake_host(tmp_path)
     monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
     monkeypatch.setattr(hr, "STOP_GRACE_S", 1)
@@ -411,6 +418,7 @@ def test_a_remote_run_past_its_limit_stops_the_remote_tree(tmp_path, monkeypatch
 
 
 def test_a_finished_remote_run_leaves_no_record_and_keeps_its_code(tmp_path, monkeypatch):
+    _registered_as(monkeypatch, "proj")  # the copy is the registered checkout's: offload/proj
     host, popen, run = _fake_host(tmp_path)
     monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
     (tmp_path / "offload" / "proj").mkdir(parents=True)
@@ -461,6 +469,7 @@ def test_a_limit_that_is_not_a_positive_number_means_none(raw):
 
 def test_a_prepare_past_its_limit_is_stopped_and_falls_back(tmp_path, monkeypatch):
     """The prepare runs grouped too: stopped at its limit, reported as a transport failure."""
+    _registered_as(monkeypatch, "proj")  # the copy is the registered checkout's: offload/proj
     host, popen, run = _fake_host(tmp_path)
     monkeypatch.setattr(hr, "STOP_GRACE_S", 1)
     monkeypatch.setattr(hr, "PREPARE_LIMIT_S", 3)  # room for the worker to write its pid under load
@@ -551,6 +560,7 @@ def _image_host(tmp_path, have):
 def test_ensure_image_builds_only_what_the_host_lacks(tmp_path, monkeypatch):
     """AC-1, AC-2: a host with neither image builds the base then the project image; once both
     are there, nothing is built."""
+    _registered_as(monkeypatch, "proj")  # the copy is the registered checkout's: offload/proj
     root, base = _project_tree(tmp_path)
     rules = hr.ProjectRules(True, ["linux"], "", "", [], ".set-run-image/Dockerfile")
     base_tag, tag = hr.image_tags("proj", str(root), rules, base)
@@ -735,7 +745,7 @@ def test_a_worktree_outside_the_checkout_runs_as_its_project(tmp_path):
 def test_each_tree_of_a_project_gets_its_own_synced_copy(tmp_path):
     main, wt, registry = _repo_with_outside_worktree(tmp_path)
     assert hr.tree_name("the-project", str(main), registry) == "the-project"
-    assert hr.tree_name("the-project", str(wt), registry) == "the-project--wt-feature"
+    assert re.fullmatch(r"the-project--wt-feature-[0-9a-f]{6}", hr.tree_name("the-project", str(wt), registry))
 
 
 def test_an_unregistered_tree_keeps_its_directory_name(tmp_path):
@@ -743,7 +753,58 @@ def test_an_unregistered_tree_keeps_its_directory_name(tmp_path):
     empty = tmp_path / "empty.json"
     empty.write_text(json.dumps({"projects": {}}))
     assert hr.project_name(str(wt), empty) == "wt-feature"
-    assert hr.tree_name("wt-feature", str(wt), empty) == "wt-feature"
+    assert re.fullmatch(r"wt-feature-[0-9a-f]{6}", hr.tree_name("wt-feature", str(wt), empty))
+
+
+def test_two_unregistered_trees_with_one_name_never_share_a_synced_copy(tmp_path):
+    """Measured 2026-12-05: two review clones, both `repo`, synced into one copy on a host."""
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({"projects": {}}))
+    a, b = tmp_path / "r1" / "repo", tmp_path / "r2" / "repo"
+    a.mkdir(parents=True); b.mkdir(parents=True)
+    assert hr.tree_name("repo", str(a), empty) != hr.tree_name("repo", str(b), empty)
+    assert hr.tree_name("repo", str(a), empty) == hr.tree_name("repo", str(a), empty)  # stable
+
+
+def test_a_clone_of_a_registered_project_runs_as_that_project(tmp_path):
+    """Measured 2026-12-05: a consumer's clone in a cache directory ran as `<dir>-clone`, locally."""
+    main = tmp_path / "code" / "proj"
+    clone = tmp_path / "cache" / "proj-clone"
+    other = tmp_path / "cache" / "other"
+    for d, url in ((main, "git@github.com:Org/Proj.git"), (clone, "https://github.com/org/proj"),
+                   (other, "git@github.com:org/another.git")):
+        d.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        subprocess.run(["git", "-C", str(d), "remote", "add", "origin", url], check=True)
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({"projects": {"the-project": {"path": str(main)}}}))
+    assert hr.project_name(str(clone), registry) == "the-project"
+    assert hr.project_name(str(other), registry) == "other"
+    assert hr.tree_name("the-project", str(clone), registry).startswith("the-project--proj-clone-")
+
+
+def test_each_synced_copy_of_a_project_is_prepared_on_its_own(tmp_path, monkeypatch):
+    """Measured 2026-12-05: worktree copies had no node_modules — the main copy's mark matched."""
+    marks = {}
+
+    def run(argv, **kw):
+        cmd = argv[-1]
+        if cmd.startswith("cat "):
+            path = cmd.split()[1].strip("'")
+            return subprocess.CompletedProcess(argv, 0 if path in marks else 1, marks.get(path, ""), "")
+        if "printf %s" in cmd:
+            key = cmd.split("printf %s ")[1].split(" >")[0].strip("'")
+            marks[cmd.split("> ")[-1].strip("'")] = key
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    ran = []
+    monkeypatch.setattr(hr, "run_grouped", lambda *a, **k: ran.append(1) or 0)
+    main, wt, registry = _repo_with_outside_worktree(tmp_path)
+    rules = hr.ProjectRules(True, ["linux"], "", "npm ci", [], ".set-run-image/Dockerfile")
+    host = hr.Host(name="lx", ssh="x")
+    assert hr.prepare(host, "the-project", str(main), rules, run=run) is True
+    assert hr.prepare(host, "the-project", str(main), rules, run=run) is False
+    assert hr.prepare(host, "the-project", str(wt), rules, run=run) is True
+    assert len(ran) == 2
 
 
 # --------------------------------------------------------------------------- prefer remote (change heavy-run-prefer-remote)

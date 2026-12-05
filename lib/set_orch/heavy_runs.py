@@ -418,19 +418,66 @@ def project_name(root: str, registry: Optional[Path] = None, run=subprocess.run)
         name = _registered(main, registry)
         if name:
             return name
+    # A separate clone of a registered project (measured 2026-12-05: a consumer's clone in a cache
+    # directory ran as "<dir>-clone", locally, its project's opt-in ignored) is that project.
+    name = _registered_by_origin(root, registry, run=run)
+    if name:
+        return name
     return os.path.basename(os.path.realpath(root))
 
 
+def _origin_key(url: str) -> str:
+    """`host/owner/repo` of a git remote URL, for comparison: scp form and https alike."""
+    url = url.strip()
+    if "://" in url:
+        rest = url.split("://", 1)[1]
+        host, _, path = rest.partition("/")
+    else:
+        host, _, path = url.partition(":")
+    host = host.rsplit("@", 1)[-1].split(":")[0].lower()
+    path = path.strip("/").lower()
+    path = path[:-4] if path.endswith(".git") else path
+    return f"{host}/{path}" if host and path else ""
+
+
+def _origin(root: str, run=subprocess.run) -> str:
+    try:
+        res = run(["git", "-C", root, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return _origin_key(res.stdout) if res.returncode == 0 else ""
+
+
+def _registered_by_origin(root: str, registry: Optional[Path] = None, run=subprocess.run) -> Optional[str]:
+    """The registered project whose checkout has the same `origin` as `root`, else None."""
+    mine = _origin(root, run=run)
+    if not mine:
+        return None
+    registry = registry or Path.home() / ".config" / "set-core" / "projects.json"
+    try:
+        data = json.loads(registry.read_text())
+        projects = data.get("projects", data) if isinstance(data, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    for name, entry in (projects or {}).items():
+        path = entry.get("path") if isinstance(entry, dict) else None
+        if path and os.path.isdir(os.path.expanduser(str(path))) and \
+                _origin(os.path.expanduser(str(path)), run=run) == mine:
+            return str(name)
+    return None
+
+
 def tree_name(project: str, root: str, registry: Optional[Path] = None, run=subprocess.run) -> str:
-    """The synced tree's name on a host: the project's own for its checkout, and `<project>--<dir>`
-    for a worktree of it, so two worktrees never share one synced copy."""
-    base = os.path.basename(os.path.realpath(root))
-    if base == project or _registered(root, registry):
+    """The synced tree's name on a host: the project's own for its registered checkout; for any
+    other tree — a worktree or clone of it, or an unregistered tree — its directory name and a
+    short hash of its path, so no two trees ever share one synced copy (measured 2026-12-05: two
+    review clones both named `repo` synced into one copy on the host)."""
+    real = os.path.realpath(root)
+    if _registered(root, registry):
         return project
-    main = main_checkout(root, run=run)
-    if not main or os.path.realpath(main) == os.path.realpath(root):
-        return project  # a checkout of its own, not a worktree
-    return f"{project}--{base}"
+    base = os.path.basename(real)
+    tag = hashlib.sha256(real.encode()).hexdigest()[:6]
+    return f"{base}-{tag}" if base == project else f"{project}--{base}-{tag}"
 
 
 def lock_hash(root: str, names: Sequence[str]) -> str:
@@ -778,7 +825,9 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
     # The image is part of it too: a rebuilt image (another Python, other libraries) must re-prepare.
     key = hashlib.sha256((lock_hash(root, rules.prepare_key) + "\0" + rules.prepare + "\0" + (image or "")
                           ).encode()).hexdigest()[:16]
-    mark = f"{host.root.rstrip('/')}/{PREPARE_MARKS}/{project}"
+    # Per synced copy, not per project: each copy has its own node_modules/.venv. Measured
+    # 2026-12-05: a project's worktree copies were never prepared because the main copy's mark matched.
+    mark = f"{host.root.rstrip('/')}/{PREPARE_MARKS}/{os.path.basename(rdir)}"
     seen = run(_ssh(host, f"cat {shlex.quote(mark)} 2>/dev/null"),
                capture_output=True, text=True, timeout=30)
     if seen.returncode == 0 and seen.stdout.strip() == key:
