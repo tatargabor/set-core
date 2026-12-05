@@ -229,3 +229,90 @@ def test_accept_capability_regenerates_every_role_rule(isolated):
     cd.accept_capability(cd.groups()[0], "a test-account sign-in", "the login tool")
     assert "**a test-account sign-in** → the login tool" in (app / pr.RULE_REL).read_text()
     assert cd.groups(include_decided=True)[0].state == "accepted"
+
+
+# ------------------------------------------------------------------ verify findings W3, W4
+
+def _git_repo(path):
+    import subprocess
+    path.mkdir()
+    for cmd in (["init", "-q"], ["config", "user.email", "t@example.invalid"], ["config", "user.name", "t"],
+                ["commit", "-q", "--allow-empty", "-m", "init"]):
+        subprocess.run(["git", "-C", str(path), *cmd], check=True)
+    return path
+
+
+def test_accept_taught_commits_through_relay_teach(isolated):
+    import subprocess
+    app = _git_repo(isolated / "app")
+    cd._append({"id": "r1", "kind": "relay-answer", "project": "app", "ts": 1, "text": "Which store account?",
+                "answer": "the store test account"})
+    path = cd.accept_taught(cd.groups()[0], "Which store account?", "the store test account", project_path=str(app))
+    assert path.name == "auto-answer-taught.md" and "the store test account" in path.read_text()
+    log = subprocess.run(["git", "-C", str(app), "log", "--format=%s", "-1", "--", str(path)],
+                         capture_output=True, text=True).stdout
+    assert log.startswith("auto-answer: taught rule")
+    assert cd.groups(include_decided=True)[0].state == "accepted"
+
+
+def test_refused_taught_commit_keeps_the_group_waiting(isolated):
+    app = _git_repo(isolated / "app")
+    hook = app / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    cd._append({"id": "r1", "kind": "relay-answer", "project": "app", "ts": 1, "text": "q", "answer": "a"})
+    with pytest.raises(cd.TaughtNotCommitted):
+        cd.accept_taught(cd.groups()[0], "q", "a", project_path=str(app))
+    assert cd.waiting_count() == 1
+
+
+def _run_hook(name, stdin, env):
+    import os
+    import subprocess
+    import sys
+    repo = Path(__file__).resolve().parents[2]
+    return subprocess.run([sys.executable, str(repo / "bin" / name)], input=stdin, capture_output=True,
+                          text=True, env=dict(os.environ, **env), timeout=60)
+
+
+@pytest.mark.parametrize("name", ["set-hook-recall-correction", "set-hook-handback"])
+def test_wrappers_fail_open_on_garbage(isolated, name):
+    out = _run_hook(name, "not json at all", {})
+    assert out.returncode == 0 and out.stdout == ""
+
+
+def test_correction_wrapper_prints_context_end_to_end(isolated):
+    import os
+    out = _run_hook("set-hook-recall-correction", json.dumps({"prompt": "ne viccelj", "cwd": str(isolated)}),
+                    {"XDG_DATA_HOME": os.environ["XDG_DATA_HOME"], "SET_CONFIG_DIR": os.environ["SET_CONFIG_DIR"]})
+    assert out.returncode == 0
+    assert json.loads(out.stdout)["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+
+
+def test_context_survives_a_broken_queue(isolated, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("registry exploded")
+    monkeypatch.setattr(cd, "record_correction", boom)
+    out = hooks.correction_event({"prompt": "ne viccelj", "cwd": str(isolated)})
+    assert out and "set-kb search" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_cli_refuses_to_teach_a_correction_verbatim(isolated):
+    cd._append({"id": "c1", "kind": "correction", "project": "app", "ts": 1, "text": "ne viccelj", "prev": "agent prose"})
+    import os
+    out = _run_hook("set-recall", "", {"XDG_DATA_HOME": os.environ["XDG_DATA_HOME"],
+                                       "SET_CONFIG_DIR": os.environ["SET_CONFIG_DIR"]})
+    # no subcommand → argparse error; the real call:
+    import subprocess
+    import sys
+    repo = Path(__file__).resolve().parents[2]
+    r = subprocess.run([sys.executable, str(repo / "bin" / "set-recall"), "accept", "c1", "--taught"],
+                       capture_output=True, text=True, timeout=60,
+                       env=dict(os.environ, XDG_DATA_HOME=os.environ["XDG_DATA_HOME"], SET_CONFIG_DIR=os.environ["SET_CONFIG_DIR"]))
+    assert r.returncode == 2 and "your own words" in r.stderr
+
+
+def test_no_block_when_the_tool_is_already_named():
+    named = cm.Capability(need="a sign-in", use="login-tool (its MCP)", keywords=["password"])
+    text = "NEED INPUT: run `login-tool set` in your own terminal, then type the password once."
+    assert hooks.handback_event(stop(text, session="named"), [named]) is None

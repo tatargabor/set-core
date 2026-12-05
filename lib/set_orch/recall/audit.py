@@ -68,10 +68,11 @@ _CAPS: List[cm.Capability] = []
 _SHOW = False
 
 
-def _init(caps: List[dict], show: bool) -> None:
-    global _CAPS, _SHOW
+def _init(caps: List[dict], show: bool, names: Optional[Dict[str, str]] = None) -> None:
+    global _CAPS, _SHOW, _SLUG_TO_NAME
     _CAPS = [cm.Capability(**c) for c in caps]
     _SHOW = show
+    _SLUG_TO_NAME = dict(names or {})
 
 
 def _text_blocks(content) -> tuple:
@@ -87,8 +88,29 @@ def _text_blocks(content) -> tuple:
     return "\n".join(parts), tool_result
 
 
+_SLUG_TO_NAME: Dict[str, str] = {}
+
+
+def slug_names() -> Dict[str, str]:
+    """Transcript directory slug → registry name, so a `projects:`-scoped entry replays the way
+    the live guard sees it (the live hook resolves the registry name from its cwd)."""
+    out: Dict[str, str] = {}
+    try:
+        from set_kb.lifecycle import registry_path
+
+        reg = json.loads(open(registry_path(None), encoding="utf-8").read()).get("projects") or {}
+    except (OSError, ValueError, ImportError):
+        return out
+    for name, entry in reg.items():
+        p = os.path.realpath(os.path.expanduser(str((entry or {}).get("path") or "")))
+        if p:
+            out[re.sub(r"[^A-Za-z0-9]", "-", p)] = name
+    return out
+
+
 def scan_file(path: str) -> SessionStat:
-    st = SessionStat(project=os.path.basename(os.path.dirname(path)))
+    slug = os.path.basename(os.path.dirname(path))
+    st = SessionStat(project=_SLUG_TO_NAME.get(slug, slug))
     last_agent = ""
 
     def close_turn(text: str) -> None:
@@ -160,11 +182,12 @@ def run(days: int = 21, caps: Optional[List[cm.Capability]] = None, show: bool =
              if os.path.getmtime(f) >= cutoff]
     capd = [{k: v for k, v in asdict(c).items()} for c in (caps or [])]
     n = workers or max(1, min(4, (os.cpu_count() or 2) // 2))
+    names = slug_names()
     if n == 1 or len(files) < 20:
-        _init(capd, show)
+        _init(capd, show, names)
         stats = [scan_file(f) for f in files]
     else:
-        with Pool(n, initializer=_init, initargs=(capd, show)) as p:
+        with Pool(n, initializer=_init, initargs=(capd, show, names)) as p:
             stats = p.map(scan_file, files, chunksize=16)
     inter = [s for s in stats if s.interactive]
     wf: Dict[str, int] = {}

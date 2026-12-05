@@ -106,3 +106,14 @@ def test_cli_doctor_silent_without_candidates(tmp_path):
     out = subprocess.run([sys.executable, str(REPO / "bin" / "set-recall"), "doctor", "--json"],
                          capture_output=True, text=True, env=env, timeout=60)
     assert [c["name"] for c in json.loads(out.stdout)["checks"]] == ["capability map"]
+
+
+def test_replay_matches_a_scoped_entry_through_the_registry(projects, tmp_path, monkeypatch):
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "projects.json").write_text(json.dumps({"projects": {"app": {"path": "/home/x/code/app"}}}))
+    monkeypatch.setenv("SET_CONFIG_DIR", str(cfg))
+    scoped = cm.Capability(need="a test-account sign-in", use="the login tool",
+                           keywords=["teszt fiók"], projects=["app"])
+    r = audit.run(days=1, root=str(projects), workers=1, caps=[scoped])
+    assert r["guard_would_fire"] == {"a test-account sign-in": 1}

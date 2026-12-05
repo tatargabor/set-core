@@ -13,7 +13,7 @@
 ## ADDED Requirements
 
 ### Requirement: An owner correction toward existing automation is recognised in the same turn
-A `UserPromptSubmit` hook SHALL match the owner's prompt against correction patterns in Hungarian and English (for example "why do you need me for", "the login tool does that", "do not joke, you can run it", "already have a tool for"). It SHALL also match machine-local extra patterns. On a match it SHALL add context telling the agent that the owner says the step is already automated, and to consult the capability section of the project role rule and `set-kb search` before asking again. A prompt that does not match SHALL add nothing, and the hook SHALL never block the prompt.
+A `UserPromptSubmit` hook SHALL match the owner's prompt against correction patterns in Hungarian and English (for example "why do you need me for", "the login tool does that", "do not joke, you can run it", "already have a tool for"). It SHALL also match machine-local extra patterns. On a match it SHALL add context telling the agent that the owner says the step is already automated, and to consult the capability section of the project role rule and `set-kb search` before asking again. A prompt that does not match SHALL add nothing, and the hook SHALL never block the prompt. The machine switch `recall.correction_hook` set to false SHALL turn the hook off. A failure to queue the candidate SHALL NOT withhold the context.
 
 #### Scenario: correction recognised
 - **WHEN** the owner submits "miért kellek én egy teszt fiókhoz?"

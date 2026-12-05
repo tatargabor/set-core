@@ -78,11 +78,17 @@ def cmd_accept(a) -> int:
         print(f"accepted {g.id} into the capability map ({path}); role rules regenerated")
         return 0
     m = g.members[-1]
-    question = a.question or (m.get("text") if m.get("kind") == "relay-answer" else m.get("prev")) or ""
-    answer = a.answer or (m.get("answer") if m.get("kind") == "relay-answer" else m.get("text")) or ""
+    if m.get("kind") != "relay-answer" and not (a.question and a.answer):
+        # A correction's raw text is the agent's prose and the owner's words: never committed as
+        # is. The owner writes the rule (design D7; verify finding W5).
+        print("a correction is taught with your own words: give --question and --answer", file=sys.stderr)
+        return 2
+    question = a.question or m.get("text") or ""
+    answer = a.answer or m.get("answer") or ""
     if not question.strip() or not answer.strip():
         print("--taught needs a question and an answer (give --question/--answer)", file=sys.stderr)
         return 2
+    print(f"will write into {g.project}'s taught rules:\n  Q: {question[:200]}\n  A: {answer[:200]}")
     try:
         path = cd.accept_taught(g, question, answer, a.why or "")
     except ValueError as e:
@@ -120,8 +126,10 @@ def cmd_doctor(a) -> int:
                       if state == "invalid" else {})})
     n = cd.waiting_count()
     if n:
-        checks.append({"section": "recall", "name": "candidates", "status": "warn",
-                       "detail": f"{n} recall candidate group(s) waiting", "fix": "set-recall candidates"})
+        # Informational (spec): "ok" carries the line without colouring the doctor as a warning.
+        checks.append({"section": "recall", "name": "candidates", "status": "ok",
+                       "detail": f"{n} recall candidate group(s) waiting — set-recall candidates",
+                       "fix": "set-recall candidates"})
     out = {"schema": "doctor/1", "module": "set-recall", "checks": checks}
     if a.json:
         print(json.dumps(out))

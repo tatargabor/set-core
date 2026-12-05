@@ -44,6 +44,15 @@
 - [x] 6.2 Capability guide row for `set-recall`; reference doc `docs/reference/recall.md` (map format, candidates, guard, audit, switches) [REQ: capability-map-comes-from-a-machine-local-file]
 - [x] 6.3 Measure: `set-recall audit --days 21 --replay-guard` against the first map; record the numbers in B-313 [REQ: the-audit-replays-the-handback-guard]
 
+## 7. Verify findings (2026-12-05)
+
+- [x] 7.1 W1: design D8 and the handback spec describe the measured matcher (tail, proximity, tool already named); dead `covering()` removed [REQ: a-covered-handback-is-blocked-once-with-the-matching-entry]
+- [x] 7.2 W2: the audit replay maps transcript slugs to registry names, so scoped entries replay as live [REQ: the-audit-replays-the-handback-guard]
+- [x] 7.3 W3: a refused taught commit raises and keeps the group waiting; the success path is tested [REQ: the-owner-accepts-or-dismisses-a-candidate]
+- [x] 7.4 W4: wrapper fail-open tested by subprocess; a queue failure no longer withholds the context [REQ: an-owner-correction-toward-existing-automation-is-recognised-in-the-same-turn]
+- [x] 7.5 W5: a correction is taught only with the owner's own `--question`/`--answer`; the text to be written is printed first [REQ: the-owner-accepts-or-dismisses-a-candidate]
+- [x] 7.6 S1/S4: the doctor line is informational (`ok`); an unreadable registry is a clean refusal [REQ: waiting-candidates-are-visible-without-asking]
+
 ## Acceptance Criteria (from spec scenarios)
 
 ### capability-map-comes-from-a-machine-local-file
@@ -80,6 +89,7 @@
 
 ### a-covered-handback-is-blocked-once-with-the-matching-entry
 - [x] AC-15: WHEN the final text asks for a test-account password and the map covers it THEN a block decision names the tool [REQ: a-covered-handback-is-blocked-once-with-the-matching-entry, scenario: password-handback-covered-by-the-map]
+- [x] AC-16a: WHEN the final text already names the entry's tool THEN nothing [REQ: a-covered-handback-is-blocked-once-with-the-matching-entry, scenario: the-tool-is-already-named]
 - [x] AC-16: WHEN the final text asks for a design choice THEN nothing [REQ: a-covered-handback-is-blocked-once-with-the-matching-entry, scenario: handback-not-covered]
 
 ### the-guard-cannot-loop-and-is-bounded

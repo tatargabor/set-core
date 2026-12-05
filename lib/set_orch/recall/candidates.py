@@ -376,7 +376,10 @@ def accept_taught(group: Group, question: str, answer: str, explanation: str = "
     if project_path is None:
         from .. import project_roles as pr
 
-        reg = json.loads(pr.registry_file().read_text(encoding="utf-8")).get("projects") or {}
+        try:
+            reg = json.loads(pr.registry_file().read_text(encoding="utf-8")).get("projects") or {}
+        except (OSError, ValueError) as e:
+            raise ValueError(f"registry unreadable ({type(e).__name__})") from None
         project_path = os.path.expanduser(str((reg.get(group.project) or {}).get("path") or ""))
     if not project_path or not os.path.isdir(project_path):
         raise ValueError(f"project {group.project!r} has no checkout on this machine")
@@ -386,10 +389,16 @@ def accept_taught(group: Group, question: str, answer: str, explanation: str = "
     today = _dt.date.today().isoformat()
     path = rt.append_rule(root, question, answer, explanation, today)
     res = rt.commit_rule(root, path, today)
-    record_decision("accept", group, note=f"taught in {group.project}")
     if not res.sha:
+        # The group stays waiting: a refused commit (a leak gate, a detached HEAD) is not an accept.
         logger.warning("taught rule written but not committed in %s: %s", group.project, res.reason)
+        raise TaughtNotCommitted(f"written to {path} but not committed: {res.reason}")
+    record_decision("accept", group, note=f"taught in {group.project} ({res.sha})")
     return path
+
+
+class TaughtNotCommitted(ValueError):
+    """The taught rule is in the project's working tree but its commit was refused."""
 
 
 def waiting_count() -> int:

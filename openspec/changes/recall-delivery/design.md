@@ -81,12 +81,19 @@ lesson and model judgement does not.
 regeneration. `--taught` calls `relay_teach.append_rule` and `commit_rule` in the candidate's
 project, the same path the fleet panel's *teach* uses, with its pathspec commit and no push.
 
-**D8. The handback guard needs two signals and fires once.** It needs a handback shape in the
-final text and a keyword of an entry, both case- and diacritic-folded. It fires at most once
-per entry per session (state in the runtime dir) and is never active when `stop_hook_active`
-is set. Upstream measured a prose trigger alone at 25–35% precision. Requiring both signals
-and capping the fires bounds the cost of a miss to one extra turn. `set-recall audit
---replay-guard` measures the would-fire count before the guard is trusted.
+**D8. The handback guard needs two signals, close together, at the end, and fires once.** It
+reads only the last 700 characters of the final text, where a turn asks for something. It needs a
+request-shaped phrase ("NEED INPUT", "kérlek írd be", "please enter") and an entry keyword within
+160 characters of it, not overlapping it. Both are case- and diacritic-folded. It stays silent
+when the text already names the entry's tool, because then the agent knows the tool and the step
+is likely the owner's own. It fires at most once per entry per session (state in the runtime
+dir) and is never active when `stop_hook_active` is set. Measured with `set-recall audit
+--replay-guard` on 21 days against the first map:
+- With the two signals anywhere in the text, it fired 314 times, and about 35–40% of a sample of
+  24 were real. This matches upstream's 25–35% for a prose trigger.
+- With "sign in" as a phrase as well as a keyword, every mention of a sign-in fired.
+- The final shape fires 76 times, and a sample of 20 held 12 real covered handbacks, 3 borderline
+  cases and 5 false fires.
 
 **D9. `set-kb` memory source.** It is an implicit `AtomicIndexSource` with id `@memory`, whose
 directory is the native memory path derived from the project root. It is placed in channel

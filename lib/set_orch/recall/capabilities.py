@@ -9,7 +9,7 @@ Shape::
     version: 1
     capabilities:
       - need: signing in to a test account, a password or a one-time code
-        use: the login tool (MCP `devauth_run`)
+        use: the login tool (its MCP server)
         how: one line — the call, or which steps stay the owner's
         keywords: [password, sign in, login, MFA]
         projects: [only-these]      # optional; default every project

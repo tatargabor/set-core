@@ -9,11 +9,15 @@
 ## ADDED Requirements
 
 ### Requirement: A covered handback is blocked once with the matching entry
-The `Stop` hook SHALL read the session's last assistant text. When that text both hands a step to the owner and matches a capability entry's keywords, the hook SHALL block the stop. Handing a step means a direct request to log in, type or give a password or code, approve in a browser, or do something by hand. The block reason SHALL quote the entry's `need`, `use` and `how`, and ask the agent to use the tool or state in one line why it cannot.
+The `Stop` hook SHALL read the end (the last 700 characters) of the session's last assistant text. The hook SHALL block the stop when that end holds a request-shaped phrase that hands a step to the owner and, within 160 characters of it and not overlapping it, a keyword of a capability entry. It SHALL NOT block for an entry whose tool the text already names. Handing a step means a direct request to log in, type or give a password or code, approve in a browser, or do something by hand. The block reason SHALL quote the entry's `need`, `use` and `how`, and ask the agent to use the tool or state in one line why it cannot.
 
 #### Scenario: password handback covered by the map
 - **WHEN** the final text says "NEED INPUT: type the password for the test account on the test machine" and the map has a test-account sign-in entry with keyword "password"
 - **THEN** the hook outputs a block decision whose reason names that entry's tool
+
+#### Scenario: the tool is already named
+- **WHEN** the final text says "run `login-tool set` in your own terminal, then type the password once" and the matching entry's tool is that tool
+- **THEN** the hook outputs nothing
 
 #### Scenario: handback not covered
 - **WHEN** the final text asks the owner to choose between two designs

@@ -85,7 +85,7 @@ def correction_event(event: dict) -> Optional[dict]:
         cd.record_correction(prompt, cwd=str(event.get("cwd") or os.getcwd()),
                              session=str(event.get("session_id") or ""),
                              transcript_path=str(event.get("transcript_path") or ""), pattern=pattern)
-    except OSError as e:
+    except Exception as e:  # noqa: BLE001 — the queue is secondary; the context still goes out
         logger.warning("recall candidate not queued (%s)", type(e).__name__)
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": CORRECTION_CONTEXT}}
 
@@ -93,21 +93,6 @@ def correction_event(event: dict) -> Optional[dict]:
 def is_handback(text: str) -> bool:
     t = cm.fold(text)
     return any(re.search(p, t) for p in HANDBACK_PATTERNS)
-
-
-def covering(text: str, caps: List[cm.Capability], project: str) -> List[cm.Capability]:
-    """Entries whose keywords appear in `text` (folded, word-bounded), for this project."""
-    t = cm.fold(text)
-    out = []
-    for c in caps:
-        if not c.applies_to(project):
-            continue
-        for k in c.keywords:
-            fk = cm.fold(k)
-            if fk and re.search(r"(?<![a-z0-9])" + re.escape(fk), t):
-                out.append(c)
-                break
-    return out
 
 
 #: The handback phrase and the entry's keyword must sit this close (folded characters). Measured
