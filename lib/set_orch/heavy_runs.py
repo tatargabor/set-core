@@ -85,6 +85,8 @@ BASE_DIR = ".set-heavy-base"
 #: remote test worker running — an ssh without a terminal does not pass the signal on.
 RUN_GROUPS = ".set-heavy-runs"
 SSH_OPTS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+#: rsync exits that mean "something changed while copying" (partial transfer / vanished files).
+RSYNC_RETRY = (23, 24)
 PROBE_TIMEOUT_S = 10
 #: Kept BESIDE the synced tree, not in it: `rsync --delete` removes what the tree does not hold, so a
 #: mark inside it vanished on every sync and every run re-ran the prepare (measured 2026-12-05).
@@ -663,9 +665,15 @@ def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
         # remotely that pass here — they read HEAD, the ignore rules and the history). Its pack
         # files rarely change, so rsync moves little after the first run. Lock files are a torn
         # moment of a concurrent local git command, never state.
-        res = run(["rsync", "-a", "--delete", "--exclude=/.git/**.lock", f"--exclude-from={excludes}",
-                   "-e", "ssh " + " ".join(SSH_OPTS), root.rstrip("/") + "/", f"{host.ssh}:{rdir}/"],
-                  capture_output=True, text=True, timeout=1800)
+        cmd = ["rsync", "-a", "--delete", "--exclude=/.git/**.lock", f"--exclude-from={excludes}",
+               "-e", "ssh " + " ".join(SSH_OPTS), root.rstrip("/") + "/", f"{host.ssh}:{rdir}/"]
+        res = run(cmd, capture_output=True, text=True, timeout=1800)
+        # 23/24: a file changed or vanished while it was copied. A tree an agent is working in
+        # does that (measured 2026-12-05: the first sync of a consumer's live checkout failed with
+        # 23, the same rsync a minute later passed). One more pass copies what moved.
+        if res.returncode in RSYNC_RETRY:
+            logger.info("heavy runs: rsync to %s exited %s; syncing once more", host.name, res.returncode)
+            res = run(cmd, capture_output=True, text=True, timeout=1800)
     finally:
         os.unlink(excludes)
     if res.returncode != 0:

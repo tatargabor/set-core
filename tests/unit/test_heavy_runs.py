@@ -217,6 +217,33 @@ def test_a_failed_sync_falls_back_to_the_local_decision(tmp_path, capsys):
     assert "offload to mini failed: rsync to mini failed" in capsys.readouterr().err
 
 
+def _sync_world(tmp_path, rsync_codes):
+    calls = []
+
+    def run(cmd, **k):
+        calls.append(cmd[0] if cmd[0] in ("rsync", "git") else "ssh")
+        code = rsync_codes.pop(0) if cmd[0] == "rsync" else 0
+        return subprocess.CompletedProcess(cmd, code, stdout="", stderr="")
+    return run, calls
+
+
+def test_a_sync_that_caught_a_file_mid_change_is_tried_once_more(tmp_path):
+    # Measured 2026-12-05: the first sync of a live checkout exited 23; the same rsync then passed.
+    run, calls = _sync_world(tmp_path, [23, 0])
+    hr.sync(hr.Host(name="h", ssh="h"), "proj", str(tmp_path), run=run)
+    assert calls.count("rsync") == 2
+
+
+def test_a_sync_that_fails_twice_or_hard_is_a_transport_failure(tmp_path):
+    run, calls = _sync_world(tmp_path, [23, 23])
+    with pytest.raises(hr.TransportError, match="exit 23"):
+        hr.sync(hr.Host(name="h", ssh="h"), "proj", str(tmp_path), run=run)
+    run, calls = _sync_world(tmp_path, [12])
+    with pytest.raises(hr.TransportError, match="exit 12"):
+        hr.sync(hr.Host(name="h", ssh="h"), "proj", str(tmp_path), run=run)
+    assert calls.count("rsync") == 1  # a hard failure is not retried
+
+
 def test_no_wait_exits_75_and_waiting_says_why_once(tmp_path, capsys):
     code, _ = _run(tmp_path, [hr.Decision("wait", why="full")], no_wait=True)
     assert code == hr.EXIT_NO_WAIT
