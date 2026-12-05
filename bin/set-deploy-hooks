@@ -208,6 +208,11 @@ _merge_hooks_additively() {
     jq --argjson desired "$desired" \
        --argjson purge "$purge" \
        --argjson strip "$strip" '
+        # A tree may wire a base hook from its own bin/ ("$CLAUDE_PROJECT_DIR/bin/<name>")
+        # so it does not depend on ~/.local/bin (B-320). That is the same hook as the bare
+        # name: matched as such, and the form the tree chose is kept.
+        def canon:
+            sub("^\"?\\$CLAUDE_PROJECT_DIR/bin/(?<n>[^\" ]+)\"?"; "\(.n)");
         def is_legacy_cmd:
             (.command // "") | test("^set-hook-memory-(warmstart|recall|pretool|posttool|save)");
         def is_memory_cmd:
@@ -232,8 +237,8 @@ _merge_hooks_additively() {
             reduce $wanted[] as $w ($target;
                 . as $cur
                 | ([ range(0; $cur | length)
-                     | select(($cur[.].command // "") == ($w.command // "")) ] | first) as $i
-                | if $i == null then $cur + [$w] else ($cur | .[$i] = $w) end
+                     | select(($cur[.].command // "" | canon) == ($w.command // "" | canon)) ] | first) as $i
+                | if $i == null then $cur + [$w] else ($cur | .[$i] = ($w + {command: $cur[$i].command})) end
             );
 
         # Merge desired entries into one event array, keyed by matcher.
@@ -347,6 +352,16 @@ if $AUTO_CLEAR; then
     exit 0
 fi
 
+# Is <name> wired in <event> (in an entry with <matcher>, or any entry when matcher is '')?
+# The bare name and the project-bin form ("$CLAUDE_PROJECT_DIR/bin/<name>") count as the
+# same hook (B-320) — an exact-string check appended a bare twin to set-core's own tree.
+_has_hook() {
+    jq -e --arg ev "$1" --arg m "$2" --arg n "$3" '
+        .hooks[$ev][]? | select($m == "" or .matcher == $m) | .hooks[]?
+        | select((.command // "") | sub("^\"?\\$CLAUDE_PROJECT_DIR/bin/"; "") | sub("\"$"; "") == $n)
+    ' "$settings_file" &>/dev/null
+}
+
 if [[ -f "$settings_file" ]]; then
     # Detect current hook state
     has_base=false
@@ -358,12 +373,12 @@ if [[ -f "$settings_file" ]]; then
     # a project initialised before either existed canonical, and the hook would never
     # reach it. The wave-board hook is looked for in ANY Stop entry, because the merge
     # appends it to the matcher-"" entry wherever that entry sits.
-    if jq -e '.hooks.Stop[]? | .hooks[]? | select(.command == "set-hook-waveboard")' "$settings_file" &>/dev/null \
-        && jq -e '.hooks.PreToolUse[]? | select(.matcher == "AskUserQuestion") | .hooks[]? | select(.command == "set-hook-question-relay")' "$settings_file" &>/dev/null \
-        && jq -e '.hooks.Stop[]? | .hooks[]? | select(.command == "set-hook-wait-detect")' "$settings_file" &>/dev/null \
-        && jq -e '.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[]? | select(.command == "set-hook-heavy-run")' "$settings_file" &>/dev/null \
-        && jq -e '.hooks.UserPromptSubmit[]? | .hooks[]? | select(.command == "set-hook-recall-correction")' "$settings_file" &>/dev/null \
-        && jq -e '.hooks.Stop[]? | .hooks[]? | select(.command == "set-hook-handback")' "$settings_file" &>/dev/null; then
+    if _has_hook Stop '' set-hook-waveboard \
+        && _has_hook PreToolUse AskUserQuestion set-hook-question-relay \
+        && _has_hook Stop '' set-hook-wait-detect \
+        && _has_hook PreToolUse Bash set-hook-heavy-run \
+        && _has_hook UserPromptSubmit '' set-hook-recall-correction \
+        && _has_hook Stop '' set-hook-handback; then
         has_base=true
     fi
 

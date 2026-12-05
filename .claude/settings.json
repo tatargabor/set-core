@@ -6,12 +6,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set-hook-relay-supersede",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-relay-supersede\"",
             "timeout": 5
           },
           {
             "type": "command",
-            "command": "set-hook-recall-correction",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-recall-correction\"",
             "timeout": 5
           }
         ]
@@ -29,16 +29,11 @@
           },
           {
             "type": "command",
-            "command": "set-hook-checkout-guard PreToolUse"
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-checkout-guard\" PreToolUse"
           },
           {
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-heavy-run\"",
-            "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "set-hook-heavy-run",
             "timeout": 10
           }
         ]
@@ -48,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set-hook-question-relay",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-question-relay\"",
             "timeout": 3600
           }
         ]
@@ -69,7 +64,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set-hook-notify-relay",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-notify-relay\"",
             "timeout": 30
           }
         ]
@@ -81,7 +76,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set-hook-checkout-guard PostToolUse"
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-checkout-guard\" PostToolUse"
           }
         ]
       },
@@ -110,23 +105,23 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set-hook-waveboard",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-waveboard\"",
             "timeout": 15
           },
           {
             "type": "command",
-            "command": "set-hook-wait-detect",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-wait-detect\"",
             "timeout": 60
           },
           {
             "type": "command",
-            "command": "set-hook-continue-relay",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-continue-relay\"",
             "timeout": 3700,
             "asyncRewake": true
           },
           {
             "type": "command",
-            "command": "set-hook-handback",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-handback\"",
             "timeout": 10
           }
         ]
@@ -146,7 +141,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set-hook-permission-relay",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-permission-relay\"",
             "timeout": 3700
           }
         ]
