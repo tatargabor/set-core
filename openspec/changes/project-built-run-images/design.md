@@ -43,7 +43,10 @@ separate top-level name; `heavy_runs.dockerfile` overrides it.
 **D5 — `HOME=/tmp` in the container.** The run uses `--user <uid>:<gid>` so files it writes in the
 bind mount belong to the caller; that uid has no passwd entry or home in the image, and git, uv and
 npm all want a writable HOME. Tools the image installs for every user go to fixed paths (for uv:
-`UV_PYTHON_INSTALL_DIR`), not under a home.
+`UV_PYTHON_INSTALL_DIR`), not under a home. The host's `/etc/passwd` and `/etc/group` are mounted read-only so that uid resolves to a name
+(git, ssh and `getpass` ask; measured 2026-12-05: 45 tests of one suite failed on `getpwuid(): uid not
+found` without them). `--init` makes a signal end the command rather than be ignored by a shell running
+as PID 1, and `--name` lets a stop `docker kill` the run.
 
 ## Risks / Trade-offs
 

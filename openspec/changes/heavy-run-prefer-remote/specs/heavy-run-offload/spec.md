@@ -33,7 +33,10 @@ The runner's notice SHALL say which rule sent the run out.
 recognised heavy run (test runners and coverage runs named in `heavy_runs.patterns`, with
 built-in defaults) and is not already run through `set-run-heavy`, while this machine is
 saturated, and always while `heavy_runs.prefer` is `remote`; the refusal SHALL tell the agent the
-exact command to run instead. Below saturation with `heavy_runs.prefer` `local`, or for any other
+exact command to run instead. Under `remote` it steers every project's direct heavy command, an opted-out one
+included: the runner then runs that one here within the local slots, so the preference also bounds
+the machine's concurrent heavy runs. The refusal SHALL name the preference as its reason, never
+claim an idle machine is saturated. Below saturation with `heavy_runs.prefer` `local`, or for any other
 command, it SHALL allow. Any failure inside the gate SHALL allow.
 
 #### Scenario: saturated, direct test run

@@ -7,7 +7,8 @@
 ## 2. Tests and live check
 
 - [x] 2.1 Unit tests for the four scenarios of the new requirement and the gate's new scenario; each fails without the change [REQ: a-machine-may-send-heavy-runs-to-a-host-first]
-- [ ] 2.2 Live: on this machine with `prefer remote`, an idle-machine run of set-core's heavy-runs tests goes to the first host [REQ: a-machine-may-send-heavy-runs-to-a-host-first]
+- [x] 2.2 Live: on this machine with `prefer remote`, an idle-machine run of set-core's heavy-runs tests goes to the first host [REQ: a-machine-may-send-heavy-runs-to-a-host-first]
+  - Measured 2026-12-05 17:22 at aef4d558: `set-run-heavy -- .venv/bin/python -m pytest tests/unit/test_heavy_runs.py -q` with this machine at "slots 1/2 held — room" printed "this machine sends heavy runs to a host first (heavy_runs.prefer remote); running on itldev1", 64 passed; ledger `{"project": "set-core", "where": "itldev1", "run_s": 21.4, "exit": 0}`.
 
 ## Acceptance Criteria (from spec scenarios)
 

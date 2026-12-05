@@ -771,4 +771,19 @@ def test_the_gate_steers_every_direct_heavy_command_while_the_machine_prefers_a_
     assert hr.saturated(get, machine=roomy, base=None) == hr.PREFER_WHY
     refusal = hr.gate("npm test", get=get, sat=lambda: hr.saturated(get, machine=roomy))
     assert refusal and "set-run-heavy -- 'npm test'" in refusal
+    # The reason is the preference, never a claim the idle machine is saturated.
+    assert refusal.startswith("This machine sends heavy runs to a host first.") and "saturated" not in refusal
+    assert "This machine is saturated (load high)" in hr.gate("npm test", get=cfg(), sat=lambda: "load high")
     assert hr.gate("npm test", get=cfg(), sat=lambda: None) is None
+
+
+def test_the_runner_notice_names_the_rule_that_sent_the_run_out(tmp_path, capsys):
+    """AC-1's notice half (task 1.2): the preference, or the busy machine — never mixed up."""
+    host = hr.Host(name="mini", ssh="x")
+    slot = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    _run(tmp_path, [hr.Decision("host", why=hr.PREFER_WHY, slot=slot, host=host)])
+    err = capsys.readouterr().err
+    assert f"set-run-heavy: {hr.PREFER_WHY}; running on mini" in err and "busy" not in err
+    slot = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    _run(tmp_path, [hr.Decision("host", why="load 1.5/core", slot=slot, host=host)])
+    assert "set-run-heavy: this machine is busy (load 1.5/core); running on mini" in capsys.readouterr().err

@@ -15,7 +15,7 @@ prepare command there first. It SHALL run the command in the same relative direc
 the host's `executor`: `native` runs it in a login shell; `docker` runs it with
 `docker run --rm` in the project's run image — the image built from the project's own Dockerfile
 when it has one, else the project's `heavy_runs.image` — with the synced tree bind-mounted as the
-working directory, as the caller's uid and with `HOME=/tmp`. It SHALL stream stdout and stderr and exit with the command's exit code. It SHALL NOT
+working directory, as the caller's uid and with `HOME=/tmp`, the host's `/etc/passwd` and `/etc/group` mounted read-only (so that uid resolves to a name), under an init process and a name the runner can stop it by. It SHALL stream stdout and stderr and exit with the command's exit code. It SHALL NOT
 forward the caller's environment; a host entry's `env` (facts of that host, e.g. where its browser
 is) SHALL be set for every run there. The prepare SHALL be keyed by the lockfile hash, the
 prepare command AND the run image's tag, recorded beside the synced tree (inside it `rsync --delete` would remove it). A failure to sync, build, prepare or start — a host's `before` hook refusing included — SHALL be

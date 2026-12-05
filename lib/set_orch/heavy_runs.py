@@ -1054,5 +1054,7 @@ def gate(command: str, get: Getter = local_config.get, sat: Callable[[], Optiona
     why = (sat or (lambda: saturated(get)))()
     if not why:
         return None
-    return (f"This machine is saturated ({why}). Run the heavy command through the runner, which waits "
+    # Under `prefer remote` the machine may be idle: "saturated" would state a false reason.
+    lead = "This machine sends heavy runs to a host first" if why == PREFER_WHY else f"This machine is saturated ({why})"
+    return (f"{lead}. Run the heavy command through the runner, which waits "
             f"for a slot or offloads it to a free host:\n  set-run-heavy -- {shlex.quote(command)}")
