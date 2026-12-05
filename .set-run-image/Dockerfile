@@ -21,7 +21,8 @@ RUN uv python install 3.14 && chmod -R a+rX /opt/uv/python
 # Debian's python3 above serves the tests that run a hook with a minimal PATH (/usr/bin:/bin).
 ENV PATH=/w/.venv/bin:/w/bin:${PATH}
 # The OpenSpec CLI the merger's archive calls, at the version the developers run.
-RUN npm install -g @fission-ai/openspec@1.14.0
+# --prefix /usr/local: npm's own global prefix is node's directory under /opt, which is not on PATH.
+RUN npm install -g --prefix /usr/local @fission-ai/openspec@1.14.0 && openspec --version
 # Tests make commits; a developer's machine has a global git identity, a container has none. It
 # goes into $HOME (HOME=/tmp at run time), not --system: a test that points HOME elsewhere to
 # measure a MISSING identity must not see it, as it does not on a developer's machine (measured
