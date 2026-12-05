@@ -442,8 +442,20 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
     parser.add_argument("--show", metavar="ID",
                         help="one of this session's engagements: state, room, and the answer's text")
     parser.add_argument("--json", action="store_true", help="with --list: machine-readable")
-    parser.add_argument("--from", dest="seat", help="this session's bus seat (default: looked up)")
+    parser.add_argument("--from", dest="seat",
+                        help="this session's bus seat (default: looked up). A caller with no "
+                             "session (a timer, a script) passes its own name here; when "
+                             "SET_AGENT_NAME is unset it also becomes the bus identity of the sends")
     args = parser.parse_args(argv)
+    if args.seat and not os.environ.get("SET_AGENT_NAME"):
+        # Measured 2026-12-05: a systemd timer inside the asker's own project passed --from,
+        # but sac took it for the project itself, so the send to that project's desk needed a
+        # room and the room-of-two fallback answered "that is you". --from only reached the
+        # engagement record. The bus identity is the seat's name part.
+        from .engagement import project_of
+        os.environ["SET_AGENT_NAME"] = project_of(args.seat)
+        logger.info("set-fleet-ask: --from %s sets the bus identity %s", args.seat,
+                    os.environ["SET_AGENT_NAME"])
     if args.flush:
         if args.project or args.request or args.fact or args.batch:
             print("--flush takes only the project", file=sys.stderr)

@@ -571,3 +571,16 @@ def test_an_unreadable_engagement_store_yields_no_forecast(env, monkeypatch):
     monkeypatch.setattr(EngagementStore, "list", boom)
     fleet_api._attach_desk_forecasts(_listing(row)["projects"])
     assert "desk_close" not in row
+
+
+def test_one_engagement_by_id_is_refreshed_like_the_listing(env, monkeypatch):
+    """aiplus-side keep-going checks one `WAITING ON: e-…`; it should not read every row."""
+    eid = _open_engagement(monkeypatch)
+    _bus_reply(env, "dm-alpha--beta", "alpha#aaaaaaaa", f"## {REQ_TS} — REQUEST → beta#0000dddd", MARKER)
+    _bus_reply(env, "dm-alpha--beta", "beta#0000dddd", f"## {ANS_TS} — ANSWER (re: {REQ_TS})", MARKER)
+    out = fm.fleet_engagement_one(eid)
+    assert out["measured"] is True and out["engagement"]["state"] == "answered"
+    assert out["engagement"]["answer_ts"] == ANS_TS and MARKER not in json.dumps(out)
+    with pytest.raises(HTTPException) as err:
+        fm.fleet_engagement_one("e-nope")
+    assert err.value.status_code == 404

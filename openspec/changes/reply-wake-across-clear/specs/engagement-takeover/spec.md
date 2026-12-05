@@ -83,3 +83,13 @@ with a pointer to `--list`. An unanswered one SHALL say the wait is still open.
 #### Scenario: A cleared session checks its wait
 - **WHEN** a session runs `set-fleet-ask --show <id>` for an engagement answered before its clear
 - **THEN** it sees the answer's timestamp, that the wait is over, and the answer's text, and no other entry of the room
+
+### Requirement: One engagement can be read by its id
+`GET /api/fleet/engagements/{id}` SHALL return that engagement's payload after the same bus
+refresh as the listing, with `measured` false when its room could not be read, and 404 when the
+id is unknown. It exists so a hook that checks one `WAITING ON: e-…` line does not read every
+row.
+
+#### Scenario: A hook checks one wait
+- **WHEN** a hook asks for an engagement whose linked answer is on the bus
+- **THEN** the payload says `answered` with the answer's timestamp, and carries no entry text

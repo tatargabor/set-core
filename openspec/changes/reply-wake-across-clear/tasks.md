@@ -18,6 +18,8 @@
 - [x] 3.2 `--list` points an answered row at `--show <id>`
 - [x] 3.3 `--show <id>` prints state, room, timestamps and the answer entry text; tests
 
+- [x] 3.4 `GET /api/fleet/engagements/{id}` (asked by the family's keep-going patch); test
+
 ## 4. Close
 
 - [x] 4.1 Restart set-web; check `set-fleet-ask --show` against a real answered engagement (22:25: the incident's engagement printed `answered … the wait is OVER` and its ANSWER heading; `--list` printed the `--show` pointer)

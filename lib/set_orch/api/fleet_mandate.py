@@ -368,6 +368,24 @@ def fleet_engagements(asker: Optional[str] = Query(None), project: Optional[str]
     return _engagement_views(asker=asker, project=project, state=state)
 
 
+@router.get("/api/fleet/engagements/{engagement_id}")
+def fleet_engagement_one(engagement_id: str) -> Dict[str, Any]:
+    """One engagement, after the same bus refresh as the listing — so a hook that checks one
+    `WAITING ON: e-…` line does not read every row (B-311). 404 when unknown."""
+    store = fleet_engagement.EngagementStore()
+    try:
+        refreshed = fleet_engagement.refresh(store)
+        record = store.get(engagement_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fleet mandate api: engagement %s could not be read (%s)",
+                       engagement_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail={"reason": type(exc).__name__}) from exc
+    record = _known(record, engagement_id)
+    unmeasured = engagement_id in set(refreshed["unreadable"])
+    return {"engagement": fleet_engagement.view(record, unmeasured=unmeasured),
+            "measured": not unmeasured}
+
+
 # --------------------------------------------------------------------------- #
 # The quiet sweep
 # --------------------------------------------------------------------------- #

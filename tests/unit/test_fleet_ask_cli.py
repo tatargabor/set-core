@@ -459,3 +459,26 @@ def test_show_of_someone_else_s_engagement_fails(capsys):
     err = io.StringIO()
     assert ask_cli.show_own("alpha#aaaaaaaa", "e-9", http=api, out=io.StringIO(), err=err) == 1
     assert "not an engagement" in err.getvalue()
+
+
+def test_from_sets_the_bus_identity_of_a_session_less_caller(monkeypatch, capsys):
+    """Measured 2026-12-05: a timer passed --from, sac still took it for the project itself."""
+    import os
+    monkeypatch.delenv("SET_AGENT_NAME", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    seen = {}
+
+    class EnvBus(Bus):
+        def __call__(self, argv, **kw):
+            seen.setdefault("name", os.environ.get("SET_AGENT_NAME"))
+            return super().__call__(argv, **kw)
+
+    ask_cli.main(["beta", "please", "--from", "watcher"], http=Api(), run=EnvBus())
+    assert seen["name"] == "watcher"
+
+
+def test_from_keeps_an_identity_already_set(monkeypatch, capsys):
+    import os
+    monkeypatch.setenv("SET_AGENT_NAME", "explicit")
+    ask_cli.main(["beta", "please", "--from", "watcher#aaaaaaaa"], http=Api(), run=Bus())
+    assert os.environ["SET_AGENT_NAME"] == "explicit"
