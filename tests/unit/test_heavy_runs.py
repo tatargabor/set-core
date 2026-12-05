@@ -976,3 +976,52 @@ def test_a_held_slot_and_a_direct_run_fill_two_slots(tmp_path):
         assert why and "1 held by the runner, 1 by direct heavy runs" in why
     finally:
         held.release()
+
+
+# --------------------------------------------------------------------------- B-324
+
+def _git(*a, cwd):
+    subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True,
+                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                        "GIT_COMMITTER_EMAIL": "t@t"})
+
+
+def _sync_calls(root):
+    calls = []
+
+    def run(cmd, **k):
+        if cmd[0] == "git":
+            return subprocess.run(cmd, **k)
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    hr.sync(hr.Host(name="h", ssh="h"), "proj", str(root), run=run)
+    return calls
+
+
+def test_a_worktree_is_synced_as_a_plain_checkout_b324(tmp_path):
+    """Measured 2026-12-05: a worktree's copy held `.git` → `<checkout>/.git/worktrees/<name>`, a
+    path only the controller has, and every git call on the host failed."""
+    main = tmp_path / "main"
+    main.mkdir()
+    _git("init", "-q", "-b", "main", cwd=main)
+    (main / "a.txt").write_text("a")
+    _git("add", "a.txt", cwd=main)
+    _git("commit", "-q", "-m", "a", cwd=main)
+    wt = tmp_path / "wt"
+    _git("worktree", "add", "-q", "-b", "feature", str(wt), cwd=main)
+    calls = _sync_calls(wt)
+    rsyncs = [c for c in calls if c[0] == "rsync"]
+    assert any("rm -f" in " ".join(c) and "/.git" in " ".join(c) for c in calls if c[0] != "rsync")
+    assert "--exclude=/.git" in rsyncs[0]
+    assert rsyncs[1][-2] == str(main / ".git") + "/" and "--exclude=/worktrees/" in rsyncs[1]
+    assert rsyncs[1][-1].endswith("/.git/")
+    own = main / ".git" / "worktrees" / "wt"
+    assert str(own / "HEAD") in rsyncs[2] and str(own / "index") in rsyncs[2]
+
+
+def test_a_main_checkout_still_syncs_its_git_directory_whole_b324(tmp_path):
+    _git("init", "-q", "-b", "main", cwd=tmp_path)
+    calls = _sync_calls(tmp_path)
+    rsyncs = [c for c in calls if c[0] == "rsync"]
+    assert len(rsyncs) == 1 and "--exclude=/.git" not in rsyncs[0]
+    assert not any("rm -f" in " ".join(c) for c in calls)

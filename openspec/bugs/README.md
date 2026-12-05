@@ -69,7 +69,7 @@ consumer's name, path, or content.
 ## Open
 
 ### B-324 — a heavy run offloaded from a git worktree found no git repository on the host
-- **state:** open
+- **state:** fixed 2026-12-05 (this commit): `heavy_runs.sync` makes a worktree's copy a plain checkout — the tree without its `.git` pointer, the common git dir (without `worktrees/`), then the worktree's own HEAD and index; a pointer FILE an older sync left is removed first. Test `test_a_worktree_is_synced_as_a_plain_checkout_b324` fails with the worktree detection mutated away (1 failed), and its control `test_a_main_checkout_still_syncs_its_git_directory_whole_b324` passes either way; the file: 82 passed. Live: a detached set-core worktree offloaded to the first host ran `git rev-parse --short HEAD` → the worktree's HEAD, `git status --short | wc -l` → 0, on the host.
 - **reported:** 2026-12-05 ~19:10 by a consumer desk over the bus, measured twice: its project check and an apply-cycle group gate (one paid group run wasted) failed on the host with `fatal: not a git repository`. Workaround used there: `SETCORE_HEAVY_RUNS_PREFER=local`.
 - **measured:** verified on the host before entering: the synced copy of a worktree holds the worktree's `.git` FILE, `gitdir: <controller checkout>/.git/worktrees/<name>`, a path that does not exist on the host. `heavy_runs.sync` rsyncs the tree with its `.git` as-is; for a main checkout `.git` is a directory and travels whole, for a worktree only the pointer travels.
 - **fail direction:** closed (the run fails loudly), but every gate that calls git fails on the host, so a worktree's heavy runs cannot leave the machine.

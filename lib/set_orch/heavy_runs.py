@@ -729,11 +729,43 @@ def executor_command(host: Host, rules: ProjectRules, rdir: str, rel: str, text:
     return "bash -lc " + shlex.quote(f"{exports}cd {shlex.quote(work)} && {text}")
 
 
+def _worktree_git_dirs(root: str, run=subprocess.run) -> Optional[Tuple[str, str]]:
+    """(the worktree's own git dir, the common git dir) when `root` is a linked worktree, else None.
+
+    A worktree's `.git` is a FILE naming a directory inside the main checkout's `.git`, a path
+    that exists only on this machine (B-324)."""
+    if not (Path(root) / ".git").is_file():
+        return None
+    own = run(["git", "-C", root, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True, timeout=30)
+    common = run(["git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                 capture_output=True, text=True, timeout=30)
+    if own.returncode != 0 or common.returncode != 0 or not own.stdout.strip() or not common.stdout.strip():
+        raise TransportError("git could not name the worktree's git directories")
+    return own.stdout.strip(), common.stdout.strip()
+
+
+def _rsync(host: Host, cmd: List[str], run) -> None:
+    res = run(cmd, capture_output=True, text=True, timeout=1800)
+    # 23/24: a file changed or vanished while it was copied. A tree an agent is working in
+    # does that (measured 2026-12-05: the first sync of a consumer's live checkout failed with
+    # 23, the same rsync a minute later passed). One more pass copies what moved.
+    if res.returncode in RSYNC_RETRY:
+        logger.info("heavy runs: rsync to %s exited %s; syncing once more", host.name, res.returncode)
+        res = run(cmd, capture_output=True, text=True, timeout=1800)
+    if res.returncode != 0:
+        raise TransportError(f"rsync to {host.name} failed (exit {res.returncode})")
+
+
 def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
     rdir = remote_dir(host, project, root)
-    made = run(_ssh(host, f"mkdir -p {shlex.quote(rdir)}"), capture_output=True, text=True, timeout=30)
+    worktree = _worktree_git_dirs(root, run=run)
+    q = shlex.quote(rdir)
+    # A worktree's copy gets a real `.git` directory; an older sync may have left the pointer FILE.
+    prep = f"mkdir -p {q}" + (f" && {{ [ ! -f {q}/.git ] || rm -f {q}/.git; }} && mkdir -p {q}/.git" if worktree else "")
+    made = run(_ssh(host, prep), capture_output=True, text=True, timeout=30)
     if made.returncode != 0:
         raise TransportError(f"could not create {rdir} on {host.name} (exit {made.returncode})")
+    ssh_e = ["-e", "ssh " + " ".join(SSH_OPTS)]
     with tempfile.NamedTemporaryFile("w", prefix="set-heavy-ignored-", suffix=".txt", delete=False) as fh:
         fh.write("\n".join(ignored_list(root, run=run)) + "\n")
         excludes = fh.name
@@ -741,20 +773,25 @@ def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
         # .git travels too (measured 2026-12-05: without it 12 of 2428 tests of a consumer failed
         # remotely that pass here — they read HEAD, the ignore rules and the history). Its pack
         # files rarely change, so rsync moves little after the first run. Lock files are a torn
-        # moment of a concurrent local git command, never state.
-        cmd = ["rsync", "-a", "--delete", "--exclude=/.git/**.lock", f"--exclude-from={excludes}",
-               "-e", "ssh " + " ".join(SSH_OPTS), root.rstrip("/") + "/", f"{host.ssh}:{rdir}/"]
-        res = run(cmd, capture_output=True, text=True, timeout=1800)
-        # 23/24: a file changed or vanished while it was copied. A tree an agent is working in
-        # does that (measured 2026-12-05: the first sync of a consumer's live checkout failed with
-        # 23, the same rsync a minute later passed). One more pass copies what moved.
-        if res.returncode in RSYNC_RETRY:
-            logger.info("heavy runs: rsync to %s exited %s; syncing once more", host.name, res.returncode)
-            res = run(cmd, capture_output=True, text=True, timeout=1800)
+        # moment of a concurrent local git command, never state. A worktree's `.git` pointer is
+        # left out: its directory is built below.
+        _rsync(host, ["rsync", "-a", "--delete", "--exclude=/.git/**.lock", f"--exclude-from={excludes}",
+                      *(["--exclude=/.git"] if worktree else []),
+                      *ssh_e, root.rstrip("/") + "/", f"{host.ssh}:{rdir}/"], run)
     finally:
         os.unlink(excludes)
-    if res.returncode != 0:
-        raise TransportError(f"rsync to {host.name} failed (exit {res.returncode})")
+    if worktree:
+        # B-324: the copy becomes a plain checkout of the worktree's state — the shared git dir
+        # (objects, refs, config) with the worktree's own HEAD and index on top. Without this a
+        # synced worktree held a `.git` naming a path that exists only here, and every gate that
+        # called git failed on the host with "not a git repository".
+        own, common = worktree
+        _rsync(host, ["rsync", "-a", "--delete", "--exclude=/worktrees/", "--exclude=**.lock",
+                      "--exclude=/HEAD", "--exclude=/index", *ssh_e,
+                      common.rstrip("/") + "/", f"{host.ssh}:{rdir}/.git/"], run)
+        state = [str(Path(own) / n) for n in ("HEAD", "index") if (Path(own) / n).exists()]
+        _rsync(host, ["rsync", "-a", *ssh_e, *state, f"{host.ssh}:{rdir}/.git/"], run)
+        logger.info("heavy runs: worktree %s synced to %s as a plain checkout", Path(root).name, host.name)
 
 
 def _short(data: bytes) -> str:
