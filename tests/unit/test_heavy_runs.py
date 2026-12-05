@@ -283,6 +283,26 @@ def test_the_gate_ignores_heredoc_bodies_but_not_the_command_around_them():
     assert hr.gate(after, get=cfg(), sat=sat)  # the command after the body is still a command
 
 
+def test_a_runner_named_as_an_argument_of_an_inert_command_is_not_a_run():
+    """Measured 2026-12-05 under prefer remote: all five were refused, and the advice for the commit
+    would have committed in a host's copy of the tree."""
+    sat = lambda: "busy"  # noqa: E731
+    for text in ['git commit -m "fix the pytest flake"', "grep -rn pytest tests/", "pip install pytest",
+                 "command -v pytest", "echo run npm test later", 'ssh box "npm test"',
+                 "git log --oneline | grep 'npm test'", "FOO=1 git commit -m 'a; npm test'"]:
+        assert hr.gate(text, get=cfg(), sat=sat) is None, text
+
+
+def test_a_run_behind_a_wrapper_a_shell_or_a_separator_is_still_a_run():
+    """The other direction: narrowing the gate must not let a real run through."""
+    sat = lambda: "busy"  # noqa: E731
+    for text in ["timeout 600 node --test", "cd x && npm test", "FOO=1 npm test", 'bash -c "npm test"',
+                 "echo $(npm test)", "ls | xargs pytest", "echo hi\npytest -q", "echo hi; npm run check",
+                 "find . -name t -exec pytest {} +", "git bisect run pytest", "uv run pytest",
+                 ".venv/bin/python -m pytest tests", "echo 'unbalanced; npm test"]:
+        assert hr.gate(text, get=cfg(), sat=sat), text
+
+
 def test_the_gate_script_fails_open_on_bad_input():
     root = Path(hr.__file__).parents[2]
     res = subprocess.run([str(root / "bin" / "set-hook-heavy-run")], input="not json", text=True, capture_output=True)

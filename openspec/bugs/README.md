@@ -75,6 +75,13 @@ consumer's name, path, or content.
 - **fail direction:** closed for the machine: every run from such a worktree stayed local, whatever the load.
 - **fixed when:** a run from such a worktree resolves to the registered project. Held by the tests above.
 
+### B-320 — the heavy-run gate refused any command that merely NAMED a test runner, and its advice would have committed in a host's copy of the tree
+- **state:** fixed 2026-12-05 (this commit): `heavy_runs.executed_text` tokenizes the command (quotes respected, a newline separates like `;`) and drops every simple command whose head only reads, prints or installs its arguments (`INERT_HEADS`: git, grep, echo, pip, `command -v`, ssh, …); the patterns run over what is left. Commands that RUN their arguments (find, xargs, env, timeout, uv, bash -c, `git bisect`) stay judged; an unbalanced quote is judged whole as before. Tests `test_a_runner_named_as_an_argument_of_an_inert_command_is_not_a_run` and `test_a_run_behind_a_wrapper_a_shell_or_a_separator_is_still_a_run` both fail on the old gate (2 failed) and pass with the fix; `tests/unit/test_heavy_runs.py`: 67 passed.
+- **reported:** 2026-12-05 by set-core's own session, after `heavy_runs.prefer remote` made the gate active on an idle machine.
+- **measured:** a probe of `gate()` under prefer remote refused `git commit -m "fix the pytest flake"`, `grep -rn pytest tests/`, `pip install pytest`, `command -v pytest`, `echo run npm test later`; the session's own `for c in … pytest …; do command -v $c` and a `python -c` probe naming runners were refused live. The patterns were `(^|\s)pytest\b`-style substring tests over the whole command text.
+- **fail direction:** BOTH. Closed: harmless commands refused fleet-wide while prefer remote is on, and the refusal's advice `set-run-heavy -- git commit …` would run the commit in an opted-in project's HOST copy and exit 0 — a commit silently missing here. Open: `bash -c "npm test"` was ALLOWED (the quote before `npm` defeated the whitespace anchor).
+- **fixed when:** the two tests above hold both directions.
+
 ### B-318 — the heavy-run gate reads a lagging load average, so direct heavy runs started within a minute of each other all see room and pile up
 - **state:** open. The two consumer-side holes measured the same day are asked of their owners: the apply-cycle runs its gates as subprocesses that no hook sees, and one consumer has no run image, so it qualifies for no docker host.
 - **reported:** 2026-12-05 by the owner: this machine at load 48, then 60, while box2 was idle.

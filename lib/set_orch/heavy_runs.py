@@ -1044,11 +1044,59 @@ def without_heredoc_bodies(command: str) -> str:
     return "\n".join(out)
 
 
+#: Commands that only read, print or install their arguments: a runner's name among those arguments
+#: is text, never a run. Measured 2026-12-05 under `prefer remote`: `git commit -m "fix the pytest
+#: flake"`, `grep -rn pytest`, `pip install pytest`, `command -v pytest` and `echo … npm test` were
+#: all refused — and the refusal's own advice, `set-run-heavy -- git commit …`, would have committed
+#: in a host's copy of the tree and exited 0. Deliberately absent, because they RUN their arguments:
+#: find (-exec), xargs, env, timeout, nice, uv (uv run), bash/sh (-c), make, npx.
+INERT_HEADS = frozenset({
+    "git", "grep", "egrep", "fgrep", "rg", "echo", "printf", "cat", "less", "head", "tail", "wc",
+    "sed", "awk", "jq", "ls", "which", "type", "man", "diff", "sort", "pip", "pip3", "gh", "sac",
+    "set-fleet-ask", "set-config", "set-kb",
+    "ssh",  # runs its command on another machine: no load here, and the runner would ship the ssh itself
+})
+_SEPARATORS = {";", "&&", "||", "|", "&", "\n", "(", ")", "|&", ";;"}
+
+
+def executed_text(code: str) -> str:
+    """The parts of a shell command that may RUN a heavy command: every simple command whose head
+    is not in INERT_HEADS, its quotes removed. Unparseable text (an unbalanced quote) is returned
+    whole, so the gate judges it as before — an unclear command is never waved through."""
+    lex = shlex.shlex(code, posix=True, punctuation_chars=True)
+    lex.whitespace = " \t\r"   # a newline separates commands, as `;` does
+    lex.commenters = ""        # `#` mid-word is not a comment in bash; a merged line could hide a run
+    try:
+        tokens = list(lex)
+    except ValueError:
+        return code
+    kept: List[str] = []
+    words: List[str] = []
+
+    def flush() -> None:
+        body = [w for w in words if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w)] or [""]
+        head = os.path.basename(body[0])
+        inert = head in INERT_HEADS and not (head == "git" and "bisect" in body)
+        if head == "command" and len(body) > 1 and body[1] in ("-v", "-V"):
+            inert = True
+        if words and not inert:
+            kept.append(" ".join(words))
+        words.clear()
+
+    for tok in tokens:
+        if tok in _SEPARATORS or set(tok) <= set("();<>|&\n"):
+            flush()
+        else:
+            words.append(tok)
+    flush()
+    return " ; ".join(kept)
+
+
 def gate(command: str, get: Getter = local_config.get, sat: Callable[[], Optional[str]] = None) -> Optional[str]:
     """The refusal text for a direct heavy command while the machine is saturated, else None."""
     if not command or RUNNER.search(command):
         return None
-    code = without_heredoc_bodies(command)
+    code = executed_text(without_heredoc_bodies(command))
     if not any(p.search(code) for p in patterns(get)):
         return None
     why = (sat or (lambda: saturated(get)))()
