@@ -21,6 +21,7 @@ This project is **set-core** — an orchestration framework for Claude Code that
 | Write the project role rules | `set-project roles` (`--check`, `--dry-run`) | After editing the machine-local role file |
 | Hide a project nobody develops | `set-project archive <name>` | The doctor skips it; its role rule says "do not develop" |
 | Search a project's knowledge | `set-kb search` / MCP `kb_search` | Before answering from memory |
+| Run a heavy command (tests, coverage, build) where there is room | `set-run-heavy -- <command>` (`--status`; hosts and opt-in: `heavy_runs.*` in `set-config`) | Bounded local slot; offloads to a registered host when this machine is saturated |
 | Check what a push would publish | `set-leakscan` (`--staged`, `--tree`) | Before every push; the hooks run it too |
 | Answer relayed questions on your behalf | `set-auto-answer` (fleet header 🤖 panel; `auto_answer.*` in `set-config`) | It forks the asking session, checks its sources, proposes, writes after a window; never an outward step or a permission |
 | Teach an answer for next time | fleet header ⌛ → a waiting row → `teach` (`details` to read it first) | Answers the question now and appends a rule to the project's committed `.claude/rules/auto-answer-taught.md`; agents and the decider follow it — never a permission prompt |

@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""set-run-heavy — run a heavy command where there is room (change offload-heavy-runs).
+
+    set-run-heavy [--local] [--no-wait] -- <command> [args...]
+    set-run-heavy -- "npm test && npm run build"      # one argument = a shell command line
+    set-run-heavy --status                            # slots, this machine, the hosts
+
+With room here it runs in a local slot on its own CPU set. When this machine is saturated it
+offloads to a registered host the project opted into, or waits. Exit code = the command's;
+75 with --no-wait when there is no room. Configuration: `set-config set heavy_runs.<key> …`.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(_ROOT, "lib"))
+
+from set_orch import heavy_runs as hr  # noqa: E402
+
+logger = logging.getLogger("set-run-heavy")
+
+
+def status() -> int:
+    m = hr.measure_machine()
+    n = int(hr._num(hr.local_config.get, "local_slots"))
+    held = hr.held_slots(hr.state_dir() / "local", n)
+    why = hr.pressure(m)
+    print(f"this machine: load/core {m.load_per_core:.2f}, memory available {m.mem_available_pct:.0f}%, "
+          f"slots {held}/{n} held — {'no room: ' + why if why else ('no room: slots full' if held >= n else 'room')}")
+    for h in hr.hosts():
+        load = hr.probe_host(h)
+        busy = hr.held_slots(hr.state_dir() / "hosts" / h.name, h.slots)
+        print(f"host {h.name} ({h.executor}, {h.platform}): "
+              + ("unreachable" if load is None else f"load/core {load:.2f}") + f", slots {busy}/{h.slots} held")
+    if not hr.hosts():
+        print("no hosts registered (heavy_runs.hosts)")
+    return 0
+
+
+def main(argv: list) -> int:
+    logging.basicConfig(level=os.environ.get("SET_LOG_LEVEL", "WARNING"), format="%(levelname)s %(name)s: %(message)s")
+    if argv[:1] == ["--status"]:
+        return status()
+    local_only = no_wait = False
+    while argv and argv[0] != "--":
+        flag = argv.pop(0)
+        if flag == "--local":
+            local_only = True
+        elif flag == "--no-wait":
+            no_wait = True
+        elif flag in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        else:
+            print(f"set-run-heavy: unknown option {flag}; the command goes after --", file=sys.stderr)
+            return 2
+    command = argv[1:]
+    if not command:
+        print("set-run-heavy: no command (usage: set-run-heavy [--local] [--no-wait] -- <command>)", file=sys.stderr)
+        return 2
+    return hr.run_heavy(command, local_only=local_only, no_wait=no_wait)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

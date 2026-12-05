@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""set-hook-heavy-run — PreToolUse(Bash) gate for heavy commands (change offload-heavy-runs).
+
+While this machine is saturated, a recognised heavy command (test runners, coverage) that is not
+already run through `set-run-heavy` is refused, and the agent is told the exact command to run
+instead. Below saturation, or on any error, the call runs unchanged.
+
+THE EXIT CODE IS THE CONTRACT: 0 = allow; 2 = refuse, stderr is the reason the agent reads.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(_ROOT, "lib"))
+
+
+def main() -> int:
+    try:
+        from set_orch import heavy_runs as hr
+        event = json.load(sys.stdin)
+        if event.get("tool_name") not in (None, "Bash"):
+            return 0
+        command = str((event.get("tool_input") or {}).get("command") or "")
+        refusal = hr.gate(command)
+    except Exception as exc:  # noqa: BLE001 — a broken gate must never stop work
+        logging.getLogger("set-hook-heavy-run").warning("heavy-run gate failed open (%s)", type(exc).__name__)
+        return 0
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
