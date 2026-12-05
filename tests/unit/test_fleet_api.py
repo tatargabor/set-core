@@ -1659,3 +1659,22 @@ def test_a_unit_id_cannot_reach_outside_the_project(tmp_path):
     with pytest.raises(HTTPException) as exc2:
         mod.fleet_work_cycle_stream(cwd=str(root), change="../../inside", unit_id="x")
     assert exc2.value.status_code == 404
+
+
+def test_a_repeating_forecast_failure_warns_once_per_window_b310(caplog):
+    """B-310: 5 444 identical warnings in six hours evicted the incident's start from the journal."""
+    import logging as _logging
+    from set_orch.api import fleet as _f
+    _f._forecast_warned.clear()
+    with caplog.at_level(_logging.DEBUG, logger=_f.logger.name):
+        for t in (0, 1, 2, 3):
+            _f._forecast_failed("ImportError", now=t)
+        _f._forecast_failed("OSError", now=4)          # another class is news at once
+        _f._forecast_failed("ImportError", now=301)    # the window passed: warn, with the count
+    warns = [r.getMessage() for r in caplog.records
+             if r.levelname == "WARNING" and "forecast not computed" in r.getMessage()]
+    assert warns == [
+        "fleet api: desk close forecast not computed (ImportError)",
+        "fleet api: desk close forecast not computed (OSError)",
+        "fleet api: desk close forecast not computed (ImportError); 3 more since the last warning",
+    ]

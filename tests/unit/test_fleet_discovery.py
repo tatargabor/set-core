@@ -670,3 +670,15 @@ def test_the_chrome_native_host_is_not_a_session():
     assert D._argv_belies_identity(["/home/u/.local/bin/claude", "--chrome-native-host"])
     assert not D._argv_belies_identity(["/home/u/.local/bin/claude"])
     assert not D._argv_belies_identity(["claude", "--resume", "abc"])
+
+
+def test_the_discovery_summary_is_info_only_when_it_changes_b310(caplog):
+    """B-310: an INFO line every ~1.5 s evicted the night from the journal."""
+    import logging as _logging
+    from set_orch.fleet import discovery as _d
+    _d._last_summary = None
+    with caplog.at_level(_logging.DEBUG, logger=_d.logger.name):
+        for count, unbound in ((3, 0), (3, 0), (3, 0), (4, 1), (4, 1), (3, 0)):
+            _d._log_summary(count, unbound)
+    levels = [r.levelname for r in caplog.records if "fleet discovery:" in r.getMessage()]
+    assert levels == ["INFO", "DEBUG", "DEBUG", "INFO", "DEBUG", "INFO"]

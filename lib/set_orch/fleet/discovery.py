@@ -426,11 +426,22 @@ def discover_agents(
             )
         )
 
-    logger.info(
-        "fleet discovery: %d agent(s), %d without a session record",
-        len(agents), sum(1 for a in agents if not a.binding_confirmed),
-    )
+    _log_summary(len(agents), sum(1 for a in agents if not a.binding_confirmed))
     return agents
+
+
+#: The last summary logged at INFO. B-310: the dashboard discovers every ~1.5 s, and an INFO line
+#: each time (15 319 in six hours) evicted the night from a 256 MB journal — including the start
+#: of an incident. A summary is news only when it changed.
+_last_summary: Optional[tuple] = None
+
+
+def _log_summary(count: int, unbound: int) -> None:
+    global _last_summary
+    summary = (count, unbound)
+    level = logging.DEBUG if summary == _last_summary else logging.INFO
+    _last_summary = summary
+    logger.log(level, "fleet discovery: %d agent(s), %d without a session record", count, unbound)
 
 
 def _ppid(pid: int, proc_root: str = "/proc") -> Optional[int]:

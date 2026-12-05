@@ -259,6 +259,26 @@ def _settle_unmandated(grouped: List[Dict[str, Any]]) -> None:
                        type(exc).__name__)
 
 
+#: B-310: a broken process logged this warning 5 444 times in six hours (every listing), and with
+#: the discovery line it evicted the start of the incident from the journal. One WARNING per
+#: exception class per window; the repeats go to DEBUG and are counted into the next WARNING.
+FORECAST_WARN_WINDOW_S = 300.0
+_forecast_warned: Dict[str, List[float]] = {}  # class -> [last warning at, repeats since]
+
+
+def _forecast_failed(cls: str, now: Optional[float] = None) -> None:
+    now = time.monotonic() if now is None else now
+    last = _forecast_warned.get(cls)
+    if last is not None and now - last[0] < FORECAST_WARN_WINDOW_S:
+        last[1] += 1
+        logger.debug("fleet api: desk close forecast not computed (%s), repeat", cls)
+        return
+    repeats = int(last[1]) if last else 0
+    _forecast_warned[cls] = [now, 0]
+    logger.warning("fleet api: desk close forecast not computed (%s)%s", cls,
+                   f"; {repeats} more since the last warning" if repeats else "")
+
+
 def _attach_desk_forecasts(grouped: List[Dict[str, Any]]) -> None:
     """`desk_close` on each framework-held desk row: when the quiet sweep will stop it.
 
@@ -280,7 +300,7 @@ def _attach_desk_forecasts(grouped: List[Dict[str, Any]]) -> None:
         if store.list(state="open"):
             fleet_engagement.refresh(store)
     except Exception as exc:  # noqa: BLE001 — a listing must not fail on a forecast
-        logger.warning("fleet api: desk close forecast not computed (%s)", type(exc).__name__)
+        _forecast_failed(type(exc).__name__)
         return
     for row in desks:
         try:
