@@ -4,7 +4,7 @@
 ARG SET_BASE
 FROM ${SET_BASE}
 RUN apt-get update \
- && apt-get install -y --no-install-recommends jq tmux procps rsync openssh-client xz-utils \
+ && apt-get install -y --no-install-recommends jq tmux procps rsync openssh-client xz-utils python3 \
  && rm -rf /var/lib/apt/lists/*
 # The tests run node scripts; the latest 24.x release, read from the release's own checksum list.
 RUN v=$(curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt \
@@ -13,6 +13,11 @@ RUN v=$(curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt \
  && ln -s /opt/${v%.tar.xz}/bin/* /usr/local/bin/
 # The Python of the developers' venvs, installed for every uid (runs use the caller's uid).
 RUN uv python install 3.14 && chmod -R a+rX /opt/uv/python
-# The runner mounts the tree at /w and the prepare makes /w/.venv: scripts that call `python3` (the
-# bin/ tools under test) get the venv's interpreter, as they do on a developer's machine.
-ENV PATH=/w/.venv/bin:${PATH}
+# The runner mounts the tree at /w and the prepare makes /w/.venv: scripts that call `python3` get
+# the venv's interpreter, and the tree's own set-* tools are on PATH — on a developer's machine the
+# installed copies are (measured 2026-12-05: 13 leakscan tests wanted `set-leakscan` on PATH).
+# Debian's python3 above serves the tests that run a hook with a minimal PATH (/usr/bin:/bin).
+ENV PATH=/w/.venv/bin:/w/bin:${PATH}
+# Tests make commits; a developer's machine has a global git identity, a container has none.
+RUN git config --system user.name "set-run-heavy" \
+ && git config --system user.email "run@set-run-heavy.invalid"
