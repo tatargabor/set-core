@@ -361,7 +361,9 @@ if [[ -f "$settings_file" ]]; then
     if jq -e '.hooks.Stop[]? | .hooks[]? | select(.command == "set-hook-waveboard")' "$settings_file" &>/dev/null \
         && jq -e '.hooks.PreToolUse[]? | select(.matcher == "AskUserQuestion") | .hooks[]? | select(.command == "set-hook-question-relay")' "$settings_file" &>/dev/null \
         && jq -e '.hooks.Stop[]? | .hooks[]? | select(.command == "set-hook-wait-detect")' "$settings_file" &>/dev/null \
-        && jq -e '.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[]? | select(.command == "set-hook-heavy-run")' "$settings_file" &>/dev/null; then
+        && jq -e '.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[]? | select(.command == "set-hook-heavy-run")' "$settings_file" &>/dev/null \
+        && jq -e '.hooks.UserPromptSubmit[]? | .hooks[]? | select(.command == "set-hook-recall-correction")' "$settings_file" &>/dev/null \
+        && jq -e '.hooks.Stop[]? | .hooks[]? | select(.command == "set-hook-handback")' "$settings_file" &>/dev/null; then
         has_base=true
     fi
 

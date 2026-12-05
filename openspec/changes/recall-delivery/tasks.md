@@ -53,6 +53,8 @@
 - [x] 7.5 W5: a correction is taught only with the owner's own `--question`/`--answer`; the text to be written is printed first [REQ: the-owner-accepts-or-dismisses-a-candidate]
 - [x] 7.6 S1/S4: the doctor line is informational (`ok`); an unreadable registry is a clean refusal [REQ: waiting-candidates-are-visible-without-asking]
 
+- [x] 7.7 Rollout found a fail-quiet deploy defect: the "already canonical" early return did not know the two new hooks, so 43 of 50 trees got nothing. Fixed, held by `tests/unit/test_deploy_hooks_recall.py` (fails 2/2 without the fix); redeployed and read back in all 50 trees [REQ: an-owner-correction-toward-existing-automation-is-recognised-in-the-same-turn]
+
 ## Acceptance Criteria (from spec scenarios)
 
 ### capability-map-comes-from-a-machine-local-file
