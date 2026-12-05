@@ -21,7 +21,7 @@ This project is **set-core** — an orchestration framework for Claude Code that
 | Write the project role rules | `set-project roles` (`--check`, `--dry-run`) | After editing the machine-local role file |
 | Hide a project nobody develops | `set-project archive <name>` | The doctor skips it; its role rule says "do not develop" |
 | Search a project's knowledge | `set-kb search` / MCP `kb_search` | Before answering from memory |
-| Run a heavy command (tests, coverage, build) where there is room | `set-run-heavy -- <command>` (`--status`; hosts and opt-in: `heavy_runs.*` in `set-config`) | Bounded local slot; offloads to a registered host when this machine is saturated |
+| Run a heavy command (tests, coverage, build) where there is room | `set-run-heavy -- <command>` (`--status`; hosts and opt-in: `heavy_runs.*` in `set-config`) | Bounded local slot; offloads to a registered host when this machine is saturated. A docker host runs the project's own image (`.set-run-image/Dockerfile`, FROM set-core's base); a host's `before`/`after` hooks make room and give it back, a refusing host passes the run to the next |
 | Check what a push would publish | `set-leakscan` (`--staged`, `--tree`) | Before every push; the hooks run it too |
 | Tell every session which of this machine's tools to use | `~/.config/set-core/capabilities.yaml` → `set-project roles`; `set-recall candidates` / `accept` / `audit` | An agent handed you a step a tool already does; review what your corrections queued |
 | Answer relayed questions on your behalf | `set-auto-answer` (fleet header 🤖 panel; `auto_answer.*` in `set-config`) | It forks the asking session, checks its sources, proposes, writes after a window; never an outward step or a permission |
