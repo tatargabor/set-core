@@ -86,6 +86,9 @@ export function verdictSentence(q: DetailQuestion, secondsLeft: number | null): 
       return { text: `Proposed ${choice ?? 'an answer'}; another question of this call needs you.`, tone: 'held' }
     case 'no-decision':
       return { text: why ? `No proposal: ${why}` : 'No proposal: the sources do not settle it.', tone: 'muted' }
+    case 'off':
+      // B-323: kept so the text and the buttons show; the decider never read it.
+      return { text: `Not read: ${why || 'the auto-answer is off'}.`, tone: 'muted' }
     default:
       return { text: `${q.outcome}${why ? `: ${why}` : ''}`, tone: 'muted' }
   }
@@ -178,7 +181,8 @@ export function rowStatus(w: WaitingQuestion, d: RelayDetail | null, sentOk: boo
 
   const v = w.auto_answer ?? null
   const state = d?.decider?.state ?? v?.state ?? null
-  const outcomes = (d?.decider?.questions ?? []).map(q => q.outcome).filter((o): o is string => !!o)
+  // 'off' is no verdict (B-323): such a call falls through to the auto-off status below.
+  const outcomes = (d?.decider?.questions ?? []).map(q => q.outcome).filter((o): o is string => !!o && o !== 'off')
   if (outcomes.length === 0 && v?.outcome) outcomes.push(v.outcome)
   const left = d?.decider ? d.decider.seconds_left : v?.seconds_left ?? null
 

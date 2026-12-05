@@ -122,6 +122,13 @@ describe('fleet-relay-board row status', () => {
     expect(rowStatus(w({ auto_on: undefined }), null, false, 120).key).toBe('yours')
   })
 
+  it('B-323: a call kept on the off path shows its text, says it was not read, and stays "auto off"', () => {
+    const off = q({ outcome: 'off', choice: null, reason: 'the auto-answer is off for this agent' })
+    expect(verdictSentence(off, null)).toEqual({ text: 'Not read: the auto-answer is off for this agent.', tone: 'muted' })
+    expect(key(rowStatus(w({ auto_on: false, auto_off: 'agent' }), detail([off]), false, 120)))
+      .toEqual(['yours', 'auto off for this agent'])
+  })
+
   it('an allowed proposal with a countdown is "auto in N s"', () => {
     const s = rowStatus(w(), detail([q({ outcome: 'allowed' })], { decider: { state: 'proposed', method: 'fork', seconds_left: 41.6, questions: [q({ outcome: 'allowed' })] } }), false, 120)
     expect([s.key, s.word, s.tone]).toEqual(['due', 'auto in 42 s', 'auto'])

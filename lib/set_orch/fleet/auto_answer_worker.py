@@ -58,6 +58,7 @@ OUT_FORWARD_FAILED = "forward-failed"
 OUT_CLOSED = "closed"             # a finished turn with nothing worth doing: left idle, not posted
 OUT_HELD = "held"                 # allowed, but another question of the same call is not
 OUT_DEFERRED = "deferred"         # owner away: parked for them, the agent works on something else
+OUT_OFF = "off"                   # the decider did not read it: the auto-answer is off (B-323)
 
 
 # --------------------------------------------------------------------------- #
@@ -368,6 +369,42 @@ def headline(mine: bool, write_at: Optional[float], reason: str, answer: Optiona
 Runner = Callable[..., int]
 
 
+def _record_unread(payload: str, relay_vars: Dict[str, str], why: str) -> None:
+    """Keep a question the decider will not read, so the board can still show it (B-323).
+
+    The board reads a call's text and options only from this record. On the switch-off path
+    nothing wrote one, so a question waiting on the owner showed on the board as "the decider
+    has no record of this call" — no text, no buttons — and could be answered only at a terminal
+    (measured 2026-12-05, relay-6e754a4f-d359df9a). The record carries no verdict: outcome `off`.
+    A permission prompt is left out: the board answers it with its own Allow / Deny buttons."""
+    kind = relay_vars.get(qr.ENV_KIND) or aa.KIND_ASK
+    if kind == aa.KIND_PERMISSION:
+        return
+    try:
+        envelope = json.loads(payload)
+        questions = aa.questions_of(envelope) if isinstance(envelope, dict) else []
+        first = (envelope.get("questions") or [{}])[0] if questions else {}
+        cid = str(first.get("id") or "")
+        store = str(first.get("valasz_tar") or "")
+        if not questions or not cid or not store:
+            return  # the relay always names its answer store; without one there is no board to feed
+        base = Path(store).parent
+        cwd = relay_vars.get(qr.ENV_CWD) or ""
+        _private_write(pending_path(base, cid), {
+            "id": cid, "session_id": relay_vars.get(qr.ENV_SESSION) or "", "kind": kind,
+            "source": str(first.get("source") or ""),
+            "project": os.path.basename(cwd.rstrip("/")) if cwd else "", "cwd": cwd,
+            "created": time.time(), "write_at": None, "state": "forwarded", "cancelled": False,
+            "method": OUT_OFF, "defer_at": None,
+            "questions": [{"key": q.key, "question": q.text, "options": q.options, "multi": q.multi,
+                           "outcome": OUT_OFF, "reason": why} for q in questions],
+        })
+        logger.info("auto answer [%s]: %s — question kept for the board, not decided",
+                    qr._safe_id(cid)[-12:], why)
+    except (ValueError, OSError, AttributeError) as exc:
+        logger.warning("auto answer: the off-path record was not written (%s)", type(exc).__name__)
+
+
 def outbound(payload: str, *, get: Getter = local_config.get, environ: Optional[Dict[str, str]] = None,
              run: Runner = qr._run_command, spawn: Optional[Callable[[str, Dict[str, str]], None]] = None,
              opted_out: Optional[Callable[[str], Optional[str]]] = None) -> int:
@@ -384,6 +421,8 @@ def outbound(payload: str, *, get: Getter = local_config.get, environ: Optional[
             logger.info("auto answer: off for this agent (%s) — forwarding unchanged",
                         off_here if off_here.startswith("label:") else off_here[:16])
     if not aa.enabled(get) or off_here:
+        _record_unread(payload, relay_vars, "the auto-answer is off for this agent" if off_here
+                       else "the auto-answer is off")
         if not forward:
             logger.warning("auto answer: off and %s is not set; nothing to forward to", aa.KEY_FORWARD)
             return 1

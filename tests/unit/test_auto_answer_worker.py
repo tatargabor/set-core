@@ -742,3 +742,34 @@ def test_away_a_finished_turn_with_nothing_worth_doing_still_closes_quietly(tmp_
     d = aa.Decision({}, {"Q1": "done: the thread is complete"}, "fork", [], {}, "anthropic/x")
     r = Relay(tmp_path, d, get=_away())
     assert r.work(kind="continuation") == {"Q1": "closed"} and r.forwarded == []
+
+
+# --------------------------------------------------------------------------- B-323
+
+def test_switch_off_keeps_the_question_for_the_board_b323(tmp_path):
+    """Measured 2026-12-05: on the off path no record was written, so the board showed "the
+    decider has no record of this call" with no text and no buttons. The record now holds the
+    text and the options, and no verdict."""
+    payload = json.dumps(envelope(tmp_path, text="Ship it?", options=("Yes", "No"), keys=("Q1", "Q2")),
+                         ensure_ascii=False)
+    code = aw.outbound(payload, get=cfg(**{aa.KEY_ENABLED: "false"}),
+                       environ={qr.ENV_KIND: "ask", qr.ENV_SESSION: SID, qr.ENV_CWD: "/x"},
+                       run=lambda c, p, env=None: 0, spawn=lambda *a: pytest.fail("no worker while off"))
+    rec = aw.read_pending(tmp_path, CID)
+    assert code == 0 and rec is not None
+    assert [(q["key"], q["question"], q["options"], q["outcome"]) for q in rec["questions"]] == [
+        ("Q1", "Ship it?", ["Yes", "No"], aw.OUT_OFF), ("Q2", "Ship it?", ["Yes", "No"], aw.OUT_OFF)]
+    assert rec["questions"][0]["reason"] == "the auto-answer is off" and "choice" not in rec["questions"][0]
+
+
+def test_an_agent_that_is_off_keeps_its_question_too_but_a_permission_does_not_b323(tmp_path):
+    payload = json.dumps(envelope(tmp_path), ensure_ascii=False)
+    aw.outbound(payload, get=cfg(), environ={qr.ENV_KIND: "ask", qr.ENV_SESSION: SID, qr.ENV_CWD: "/x"},
+                run=lambda c, p, env=None: 0, spawn=lambda *a: pytest.fail("off for this agent"),
+                opted_out=lambda sid: "label:planner")
+    assert aw.read_pending(tmp_path, CID)["questions"][0]["reason"] == "the auto-answer is off for this agent"
+    other = tmp_path / "perm"
+    aw.outbound(json.dumps(envelope(other), ensure_ascii=False), get=cfg(**{aa.KEY_ENABLED: "false"}),
+                environ={qr.ENV_KIND: "permission", qr.ENV_SESSION: SID, qr.ENV_CWD: "/x"},
+                run=lambda c, p, env=None: 0, spawn=lambda *a: pytest.fail("off"))
+    assert aw.read_pending(other, CID) is None
