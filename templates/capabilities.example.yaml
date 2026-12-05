@@ -1,0 +1,13 @@
+# Machine capability map — copy to ~/.config/set-core/capabilities.yaml (or $SET_CONFIG_DIR).
+# It names this machine's own tools, some of them private: NEVER commit it anywhere.
+# `set-project roles` renders it into every project's generated .claude/rules/project-role.md,
+# so every session knows which tool to use before handing a step to the owner. The handback
+# guard matches `keywords` against an agent's final text. `set-recall accept --capability`
+# appends entries here. One entry = one tool; keep `how` to one line.
+version: 1
+capabilities:
+  - need: signing in to a test account, typing a password or a one-time code
+    use: the machine's login tool (its MCP server)
+    how: the agent calls it; only its install/approve steps stay the owner's
+    keywords: [password, sign in, log in, one-time code, test account]
+#   projects: [only-these-registry-names]   # optional; default: every project

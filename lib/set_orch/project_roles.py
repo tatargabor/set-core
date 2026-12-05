@@ -287,7 +287,20 @@ def _reaching(name: str, roles: dict, registry: dict, self_public: bool, vis: Vi
     return lines
 
 
-def render(name: str, entry: dict, role: Optional[dict], roles: dict, registry: dict, vis: Visibility) -> str:
+def render(name: str, entry: dict, role: Optional[dict], roles: dict, registry: dict, vis: Visibility,
+           caps: Optional[list] = None) -> str:
+    return _render_role(name, entry, role, roles, registry, vis) + _render_caps(name, caps)
+
+
+def _render_caps(name: str, caps: Optional[list]) -> str:
+    """The machine capability map's section (recall-delivery); empty without applicable entries."""
+    from .recall.capabilities import render_section
+
+    lines = render_section(caps or [], name)
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
+def _render_role(name: str, entry: dict, role: Optional[dict], roles: dict, registry: dict, vis: Visibility) -> str:
     path = os.path.expanduser(str(entry.get("path") or ""))
     own = vis(path)
     self_public = own != "private"
@@ -303,6 +316,8 @@ def render(name: str, entry: dict, role: Optional[dict], roles: dict, registry: 
     if role is None:
         lines += ["", "The role of this project is not described in the operator's role file."]
         lines += _reaching(name, roles, registry, self_public, vis)
+        if self_public:
+            lines += ["", "This repository is public: name only public projects in anything committed here."]
         return "\n".join(lines) + "\n"
     depended_by = sorted(n for n, r in roles.items() if name in _as_list(r.get("depends_on")))
     lines += [
@@ -348,10 +363,11 @@ def ensure_excluded(root: str) -> bool:
 
 
 def generate(registry: dict, roles: Optional[dict], only: Optional[list] = None, dry_run: bool = False,
-             vis: Optional[Visibility] = None) -> Outcome:
+             vis: Optional[Visibility] = None, caps: Optional[list] = None) -> Outcome:
     out = Outcome()
-    if roles is None:
+    if roles is None and not caps:
         return out
+    roles = roles or {}
     vis = vis or _leakscan_visibility()
     for name in sorted(registry):
         if only and name not in only:
@@ -365,7 +381,7 @@ def generate(registry: dict, roles: Optional[dict], only: Optional[list] = None,
             out.skipped.append((name, "path missing or not a git repository"))
             continue
         target = Path(path) / RULE_REL
-        content = render(name, entry, roles.get(name), roles, registry, vis)
+        content = render(name, entry, roles.get(name), roles, registry, vis, caps)
         if target.exists():
             current = target.read_text(encoding="utf-8", errors="replace")
             if not current.startswith(MARKER):
@@ -390,14 +406,19 @@ def generate(registry: dict, roles: Optional[dict], only: Optional[list] = None,
 
 def rule_state(path: str, env: Optional[dict] = None) -> tuple:
     """For the machine doctor: ("skip"|"warn"|"ok", detail)."""
+    from .recall.capabilities import map_path
+
     rf = role_file_path(env)
-    if not rf.is_file():
+    cf = map_path(env)
+    sources = [f for f in (rf, cf) if f.is_file()]
+    if not sources:
         return "skip", f"no role file ({rf})"
     target = Path(os.path.expanduser(path)) / RULE_REL
     if not target.is_file():
         return "warn", f"{RULE_REL} is missing"
-    if target.stat().st_mtime < rf.stat().st_mtime:
-        return "warn", f"{RULE_REL} is older than the role file"
+    for f, what in ((rf, "the role file"), (cf, f"the capability map ({cf.name})")):
+        if f.is_file() and target.stat().st_mtime < f.stat().st_mtime:
+            return "warn", f"{RULE_REL} is older than {what}"
     return "ok", f"{RULE_REL} is current"
 
 
@@ -410,11 +431,19 @@ def main(argv: Optional[list] = None) -> int:
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
+    from .recall import capabilities as capmap
+
     rf = role_file_path()
     roles = load_roles(rf)
-    if roles is None:
+    cap_state, cap_notes = capmap.check()
+    caps = capmap.load_or_warn() if cap_state == "valid" else []
+    if roles is None and not caps:
         print(f"no role file — nothing written (looked for {rf}; "
               "start from templates/project-roles.example.yaml in set-core)")
+        if args.check:
+            for line in cap_notes:
+                print(f"  {line}")
+            return 1 if cap_state == "invalid" else 0
         return 0
     try:
         registry = json.loads(registry_file().read_text(encoding="utf-8")).get("projects") or {}
@@ -422,15 +451,20 @@ def main(argv: Optional[list] = None) -> int:
         print(f"registry unreadable: {registry_file()}: {e}", file=sys.stderr)
         return 1
     if args.check:
-        problems = validate(rf, registry)
+        problems = validate(rf, registry) if roles is not None else []
         for line in problems:
             print(f"  {line}")
-        print(f"role file {rf}: " + (f"{len(problems)} problem(s)" if problems else "valid"))
-        return 1 if problems else 0
+        print(f"role file {rf}: " + ("absent" if roles is None else
+                                    (f"{len(problems)} problem(s)" if problems else "valid")))
+        for line in cap_notes:
+            print(("  invalid: " if cap_state == "invalid" else "  ") + line)
+        return 1 if problems or cap_state == "invalid" else 0
+    if cap_state == "invalid":
+        print(f"capability map NOT rendered — {cap_notes[0]}", file=sys.stderr)
     unknown = [n for n in args.names if n not in registry]
     for n in unknown:
         print(f"not registered: {n}", file=sys.stderr)
-    out = generate(registry, roles, only=args.names or None, dry_run=args.dry_run)
+    out = generate(registry, roles, only=args.names or None, dry_run=args.dry_run, caps=caps)
     verb = "would write" if args.dry_run else "written"
     print(f"project role rules: {len(out.written)} {verb}, {len(out.unchanged)} unchanged, {len(out.skipped)} skipped")
     for n in out.written:
