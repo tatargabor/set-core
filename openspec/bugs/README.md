@@ -68,6 +68,18 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-310 — a corrupted set-web process failed every `set-fleet-ask` with a bare 500 for hours, and the journal had already evicted the evidence of when it began
+- **state:** mitigated 2026-12-05 10:57 by restarting `set-web.service`; the cause and the two missing guards are open.
+- **reported:** 2026-12-05 by the owner (screenshot: a session parked after its clear). Traced: three sessions on two projects got `not sent — refused: Internal Server Error` from `set-fleet-ask` between 02:00Z and 02:18Z; two fell back to a plain `sac send`, which opens no engagement, so the takeover never woke the desk they asked.
+- **measured:** journal of `set-web.service` (started 02:12 local): `ImportError: from-import-* object has no __dict__ and no __all__` raised at `lib/set_orch/fleet/engagement.py:179` — `" ".join(value.split())` in `_text`, a line that cannot raise ImportError in a sound interpreter — under `fleet_resolve_desk` → `EngagementStore.open` (283 such tracebacks today; 60 in the last hour before the restart). The same process logged `desk close forecast not computed (ImportError)` 107 times in the 7 min before the restart and 0 after. No engagement was opened between 02:49 and the restart. Concurrent with B-309 (machine-wide node segfaults). The user journal (256 MB cap) reached back only to 04:49: 15 319 `fleet discovery: N agent(s)` INFO lines and 5 444 forecast warnings in six hours evicted everything older.
+- **fixed when:** (1) the discovery line logs only on a change, and a repeating warning is rate-limited, so the journal holds a night; (2) the watchdog probes `desks/resolve` health (or counts 5xx in set-web's log) and restarts set-web on a run of them; (3) `set-fleet-ask` on a non-JSON 5xx says the dashboard failed and that a plain `sac send` will not be tracked or woken.
+
+### B-311 — after an auto-clear, a session re-arms a wait that was already satisfied before the clear, or one on a background task of the cleared session, and nothing ever wakes it
+- **state:** open — the continue prompts are set-claude-handoff's (`templates/watch-auto-clear.sh`, IDLE WAIT / working continue); the wake nets are set-core's (`parked_wake`, the engagement takeover).
+- **reported:** 2026-12-05 by the owner ("handoff szerint kellett volna folytatnia több(n)ek is").
+- **measured:** fresh sessions after clears 2026-12-04 18:00Z..12-05 03:10Z, read from their transcripts: one re-armed a wait for engagement `e-70dc8860ab8e` whose answer was posted at 21:47 local, 49 min before its clear — a new `sac wait` only sees new entries, so it sat 12 h; two parked on "my background check/test", started by the cleared session — a task notification goes to the session that started it, so neither moved for 10 h. All three moved within a minute of a one-line pointer at 10:58.
+- **fixed when:** the continue prompt tells the fresh session to check, before re-arming, whether the awaited answer is already in the room history and whether an awaited background task belongs to the cleared session (then re-run or read its output); and `parked_wake` covers a parked desk/interactive fleet seat whose awaited engagement is already answered.
+
 ### B-309 — node 25.6.1 (linuxbrew) segfaults across the machine, at a rising rate, and leaves no core to read
 - **state:** open — cause unknown; no stack yet.
 - **reported:** 2026-12-05 by a consumer desk over the bus: `sac wait --once` exited with SIGSEGV (139) four times overnight, once 9 min after a restart.
