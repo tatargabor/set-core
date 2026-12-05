@@ -30,6 +30,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
+from types import SimpleNamespace
 
 from set_kb.config import CONFIG_REL, ConfigError, LEGACY_REL, index_options, load_config, read_framework_ledger
 from set_kb.eval import DEFAULT_GOLDEN_REL, EvalError, golden_path_for, load_golden, run_eval
@@ -37,6 +38,7 @@ from set_kb.get_section import leaf_of, resolve_section
 from set_kb.indexer import IndexSource, scan_exclusions
 from set_kb.findability import run_findability
 from set_kb.lifecycle import ProjectError, linked_project, load_project, refresh, registry_project_root, search_linked, search_project
+from set_kb.memory import MEMORY_ROOT_ID, memory_dir, memory_state, split_memory_ref
 from set_kb.project import ensure_ignored, index_paths, resolve_root
 from set_kb.runtime import KbRuntimeError, ensure_runtime
 from set_kb.store import SqliteFtsStore
@@ -69,6 +71,10 @@ def normalize_path_input(project_root: str, raw: str) -> str:
     same normalisation the indexer applied, so the lookup can hit."""
     p = raw.strip()
     if os.path.isabs(p):
+        mem = memory_dir(project_root)
+        if p == mem or p.startswith(mem + os.sep):
+            # an absolute path copied from the native memory directory
+            return unicodedata.normalize("NFC", MEMORY_ROOT_ID + "/" + os.path.relpath(p, mem).replace(os.sep, "/"))
         p = os.path.relpath(p, project_root)
     p = p.replace(os.sep, "/")
     p = re.sub(r"^\./", "", p)
@@ -267,7 +273,15 @@ def cmd_get(args) -> int:
         print(f"set-kb: no index exists yet in this project — run a search first: {rel}", file=sys.stderr)
         return 1
     try:
-        root_id, chunks = locate_in_index(store, project.config, rel)
+        mem_file = split_memory_ref(rel)
+        if mem_file is not None:
+            # `@memory/<file>`: the native memory source, outside the repository.
+            root_id, chunks = MEMORY_ROOT_ID, store.get_chunks(MEMORY_ROOT_ID, mem_file)
+            disk_path = Path(memory_dir(project.root)) / mem_file
+            logger.info("kb get: %s resolved in the memory source", rel)
+        else:
+            root_id, chunks = locate_in_index(store, project.config, rel)
+            disk_path = Path(project.root) / rel
 
         def payload(kind: str, body=None, candidates=None) -> dict:
             return {
@@ -292,7 +306,7 @@ def cmd_get(args) -> int:
         if not args.section:
             # The whole file, from disk — the index addressed us here, and the
             # disk is the verbatim source (frontmatter included).
-            disk = Path(project.root) / rel
+            disk = disk_path
             if not disk.is_file():
                 msg = f"set-kb: indexed but missing on disk: {rel}"
                 if args.json:
@@ -354,6 +368,7 @@ def cmd_sources(args) -> int:
     project = load_project(os.getcwd())
     cfg = project.config
     roots = [{"ref": s.ref, "priority": s.priority, "about": s.about} for s in cfg.sources]
+    mem = memory_state(project)
     channels = [
         {
             "channel": c.channel,
@@ -378,6 +393,7 @@ def cmd_sources(args) -> int:
                 "config": config_path_label(project),
                 "language": cfg.language,
                 "roots": roots,
+                "memory": {"id": MEMORY_ROOT_ID, "state": mem.state, "path": mem.path},
                 "channels": channels,
                 "lane": lane,
                 "findabilityGlobs": list(cfg.findability_globs),
@@ -391,6 +407,7 @@ def cmd_sources(args) -> int:
         label = s.ref if s.ref else "(repository root)"
         about = f" — {s.about}" if s.about else ""
         lines.append(f"  {label}  (priority {s.priority}){about}")
+    lines.append(f"  {mem.describe()}")
     lines.append("")
     if cfg.channels:
         lines.append("channels (first matching rule decides):")
@@ -554,6 +571,8 @@ def cmd_doctor(args) -> int:
     if cfg is not None:
         sources = [IndexSource(root=s.ref, dir=os.path.join(root, s.ref)) for s in cfg.sources]
         census = scan_exclusions(sources, index_options(cfg, framework_ledger=read_framework_ledger(root)))
+        mem = memory_state(SimpleNamespace(root=root, config=cfg))
+        check("memory", "ok" if mem.active else "info", mem.describe())
         missing = [s.id for s in sources if not os.path.isdir(s.dir)]
         if missing:
             check("sources", "warn", f"configured root(s) missing on disk: {', '.join(missing)}")

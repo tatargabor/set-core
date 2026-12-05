@@ -129,6 +129,9 @@ DEFAULTS: dict = {
     # Other registered projects searched beside this one (change kb-linked-projects):
     # [{"project": <registry name>, "scope"?: "<name>=<value>", "about"?: str}].
     "linked": [],
+    # The Claude Code native memory directory of the project is indexed as the
+    # implicit source `@memory` (change recall-delivery). `false` switches it off.
+    "memory": True,
 }
 
 
@@ -169,6 +172,7 @@ class KbConfig:
     include_framework_files: bool = False
     language: str = "en"
     stemming: bool = False
+    memory: bool = True
     ranking: dict = field(default_factory=dict)
     findability_globs: list = field(default_factory=list)
     linked: list = field(default_factory=list)  # LinkedConfig, searched beside this project
@@ -317,6 +321,13 @@ def _validate(d: dict) -> KbConfig:
             f"config.stemming: language {lang!r} has no stemmer (packs with one: {', '.join(with_stem) or 'none'})"
         )
     cfg.stemming = stem_on
+
+    # memory — a switch for the implicit @memory source. A non-boolean is loud:
+    # "memory": "no" read as truthy would keep a source the project turned off.
+    mem_on = d["memory"]
+    if not isinstance(mem_on, bool):
+        raise ConfigError(f"config.memory: expected a boolean, got {type(mem_on).__name__}")
+    cfg.memory = mem_on
 
     # sources
     for i, s in enumerate(_req_list(d["sources"], "config.sources")):
@@ -550,7 +561,9 @@ def corpus_config_hash(cfg: KbConfig) -> str:
     without it, unchanged files would keep stale channel/scope labels (and
     stale exclusion decisions) forever. Language and ranking are DELIBERATELY
     out: they change how a query is ranked, never what a row says. So is
-    `stemming`: it rewrites the query, never a row."""
+    `stemming`: it rewrites the query, never a row. And `memory`: the @memory
+    source lives outside `sources`, a switch-off prunes its root (the indexer
+    drops roots that are no longer sources) and a switch-on adds new rows."""
     payload = {
         "sources": [s.ref for s in cfg.sources],
         "exclude": cfg.effective_exclude(),

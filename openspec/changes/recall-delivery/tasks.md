@@ -27,9 +27,9 @@
 
 ## 4. `set-kb` memory source (core: `lib/set_kb/`)
 
-- [ ] 4.1 `memory` config key (bool, default true), validated; native memory path derived from the project root [REQ: the-native-memory-directory-is-an-implicit-source]
-- [ ] 4.2 Implicit `@memory` source in the index, channel `memory`; `sources` and `doctor` list it or say why absent; `get @memory/<file>` [REQ: the-native-memory-directory-is-an-implicit-source]
-- [ ] 4.3 Unit tests: found by search, switched off, absent directory [REQ: the-native-memory-directory-is-an-implicit-source]
+- [x] 4.1 `memory` config key (bool, default true), validated; native memory path derived from the project root [REQ: the-native-memory-directory-is-an-implicit-source]
+- [x] 4.2 Implicit `@memory` source in the index, channel `memory`; `sources` and `doctor` list it or say why absent; `get @memory/<file>` [REQ: the-native-memory-directory-is-an-implicit-source]
+- [x] 4.3 Unit tests: found by search, switched off, absent directory [REQ: the-native-memory-directory-is-an-implicit-source]
 
 ## 5. Audit and CLI (core: `lib/set_orch/recall/audit.py`, `bin/set-recall`)
 
@@ -94,6 +94,6 @@
 - [ ] AC-21: WHEN the map has a sign-in entry and the window has password handbacks THEN the replay reports ≥ 1 would-fire for it [REQ: the-audit-replays-the-handback-guard, scenario: replay-on-the-measured-window]
 
 ### the-native-memory-directory-is-an-implicit-source
-- [ ] AC-22: WHEN memory holds a sign-in note THEN search lists it under `@memory` [REQ: the-native-memory-directory-is-an-implicit-source, scenario: memory-found-by-search]
-- [ ] AC-23: WHEN `"memory": false` THEN no `@memory` source and `sources` says off by config [REQ: the-native-memory-directory-is-an-implicit-source, scenario: switched-off]
-- [ ] AC-24: WHEN no memory directory THEN repository-only search and `sources` says absent [REQ: the-native-memory-directory-is-an-implicit-source, scenario: no-memory-directory]
+- [x] AC-22: WHEN memory holds a sign-in note THEN search lists it under `@memory` [REQ: the-native-memory-directory-is-an-implicit-source, scenario: memory-found-by-search]
+- [x] AC-23: WHEN `"memory": false` THEN no `@memory` source and `sources` says off by config [REQ: the-native-memory-directory-is-an-implicit-source, scenario: switched-off]
+- [x] AC-24: WHEN no memory directory THEN repository-only search and `sources` says absent [REQ: the-native-memory-directory-is-an-implicit-source, scenario: no-memory-directory]

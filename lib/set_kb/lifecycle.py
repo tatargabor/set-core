@@ -35,7 +35,9 @@ from set_kb.config import (
     read_framework_ledger,
     search_options,
 )
+from set_kb.channels import ChannelRule
 from set_kb.indexer import AtomicIndexSource, RunIndexAtomicOpts, run_index_atomic
+from set_kb.memory import MEMORY_CHANNEL, MEMORY_ROOT_ID, memory_state
 from set_kb.project import ProjectError, ensure_ignored, index_paths, resolve_root, seed_from_main
 from set_kb.runtime import ensure_runtime
 from set_kb.search import search_page
@@ -147,6 +149,14 @@ def refresh(project: Project, force: bool = False, no_reindex: bool = False) -> 
         project.seeded = seed_from_main(project.root, project.db_path)
         sources = [AtomicIndexSource(id=s.ref, dir=os.path.join(project.root, s.ref)) for s in project.config.sources]
         opts = index_options(project.config, framework_ledger=project.framework_ledger)
+        mem = memory_state(project)
+        if mem.active:
+            # The native memory directory: an implicit source in its own channel.
+            logger.info("kb index: adding the native memory source %s", MEMORY_ROOT_ID)
+            sources.append(AtomicIndexSource(id=MEMORY_ROOT_ID, dir=mem.path))
+            opts.channels = list(opts.channels or []) + [ChannelRule(channel=MEMORY_CHANNEL, roots=[MEMORY_ROOT_ID])]
+        else:
+            logger.info("kb index: native memory source %s", mem.state)
         if force:
             opts.force = True
         stats = run_index_atomic(
