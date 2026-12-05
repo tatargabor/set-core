@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -651,3 +652,93 @@ def test_an_answer_resting_only_on_the_standing_delegation_is_proposed_not_writt
     assert out["Q1"] != "written" and r.answer_text() is None
     rec = r.records()[0]
     assert rec["reason"] == aa.DELEGATION_ONLY and rec["references"][0]["delegation"] is True
+
+
+# --------------------------------------------------------------------------- auto-answer-owner-away
+def _away(until_offset=8 * 3600, after="300"):
+    start = 1_800_000_000.0
+    iso = datetime.fromtimestamp(start + until_offset).isoformat()
+    return cfg(**{aa.KEY_AWAY_UNTIL: iso, aa.KEY_AWAY_AFTER: after})
+
+
+def _owner_only():
+    return aa.Decision({}, {"Q1": "a matter of taste the operator must weigh"}, "fork", [], {}, "anthropic/x")
+
+
+def test_away_defers_an_owner_only_question_after_the_wait(tmp_path):
+    """Owner away: the agent is not left blocked — after the wait it is told to park the
+    question for the owner and work on something else. No option is chosen for them."""
+    r = Relay(tmp_path, _owner_only(), get=_away())
+    out = r.work()
+    assert out == {"Q1": "deferred"}
+    text = r.answer_text()
+    assert text.startswith("Not answered — deferred.") and "do not pick one yourself" in text
+    assert "TEAL" not in text and "ORANGE" not in text, "no option is chosen"
+    assert 300 <= r.t - r.start < 303, "deferred only once the 300 s wait was over"
+    shown = r.forwarded[0]["questions"][0]
+    assert shown["question"].startswith("🔴 YOU DECIDE") and "🌙 Owner away — unless you answer by" in shown["question"]
+    assert shown["auto_answer"]["defer_at"] == r.start + 300
+    rec = r.records()[0]
+    assert rec["outcome"] == "deferred" and rec["choice"] is None
+    by = json.loads(qr.answer_file(tmp_path / "answers", CID, "Q1").read_text())["by"]
+    assert by == aw.AUTO_WRITER, "the session is not told the owner said it"
+
+
+def test_away_the_owner_answering_first_wins(tmp_path):
+    r = Relay(tmp_path, _owner_only(), get=_away(), human_at=120)
+    assert r.work() == {"Q1": "no-decision"} and r.answer_text() == "ORANGE"
+    assert r.records()[0]["human_answer"] == "ORANGE"
+
+
+def test_not_away_an_owner_only_question_still_waits(tmp_path):
+    """Without the switch nothing changes: no defer line, nothing written."""
+    r = Relay(tmp_path, _owner_only(), events={900: lambda rl: qr.waiting_path(SID, rl.base).unlink()})
+    assert r.work() == {"Q1": "no-decision"} and r.answer_text() is None
+    assert "🌙" not in r.forwarded[0]["questions"][0]["question"]
+    assert "defer_at" not in r.forwarded[0]["questions"][0]["auto_answer"]
+
+
+def test_an_away_period_that_ended_defers_nothing(tmp_path):
+    r = Relay(tmp_path, _owner_only(), get=_away(until_offset=-60),
+              events={900: lambda rl: qr.waiting_path(SID, rl.base).unlink()})
+    assert r.work() == {"Q1": "no-decision"} and r.answer_text() is None
+
+
+def test_an_unparseable_away_value_means_not_away(tmp_path):
+    get = cfg(**{aa.KEY_AWAY_UNTIL: "tomorrow morning"})
+    assert aa.away_until(get, now=0) is None
+
+
+def test_away_never_answers_a_permission_prompt(tmp_path):
+    d = aa.Decision({"Q1": answer(choice="Allow")}, {}, "fork")
+    r = Relay(tmp_path, d, get=_away(), events={900: lambda rl: qr.waiting_path(SID, rl.base).unlink()})
+    payload = json.dumps(envelope(tmp_path, text="proj · s wants to run Bash: ls", options=("Allow", "Deny")))
+    assert r.work(kind="permission", payload=payload) == {"Q1": "excluded"} and r.answer_text() is None
+
+
+def test_away_keeps_the_project_never_rule(tmp_path):
+    _never_repo(tmp_path, "release colour\n")
+    r = Relay(tmp_path, decided(), get=_away(), events={900: lambda rl: qr.waiting_path(SID, rl.base).unlink()})
+    assert r.work() == {"Q1": "excluded"} and r.answer_text() is None
+
+
+def test_away_an_answerable_question_is_answered_as_before(tmp_path):
+    r = Relay(tmp_path, decided(), get=_away())
+    assert r.work() == {"Q1": "written"} and r.answer_text() == "TEAL"
+    assert 60 <= r.t - r.start < 63
+
+
+def test_away_a_finished_turn_is_woken_toward_its_goal(tmp_path):
+    refs = [aa.Reference("file", "Do the in-project step, then report it.", path="~/.claude/CLAUDE.md",
+                         decision=True, checked=True, delegation=True)]
+    d = aa.Decision({"Q1": answer(choice=aa.KEEP_GOING if hasattr(aa, "KEEP_GOING") else "Keep going",
+                                  refs=refs)}, {}, "fork", [], {}, "anthropic/x")
+    r = Relay(tmp_path, d, get=_away())
+    assert r.work(kind="continuation") == {"Q1": "deferred"}
+    assert r.answer_text().startswith("The owner is away until") and "Re-check the goal" in r.answer_text()
+
+
+def test_away_a_finished_turn_with_nothing_worth_doing_still_closes_quietly(tmp_path):
+    d = aa.Decision({}, {"Q1": "done: the thread is complete"}, "fork", [], {}, "anthropic/x")
+    r = Relay(tmp_path, d, get=_away())
+    assert r.work(kind="continuation") == {"Q1": "closed"} and r.forwarded == []

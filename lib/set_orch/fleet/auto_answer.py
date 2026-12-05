@@ -62,6 +62,11 @@ KEY_STANDING = "auto_answer.standing"
 #: Agents the decider leaves alone while the switch is on (fleet-auto-answer-session-off):
 #: `label:<fleet terminal label>` or `session:<session id>`.
 KEY_OFF_AGENTS = "auto_answer.off_agents"
+#: auto-answer-owner-away: until this moment (ISO 8601, local time if no offset) the operator is
+#: away, and a question the decider may not answer is DEFERRED rather than left blocking.
+KEY_AWAY_UNTIL = "auto_answer.away_until"
+#: How long a forwarded question waits for the operator before it is deferred.
+KEY_AWAY_AFTER = "auto_answer.away_after_s"
 SESSION_RECORDS = Path.home() / ".claude" / "sessions"
 
 DEFAULT_WINDOW_S = 60.0
@@ -69,6 +74,7 @@ DEFAULT_LIKELY_MIN = 0.8
 DEFAULT_FALLBACK_MODEL = "sonnet"
 DEFAULT_LOG_DAYS = 90
 DEFAULT_DECIDE_TIMEOUT_S = 120.0
+DEFAULT_AWAY_AFTER_S = 300.0
 KB_LIMIT = 6
 #: A SEARCH of the existing index answers in under a second (measured 0.45 s here); the
 #: bound only has to cover that. It used to be 30 s and the search refreshed first: a first
@@ -124,6 +130,53 @@ def forward_command(get: Getter = local_config.get) -> str:
 
 def window_s(get: Getter = local_config.get) -> float:
     return _number(get, KEY_WINDOW, DEFAULT_WINDOW_S, 0.0, 3000.0)
+
+
+def away_until(get: Getter = local_config.get, now: Optional[float] = None) -> Optional[float]:
+    """The end of the operator's away period as a timestamp, when it is still ahead; else None.
+
+    Owner, 2026-12-05: *„éjszaka futnia kell az agenteknek … ha nem tudnak kérdésre valaszolni
+    amit csak en tudok … akkor keresenek mas feladatot amivel tudnak haladni"*. Time-boxed on
+    purpose: a forgotten switch ends by itself, and an unparseable value means NOT away."""
+    raw = _text(get(KEY_AWAY_UNTIL))
+    if not raw:
+        return None
+    try:
+        until = datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        logger.warning("auto answer: %s is not an ISO 8601 time; not away", KEY_AWAY_UNTIL)
+        return None
+    current = time.time() if now is None else now
+    return until if until > current else None
+
+
+def away_after_s(get: Getter = local_config.get) -> float:
+    return _number(get, KEY_AWAY_AFTER, DEFAULT_AWAY_AFTER_S, 30.0, 3000.0)
+
+
+#: The instruction a deferred question is answered with. It chooses NO option: it parks the
+#: question for the operator and points the agent at other work toward the same goal.
+DEFER_TEXT = (
+    "Not answered — deferred. The owner is away until {until}, and this question is theirs to decide; "
+    "nobody chose an option for them, so do not pick one yourself. Write the question, its options and "
+    "your recommendation where the owner will see it in the morning (your handoff or open-questions note, "
+    "and your final message). Then continue with another task that moves the same goal forward and does "
+    "not depend on this answer. Do not take any step that needs this decision, and no outward step "
+    "(deploy, publish, email, payment). If no such task is left, say so in one line and stop.")
+
+
+#: The same for a finished turn (KIND continuation): it wakes the session toward its goal.
+DEFER_CONTINUE_TEXT = (
+    "The owner is away until {until}; this is not their answer. Re-check the goal this session was "
+    "started for. If work toward it is left that needs no decision from the owner, continue with the "
+    "next such step. Write anything that does need the owner, with your recommendation, where they will "
+    "see it in the morning (your handoff or open-questions note, and your final message), and take no "
+    "outward step (deploy, publish, email, payment). If nothing is left, say so in one line and stop.")
+
+
+def defer_text(until: float, kind: str = KIND_ASK) -> str:
+    template = DEFER_CONTINUE_TEXT if kind == KIND_CONTINUATION else DEFER_TEXT
+    return template.format(until=datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M"))
 
 
 def likely_min(get: Getter = local_config.get) -> float:

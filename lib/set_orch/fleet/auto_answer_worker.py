@@ -57,6 +57,7 @@ OUT_RELEASED = "released"         # the question ended with no answer this worke
 OUT_FORWARD_FAILED = "forward-failed"
 OUT_CLOSED = "closed"             # a finished turn with nothing worth doing: left idle, not posted
 OUT_HELD = "held"                 # allowed, but another question of the same call is not
+OUT_DEFERRED = "deferred"         # owner away: parked for them, the agent works on something else
 
 
 # --------------------------------------------------------------------------- #
@@ -343,6 +344,13 @@ STATUS_OWNER = "owner"
 HEADLINE_REASON_CHARS = 140
 
 
+def away_line(defer_at: float) -> str:
+    """auto-answer-owner-away: the second line of a question that will be deferred."""
+    when = datetime.fromtimestamp(defer_at).strftime("%H:%M")
+    return (f"🌙 Owner away — unless you answer by {when}, the agent is told to park this "
+            f"for you and work on something else toward its goal\n\n")
+
+
 def headline(mine: bool, write_at: Optional[float], reason: str, answer: Optional[aa.Answer]) -> str:
     """The first line of a forwarded question: whether the operator must decide it."""
     if mine and write_at is not None and answer is not None:
@@ -520,11 +528,18 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
 
     forwarded_at = w.wall()
     write_at = forwarded_at + aa.window_s(w.get) if allowed else None
+    # auto-answer-owner-away: while the operator is away, a call the decider may not answer is
+    # deferred after a wait instead of blocking the agent until morning. Never a permission
+    # prompt (its answer is an approval), never a call the project's never rule keeps.
+    away = None if (allowed or never_reason or kind == aa.KIND_PERMISSION) else aa.away_until(w.get, now=forwarded_at)
+    defer_at = None
+    if away is not None:
+        defer_at = min(forwarded_at + aa.away_after_s(w.get), forwarded_at + qr.timeout_s(w.get) - 60)
     pending = {
         "id": cid, "session_id": session_id, "kind": kind, "source": str(first.get("source") or ""),
         "project": os.path.basename(cwd.rstrip("/")) if cwd else "", "cwd": cwd, "created": forwarded_at,
         "write_at": write_at, "state": "proposed" if allowed else "forwarded", "cancelled": False,
-        "method": decision.method,
+        "method": decision.method, "defer_at": defer_at,
         "questions": [{
             "key": q.key, "question": q.text, "options": q.options, "multi": q.multi,
             "outcome": outcome[q.key],
@@ -553,6 +568,9 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
         body = str(entry.get("question") or "")
         if a is not None:
             body += proposal_text(a, cwd, write_at=write_at if mine else None, reason=reason)
+        if defer_at is not None:
+            entry["auto_answer"]["defer_at"] = defer_at
+            body = away_line(defer_at) + body
         entry["question"] = headline(mine, write_at, reason, a) + body
     if kind == aa.KIND_CONTINUATION and questions and all(
             reasons.get(q.key, "").startswith(aa.DONE_PREFIX) for q in questions):
@@ -631,6 +649,20 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
                 outcome[key] = OUT_RELEASED
             logger.info("auto answer [%s]: the question ended before the window — nothing written", label)
             allowed = []
+        if defer_at is not None and w.wall() >= defer_at:
+            if _record_live(base, session_id, cid):
+                text = aa.defer_text(away, kind)
+                for q in questions:
+                    if q.key in human or q.key in written:
+                        continue
+                    if _write_answer(answer_dir, cid, q.key, text):
+                        written[q.key], outcome[q.key] = text, OUT_DEFERRED
+                    else:
+                        human.setdefault(q.key, _read_one(qr.answer_file(answer_dir, cid, q.key)) or "")
+                logger.info("auto answer [%s]: owner away — %d deferred to other work", label,
+                            sum(1 for v in outcome.values() if v == OUT_DEFERRED))
+                _private_write(pending_path(base, cid), {**(read_pending(base, cid) or pending), "state": "deferred"})
+            defer_at = None
         if allowed and write_at is not None and w.wall() >= write_at:
             if not _record_live(base, session_id, cid):
                 for key in allowed:
@@ -693,7 +725,7 @@ def _close(w: World, pending: Dict[str, Any], decision: aa.Decision, outcome: Di
     # unanswered question on the relay for up to 24 h. Removing the record then made the board
     # say "the decider has no record of this call" and hide the question's text while it still
     # waited. Keep it while this call is still waiting; prune_pending removes it after retention.
-    answered = bool(human) or any(v in (OUT_WRITTEN, OUT_OVERTAKEN) for v in outcome.values())
+    answered = bool(human) or any(v in (OUT_WRITTEN, OUT_OVERTAKEN, OUT_DEFERRED) for v in outcome.values())
     if not answered and _record_live(base, pending["session_id"], cid):
         logger.info("auto answer [%s]: watch over, the question still waits on the relay; verdict kept",
                     qr._safe_id(cid)[-12:])
