@@ -68,6 +68,12 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-309 — node 25.6.1 (linuxbrew) segfaults across the machine, at a rising rate, and leaves no core to read
+- **state:** open — cause unknown; no stack yet.
+- **reported:** 2026-12-05 by a consumer desk over the bus: `sac wait --once` exited with SIGSEGV (139) four times overnight, once 9 min after a restart.
+- **measured:** `/var/log/apport.log*`, crashes whose executable is `Cellar/node/25.6.1/bin/node`: Dec 3: 4, Dec 4: 15, Dec 5 to 08:00: 35. By script: `test.mjs` (node --test children) 31, `sac.mjs agents` 12, `fakedate.mjs` 8, `sac.mjs wait` 4, `sac.mjs doctor` 2 — so not a sac defect. Four of them fell in a set-claude-handoff test run at 01:38–01:39, which still passed (the crashed processes were children). The kernel log since Dec 3 has no MCE/EDAC/hardware-error, OOM or segfault line; swap in use 16 GB of 63, 12 GB RAM available. apport drops every one: "executable does not belong to a package, ignoring"; `ulimit -c` is 0. node itself has been at 25.6.1 since 2026-02-22, so the rise is not an upgrade.
+- **fixed when:** a stack from one crash names the faulting frame (e.g. `ulimit -c unlimited` + a core_pattern for these processes, or the watch run under gdb), and the cause it points at is removed; then the per-day count in apport.log returns to the pre-Dec-3 level (0–1).
+
 ### B-308 — after an auto-clear the continue prompt is tried ONCE: a `presence=unknown` 20 s after the clear holds it for good, so the fresh session loads its handoff and waits until a human comes back
 - **state:** fixed upstream 2026-12-05 in set-claude-handoff `e883690` (`continue_ready`: a missing fresh id or an undrawn input row is waited out every 10 s for up to `--continue-wait`, default 120 s; a typed row still holds at once; `unknown` is logged as unknown). Its new test fails on the old watcher and passes with the fix; 129 of its tests passed. Live 2026-12-05 00:44Z: set-core's copy updated (this commit) and the watchers of set-core and of the two trees that run the package template directly restarted. **Every other tree still runs the old copy** until its next `set-project init` (the doctor reports it as a stale template) and a watcher restart.
 - **reported:** 2026-12-05 by the owner (dictated): a session was cleared after its handoff, the new session loaded the handoff, and it sat there waiting.
