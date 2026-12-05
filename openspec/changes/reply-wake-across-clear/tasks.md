@@ -20,5 +20,5 @@
 
 ## 4. Close
 
-- [ ] 4.1 Restart set-web; check `set-fleet-ask --show` against a real answered engagement
-- [ ] 4.2 Ask the handoff tooling's owner for the prompt, wait-line and keep-going parts
+- [x] 4.1 Restart set-web; check `set-fleet-ask --show` against a real answered engagement (22:25: the incident's engagement printed `answered … the wait is OVER` and its ANSWER heading; `--list` printed the `--show` pointer)
+- [ ] 4.2 Ask the handoff tooling's owner for the prompt, wait-line and keep-going parts — not sent 2026-12-05: `set-fleet-ask set-claude-handoff` refused `not-on-bus` (that project is not enrolled); waits on the owner
