@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-326 — the fleet takeover retries a desk start that is refused for a permanent reason every minute, forever, and logs neither the reason nor a refusal the asker sees
+- **state:** open
+- **reported:** 2026-12-05 23:20 by the owner (asked whether the takeover starts a desk every minute); measured by the set-core seat.
+- **measured:** `journalctl --user -u set-web.service --since -2h -o cat | grep -c "fleet takeover:.*-> start"` = 550; the same 2 h carry `the round raised DeskRefused` 111 times for each of 5 open engagements, unclaimed for 1–6.5 days. `fleet desk: started a desk` appears only 3 times in those 2 h, for other requests — so NO desk is started by the loop: the cost is a wasted round, ~6 600 log lines a day, and requests that never end. Causes behind the refusals: one project has no entry in `~/.config/set-core/projects.json` (`jq '.projects["<name>"]'` = null → `unknown-project`, `lib/set_orch/fleet/desk.py:272`), the other has a root but is not on the bus. `lib/set_orch/fleet/takeover.py:617` logs only `type(exc).__name__`, so the journal never says which; and `:679` logs `-> start` BEFORE the attempt, so every refused round reads as a start.
+- **fail direction:** silent toward the asker — the request stays `open`, nobody is told it can never be served, and the log line claims a start that did not happen.
+- **fixed when:** a `DeskRefused` with a permanent reason (`unknown-project`, `archived`, `not-on-bus`, `not-trusted`, `start-location`) ends or parks the engagement with that reason and tells the asker once; the warning carries `exc.reason`; the next hour of the journal holds no repeated `-> start` for those ids. `unmeasured` stays retryable.
+
 ### B-325 — the fleet's answer-wake records `gone` for a live asker whose session was cleared since it enrolled on the bus
 - **state:** fixed 2026-12-05 (this commit) — `lib/set_orch/fleet/takeover.py` `_asker_row` gets a third fallback, `seat_owner_pid`: the bus registry's `agents[<agent>].seats[<seat>].owner` is the claude process that holds the seat, and the inventory row carries that `pid`. A row of a different project with the same pid is refused (pid reuse). Tests `test_a_cleared_asker_is_found_by_the_pid_that_holds_its_seat_b325` (fails without the fix: 1 failed with HEAD's takeover.py, file copy, `-B`, no cache) and `test_a_reused_pid_in_another_project_is_not_the_asker_b325`. Live check: the incident's asker seat now resolves to its fleet terminal (pid and label match). Needs a set-web restart to reach the running loop.
 - **reported:** 2026-12-05 22:11 by a consumer seat over the bus (an idle-wait reload parked ~2 h on a fleet request answered 36 min before its clear); traced by the set-core desk.
