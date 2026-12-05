@@ -1,6 +1,7 @@
 """Tests for set_orch.paths — SetRuntime path resolution and directory creation."""
 
 import os
+import subprocess
 import sys
 import tempfile
 import shutil
@@ -226,9 +227,13 @@ class TestResolveProjectName:
     """Test project name resolution from git."""
 
     def test_resolve_from_current_repo(self):
-        # We're in a git repo (set-core), so this should return "set-core"
-        name = resolve_project_name()
-        assert name == "set-core"
+        # The name is the MAIN checkout's directory name. It used to be the literal "set-core",
+        # which held only where the checkout carries that name: a docker run mounts the tree at
+        # /w and the resolver rightly answered "w" (measured 2026-12-05 on a docker run host).
+        common = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, check=True).stdout.strip()
+        assert resolve_project_name() == Path(common).parent.name
 
     def test_resolve_with_explicit_path(self):
         # Pass the repo path explicitly. Derived from this file rather than

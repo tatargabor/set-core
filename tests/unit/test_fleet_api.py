@@ -767,6 +767,9 @@ def test_exactly_one_surface_route_starts_a_work_unit(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "_known_roots", lambda: {str(tmp_path)})
     monkeypatch.setattr(mod.OwnerClient, "start",
                         lambda self, **kw: calls.append(kw) or {"label": kw["label"], "pid": 1})
+    # The unit route asks the owner whether it carries mandates; that question went to the live
+    # owner's socket, and a host without one answered 503 (measured 2026-12-05 in a docker run).
+    monkeypatch.setattr(mod, "_owner_carries_mandates", lambda: True)
 
     starters = [name for name, fn in vars(mod).items()
                 if name.startswith("fleet_") and callable(fn)

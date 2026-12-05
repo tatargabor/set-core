@@ -3,8 +3,10 @@
 # the venv is made by the prepare (heavy_runs.prepare) inside the synced tree.
 ARG SET_BASE
 FROM ${SET_BASE}
+# lsof: the fleet's process readers resolve it by absolute path (measured 2026-12-05: a test
+# failed on the bare name when it was missing).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends jq tmux procps rsync openssh-client xz-utils python3 \
+ && apt-get install -y --no-install-recommends jq tmux procps rsync openssh-client xz-utils python3 lsof \
  && rm -rf /var/lib/apt/lists/*
 # The tests run node scripts; the latest 24.x release, read from the release's own checksum list.
 RUN v=$(curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt \
@@ -18,6 +20,12 @@ RUN uv python install 3.14 && chmod -R a+rX /opt/uv/python
 # installed copies are (measured 2026-12-05: 13 leakscan tests wanted `set-leakscan` on PATH).
 # Debian's python3 above serves the tests that run a hook with a minimal PATH (/usr/bin:/bin).
 ENV PATH=/w/.venv/bin:/w/bin:${PATH}
-# Tests make commits; a developer's machine has a global git identity, a container has none.
-RUN git config --system user.name "set-run-heavy" \
- && git config --system user.email "run@set-run-heavy.invalid"
+# The OpenSpec CLI the merger's archive calls, at the version the developers run.
+RUN npm install -g @fission-ai/openspec@1.14.0
+# Tests make commits; a developer's machine has a global git identity, a container has none. It
+# goes into $HOME (HOME=/tmp at run time), not --system: a test that points HOME elsewhere to
+# measure a MISSING identity must not see it, as it does not on a developer's machine (measured
+# 2026-12-05: the --system identity failed exactly that test). Writable, as a home file is.
+RUN git config --file /tmp/.gitconfig user.name "set-run-heavy" \
+ && git config --file /tmp/.gitconfig user.email "run@set-run-heavy.invalid" \
+ && chmod 666 /tmp/.gitconfig

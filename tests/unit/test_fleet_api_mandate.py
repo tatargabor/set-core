@@ -238,6 +238,9 @@ def test_the_listing_appends_a_new_session_and_ends_a_mandate_whose_agent_is_gon
     now = [1000.0]
     store = MandateStore(clock=lambda: now[0])
     monkeypatch.setattr(mandate, "MandateStore", lambda *a, **k: MandateStore(clock=lambda: now[0]))
+    # The scope is measured gone here, not on the machine: the real check asks this user's
+    # systemd, and a host without it answers "cannot measure" (measured 2026-12-05 in a docker run).
+    monkeypatch.setattr(mandate, "unit_alive", lambda unit: False)
     alive = store.create(kind="work", goal="g1", project="proj-a", cwd="/x", label="a")
     gone = store.create(kind="work", goal="g2", project="proj-a", cwd="/x", label="b")
     now[0] += 500
