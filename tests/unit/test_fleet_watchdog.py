@@ -859,6 +859,25 @@ def test_a_refused_fleet_fetch_is_retried_through_the_startup_window(monkeypatch
     assert len(calls) == 2
 
 
+def test_the_refused_window_outlasts_a_measured_set_web_restart(monkeypatch):
+    """B-312: set-web listened 15.6 s after its restart; the retry window must cover that."""
+    clock = {"t": 0.0}
+    listens_at = 15.6  # measured 2026-12-05: `Started server process` → `Uvicorn running`
+
+    def http(url, timeout=P.HTTP_TIMEOUT_S):
+        if clock["t"] < listens_at:
+            raise _refused_error()
+        return {"projects": [], "owner_reachable": True, "bus_reachable": True}
+
+    def sleep(s):
+        clock["t"] += s
+    monkeypatch.setattr(P, "_http_json", http)
+    monkeypatch.setattr(P.time, "sleep", sleep)
+    monkeypatch.setattr(P, "_systemctl", lambda *a: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(P, "_registry", lambda get: {})
+    assert [x.subject for x in P.probe_service_health(Context(now=NOW, get=cfg()))] == []
+
+
 def test_a_server_that_stays_refused_is_still_reported(monkeypatch):
     def http(url, timeout=P.HTTP_TIMEOUT_S):
         raise _refused_error()

@@ -38,7 +38,10 @@ def _http_json(url: str, timeout: float = HTTP_TIMEOUT_S) -> Any:
 #: B-291: the watchdog timer and set-web start in the same second when the user manager
 #: comes up, and the first tick read the API ~1 s before uvicorn listened. A REFUSED
 #: connection is that window, so it is retried; a timeout (a hung server) is not.
-REFUSED_RETRIES = 3
+#: B-312: 3 × 5 s was sized to that 1 s gap and missed a plain restart — measured 2026-12-05,
+#: set-web went from `Started server process` to `Uvicorn running` in 15.6 s and the last of
+#: the three retries landed 1.3 s before it listened. 12 × 5 s = 60 s, ~4× the measured startup.
+REFUSED_RETRIES = 12
 REFUSED_WAIT_S = 5.0
 
 
@@ -48,8 +51,11 @@ def _refused(exc: BaseException) -> bool:
 
 
 def _http_json_startup(url: str, retries: int = REFUSED_RETRIES, wait_s: float = REFUSED_WAIT_S,
-                       fetch=None, sleep=time.sleep) -> Any:
+                       fetch=None, sleep=None) -> Any:
     fetch = fetch or _http_json
+    # Resolved per call, not as a default argument: a default binds time.sleep at import, so a
+    # test patching `time.sleep` never reached it and the B-291 tests slept for real (B-312).
+    sleep = sleep or time.sleep
     for attempt in range(retries + 1):
         try:
             return fetch(url)
