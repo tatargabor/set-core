@@ -1025,3 +1025,18 @@ def test_a_main_checkout_still_syncs_its_git_directory_whole_b324(tmp_path):
     rsyncs = [c for c in calls if c[0] == "rsync"]
     assert len(rsyncs) == 1 and "--exclude=/.git" not in rsyncs[0]
     assert not any("rm -f" in " ".join(c) for c in calls)
+
+
+def test_a_local_slot_says_why_the_run_did_not_leave(tmp_path):
+    """Measured 2026-12-05: an opted-in project ran most runs here under prefer remote, and the
+    ledger could not tell why. Each local decision now carries its reason."""
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"))
+    assert d.where == "local" and "mini: its 1 slots are held" in d.why
+    d.slot.release(); held.release()
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], platforms="darwin"))
+    assert d.where == "local" and "not opted in" in d.why
+    d.slot.release()
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"), local_only=True)
+    assert d.where == "local" and d.why == "local only (--local)"
+    d.slot.release()

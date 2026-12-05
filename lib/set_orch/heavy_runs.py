@@ -542,6 +542,21 @@ def _host_decision(rules: "ProjectRules", why: str, get: Getter, probe: Callable
     return None, reasons
 
 
+def _local_why(local_only: bool, can_offload: bool, prefer: bool,
+               rules: Optional[ProjectRules], reasons: List[str]) -> str:
+    """Why a run took a local slot, for the ledger. Measured 2026-12-05: under `prefer remote` an
+    opted-in project still ran 49 of 61 runs here in 3 h, and the ledger could not say why."""
+    if local_only:
+        return "local only (--local)"
+    if not can_offload:
+        return "not a git tree"
+    if not prefer:
+        return "room here (heavy_runs.prefer local)"
+    if rules is None or not rules.offload:
+        return "not opted in (heavy_runs.offload)"
+    return "; ".join(reasons) or "no host qualifies"
+
+
 def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
            machine: Callable[[], Machine] = measure_machine,
            probe: Callable[[Host], Optional[float]] = probe_host,
@@ -564,7 +579,8 @@ def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
         direct = direct_count()
         slot = take_slot(base / "local", n) if held_slots(base / "local", n) + direct < n else None
         if slot is not None:
-            return Decision("local", slot=slot)
+            return Decision("local", slot=slot,
+                            why=_local_why(local_only, can_offload, prefers_remote(get), rules, reasons))
         why = slots_why(n, held_slots(base / "local", n), direct)
     if local_only or not can_offload:
         return Decision("wait", why=why + ("" if local_only else "; not a git tree, so it cannot leave"))
@@ -1061,8 +1077,8 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
                 code = local(argv, cpus, limit=run_limit(get, project))
             finally:
                 d.slot.release()
-            record({"at": began, "project": project, "where": "local", "wait_s": round(began - start, 1),
-                    "run_s": round(clock() - began, 1), "exit": code}, base)
+            record({"at": began, "project": project, "where": "local", "why": d.why,
+                    "wait_s": round(began - start, 1), "run_s": round(clock() - began, 1), "exit": code}, base)
             return code
         if d.where == "host":
             lead = d.why if d.why == PREFER_WHY else f"this machine is busy ({d.why})"
