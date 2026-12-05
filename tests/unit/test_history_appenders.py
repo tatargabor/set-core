@@ -118,7 +118,7 @@ def _write_session_files(claude_dir, *, n_calls=3):
             }) + "\n")
 
 
-def test_session_summary_aggregates_calls_and_tokens(tmp_path):
+def test_session_summary_aggregates_calls_and_tokens(tmp_path, monkeypatch):
     wt = tmp_path / "wt-foundation"
     wt.mkdir()
     mangled = _claude_mangle_path(str(wt))
@@ -126,7 +126,7 @@ def test_session_summary_aggregates_calls_and_tokens(tmp_path):
     # Reroute to tmp_path so we don't touch the real ~/.claude dir.
     claude_dir = tmp_path / "claude" / f"-{mangled}"
     # Patch HOME so engine resolves the same place.
-    os.environ["HOME"] = str(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))  # restored after the test: a bare assignment leaked into every later test
     sessions_dir = Path(os.path.expanduser("~/.claude/projects/-") + mangled)
     _write_session_files(sessions_dir, n_calls=4)
 
@@ -141,8 +141,8 @@ def test_session_summary_aggregates_calls_and_tokens(tmp_path):
     assert summary["total_duration_ms"] == 3 * 60 * 1000  # 3 minutes
 
 
-def test_session_summary_missing_dir_returns_zero_block(tmp_path):
-    os.environ["HOME"] = str(tmp_path)
+def test_session_summary_missing_dir_returns_zero_block(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))  # restored after the test: a bare assignment leaked into every later test
     summary = _compute_session_summary("/tmp/nonexistent-worktree-12345")
     assert summary["call_count"] == 0
     assert summary["input_tokens"] == 0
@@ -158,7 +158,7 @@ def test_session_summary_handles_no_worktree_path(tmp_path):
     assert summary2["call_count"] == 0
 
 
-def test_archive_writer_includes_session_summary(tmp_path):
+def test_archive_writer_includes_session_summary(tmp_path, monkeypatch):
     proj, _, state_path = _setup_project_with_state(tmp_path)
     state = load_state(state_path)
     state.changes[0].status = "merged"
@@ -166,7 +166,7 @@ def test_archive_writer_includes_session_summary(tmp_path):
     save_state(state, state_path)
 
     # No Claude session dir — summary should be all zeros, archive still works.
-    os.environ["HOME"] = str(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))  # restored after the test: a bare assignment leaked into every later test
     _archive_completed_to_jsonl(state_path)
 
     archive_path = tp.state_archive(proj)
