@@ -1,0 +1,186 @@
+# heavy-run-offload Specification
+
+## Purpose
+
+Heavy commands (test suites, coverage, builds) run through one machine-level runner that keeps them in bounded local slots while this machine has room, offloads them to a registered host the project opted into when it does not, bounds every run in time, and stops a run's whole process tree on a limit or an interrupt.
+
+## IN SCOPE
+- Running a heavy command through one machine-level runner that decides where it runs
+- Local slots, and when this machine counts as saturated
+- Offloading a run to a registered remote host: shipping the tree, preparing dependencies, running, streaming, exit code
+- Per-project opt-in and platform declaration; hosts in machine-local configuration
+- A gate that steers an agent's direct heavy command to the runner while the machine is saturated
+- A shape-only ledger of runs
+
+## OUT OF SCOPE
+- Scheduling across hosts beyond "first registered host with room"
+- Forwarding secrets, environment or credentials to a host
+- Running a project's production, deploy or live-data steps anywhere
+- Windows hosts
+- Making every heavy command go through the runner when the machine has room
+
+## Requirements
+
+
+### Requirement: A heavy run runs locally only while this machine has room
+`set-run-heavy -- <command>` SHALL run the command in the current directory on this machine when
+a local slot is free and the machine is not saturated. Saturated means any of: load average over
+one minute per core above `heavy_runs.max_load_per_core` (default 0.75); available memory below
+`heavy_runs.min_mem_available_pct` percent of total (default 15); every one of
+`heavy_runs.local_slots` slots (default 2) held by another heavy run. A slot SHALL be held for the
+whole run and released when the run ends, however it ends. Each local slot SHALL run its
+command on its own set of `heavy_runs.cpus_per_slot` CPUs (default 8; disjoint between slots
+where the machine has enough), so that every child inherits the affinity and runtimes that size
+their worker pools by the CPUs they may use start fewer workers. The local run SHALL inherit the
+caller's standard streams and the runner SHALL exit with the command's exit code.
+
+#### Scenario: room on this machine
+- **WHEN** a slot is free, the load per core is 0.3 and 40 % of memory is available
+- **THEN** the command runs here and the runner exits with its exit code
+
+#### Scenario: slots full
+- **WHEN** both local slots are held by other heavy runs
+- **THEN** the run does not start locally
+
+#### Scenario: a slot bounds a CPU-sized worker pool
+- **WHEN** a local slot runs `npm test`, whose test runner sizes its workers by the available CPUs
+- **THEN** the runner sees at most `heavy_runs.cpus_per_slot` CPUs
+
+#### Scenario: a crashed run frees its slot
+- **WHEN** a heavy run holding a slot is killed
+- **THEN** the slot is free for the next run without any clean-up step
+
+### Requirement: A saturated machine offloads to a registered host with room, or waits
+When this machine is saturated, the runner SHALL offload the run to the first host in
+`heavy_runs.hosts` that the project may use and that has room: one of the host's `slots`
+(default 2) is free — the slots of a host are held on THIS machine, which is the only one that
+sends runs to it — and its load per core, measured over ssh within 10 seconds, is below the
+host's `max_load_per_core` (default 0.7). When no host qualifies,
+the runner SHALL wait, re-measuring at least every 30 seconds, until a local slot with room or a
+host with room appears, and SHALL say once on stderr why it waits. `--local` SHALL never offload;
+`--no-wait` SHALL exit with code 75 instead of waiting. The runner SHALL print one stderr line
+naming where the run went.
+
+#### Scenario: saturated, host free
+- **WHEN** this machine is saturated and the project opted in and the registered host has load per core 0.12
+- **THEN** the run goes to that host and stderr names it
+
+#### Scenario: saturated, nowhere to go
+- **WHEN** this machine is saturated and the project has not opted in
+- **THEN** the runner waits for a local slot and says why once
+
+#### Scenario: an unreachable host
+- **WHEN** the registered host does not answer ssh within 10 seconds
+- **THEN** it does not qualify, and the decision falls to waiting
+
+### Requirement: A project leaves the machine only by its own opt-in and platform
+A run SHALL be offloaded only when the project's machine-local configuration sets
+`heavy_runs.offload` to true, and only to a host whose `platform` is in the project's
+`heavy_runs.platforms` (default: this machine's platform only). The project is the repository's
+registered name, or its top-level directory name when unregistered. Hosts and project rules
+SHALL live in machine-local configuration and SHALL NOT be read from the repository.
+
+#### Scenario: not opted in
+- **WHEN** a project has no `heavy_runs.offload` setting
+- **THEN** its runs never leave this machine
+
+#### Scenario: platform mismatch
+- **WHEN** a project opted in but declares only `linux`, and the only host is `darwin`
+- **THEN** the run is not offloaded
+
+### Requirement: An offloaded run is the same tree, run the same way, with the same result
+An offloaded run SHALL execute on the host the exact tree the caller has: every file git tracks
+or would track (`git ls-files --cached --others --exclude-standard`) as it is in the working
+tree, uncommitted changes included. It SHALL sync the tree with `rsync -a --delete` over ssh into
+the host's per-project directory, `.git` included (lock files excepted: tests read HEAD and history), excluding exactly what git ignores
+(`git ls-files --others --ignored --exclude-standard --directory`, anchored at the root): what
+the tree no longer holds is deleted on the host, while ignored paths the host's prepare produced
+(such as `node_modules`) are left there. It SHALL NOT push to any git remote. When the project sets
+`heavy_runs.prepare` and the hash of the lockfiles present (`package-lock.json`,
+`pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `requirements*.txt`, or the files named by
+`heavy_runs.prepare_key`) differs from the last prepare on that host, the runner SHALL run the
+prepare command there first. It SHALL run the command in the same relative directory, through
+the host's `executor`: `native` runs it in a login shell; `docker` runs it with
+`docker run --rm`, the project's `heavy_runs.image`, the synced tree bind-mounted as the working
+directory. It SHALL stream stdout and stderr and exit with the command's exit code. It SHALL NOT
+forward the caller's environment; a host entry's `env` (facts of that host, e.g. where its browser
+is) SHALL be set for every run there. The prepare SHALL be keyed by the lockfile hash AND the
+prepare command, recorded beside the synced tree (inside it `rsync --delete` would remove it). A failure to sync, prepare or start SHALL fall back to the
+local decision (a slot or waiting) and be named on stderr, never reported as a pass.
+
+#### Scenario: uncommitted work is tested
+- **WHEN** the caller has an uncommitted edit and a new untracked test file
+- **THEN** the host runs the command against both
+
+#### Scenario: a docker host
+- **WHEN** the host's executor is `docker` and the project's image is set
+- **THEN** the command runs in a container of that image with the synced tree as its working directory
+
+#### Scenario: a docker host without an image
+- **WHEN** the host's executor is `docker` and the project sets no `heavy_runs.image`
+- **THEN** that host does not qualify for the project
+
+#### Scenario: the remote exit code is the result
+- **WHEN** the command fails on the host with exit code 1
+- **THEN** the runner exits 1
+
+#### Scenario: shipping fails
+- **WHEN** the rsync over ssh fails
+- **THEN** the run falls back to the local decision and the failure is named on stderr
+
+### Requirement: The agent gate steers a direct heavy command only while the machine is saturated
+`set-hook-heavy-run`, as a `PreToolUse` hook on Bash, SHALL refuse a command that starts a
+recognised heavy run (test runners and coverage runs named in `heavy_runs.patterns`, with
+built-in defaults) and is not already run through `set-run-heavy`, only while this machine is
+saturated; the refusal SHALL tell the agent the exact command to run instead. Below saturation, or
+for any other command, it SHALL allow. Any failure inside the gate SHALL allow.
+
+#### Scenario: saturated, direct test run
+- **WHEN** the machine is saturated and an agent runs `npm test`
+- **THEN** the call is refused with `set-run-heavy -- npm test` as the way to run it
+
+#### Scenario: room on the machine
+- **WHEN** the machine has room and an agent runs `npm test`
+- **THEN** the call runs unchanged
+
+### Requirement: Every run leaves a shape-only ledger entry
+Each run SHALL append one line to a machine-local ledger: time, project, where it ran (`local`
+or the host name), how long it waited, how long it ran, and the exit code. The ledger SHALL NOT
+contain the command text, its output or the environment.
+
+#### Scenario: an offloaded run is recorded
+- **WHEN** a run finishes on a host with exit code 0 after 40 seconds
+- **THEN** the ledger has one entry naming the host, 40 s and exit 0, and no command text
+
+### Requirement: A run is bounded in time, and a stop reaches its whole tree
+A run SHALL be stopped when it passes `heavy_runs.max_run_s` seconds (default 3600; per project
+through `set-config set heavy_runs.max_run_s <s> --project <name>`; 0 means no limit; a negative or non-finite value means no limit and is logged),
+and the runner SHALL exit 124 and say so on stderr. When the
+runner is interrupted — Ctrl-C, SIGTERM or SIGHUP — it SHALL stop the run and exit 130. A stop SHALL
+reach the command's whole process tree, not only its shell: a local run is started in its own
+process group and the group is sent TERM, then KILL if any member of the group — not only its
+leader — is left after a grace period. A remote run SHALL record
+its process group in a file beside the synced trees (`<root>/.set-heavy-runs/<run>`), removed when
+the command ends; a command whose group cannot be recorded SHALL NOT start (exit 125). A stop SHALL
+send TERM, then KILL if the group is not empty after the grace period, over a second ssh
+connection; the run and the stop SHALL run in `bash` whatever the host's login shell. A stop that
+cannot reach the host SHALL say so on stderr and name the record. The prepare command SHALL run the
+same way, with its own limit; a prepare stopped at it is a transport failure. A docker run SHALL be started with `--init` and a name, and
+a stop SHALL also `docker kill` it. When ssh itself fails (exit 255) the runner SHALL send the stop,
+because the command may still run on the host.
+
+#### Scenario: a hung remote run
+- **WHEN** a run on a host passes its limit
+- **THEN** the runner exits 124 and no process of that run is left on the host
+
+#### Scenario: the runner is terminated
+- **WHEN** the runner gets SIGTERM while its command runs on a host
+- **THEN** it exits 130 and no process of that run is left on the host, and the host slot is free
+
+#### Scenario: a local run's workers
+- **WHEN** a local run that started worker processes passes its limit
+- **THEN** the workers are stopped too, not only the shell that started them
+
+#### Scenario: no limit
+- **WHEN** `heavy_runs.max_run_s` is 0
+- **THEN** the run is never stopped for its duration
