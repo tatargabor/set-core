@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-320 — five commands added on 2026-12-05 were never linked into `~/.local/bin`, so two hooks this repo's own `.claude/settings.json` calls by bare name exited 127 in every set-core session
+- **state:** machine fixed 2026-12-05 17:28: the five were linked exactly as `install_scripts` links them (`ln -s <checkout>/bin/<name> ~/.local/bin/<name>`); no code changed. The structural hole stays **open**: a commit that adds a `bin/` command and wires it as a bare hook name breaks that hook on every machine until somebody re-runs the whole `./install.sh`, and nothing in the commit flow says so.
+- **reported:** 2026-12-05 by set-watchdog (finding `877dcf55a8c2a5b7`, doctor-delta `install/commands` fail).
+- **measured:** `set-doctor --json` at 17:27 → `install/commands fail: 5 of 68 installer command(s) missing from ~/.local/bin: set-run-heavy, set-hook-heavy-run, set-recall, set-hook-recall-correction, set-hook-handback`. All five first appear in `07cd49b7` (12:29) and `853d1b63` (13:48). `command -v set-hook-handback` / `set-hook-recall-correction` → nothing; running one by bare name → `command not found`, exit 127. `.claude/settings.json` calls both by bare name (`set-hook-recall-correction` in UserPromptSubmit, `set-hook-handback` in Stop), so neither ran in a set-core session between those commits and the link; Claude Code treats 127 as a non-blocking error, so nothing showed. `set-hook-heavy-run` was covered by its `$CLAUDE_PROJECT_DIR/bin/` twin. After the link the same check returns `warn` (the 4 pip console scripts of B-229), not `fail`.
+- **fail direction:** open: the hooks silently did not run.
+- **fix direction (not decided):** wire set-core's own hooks as `"$CLAUDE_PROJECT_DIR/bin/<name>"` as `set-hook-heavy-run` already is, or have the commit/doctor flow link new `bin/` entries — a choice for the change that next touches hook wiring.
+- **fixed when:** a commit adding a bare-named hook command cannot leave that hook exiting 127 on this machine; today's instance: `set-doctor` `install/commands` is not `fail`, and the next doctor-delta tick passes `877dcf55a8c2a5b7`.
+
 ### B-319 — a worktree kept outside its checkout ran as its own unregistered project, so heavy runs from it never offloaded
 - **state:** fixed 2026-12-05 (this commit): `heavy_runs.project_name` falls back to the main checkout (the parent of git's common dir) when the tree's own path is not registered; `tree_name` gives every other tree of a project its own synced copy on a host (`<project>--<dir>`). Tests: `test_a_worktree_outside_the_checkout_runs_as_its_project`, `test_each_tree_of_a_project_gets_its_own_synced_copy`, `test_an_unregistered_tree_keeps_its_directory_name`.
 - **reported:** 2026-12-05 by set-core's own session, while the owner reported this machine at load 48–60 with box2 idle.
