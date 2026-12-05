@@ -12,8 +12,8 @@ Three facts measured while designing decide most of the shape:
   refused in `NODE_OPTIONS`. A per-tool flag cannot be injected through `npm test`.
 - CPU affinity is inherited by every child, and node sizes its pool by it: under
   `taskset -c 0-3`, `availableParallelism()` is 4 for `node` and for `node` started by `npm`.
-- The macOS host ships `openrsync` (protocol 29). `rsync -a --delete --exclude=/.git/
-  --exclude-from=<git's ignored list>` against it deletes what the tree no longer holds, skips
+- The macOS host ships `openrsync` (protocol 29). `rsync -a --delete --exclude-from=<git's
+  ignored list>` against it deletes what the tree no longer holds, skips
   ignored files, and leaves the host's own `node_modules` in place.
 
 Research (2026-12): CI already gives "push, run elsewhere, in a container" for committed code;
@@ -50,13 +50,16 @@ Alternative considered: `rr`'s remote lock — needed for shared hosts, which th
 
 **D3 — Transport is rsync over ssh, with git's own ignore rules.** Incremental, carries
 uncommitted work, works against the macOS host's `openrsync` (measured), needs no git remote.
+`.git` travels too, its lock files excepted: measured 2026-12-05, without it 12 of a consumer's
+2428 tests failed remotely that pass here, because they read HEAD, the ignore rules and history.
 Alternatives: `git bundle`/push — commits only, so the agent's uncommitted edit would not be
 tested; remote Docker context — uploads the whole tree each run; a sync daemon (Mutagen,
 Syncthing) — a long-lived second copy of every tree on every host, which is more than a run needs.
 
 **D4 — Executors per host: `native` or `docker`.** `native` runs `bash -lc` in the synced
 directory (the host's own runtime; the macOS host has node v25.8.2). `docker` runs
-`docker run --rm -v <dir>:/w -w /w/<rel> <image> bash -lc <cmd>`, with the project's image from
+`docker run --rm --init --name <run> --user <uid:gid> -v <dir>:/w -w /w/<rel> -e <host env>
+<image> sh -c <cmd>` (alpine images have no bash; `--init` and the name are D8's), with the project's image from
 `heavy_runs.image`; a docker host without an image for the project does not qualify. Docker
 gives the same Linux everywhere; native avoids a VM where Docker is not installed. Both are
 the same three steps: sync, prepare if the lockfile changed, run.

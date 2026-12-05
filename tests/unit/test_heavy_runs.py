@@ -294,9 +294,9 @@ def test_a_local_run_past_its_limit_is_stopped_with_its_whole_tree(tmp_path, cap
     monkeypatch.setattr(hr, "STOP_GRACE_S", 1)
     pidf = tmp_path / "worker.pid"
     t0 = time.time()
-    code = hr.run_local([STUBBORN(pidf)], None, limit=1)
+    code = hr.run_local([STUBBORN(pidf)], None, limit=3)
     assert code == hr.EXIT_TIMEOUT and time.time() - t0 < 15
-    assert "passed its limit of 1 s" in capsys.readouterr().err
+    assert "passed its limit of 3 s" in capsys.readouterr().err
     assert _wait_gone(_read_pid(pidf))
 
 
@@ -342,9 +342,9 @@ def test_a_remote_run_past_its_limit_stops_the_remote_tree(tmp_path, monkeypatch
     (tmp_path / "offload" / "proj").mkdir(parents=True)
     rules = hr.ProjectRules(True, ["linux"], "", "", [])
     code = hr.run_remote(host, "proj", str(tmp_path), ".", [STUBBORN(pidf)], rules,
-                         run=run, popen=popen, limit=1)
+                         run=run, popen=popen, limit=3)
     assert code == hr.EXIT_TIMEOUT
-    assert "the run on mini passed its limit of 1 s" in capsys.readouterr().err
+    assert "the run on mini passed its limit of 3 s" in capsys.readouterr().err
     assert _wait_gone(_read_pid(pidf))
     assert list((tmp_path / "offload" / hr.RUN_GROUPS).iterdir()) == []  # the record went with it
 
@@ -402,11 +402,11 @@ def test_a_prepare_past_its_limit_is_stopped_and_falls_back(tmp_path, monkeypatc
     """The prepare runs grouped too: stopped at its limit, reported as a transport failure."""
     host, popen, run = _fake_host(tmp_path)
     monkeypatch.setattr(hr, "STOP_GRACE_S", 1)
-    monkeypatch.setattr(hr, "PREPARE_LIMIT_S", 1)
+    monkeypatch.setattr(hr, "PREPARE_LIMIT_S", 3)  # room for the worker to write its pid under load
     pidf = tmp_path / "worker.pid"
     (tmp_path / "offload" / "proj").mkdir(parents=True)
     rules = hr.ProjectRules(True, ["linux"], "", STUBBORN(pidf), [])
-    with pytest.raises(hr.TransportError, match="prepare on mini passed 1 s"):
+    with pytest.raises(hr.TransportError, match="prepare on mini passed 3 s"):
         hr.prepare(host, "proj", str(tmp_path), rules, run=run, popen=popen)
     assert _wait_gone(_read_pid(pidf))
 

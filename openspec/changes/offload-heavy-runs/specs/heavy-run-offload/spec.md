@@ -147,7 +147,7 @@ contain the command text, its output or the environment.
 
 ### Requirement: A run is bounded in time, and a stop reaches its whole tree
 A run SHALL be stopped when it passes `heavy_runs.max_run_s` seconds (default 3600; per project
-with `--project`; 0 means no limit; a negative or non-finite value means no limit and is logged),
+through `set-config set heavy_runs.max_run_s <s> --project <name>`; 0 means no limit; a negative or non-finite value means no limit and is logged),
 and the runner SHALL exit 124 and say so on stderr. When the
 runner is interrupted — Ctrl-C, SIGTERM or SIGHUP — it SHALL stop the run and exit 130. A stop SHALL
 reach the command's whole process tree, not only its shell: a local run is started in its own
