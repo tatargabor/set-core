@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-327 — the relay listed set-core as "not wired" because it matched hook commands by exact bare name, while set-core calls them by path
+- **state:** fixed 2026-12-06 (this commit) — `question_relay._runs` compares the program's file name (quotes stripped, path dropped), used by every check in `_hooks_in`. Test `test_a_hook_called_by_its_path_counts_as_wired` fails with HEAD's `question_relay.py` (`-B`, no cache); `test_a_path_to_another_program_does_not_count` guards against over-matching. 59 passed across the relay wiring suites. Live: `unwired_projects()` = `[]` (was set-core with all six hooks missing).
+- **reported:** 2026-12-06 ~00:45 by the owner: the fleet header said set-core was not wired to the relay, while the question it asked was on the board.
+- **measured:** `unwired_projects()` returned `{'project': 'set-core', 'missing': [all six hooks]}`; `.claude/settings.json` wires each as `"$CLAUDE_PROJECT_DIR/bin/set-hook-…"` since 694589bf (B-322, 2026-12-05 17:46), and `_hooks_in` compared `h.get("command") == RELAY_HOOK`.
+- **fail direction:** false absence — and the wiring path (`wire`) adds every "missing" hook to `settings.local.json`, so wiring set-core from that list would have doubled every relayed question.
+- **fixed when:** the header shows no unwired project for set-core after a set-web restart (test above).
+
 ### B-326 — the fleet takeover retries a desk start that is refused for a permanent reason every minute, forever, and logs neither the reason nor a refusal the asker sees
 - **state:** fixed 2026-12-06 (this commit) — `TakeoverWatch.run` catches `DeskRefused`: a reason in `PERMANENT_REFUSALS` ends the engagement `failed` with that reason (`EngagementStore.mark_refused`, open → failed), logged as a WARNING with reason and detail; `unmeasured` stays open and is retried, also logged with its reason. The `-> start` line is now written after the start succeeded. Tests `test_a_permanently_refused_start_fails_the_request_with_its_reason_b326`, `test_an_unmeasured_refusal_stays_open_for_the_next_round_b326`, `test_a_refused_start_is_not_logged_as_a_start_b326` — 3 failed with HEAD's takeover.py in place (`-B`, no cache), 158 passed with the fix across the takeover/adoption/engagement suites. NOT done: the asker is not told on the bus; the failed state shows only in `set-fleet-ask --list/--show`.
 - **reported:** 2026-12-05 23:20 by the owner (asked whether the takeover starts a desk every minute); measured by the set-core seat.

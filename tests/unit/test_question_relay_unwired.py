@@ -178,3 +178,28 @@ def test_wires_the_answerable_blocking_point_hooks(tmp_path):
     assert [h["command"] for e in hooks["PermissionRequest"] for h in e["hooks"]] == ["set-hook-permission-relay"]
     assert [h["command"] for e in hooks["UserPromptSubmit"] for h in e["hooks"]] == ["set-hook-relay-supersede"]
     assert qr.unwired_projects([p], user_settings=tmp_path / "none.json") == []
+
+
+def _by_path(entry):
+    """The same entry, with each hook called by a quoted project path (set-core's own form, B-322)."""
+    out = json.loads(json.dumps(entry))
+    for h in out["hooks"]:
+        h["command"] = '"$CLAUDE_PROJECT_DIR/bin/' + h["command"] + '"'
+    return out
+
+
+def test_a_hook_called_by_its_path_counts_as_wired(tmp_path):
+    """Measured 2026-12-06: set-core wires its hooks as "$CLAUDE_PROJECT_DIR/bin/<hook>" and was
+    listed as unwired while its relay worked."""
+    p = _project(tmp_path, "by-path", {"hooks": {
+        "PreToolUse": [_by_path(RELAY)], "Stop": [_by_path(WAIT), _by_path(CONT)],
+        "Notification": [_by_path(NOTIFY)], "PermissionRequest": [_by_path(PERM)],
+        "UserPromptSubmit": [_by_path(SUP)]}})
+    assert qr.unwired_projects([p], user_settings=tmp_path / "none.json") == []
+
+
+def test_a_path_to_another_program_does_not_count(tmp_path):
+    other = {"matcher": "AskUserQuestion", "hooks": [{"command": '"$CLAUDE_PROJECT_DIR/bin/set-hook-question-relay-old"'}]}
+    p = _project(tmp_path, "p", {"hooks": {"PreToolUse": [other], "Stop": [WAIT, CONT], "Notification": [NOTIFY], "PermissionRequest": [PERM], "UserPromptSubmit": [SUP]}})
+    assert qr.unwired_projects([p], user_settings=tmp_path / "none.json") == [
+        {"project": "p", "missing": ["set-hook-question-relay"]}]

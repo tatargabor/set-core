@@ -120,6 +120,26 @@ ALL_HOOKS = (RELAY_HOOK, WAIT_HOOK, NOTIFY_HOOK, PERMISSION_HOOK, CONTINUE_HOOK,
 _ASK_MATCHERS = (TOOL, "", "*", None)
 
 
+def _runs(hook: Any, name: str) -> bool:
+    """Whether one hook entry runs the relay hook `name`: by bare name, or by a path to it.
+
+    Measured 2026-12-06: set-core wires its own hooks as `"$CLAUDE_PROJECT_DIR/bin/<hook>"`
+    (B-322), and an exact-name comparison listed it as unwired while its relay worked — and
+    wiring it from that list would have added a second relay hook that posts every question twice.
+    """
+    if not isinstance(hook, dict):
+        return False
+    cmd = str(hook.get("command") or "").strip()
+    if not cmd:
+        return False
+    if cmd[0] in "\"'":
+        end = cmd.find(cmd[0], 1)
+        program = cmd[1:end] if end > 0 else cmd[1:]
+    else:
+        program = cmd.split()[0]
+    return program.rsplit("/", 1)[-1] == name
+
+
 def _hooks_in(settings: Any) -> set:
     """Which of the relay hooks one settings document wires (B-182)."""
     found: set = set()
@@ -129,26 +149,26 @@ def _hooks_in(settings: Any) -> set:
     for entry in hooks.get("PreToolUse") or []:
         if not isinstance(entry, dict) or entry.get("matcher") not in _ASK_MATCHERS:
             continue
-        if any(isinstance(h, dict) and h.get("command") == RELAY_HOOK for h in entry.get("hooks") or []):
+        if any(_runs(h, RELAY_HOOK) for h in entry.get("hooks") or []):
             found.add(RELAY_HOOK)
     for entry in hooks.get("Stop") or []:
         if not isinstance(entry, dict):
             continue
-        if any(isinstance(h, dict) and h.get("command") == WAIT_HOOK for h in entry.get("hooks") or []):
+        if any(_runs(h, WAIT_HOOK) for h in entry.get("hooks") or []):
             found.add(WAIT_HOOK)
     for event, name in (("Notification", NOTIFY_HOOK), ("PermissionRequest", PERMISSION_HOOK),
                         ("UserPromptSubmit", SUPERSEDE_HOOK)):
         for entry in hooks.get(event) or []:
             if not isinstance(entry, dict):
                 continue
-            if any(isinstance(h, dict) and h.get("command") == name for h in entry.get("hooks") or []):
+            if any(_runs(h, name) for h in entry.get("hooks") or []):
                 found.add(name)
     for entry in hooks.get("Stop") or []:
         if not isinstance(entry, dict):
             continue
         # Only the ASYNC entry counts: run synchronously it would hold the idle session
         # for the whole wait, which is exactly what it must never do.
-        if any(isinstance(h, dict) and h.get("command") == CONTINUE_HOOK and h.get("asyncRewake") is True
+        if any(_runs(h, CONTINUE_HOOK) and h.get("asyncRewake") is True
                for h in entry.get("hooks") or []):
             found.add(CONTINUE_HOOK)
     return found
