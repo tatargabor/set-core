@@ -269,9 +269,12 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    # a zombie still answers kill(0); it is dead for our purpose
-    stat = Path(f"/proc/{pid}/stat")
-    return not (stat.exists() and stat.read_text().split(")")[-1].split()[0] == "Z")
+    # a zombie still answers kill(0); it is dead for our purpose. The process may vanish between
+    # the two reads — that is the stop working, not an error (measured: 1 run in 8 under load).
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
 
 
 def _wait_gone(pid: int, s: float = 5.0) -> bool:
@@ -557,6 +560,7 @@ def test_a_docker_run_uses_the_resolved_image_and_a_writable_home():
     dock = hr.Host(name="d", ssh="x", executor="docker")
     cmd = hr.executor_command(dock, rules, "set-offload/p", ".", "npm test", image="set-heavy-p:abc")
     assert "-e HOME=/tmp " in cmd and cmd.endswith("set-heavy-p:abc sh -c 'npm test'")
+    assert "-v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro " in cmd  # the uid resolves to a name
 
 
 def test_a_new_image_runs_the_prepare_again(tmp_path, monkeypatch):

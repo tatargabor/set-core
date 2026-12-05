@@ -599,7 +599,11 @@ def executor_command(host: Host, rules: ProjectRules, rdir: str, rel: str, text:
         envs = "".join(f"-e {shlex.quote(k + '=' + v)} " for k, v in sorted(host.env.items()))
         named = f"--init --name {shlex.quote(name)} " if name else ""
         # HOME=/tmp: the caller's uid has no home in the image, and git, uv and npm all want one.
+        # The host's passwd/group, read-only: the caller's uid must resolve to a name (git, ssh and
+        # getpass all ask). Measured 2026-12-05: 45 of a suite's tests failed on "getpwuid(): uid
+        # not found" without them.
         return (f'docker run --rm {named}--user "$(id -u):$(id -g)" -v "{_home_path(rdir)}:/w" -w {shlex.quote(sub)} '
+                f"-v /etc/passwd:/etc/passwd:ro -v /etc/group:/etc/group:ro "
                 f"-e HOME=/tmp {envs}{shlex.quote(image or rules.image)} sh -c {shlex.quote(text)}")  # alpine images have no bash
     exports = "".join(f"export {k}={shlex.quote(v)}; " for k, v in sorted(host.env.items()))
     return "bash -lc " + shlex.quote(f"{exports}cd {shlex.quote(work)} && {text}")

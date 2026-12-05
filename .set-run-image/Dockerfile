@@ -13,3 +13,6 @@ RUN v=$(curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt \
  && ln -s /opt/${v%.tar.xz}/bin/* /usr/local/bin/
 # The Python of the developers' venvs, installed for every uid (runs use the caller's uid).
 RUN uv python install 3.14 && chmod -R a+rX /opt/uv/python
+# The runner mounts the tree at /w and the prepare makes /w/.venv: scripts that call `python3` (the
+# bin/ tools under test) get the venv's interpreter, as they do on a developer's machine.
+ENV PATH=/w/.venv/bin:${PATH}
