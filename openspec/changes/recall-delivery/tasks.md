@@ -1,0 +1,99 @@
+## 1. Capability map (core: `lib/set_orch/recall/capabilities.py`, `lib/set_orch/project_roles.py`)
+
+- [ ] 1.1 `capabilities.py`: path in the set-core config dir, load + validate (`need`, `use` required; `how`, `keywords`, `projects` optional), loud error naming index and key, `append_entry()` that appends text without rewriting the file [REQ: capability-map-comes-from-a-machine-local-file]
+- [ ] 1.2 `templates/capabilities.example.yaml` with one commented example and the never-commit note [REQ: capability-map-comes-from-a-machine-local-file]
+- [ ] 1.3 `project_roles.render()` gets the applicable entries and appends the capability section; `generate()` loads the map once; scoped entries only into their projects; archived projects included [REQ: every-generated-role-rule-carries-the-capability-map]
+- [ ] 1.4 Public tree: the `projects` scope is never printed, entry text verbatim, the public line stays [REQ: a-public-repository-s-rule-does-not-name-a-private-project-through-the-map]
+- [ ] 1.5 `set-project roles --check` validates the map: absent → informational, invalid → non-zero, more than 30 entries → a warning [REQ: capability-map-comes-from-a-machine-local-file]
+- [ ] 1.6 Unit tests: render with and without map, scoped entry, invalid entry, public tree [REQ: every-generated-role-rule-carries-the-capability-map]
+
+## 2. Correction capture and candidates (core: `lib/set_orch/recall/candidates.py`, `hooks.py`)
+
+- [ ] 2.1 Correction patterns (HU with/without diacritics + EN) from the measured corrections, plus machine-local `recall-patterns.txt`; a pure `is_correction(text)` with tests over measured positives and ordinary prompts [REQ: an-owner-correction-toward-existing-automation-is-recognised-in-the-same-turn]
+- [ ] 2.2 `bin/set-hook-recall-correction` (UserPromptSubmit): on a match, `additionalContext` naming the capability section and `set-kb search`; never blocks; any error → exit 0 with a warning [REQ: an-owner-correction-toward-existing-automation-is-recognised-in-the-same-turn]
+- [ ] 2.3 Candidate queue in the machine-local data dir (`recall/candidates.jsonl`): append with id, kind, project, session, ts, pattern, truncated owner text and previous agent text from `transcript_path`; log lines carry id + project only [REQ: a-recognised-correction-is-queued-as-a-candidate-locally]
+- [ ] 2.4 `collect`: read the auto-answer decision log from a cursor; queue `relay-answer` for outcome no-decision/below-bar with a human answer, excluding permission and outward-step reasons; idempotent by decision id [REQ: hand-answered-relayed-questions-become-candidates]
+- [ ] 2.5 Grouping and ranking: per project, Jaccard over folded tokens ≥ 0.5, ordered by count then recency [REQ: candidates-are-ranked-by-recurrence]
+- [ ] 2.6 Accept `--capability` (append to the map, regenerate roles), accept `--taught` (via `relay_teach.append_rule` + `commit_rule` in the project's main checkout), `dismiss`; decisions recorded as queue lines, never deletions [REQ: the-owner-accepts-or-dismisses-a-candidate]
+- [ ] 2.7 Doctor line: waiting group count + `set-recall candidates`, silent at zero [REQ: waiting-candidates-are-visible-without-asking]
+- [ ] 2.8 Unit tests: hook output, queue line shape, collect idempotency and exclusions, ranking, accept/dismiss [REQ: hand-answered-relayed-questions-become-candidates]
+
+## 3. Handback guard (core: `lib/set_orch/recall/hooks.py`, `bin/set-hook-handback`)
+
+- [ ] 3.1 Handback-shape matcher (HU + EN, NEED INPUT / password / code / sign in / by hand) and keyword match against map entries, folded [REQ: a-covered-handback-is-blocked-once-with-the-matching-entry]
+- [ ] 3.2 Stop hook: read the last assistant text from `transcript_path`, on both signals print a block decision quoting `need`/`use`/`how` [REQ: a-covered-handback-is-blocked-once-with-the-matching-entry]
+- [ ] 3.3 Bounds: `stop_hook_active` → allow; once per entry per session (runtime state file); `recall.handback_guard` false → allow without reading; error → allow + warning [REQ: the-guard-cannot-loop-and-is-bounded]
+- [ ] 3.4 Unit tests: covered handback blocks, uncovered allows, second stop allows, switch off [REQ: the-guard-cannot-loop-and-is-bounded]
+
+## 4. `set-kb` memory source (core: `lib/set_kb/`)
+
+- [ ] 4.1 `memory` config key (bool, default true), validated; native memory path derived from the project root [REQ: the-native-memory-directory-is-an-implicit-source]
+- [ ] 4.2 Implicit `@memory` source in the index, channel `memory`; `sources` and `doctor` list it or say why absent; `get @memory/<file>` [REQ: the-native-memory-directory-is-an-implicit-source]
+- [ ] 4.3 Unit tests: found by search, switched off, absent directory [REQ: the-native-memory-directory-is-an-implicit-source]
+
+## 5. Audit and CLI (core: `lib/set_orch/recall/audit.py`, `bin/set-recall`)
+
+- [ ] 5.1 Transcript miner with the measured exclusions, parallel, counts by default, `--show`, `--json`, `--days` [REQ: the-audit-measures-recall-over-real-transcripts]
+- [ ] 5.2 `--replay-guard`: would-fire count per entry over agent final texts [REQ: the-audit-replays-the-handback-guard]
+- [ ] 5.3 `bin/set-recall` with `candidates`, `collect`, `accept`, `dismiss`, `audit` [REQ: the-owner-accepts-or-dismisses-a-candidate]
+- [ ] 5.4 Unit tests on fixture transcripts: exclusions, counts, no text without `--show` [REQ: the-audit-measures-recall-over-real-transcripts]
+
+## 6. Deploy and docs
+
+- [ ] 6.1 `set-deploy-hooks`: UserPromptSubmit `set-hook-recall-correction` (timeout 5) and Stop `set-hook-handback` (timeout 10) in the base set; header comment updated; existing deploy tests pass [REQ: an-owner-correction-toward-existing-automation-is-recognised-in-the-same-turn]
+- [ ] 6.2 Capability guide row for `set-recall`; reference doc `docs/reference/recall.md` (map format, candidates, guard, audit, switches) [REQ: capability-map-comes-from-a-machine-local-file]
+- [ ] 6.3 Measure: `set-recall audit --days 21 --replay-guard` against the first map; record the numbers in B-313 [REQ: the-audit-replays-the-handback-guard]
+
+## Acceptance Criteria (from spec scenarios)
+
+### capability-map-comes-from-a-machine-local-file
+- [ ] AC-1: WHEN `capabilities.yaml` does not exist THEN the rules carry no capability section and `--check` reports it absent, not an error [REQ: capability-map-comes-from-a-machine-local-file, scenario: no-map-file]
+- [ ] AC-2: WHEN an entry lacks `need` or `use` THEN `--check` exits non-zero naming index and key [REQ: capability-map-comes-from-a-machine-local-file, scenario: invalid-entry]
+
+### every-generated-role-rule-carries-the-capability-map
+- [ ] AC-3: WHEN the map has a sign-in entry and P never used the tool THEN P's rule contains the entry [REQ: every-generated-role-rule-carries-the-capability-map, scenario: map-reaches-a-project-that-never-used-the-tool]
+- [ ] AC-4: WHEN an entry has `projects: [A]` THEN A's rule has it and B's does not [REQ: every-generated-role-rule-carries-the-capability-map, scenario: scoped-entry]
+
+### a-public-repository-s-rule-does-not-name-a-private-project-through-the-map
+- [ ] AC-5: WHEN rendering for a public repository THEN the entry is rendered and the public line stays [REQ: a-public-repository-s-rule-does-not-name-a-private-project-through-the-map, scenario: public-tree-private-owner-project]
+
+### an-owner-correction-toward-existing-automation-is-recognised-in-the-same-turn
+- [ ] AC-6: WHEN the owner submits "miért kellek én egy teszt fiókhoz?" THEN additional context names the capability section and `set-kb search` [REQ: an-owner-correction-toward-existing-automation-is-recognised-in-the-same-turn, scenario: correction-recognised]
+- [ ] AC-7: WHEN a prompt has no correction pattern THEN the hook outputs nothing, exit 0 [REQ: an-owner-correction-toward-existing-automation-is-recognised-in-the-same-turn, scenario: ordinary-prompt]
+
+### a-recognised-correction-is-queued-as-a-candidate-locally
+- [ ] AC-8: WHEN a correction is recognised in P THEN one `correction` line for P is queued and the log carries only id and project [REQ: a-recognised-correction-is-queued-as-a-candidate-locally, scenario: candidate-written]
+
+### hand-answered-relayed-questions-become-candidates
+- [ ] AC-9: WHEN the decider abstained and the owner answered THEN one `relay-answer` candidate is queued and a second collect adds nothing [REQ: hand-answered-relayed-questions-become-candidates, scenario: abstained-then-answered]
+- [ ] AC-10: WHEN the decision was excluded as an outward send THEN no candidate [REQ: hand-answered-relayed-questions-become-candidates, scenario: outward-step-skipped]
+
+### candidates-are-ranked-by-recurrence
+- [ ] AC-11: WHEN three similar corrections and one other are queued THEN the group of three is first with count 3 [REQ: candidates-are-ranked-by-recurrence, scenario: a-recurring-correction-leads]
+
+### the-owner-accepts-or-dismisses-a-candidate
+- [ ] AC-12: WHEN accepted with `--capability` THEN the map gains the entry, roles regenerate, group accepted [REQ: the-owner-accepts-or-dismisses-a-candidate, scenario: accept-into-the-map]
+- [ ] AC-13: WHEN dismissed THEN it leaves the list and its record stays marked dismissed [REQ: the-owner-accepts-or-dismisses-a-candidate, scenario: dismiss]
+
+### waiting-candidates-are-visible-without-asking
+- [ ] AC-14: WHEN two groups wait THEN the doctor prints one line with "2" and `set-recall candidates` [REQ: waiting-candidates-are-visible-without-asking, scenario: candidates-waiting]
+
+### a-covered-handback-is-blocked-once-with-the-matching-entry
+- [ ] AC-15: WHEN the final text asks for a test-account password and the map covers it THEN a block decision names the tool [REQ: a-covered-handback-is-blocked-once-with-the-matching-entry, scenario: password-handback-covered-by-the-map]
+- [ ] AC-16: WHEN the final text asks for a design choice THEN nothing [REQ: a-covered-handback-is-blocked-once-with-the-matching-entry, scenario: handback-not-covered]
+
+### the-guard-cannot-loop-and-is-bounded
+- [ ] AC-17: WHEN the agent stops again after the block THEN the stop is allowed [REQ: the-guard-cannot-loop-and-is-bounded, scenario: second-stop-after-a-block]
+- [ ] AC-18: WHEN `recall.handback_guard` is false THEN every stop is allowed without reading [REQ: the-guard-cannot-loop-and-is-bounded, scenario: switched-off]
+
+### the-audit-measures-recall-over-real-transcripts
+- [ ] AC-19: WHEN `set-recall audit --days 21` runs THEN counts only, no transcript text [REQ: the-audit-measures-recall-over-real-transcripts, scenario: counts-only-by-default]
+- [ ] AC-20: WHEN a continuation summary contains "already have" THEN it is not a correction [REQ: the-audit-measures-recall-over-real-transcripts, scenario: compaction-summary-excluded]
+
+### the-audit-replays-the-handback-guard
+- [ ] AC-21: WHEN the map has a sign-in entry and the window has password handbacks THEN the replay reports ≥ 1 would-fire for it [REQ: the-audit-replays-the-handback-guard, scenario: replay-on-the-measured-window]
+
+### the-native-memory-directory-is-an-implicit-source
+- [ ] AC-22: WHEN memory holds a sign-in note THEN search lists it under `@memory` [REQ: the-native-memory-directory-is-an-implicit-source, scenario: memory-found-by-search]
+- [ ] AC-23: WHEN `"memory": false` THEN no `@memory` source and `sources` says off by config [REQ: the-native-memory-directory-is-an-implicit-source, scenario: switched-off]
+- [ ] AC-24: WHEN no memory directory THEN repository-only search and `sources` says absent [REQ: the-native-memory-directory-is-an-implicit-source, scenario: no-memory-directory]
