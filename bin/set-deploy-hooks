@@ -8,9 +8,12 @@
 # handoff package's reload and arm hooks, and nothing of the base set. See the block
 # after _merge_hooks_additively.
 #
-# Deploys 2 hook events (2 entries) to <target-dir>/.claude/settings.json:
+# Deploys 2 hook events (3 entries) to <target-dir>/.claude/settings.json:
 #   - PreToolUse[AskUserQuestion]: question relay, off unless this machine turns it on
 #     (timeout: 3600s — it may wait for an answer from a chat channel)
+#   - PreToolUse[Bash]: heavy-run gate (offload-heavy-runs) — refuses a direct test or
+#     coverage run only while this machine is saturated, naming `set-run-heavy -- <cmd>`;
+#     fails open (timeout: 10s)
 #   - Stop: wave-board push reminder (timeout: 15s)
 #     + wait detector (timeout: 60s; acts only while the question relay is on)
 #
@@ -113,6 +116,16 @@ hook_json=$(cat << 'HOOKJSON'
             "type": "command",
             "command": "set-hook-question-relay",
             "timeout": 3600
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set-hook-heavy-run",
+            "timeout": 10
           }
         ]
       }
@@ -324,7 +337,8 @@ if [[ -f "$settings_file" ]]; then
     # appends it to the matcher-"" entry wherever that entry sits.
     if jq -e '.hooks.Stop[]? | .hooks[]? | select(.command == "set-hook-waveboard")' "$settings_file" &>/dev/null \
         && jq -e '.hooks.PreToolUse[]? | select(.matcher == "AskUserQuestion") | .hooks[]? | select(.command == "set-hook-question-relay")' "$settings_file" &>/dev/null \
-        && jq -e '.hooks.Stop[]? | .hooks[]? | select(.command == "set-hook-wait-detect")' "$settings_file" &>/dev/null; then
+        && jq -e '.hooks.Stop[]? | .hooks[]? | select(.command == "set-hook-wait-detect")' "$settings_file" &>/dev/null \
+        && jq -e '.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[]? | select(.command == "set-hook-heavy-run")' "$settings_file" &>/dev/null; then
         has_base=true
     fi
 
