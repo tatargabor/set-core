@@ -439,8 +439,87 @@ def wake_askers(engagements: engagement_mod.EngagementStore, rows: List[Dict[str
                 out.append({"id": record["id"], "wake": "error"})
                 continue
             logger.info("fleet reply wake: %s woke %s", record["id"], row["terminal_label"])
-        engagements.mark_asker_wake(record["id"], outcome)
+        engagements.mark_asker_wake(record["id"], outcome,
+                                    asker_session=(row or {}).get("session_id") if outcome == "moved" else None)
         out.append({"id": record["id"], "wake": outcome})
+    return out
+
+
+# -- B-311: the reply was seen, then the session that saw it was cleared -------------------
+
+#: A reply older than this is not brought back after a clear: the thread has long moved on.
+REWAKE_MAX_AGE_SECONDS = 12 * 3600.0
+#: The fresh session gets this long at a free prompt to find the answer from its handoff.
+REWAKE_PARKED_SECONDS = 10 * 60.0
+
+
+def rewake_decision(record: Dict[str, Any], rows: List[Dict[str, Any]], *, now: float,
+                    off_here: Callable[[Optional[str]], bool] = lambda label: False,
+                    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Whether to point a cleared asker at a reply its previous session had already seen.
+
+    Measured 2026-12-05 (register B-311, second instance): the asker read the answer, worked on,
+    wrote a handoff that still waited on it, was cleared, and the fresh session re-armed the
+    wait — `sac inbox` lists only unread entries, so an answer read before a clear is invisible
+    after it. The first wake had said `moved`, which was true of the session that was gone.
+
+    Returns `woken` or `too-old` (both final), or None: not now, look again next round.
+    """
+    answered_at = _iso_epoch(record.get("answer_ts")) or _number(record.get("closed_at"))
+    if answered_at is None or now - answered_at > REWAKE_MAX_AGE_SECONDS:
+        return "too-old", None
+    row = _asker_row(record.get("asker"), rows)
+    if row is None or not row.get("session_id") or row.get("session_id") == record.get("asker_session"):
+        return None, row
+    if row.get("population") != "started-here" or not row.get("terminal_label"):
+        return None, row
+    if row.get("runtime_status") not in _IDLE_STATUSES or row.get("state") not in ("quiet",):
+        return None, row
+    moved = _number(row.get("last_movement_seconds"))
+    if moved is None or moved < REWAKE_PARKED_SECONDS:
+        return None, row
+    human = _number(row.get("last_human_input_seconds"))
+    if human is not None and human < OPERATOR_PRESENT_SECONDS:
+        return None, row
+    if off_here(row.get("terminal_label")):
+        return None, row
+    return "woken", row
+
+
+def rewake_line(record: Dict[str, Any]) -> str:
+    """Pointers only — never the request's or reply's text."""
+    return (f"[fleet] Your request {record.get('id')} (bus room {record.get('room')}, {record.get('ts')}) "
+            f"was ANSWERED at {record.get('answer_ts')}, before this session was cleared. If your handoff "
+            f"still waits on it, the wait is over: read it with `sac history {record.get('room')}` "
+            f"and continue the thread.")
+
+
+def rewake_cleared_askers(engagements: engagement_mod.EngagementStore, rows: List[Dict[str, Any]], *,
+                          type_line: Callable[[str, str], None] = owner_type,
+                          off_here: Callable[[Optional[str]], bool] = lambda label: False,
+                          clock: Callable[[], float] = time.time) -> List[Dict[str, Any]]:
+    """One pass over answered engagements whose asker had moved on and was cleared since."""
+    out = []
+    now = clock()
+    typed_to: set = set()
+    for record in engagements.moved_unrewoken():
+        outcome, row = rewake_decision(record, rows, now=now, off_here=off_here)
+        if outcome is None:
+            continue
+        if outcome == "woken":
+            label = row["terminal_label"]
+            if label in typed_to:
+                continue  # one line per terminal per round; the next one goes next round
+            try:
+                type_line(label, rewake_line(record))
+            except Exception as exc:  # noqa: BLE001 — the owner may be restarting
+                logger.warning("fleet reply re-wake: %s could not type into %s (%s); next round",
+                               record["id"], label, type(exc).__name__)
+                continue
+            typed_to.add(label)
+            logger.info("fleet reply re-wake: %s woke %s (cleared since the reply)", record["id"], label)
+        engagements.mark_asker_rewake(record["id"], outcome)
+        out.append({"id": record["id"], "rewake": outcome})
     return out
 
 

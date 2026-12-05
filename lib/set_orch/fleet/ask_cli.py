@@ -369,11 +369,52 @@ def list_own(seat: str, *, http: Http = _http, out=None, err=None, as_json: bool
         if row.get("state") == "held" and isinstance(row.get("hold_until"), (int, float)):
             import datetime as _dt
             mark = f" (until {_dt.datetime.fromtimestamp(row['hold_until']).strftime('%m-%d %H:%M')})"
+        if row.get("state") == "answered" and row.get("answer_ts"):
+            # B-311: an answer read before a /clear is not in `sac inbox` afterwards.
+            mark = f"  at {row['answer_ts']} — read it: set-fleet-ask --show {row.get('id')}"
         age = int(row.get("age_seconds") or 0)
         print(f"{row.get('id')}  {row.get('state'):<10} {row.get('project'):<24} {age:>6} s"
               f"{mark}  {row.get('subject') or ''}", file=out)
     if payload.get("measured") is False:
         print("(the bus could not be read: states shown as unmeasured were not checked)", file=out)
+    return 0
+
+
+def show_own(seat: str, engagement_id: str, *, http: Http = _http, out=None, err=None,
+             store_root: Optional[Any] = None) -> int:
+    """One engagement of this seat: its state, where it was asked and answered, and the answer.
+
+    B-311: a session cleared after reading an answer cannot see it in `sac inbox`; this is the
+    one call that shows whether its wait is over, and what the answer said.
+    """
+    from urllib.parse import quote
+    from . import engagement as engagement_mod
+
+    out = sys.stdout if out is None else out
+    err = sys.stderr if err is None else err
+    status, payload = http("GET", f"/api/fleet/engagements?asker={quote(seat, safe='')}", None, 30)
+    if status != 200:
+        print(f"could not read engagements: {_detail(payload).get('detail')}", file=err)
+        return 1
+    row = next((r for r in payload.get("engagements") or [] if r.get("id") == engagement_id), None)
+    if row is None:
+        print(f"{engagement_id}: not an engagement of {seat} (see set-fleet-ask --list)", file=err)
+        return 1
+    print(f"{row['id']}  {row.get('state')}  {row.get('kind')} to {row.get('project')}"
+          f"  desk {row.get('desk_seat') or row.get('desk_label') or '-'}", file=out)
+    print(f"asked     {row.get('ts') or '-'}  in {row.get('room') or '-'}", file=out)
+    if row.get("state") != "answered" or not row.get("answer_ts") or not row.get("room"):
+        print("answered  not yet — the wait is still open", file=out)
+        return 0
+    print(f"answered  {row['answer_ts']}  — the wait is OVER", file=out)
+    try:
+        text = engagement_mod.answer_entry(row["room"], row["answer_ts"], store_root=store_root)
+    except engagement_mod.BusUnreadable as exc:
+        print(f"(the room could not be read: {exc}; try `sac history {row['room']}`)", file=out)
+        return 0
+    print("", file=out)
+    print(text if text else f"(no entry headed {row['answer_ts']} found; try `sac history {row['room']}`)",
+          file=out)
     return 0
 
 
@@ -398,6 +439,8 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
     parser.add_argument("--flush", metavar="PROJECT",
                         help="hand every held request for PROJECT to its desk now")
     parser.add_argument("--list", action="store_true", help="this session's engagements")
+    parser.add_argument("--show", metavar="ID",
+                        help="one of this session's engagements: state, room, and the answer's text")
     parser.add_argument("--json", action="store_true", help="with --list: machine-readable")
     parser.add_argument("--from", dest="seat", help="this session's bus seat (default: looked up)")
     args = parser.parse_args(argv)
@@ -438,6 +481,8 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
             print("this session has no seat on the bus, so it cannot be answered. Enrol the project "
                   "(`sac install`), or pass --from <seat>.", file=sys.stderr)
         return 3
+    if args.show:
+        return show_own(seat, args.show, http=http)
     if args.list:
         return list_own(seat, http=http, as_json=args.json)
     if not args.project or not (args.request or "").strip():

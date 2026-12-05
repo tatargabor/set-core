@@ -169,3 +169,74 @@ def test_the_round_wakes_with_nothing_open(store, monkeypatch):
     monkeypatch.setattr(fm, "_auto_answer_off_here", lambda label: False)
     out = fm.takeover_round()
     assert typed == ["itline-ai-plus-desk"] and out["wakes"][0]["wake"] == "woken" and out["open"] == 0
+
+
+# -- B-311: the reply was seen, then the session that saw it was cleared ------------------
+
+def moved_then(store, *, reply_age=3600.0):
+    """The first wake judged the asker `moved` while it held session a03eae5f-1111."""
+    eid = answered(store, reply_age=reply_age)
+    store.mark_asker_wake(eid, "moved", asker_session="a03eae5f-1111")
+    return eid
+
+
+def rerun(store, rows, **kw):
+    typed = []
+    out = tk.rewake_cleared_askers(store, rows, type_line=lambda label, line: typed.append((label, line)),
+                                   clock=lambda: NOW, **kw)
+    return out, typed
+
+
+def test_the_first_wake_records_the_session_it_judged_moved(store):
+    eid = answered(store)
+    run(store, [row(last_movement_seconds=10.0)])
+    rec = store.get(eid)
+    assert rec["asker_wake"] == "moved" and rec["asker_session"] == "a03eae5f-1111"
+
+
+def test_a_cleared_parked_asker_is_pointed_at_the_seen_reply_once_b311(store):
+    """Second instance, 2026-12-05: answered 20:09, read, cleared, re-armed, parked ~2 h."""
+    eid = moved_then(store)
+    cleared = row(session_id="bcf727be-2222", last_movement_seconds=900.0)
+    out, typed = rerun(store, [cleared])
+    assert out == [{"id": eid, "rewake": "woken"}] and len(typed) == 1
+    label, line = typed[0]
+    assert label == "itline-ai-plus-desk" and eid in line and "ANSWERED" in line and "sac history dm-a--b" in line
+    assert rerun(store, [cleared]) == ([], []), "at most once"
+
+
+def test_the_same_session_is_not_rewoken(store):
+    """It moved on with the reply in its own context: nothing was lost."""
+    eid = moved_then(store)
+    out, typed = rerun(store, [row(last_movement_seconds=5000.0)])
+    assert typed == [] and store.get(eid)["asker_rewake"] is None
+
+
+@pytest.mark.parametrize("over", [
+    {"last_movement_seconds": 120.0},                       # the fresh session is still reading
+    {"runtime_status": "busy", "state": "working"},
+    {"last_human_input_seconds": 30.0},                     # its person is at it
+    {"population": "external"},                             # not a fleet terminal: cannot type
+])
+def test_a_cleared_asker_that_is_not_parked_waits(store, over):
+    eid = moved_then(store)
+    cleared = row(session_id="bcf727be-2222", last_movement_seconds=900.0)
+    cleared.update(over)
+    out, typed = rerun(store, [cleared])
+    assert typed == [] and store.get(eid)["asker_rewake"] is None
+
+
+def test_an_old_seen_reply_is_not_brought_back(store):
+    eid = moved_then(store, reply_age=13 * 3600.0)
+    out, typed = rerun(store, [row(session_id="bcf727be-2222", last_movement_seconds=900.0)])
+    assert typed == [] and store.get(eid)["asker_rewake"] == "too-old"
+
+
+def test_one_line_per_terminal_per_round(store):
+    first, second = moved_then(store), moved_then(store)
+    cleared = row(session_id="bcf727be-2222", last_movement_seconds=900.0)
+    out, typed = rerun(store, [cleared])
+    assert len(typed) == 1
+    out, typed = rerun(store, [cleared])
+    assert len(typed) == 1
+    assert {store.get(first)["asker_rewake"], store.get(second)["asker_rewake"]} == {"woken"}

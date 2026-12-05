@@ -412,3 +412,50 @@ def _no_real_session_record(monkeypatch):
     """The suite runs inside an agent session; its real `CLAUDE_PID` must not reach the
     machine's own session records through `session_root()`."""
     monkeypatch.delenv("CLAUDE_PID", raising=False)
+
+
+# -- B-311: an answer read before a /clear is invisible in `sac inbox` afterwards ----------
+
+ANSWERED = {"id": "e-9", "state": "answered", "kind": "REQUEST", "project": "beta",
+            "age_seconds": 7186, "waiting": False, "subject": "box2", "desk_seat": "beta#dddddddd",
+            "room": "dm-alpha--beta", "ts": "2026-12-05T20:03:04.418+01:00",
+            "answer_ts": "2026-12-05T20:09:29.920+01:00"}
+
+
+def test_the_list_points_an_answered_row_at_its_answer(monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SESSION)
+    api = Api(listing=(200, {"measured": True, "engagements": [ANSWERED]}))
+    assert ask_cli.main(["--list"], http=api, run=Bus()) == 0
+    out = capsys.readouterr().out
+    assert "e-9" in out and "2026-12-05T20:09:29.920+01:00" in out and "--show e-9" in out
+
+
+def test_show_prints_the_answer_text_from_the_room(tmp_path, capsys):
+    room = tmp_path / "channels" / "dm-alpha--beta"
+    room.mkdir(parents=True)
+    (room / "beta#dddddddd.md").write_text(
+        "## 2026-12-05T19:00:00.000+01:00 — FACT\nolder entry\n\n"
+        "## 2026-12-05T20:09:29.920+01:00 — ANSWER (re: 2026-12-05T20:03:04.418+01:00)\n"
+        "Started on box2; the connector is listed.\n\n"
+        "## 2026-12-05T21:00:00.000+01:00 — FACT\nlater entry\n")
+    (room / "alpha#aaaaaaaa.md").write_text("## 2026-12-05T20:03:04.418+01:00 — REQUEST → beta\nplease\n")
+    api = Api(listing=(200, {"measured": True, "engagements": [ANSWERED]}))
+    out = io.StringIO()
+    assert ask_cli.show_own("alpha#aaaaaaaa", "e-9", http=api, out=out, store_root=tmp_path) == 0
+    text = out.getvalue()
+    assert "OVER" in text and "the connector is listed" in text
+    assert "older entry" not in text and "later entry" not in text and "please" not in text
+
+
+def test_show_of_an_open_request_says_the_wait_is_open(capsys):
+    api = Api(listing=(200, {"measured": True, "engagements": [dict(ANSWERED, state="open", answer_ts=None)]}))
+    out = io.StringIO()
+    assert ask_cli.show_own("alpha#aaaaaaaa", "e-9", http=api, out=out) == 0
+    assert "still open" in out.getvalue()
+
+
+def test_show_of_someone_else_s_engagement_fails(capsys):
+    api = Api(listing=(200, {"measured": True, "engagements": []}))
+    err = io.StringIO()
+    assert ask_cli.show_own("alpha#aaaaaaaa", "e-9", http=api, out=io.StringIO(), err=err) == 1
+    assert "not an engagement" in err.getvalue()

@@ -76,6 +76,8 @@ FAIL_CLASSES = (
 #: outcome is final: one reply wakes at most once. `busy` is never recorded — the next round
 #: looks again.
 WAKE_OUTCOMES = ("woken", "moved", "operator-present", "off-here", "not-fleet-held", "gone", "too-old")
+#: B-311: outcomes of the one re-wake after the asker's session was cleared.
+REWAKE_OUTCOMES = ("woken", "too-old")
 
 CONFIG_WAITING_MINUTES = "fleet_engagement_waiting_minutes"
 CONFIG_MAX_OPEN = "fleet_engagement_max_open"
@@ -95,7 +97,7 @@ _HEADING = re.compile(
 )
 
 __all__ = [
-    "STATES", "LIVE_STATES", "KINDS", "WAKE_OUTCOMES", "FAIL_CLASSES", "EngagementError", "BusUnreadable",
+    "STATES", "LIVE_STATES", "KINDS", "WAKE_OUTCOMES", "REWAKE_OUTCOMES", "FAIL_CLASSES", "EngagementError", "BusUnreadable",
     "EngagementStore", "default_store_path", "project_of", "linked_reply", "refresh",
     "unlinked_answer", "room_requests", "adopt_room_requests", "adoption_since", "relation_projects",
     "seen_by", "HOLD_MODES", "next_flush", "fanout_keys",
@@ -214,6 +216,11 @@ def _normalise(raw: Any) -> Optional[Dict[str, Any]]:
         # fleet-reply-wake: whether the asker was woken when the reply arrived, and when.
         "asker_wake": raw.get("asker_wake") if raw.get("asker_wake") in WAKE_OUTCOMES else None,
         "asker_wake_at": raw.get("asker_wake_at") if isinstance(raw.get("asker_wake_at"), (int, float)) else None,
+        # B-311: the asker's session id when it was judged `moved`, and the one re-wake that
+        # follows when that session is later cleared while the reply is unread by the new one.
+        "asker_session": _text(raw.get("asker_session")),
+        "asker_rewake": raw.get("asker_rewake") if raw.get("asker_rewake") in REWAKE_OUTCOMES else None,
+        "asker_rewake_at": raw.get("asker_rewake_at") if isinstance(raw.get("asker_rewake_at"), (int, float)) else None,
         # fleet-ask-batch: why it is (or was) held and when it is due.
         "hold_mode": raw.get("hold_mode") if raw.get("hold_mode") in HOLD_MODES else None,
         "hold_until": raw.get("hold_until") if isinstance(raw.get("hold_until"), (int, float))
@@ -461,7 +468,8 @@ class EngagementStore:
         """Answered engagements whose asker has no wake outcome yet (fleet-reply-wake)."""
         return [dict(r) for r in self._load().values() if r["state"] == "answered" and not r.get("asker_wake")]
 
-    def mark_asker_wake(self, engagement_id: str, outcome: str) -> Optional[Dict[str, Any]]:
+    def mark_asker_wake(self, engagement_id: str, outcome: str, *,
+                        asker_session: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if outcome not in WAKE_OUTCOMES:
             raise ValueError(f"unknown wake outcome {outcome!r}")
         with file_lock(self.path):
@@ -469,9 +477,30 @@ class EngagementStore:
             record = records.get(engagement_id)
             if record is None or record.get("asker_wake"):
                 return dict(record) if record else None
-            record.update(asker_wake=outcome, asker_wake_at=self._clock())
+            record.update(asker_wake=outcome, asker_wake_at=self._clock(),
+                          asker_session=_text(asker_session))
             self._save(records)
         logger.info("fleet engagement: %s asker wake: %s", engagement_id, outcome)
+        return dict(record)
+
+    def moved_unrewoken(self) -> List[Dict[str, Any]]:
+        """B-311: answered engagements whose asker had moved on (so saw the reply), with the
+        session it had then, and no re-wake outcome yet."""
+        return [dict(r) for r in self._load().values()
+                if r["state"] == "answered" and r.get("asker_wake") == "moved"
+                and r.get("asker_session") and not r.get("asker_rewake")]
+
+    def mark_asker_rewake(self, engagement_id: str, outcome: str) -> Optional[Dict[str, Any]]:
+        if outcome not in REWAKE_OUTCOMES:
+            raise ValueError(f"unknown re-wake outcome {outcome!r}")
+        with file_lock(self.path):
+            records = self._load()
+            record = records.get(engagement_id)
+            if record is None or record.get("asker_rewake"):
+                return dict(record) if record else None
+            record.update(asker_rewake=outcome, asker_rewake_at=self._clock())
+            self._save(records)
+        logger.info("fleet engagement: %s asker re-wake after clear: %s", engagement_id, outcome)
         return dict(record)
 
     def adopt(self, *, room: str, ts: str, asker: Optional[str], project: str,
@@ -846,4 +875,41 @@ def view(record: Dict[str, Any], *, now: Optional[float] = None,
         "nudged": record.get("nudged_at") is not None,
         "hold_mode": record.get("hold_mode"),
         "hold_until": record.get("hold_until"),
+        # B-311: where the request and its answer are, so an asker can find an answer it read
+        # before a /clear (`sac inbox` lists only unread entries). Pointers, never text.
+        "room": record.get("room"),
+        "ts": record.get("ts"),
+        "answer_ts": record.get("answer_ts"),
     }
+
+
+def answer_entry(room: str, answer_ts: str, *, store_root: Optional[Path] = None) -> Optional[str]:
+    """The text of the entry headed `answer_ts` in `room`, heading included — or None.
+
+    For `set-fleet-ask --show`: the asker reads an answer posted in its own relation room.
+    Raises `BusUnreadable` when the room cannot be read.
+    """
+    root = Path(store_root) if store_root is not None else resolve_store_root()
+    room_dir = root / "channels" / room
+    try:
+        files = sorted(p for p in room_dir.iterdir() if p.suffix == ".md")
+    except OSError as exc:
+        raise BusUnreadable(type(exc).__name__) from exc
+    for path in files:
+        lines: List[str] = []
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if line.startswith("## "):
+                        if lines:
+                            break
+                        match = _HEADING.match(line.rstrip("\n"))
+                        if match and match.group("ts") == answer_ts:
+                            lines.append(line)
+                    elif lines:
+                        lines.append(line)
+        except OSError as exc:
+            raise BusUnreadable(type(exc).__name__) from exc
+        if lines:
+            return "".join(lines).rstrip("\n")
+    return None

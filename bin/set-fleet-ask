@@ -3,6 +3,7 @@
 #
 #   set-fleet-ask <project> "<request>" [--subject "…"] [--question]
 #   set-fleet-ask --list
+#   set-fleet-ask --show <engagement id>   (state, room, and the answer's text)
 #
 # Finds the project's desk — the one session that answers for it — or has the
 # fleet start it, sends the request on the bus AS THIS SESSION, and records the

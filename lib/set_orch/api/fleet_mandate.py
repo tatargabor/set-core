@@ -507,13 +507,17 @@ def takeover_round() -> Dict[str, Any]:
     # fleet-reply-wake: an answered request wakes its idle asker once. Checked before the
     # early return, so a round with nothing open still wakes.
     unwoken = engagements.answered_unwoken()
-    if not open_now and not unwoken:
+    # B-311: a reply the asker saw, then lost to a /clear, points the fresh session at it once.
+    moved = engagements.moved_unrewoken()
+    if not open_now and not unwoken and not moved:
         return {"measured": True, "open": 0, "actions": []}
     rows = rows_for_hold if rows_for_hold is not None else _live_rows()
     if rows is None:
         logger.warning("fleet takeover: the inventory could not be read; nothing decided")
         return {"measured": False, "actions": []}
     wakes = fleet_takeover.wake_askers(engagements, rows, off_here=_auto_answer_off_here) if unwoken else []
+    if moved:
+        wakes = wakes + fleet_takeover.rewake_cleared_askers(engagements, rows, off_here=_auto_answer_off_here)
     if not open_now:
         return {"measured": refreshed.get("measured", True), "open": 0, "actions": [], "wakes": wakes}
     watch = fleet_takeover.TakeoverWatch(
