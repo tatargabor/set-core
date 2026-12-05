@@ -30,9 +30,12 @@ def status() -> int:
     m = hr.measure_machine()
     n = int(hr._num(hr.local_config.get, "local_slots"))
     held = hr.held_slots(hr.state_dir() / "local", n)
+    direct = hr.direct_runs()
     why = hr.pressure(m)
+    full = held + direct >= n
     print(f"this machine: load/core {m.load_per_core:.2f}, memory available {m.mem_available_pct:.0f}%, "
-          f"slots {held}/{n} held — {'no room: ' + why if why else ('no room: slots full' if held >= n else 'room')}")
+          f"slots {held}/{n} held, {direct} direct heavy run(s) — "
+          f"{'no room: ' + why if why else ('no room: ' + hr.slots_why(n, held, direct) if full else 'room')}")
     for h in hr.hosts():
         load = hr.probe_host(h)
         busy = hr.held_slots(hr.state_dir() / "hosts" / h.name, h.slots)

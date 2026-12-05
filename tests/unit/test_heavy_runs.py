@@ -21,6 +21,14 @@ from set_orch import heavy_runs as hr
 
 HOST = {"name": "mini", "ssh": "mini-ssh", "executor": "native", "platform": "darwin", "slots": 1}
 
+_REAL_DIRECT_RUNS = hr.direct_runs
+
+
+@pytest.fixture(autouse=True)
+def _no_live_direct_runs(monkeypatch):
+    """The room check reads the live process table; a test run on a busy machine must not see it."""
+    monkeypatch.setattr(hr, "direct_runs", lambda *a, **k: 0)
+
 
 def cfg(**over):
     store = {}
@@ -868,3 +876,103 @@ def test_the_runner_notice_names_the_rule_that_sent_the_run_out(tmp_path, capsys
     slot = hr.take_slot(tmp_path / "hosts" / "mini", 1)
     _run(tmp_path, [hr.Decision("host", why="load 1.5/core", slot=slot, host=host)])
     assert "set-run-heavy: this machine is busy (load 1.5/core); running on mini" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- direct heavy runs (B-318)
+
+def _table(*rows):
+    return lambda: "\n".join(f"{pid} {ppid} {args}" for pid, ppid, args in rows)
+
+
+#: 1 init, 2057 the user manager, 100 the asking process's shell, 101 the asking process.
+_BASE = [(1, 0, "/sbin/init"), (2057, 1, "/lib/systemd/systemd --user"),
+         (100, 2057, "/bin/bash -c set-hook-heavy-run"), (101, 100, "python3 /x/bin/set-hook-heavy-run")]
+
+
+def count(*rows, ps=None, argv=lambda pid: None):
+    return _REAL_DIRECT_RUNS(get=cfg(), ps=ps or _table(*_BASE, *rows), self_pid=101, argv=argv)
+
+
+def test_a_direct_run_counts_once_per_tree():
+    """A test runner and its workers are one run; two agents' runs are two."""
+    assert count((200, 2057, "npm test"), (201, 200, "sh -c vitest run"), (202, 201, "node /x/vitest.mjs run"),
+                 (300, 2057, "node --test src"), (301, 300, "node --test-reporter=tap src/a.test.mjs")) == 2
+
+
+def test_a_run_through_the_runner_is_not_counted():
+    """AC-7: it holds a slot already; neither the runner nor its children count."""
+    assert count((200, 2057, "python3 /home/u/.local/bin/set-run-heavy -- npm test"),
+                 (201, 200, "npm test"), (202, 201, "node --test")) == 0
+
+
+def test_the_asking_process_and_a_shell_are_not_runs():
+    """A shell is judged by the program it starts; the asker's own ancestry never blocks it.
+    Measured 2026-12-05: every process shares init and the user manager with the asker, so an
+    'any ancestor is mine' rule counted nothing at all."""
+    assert count((210, 2057, "/bin/bash -c cat <<'EOF' ran pytest yesterday EOF")) == 0
+    rows = [(1, 0, "/sbin/init"), (400, 1, "npm test"), (401, 400, "python3 /x/bin/set-run-heavy -- pytest")]
+    assert _REAL_DIRECT_RUNS(get=cfg(), ps=_table(*rows), self_pid=401, argv=lambda p: None) == 0
+    assert count((240, 2057, "npm test")) == 1  # a sibling under the shared user manager DOES count
+
+
+def test_inert_commands_that_name_a_runner_are_not_runs():
+    assert count((220, 2057, "grep -rn pytest tests"), (221, 2057, "git commit -m fix the npm test flake"),
+                 (222, 2057, "less pytest.log")) == 0
+
+
+def test_the_exact_argv_decides_over_the_ps_line():
+    """`ps` prints a newline inside an argument as a space; /proc keeps it, so a heredoc body is data."""
+    line = "python3 - <<EOF print('pytest') EOF"
+    exact = {230: "python3 - <<EOF\nprint('pytest')\nEOF"}
+    assert count((230, 2057, line), argv=lambda pid: exact.get(pid)) == 0
+    assert count((231, 2057, "python3 -m pytest tests"), argv=lambda pid: None) == 1
+
+
+def test_an_unreadable_process_table_counts_zero():
+    """AC-8."""
+    assert count(ps=lambda: None) == 0
+
+    def boom():
+        raise RuntimeError("ps broke")
+    assert count(ps=boom) == 0
+    assert count(ps=lambda: "garbage line\nnot numbers here at all") == 0
+    good = _table(*_BASE, (250, 2057, "npm test"))()
+    assert count(ps=lambda: "x y garbage line\n" + good) == 1  # a bad line costs only itself
+
+
+def test_a_held_slot_plus_a_direct_run_stop_the_runner_taking_a_slot(tmp_path):
+    held = hr.take_slot(tmp_path / "local", 2)
+    try:
+        d = hr.decide(project="proj", local_only=True, get=cfg(), machine=roomy, base=tmp_path,
+                      direct_count=lambda: 1)
+        assert d.where == "wait" and "1 held by the runner, 1 by direct heavy runs" in d.why
+    finally:
+        held.release()
+
+
+def test_direct_runs_take_the_local_slots(tmp_path):
+    """AC-5: load 0.2, nothing held, two direct runs, two slots → no local start, and the gate refuses."""
+    low = lambda: hr.Machine(load_per_core=0.2, mem_available_pct=40.0, cpus=32)  # noqa: E731
+    d = hr.decide(project="proj", local_only=True, get=cfg(), machine=low, base=tmp_path, direct_count=lambda: 2)
+    assert d.where == "wait" and "2 by direct heavy runs" in d.why
+    why = hr.saturated(cfg(), machine=low, base=tmp_path, direct_count=lambda: 2)
+    assert why and "2 by direct heavy runs" in why
+    assert hr.gate("npm test", get=cfg(), sat=lambda: why)
+
+
+def test_one_direct_run_leaves_room_for_a_targeted_test(tmp_path):
+    """AC-6."""
+    low = lambda: hr.Machine(load_per_core=0.2, mem_available_pct=40.0, cpus=32)  # noqa: E731
+    assert hr.saturated(cfg(), machine=low, base=tmp_path, direct_count=lambda: 1) is None
+    d = hr.decide(project="proj", local_only=True, get=cfg(), machine=low, base=tmp_path, direct_count=lambda: 1)
+    assert d.where == "local"
+    d.slot.release()
+
+
+def test_a_held_slot_and_a_direct_run_fill_two_slots(tmp_path):
+    held = hr.take_slot(tmp_path / "local", 2)
+    try:
+        why = hr.saturated(cfg(), machine=roomy, base=tmp_path, direct_count=lambda: 1)
+        assert why and "1 held by the runner, 1 by direct heavy runs" in why
+    finally:
+        held.release()

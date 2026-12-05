@@ -546,7 +546,8 @@ def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
            machine: Callable[[], Machine] = measure_machine,
            probe: Callable[[Host], Optional[float]] = probe_host,
            base: Optional[Path] = None, can_offload: bool = True, root: Optional[str] = None,
-           skip: Sequence[str] = ()) -> Decision:
+           skip: Sequence[str] = (), direct_count: Callable[[], int] = None) -> Decision:
+    direct_count = direct_count or (lambda: direct_runs(get))
     base = base or state_dir()
     rules = None
     reasons: List[str] = []
@@ -559,10 +560,12 @@ def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
     m = machine()
     why = pressure(m, get)
     if why is None:
-        slot = take_slot(base / "local", int(_num(get, "local_slots")))
+        n = int(_num(get, "local_slots"))
+        direct = direct_count()
+        slot = take_slot(base / "local", n) if held_slots(base / "local", n) + direct < n else None
         if slot is not None:
             return Decision("local", slot=slot)
-        why = f"all {int(_num(get, 'local_slots'))} local slots are held"
+        why = slots_why(n, held_slots(base / "local", n), direct)
     if local_only or not can_offload:
         return Decision("wait", why=why + ("" if local_only else "; not a git tree, so it cannot leave"))
     if rules is None or not reasons:
@@ -1056,16 +1059,27 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
 
 # --------------------------------------------------------------------------- the agent gate
 
+def slots_why(n: int, held: int, direct: int) -> str:
+    """Why the local slots are full: held through the runner, taken by direct heavy runs, or both."""
+    if not direct:
+        return f"all {n} local slots are held"
+    return f"all {n} local slots are taken ({held} held by the runner, {direct} by direct heavy runs)"
+
+
 def saturated(get: Getter = local_config.get, machine: Callable[[], Machine] = measure_machine,
-              base: Optional[Path] = None) -> Optional[str]:
+              base: Optional[Path] = None, direct_count: Callable[[], int] = None) -> Optional[str]:
     if prefers_remote(get):
         return PREFER_WHY
     why = pressure(machine(), get)
     if why:
         return why
     n = int(_num(get, "local_slots"))
-    if held_slots((base or state_dir()) / "local", n) >= n:
-        return f"all {n} local slots are held"
+    held = held_slots((base or state_dir()) / "local", n)
+    if held >= n:
+        return slots_why(n, held, 0)
+    direct = (direct_count or (lambda: direct_runs(get)))()
+    if held + direct >= n:
+        return slots_why(n, held, direct)
     return None
 
 
@@ -1139,6 +1153,107 @@ def executed_text(code: str) -> str:
             words.append(tok)
     flush()
     return " ; ".join(kept)
+
+
+#: A process that IS the runner: its tree holds a slot already. Matched on a process's own command
+#: line, where the runner usually appears by its full path.
+_RUNNER_PROC = re.compile(r"(^|[\s/;&|(])set-run-heavy\b")
+PS_TIMEOUT_S = 2.0
+#: A shell is never itself the run: the run is the program it starts, which carries its own command
+#: line (`npm test`, `node --test`, `python -m pytest`). Judging the shell instead counted a
+#: `bash -c` whose heredoc body merely named a test runner (measured 2026-12-05, live table).
+SHELLS = frozenset({"bash", "sh", "dash", "zsh", "ksh", "fish", "-bash", "-sh", "-zsh"})
+
+
+def _ps_table() -> Optional[str]:
+    try:
+        r = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True,
+                           timeout=PS_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("heavy runs: process table unreadable (%s); no direct run counted", type(exc).__name__)
+        return None
+    if r.returncode != 0:
+        logger.warning("heavy runs: ps exited %d; no direct run counted", r.returncode)
+        return None
+    return r.stdout
+
+
+def is_heavy_text(text: str, pats: Sequence["re.Pattern[str]"]) -> bool:
+    """Whether a command line runs a recognised heavy command — the gate's own judgement."""
+    if not any(p.search(text) for p in pats):
+        return False  # cheap prefilter: most process lines name no runner at all
+    code = executed_text(without_heredoc_bodies(text))
+    return any(p.search(code) for p in pats)
+
+
+def _proc_argv(pid: int) -> Optional[str]:
+    """A process's exact command line where /proc has it. `ps` prints a newline inside an argument
+    as a space, which merges a heredoc body into its command (measured 2026-12-05: a `bash -c` whose
+    heredoc body named a test runner read as a run)."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    parts = [x.decode("utf-8", "replace") for x in raw.split(b"\0") if x]
+    if not parts:
+        return None
+    return " ".join([os.path.basename(parts[0])] + parts[1:])
+
+
+def direct_runs(get: Getter = local_config.get, ps: Callable[[], Optional[str]] = _ps_table,
+                self_pid: Optional[int] = None,
+                argv: Callable[[int], Optional[str]] = _proc_argv) -> int:
+    """Heavy runs going on this machine WITHOUT the runner, one per process tree (B-318).
+
+    Read from the live process table, so a run started seconds ago counts although the one-minute
+    load average has not seen it yet. Not counted: a tree under `set-run-heavy` (it holds a slot),
+    and anything in the asking process's own ancestry (a heavy script that calls the runner must not
+    block itself). Any failure counts zero — the behaviour before this count existed."""
+    try:
+        text = ps()
+        if text is None:
+            return 0
+        parent: Dict[int, int] = {}
+        args: Dict[int, str] = {}
+        for line in text.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid, ppid = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue  # one unreadable line costs that line, not the whole count
+            first, _, rest = parts[2].partition(" ")
+            parent[pid] = ppid
+            args[pid] = (os.path.basename(first) + (" " + rest if rest else "")).strip()
+        p = os.getpid() if self_pid is None else self_pid
+        mine: set = {p}  # even when the asker is missing from the table (it raced the listing)
+        p = parent.get(p, 0)
+        while p in parent and p not in mine:
+            mine.add(p)
+            p = parent[p]
+        pats = patterns(get)
+        heavy = {pid for pid, a in args.items()
+                 if a.split(" ", 1)[0] not in SHELLS
+                 and any(x.search(a) for x in pats) and is_heavy_text(argv(pid) or a, pats)}
+        count = 0
+        for pid in heavy:
+            chain, q = [], parent.get(pid)
+            while q in parent and q not in chain and len(chain) < 256:
+                chain.append(q)
+                q = parent[q]
+            if pid in mine:
+                continue  # NOT "an ancestor in mine": every process shares init and the user manager
+            if _RUNNER_PROC.search(args[pid]) or any(_RUNNER_PROC.search(args.get(a, "")) for a in chain):
+                continue
+            if any(a in heavy for a in chain):
+                continue  # counted once, at the top of its tree
+            logger.debug("heavy runs: direct run pid %d", pid)
+            count += 1
+        return count
+    except Exception as exc:  # noqa: BLE001 — a broken count must not turn into a refusal
+        logger.warning("heavy runs: direct-run count failed (%s); counted zero", type(exc).__name__)
+        return 0
 
 
 def gate(command: str, get: Getter = local_config.get, sat: Callable[[], Optional[str]] = None) -> Optional[str]:
