@@ -1461,22 +1461,25 @@ def permission(hook_input: Dict[str, Any], *,
                            project_name=lambda _cwd: project, wall=wall, base=base)
     if record is None:
         return None
-    try:  # the verdict pass may only ADD an Allow; any failure of its own leaves the human
-        from . import permission_verdict
-        command = _text(tool_input.get("command")) if isinstance(tool_input, dict) \
-            and str(tool) == "Bash" else _permission_command(str(tool), tool_input)
-        (verdict or permission_verdict.consider)(record, str(tool), command, why,
-                                                 base=base, get=get, wall=wall)
-    except Exception as exc:
-        logger.warning("question relay permission [%s]: verdict pass failed (%s); left to the human",
-                       sid, type(exc).__name__)
 
     def stale() -> Optional[str]:
         if resolved_calls(read_entries(transcript), str(tool), tool_input) - baseline:
             return "answered in the terminal first"
         return None
 
+    # The record exists from here on, so the `finally:` must open HERE. Measured 2026-12-05 on a
+    # slower host: a signal during the verdict pass (its first import is slow on a cold tree)
+    # raised SystemExit before the old `try:` around the wait and left the record behind.
     try:
+        try:  # the verdict pass may only ADD an Allow; any failure of its own leaves the human
+            from . import permission_verdict
+            command = _text(tool_input.get("command")) if isinstance(tool_input, dict) \
+                and str(tool) == "Bash" else _permission_command(str(tool), tool_input)
+            (verdict or permission_verdict.consider)(record, str(tool), command, why,
+                                                     base=base, get=get, wall=wall)
+        except Exception as exc:
+            logger.warning("question relay permission [%s]: verdict pass failed (%s); left to the human",
+                           sid, type(exc).__name__)
         text = wait_one(record, get=get, clock=clock, sleep=sleep, base=base, stale=stale)
     finally:
         clear_own(record, base)

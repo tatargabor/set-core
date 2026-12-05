@@ -251,3 +251,21 @@ def test_a_carrier_killed_mid_wait_removes_its_record(tmp_path, sig):
     assert proc.wait(timeout=10) == 0
     assert proc.stdout.read() == ""
     assert not record.exists()
+
+
+def test_a_signal_during_the_verdict_pass_still_removes_the_record(tmp_path):
+    """Measured 2026-12-05 on a slower Linux docker host: the carrier wrote its waiting record,
+    then ran the verdict pass, and only then opened the `try:` whose `finally:` clears the record.
+    A SIGTERM in between (the handler raises SystemExit) left the record, so the bridge kept the
+    post open — the subprocess test above failed there 2 of 2 and passed on this machine."""
+    w = World(tmp_path)
+
+    def killed_mid_verdict(*_a, **_k):
+        assert qr.waiting_path("47f1763f-c5c5-4f3a", tmp_path).exists(), "record not written yet"
+        raise SystemExit(0)  # what the carrier's signal handler raises
+
+    with pytest.raises(SystemExit):
+        qr.permission(perm_input(), get=config(), run=w.run, project_name=lambda c: "proj",
+                      clock=w.clock, wall=lambda: 1000.0, sleep=w.sleep, read_entries=w.read,
+                      base=tmp_path, verdict=killed_mid_verdict)
+    assert not qr.waiting_path("47f1763f-c5c5-4f3a", tmp_path).exists()

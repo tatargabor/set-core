@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-317 — the permission relay's carrier left its waiting record behind when a signal landed during the verdict pass
+- **state:** fixed 2026-12-05 (this commit): `question_relay.permission` opens the `try:` whose `finally:` clears the record as soon as the record exists, so the verdict pass is inside it. Test `test_a_signal_during_the_verdict_pass_still_removes_the_record` failed on the old code (the record existed after the SystemExit) and passes with the fix; `tests/unit/test_permission_relay.py`: 23 passed.
+- **reported:** 2026-12-05 by set-core's own session, from a paired full-suite run on a Linux docker host.
+- **measured:** `test_a_carrier_killed_mid_wait_removes_its_record[SIGTERM]` and `[SIGHUP]` failed on the docker host and passed here: the carrier exited 0 (the handler ran) but the record stayed. The record is written by `hand_over_one`, then the verdict pass runs (its first import is slow on a cold tree), and only then did the `try:` around the wait open.
+- **fail direction:** open: a session closed in that window leaves a record, and the bridge keeps the channel post open for a question nobody waits on.
+- **fixed when:** a SystemExit raised during the verdict pass leaves no record. Held by the test above.
+
+### B-316 — the issue manager compares ISO timestamps as strings, so a deadline in another UTC offset expires early or late
+- **state:** open. The issue manager belongs to the dormant orchestration engine (`fleet-era-consolidation`), so it is registered and not fixed. Fix it if the engine is revived.
+- **reported:** 2026-12-05 by set-core's own session: the only test that failed locally and passed in a docker run.
+- **measured:** `lib/set_orch/issues/manager.py:130` checks `now_iso() >= issue.timeout_deadline`. `now_iso()` returns local time (`2026-12-05T15:28:51+01:00`). A deadline written as UTC 300 s ahead (`2026-12-05T14:33:51+00:00`) compares as already passed. `test_issue_state_machine.py::TestTimeoutApproval::test_timeout_not_expired_stays` fails here (CET) in both local baselines and passes in a UTC container.
+- **fail direction:** open. Under a positive offset an issue awaiting approval moves to FIXING up to the offset early, without the approval it waited for.
+- **fixed when:** the comparison parses both timestamps; the test above passes under `TZ=Europe/Budapest` and `TZ=UTC`.
+
 ### B-315 — a `literal:` allow entry was matched only against a line's first 160 characters, so it missed a name deep in a long line and could silence a far-away finding
 - **state:** fixed 2026-12-05 (this commit): a line finding carries a `context` window of 160 characters either side of its match, and a `literal:` entry is matched there. Findings without a line (paths, commit and tag messages) keep their old text. Tests `test_a_literal_is_seen_next_to_a_match_deep_in_a_long_line` and `test_on_a_long_line_a_far_away_literal_does_not_silence` both fail on the old scanner (2 failed) and pass with the fix. `tests/unit/test_leakscan.py`: 133 passed. `--tree` on set-core: 175 findings and 77 blocking with both the old and the new scanner.
 - **reported:** 2026-12-05 by a consumer desk over the bus. Verified in the code before entering: `_scan_pairs` stored `line.strip()[:160]` as `text`, and the allow filter matched `literal:` entries against `text`.
