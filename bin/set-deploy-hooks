@@ -8,13 +8,19 @@
 # handoff package's reload and arm hooks, and nothing of the base set. See the block
 # after _merge_hooks_additively.
 #
-# Deploys 2 hook events (3 entries) to <target-dir>/.claude/settings.json:
+# Deploys 3 hook events (4 entries) to <target-dir>/.claude/settings.json:
 #   - PreToolUse[AskUserQuestion]: question relay, off unless this machine turns it on
 #     (timeout: 3600s — it may wait for an answer from a chat channel)
 #   - PreToolUse[Bash]: heavy-run gate (offload-heavy-runs) — refuses a direct test or
 #     coverage run only while this machine is saturated, naming `set-run-heavy -- <cmd>`;
 #     fails open (timeout: 10s)
-#   - Stop: wave-board push reminder (timeout: 15s)
+#   - UserPromptSubmit: recall correction (recall-delivery) — when the owner says a step is
+#     already automated, points the agent at the capability map and queues a rule candidate;
+#     never blocks (timeout: 5s)
+#   - Stop: recall handback guard (recall-delivery) — blocks once when the final text hands
+#     the owner a step the machine capability map covers; switch `recall.handback_guard`
+#     (timeout: 10s)
+#     + wave-board push reminder (timeout: 15s)
 #     + wait detector (timeout: 60s; acts only while the question relay is on)
 #
 # It REMOVES, on every run, the skill-tracking hooks retired by `hook-diet`
@@ -130,10 +136,27 @@ hook_json=$(cat << 'HOOKJSON'
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set-hook-recall-correction",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "matcher": "",
         "hooks": [
+          {
+            "type": "command",
+            "command": "set-hook-handback",
+            "timeout": 10
+          },
           {
             "type": "command",
             "command": "set-hook-waveboard",

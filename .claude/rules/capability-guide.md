@@ -23,6 +23,7 @@ This project is **set-core** — an orchestration framework for Claude Code that
 | Search a project's knowledge | `set-kb search` / MCP `kb_search` | Before answering from memory |
 | Run a heavy command (tests, coverage, build) where there is room | `set-run-heavy -- <command>` (`--status`; hosts and opt-in: `heavy_runs.*` in `set-config`) | Bounded local slot; offloads to a registered host when this machine is saturated |
 | Check what a push would publish | `set-leakscan` (`--staged`, `--tree`) | Before every push; the hooks run it too |
+| Tell every session which of this machine's tools to use | `~/.config/set-core/capabilities.yaml` → `set-project roles`; `set-recall candidates` / `accept` / `audit` | An agent handed you a step a tool already does; review what your corrections queued |
 | Answer relayed questions on your behalf | `set-auto-answer` (fleet header 🤖 panel; `auto_answer.*` in `set-config`) | It forks the asking session, checks its sources, proposes, writes after a window; never an outward step or a permission |
 | Teach an answer for next time | fleet header ⌛ → a waiting row → `teach` (`details` to read it first) | Answers the question now and appends a rule to the project's committed `.claude/rules/auto-answer-taught.md`; agents and the decider follow it — never a permission prompt |
 | Keep a project's questions from auto-answer | commit `.claude/auto-answer-never.txt` (one regex per line) or put `[no-auto]` in the question | Outranks a taught rule: the decider never runs, the person is asked |

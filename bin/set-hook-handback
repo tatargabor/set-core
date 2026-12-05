@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""set-hook-handback — Stop hook of change recall-delivery (see lib/set_orch/recall/hooks.py).
+
+Prints a hook JSON object when it acts, nothing otherwise. Always exits 0: a broken recall
+hook must never cost the owner a prompt or a stop.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(_ROOT, "lib"))
+
+
+def main() -> int:
+    try:
+        from set_orch.recall import hooks
+        out = hooks.handback_event(json.load(sys.stdin))
+        if out:
+            print(json.dumps(out, ensure_ascii=False))
+    except Exception as exc:  # noqa: BLE001 — fail open, logged
+        logging.getLogger("set-hook-handback").warning("recall hook failed open (%s)", type(exc).__name__)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

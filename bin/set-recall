@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""set-recall — make the machine's own automation knowledge reach every session (recall-delivery).
+
+  set-recall candidates [--all]              waiting rule candidates, most recurrent first
+  set-recall collect                         queue relayed questions the owner answered by hand
+  set-recall accept <id> --capability --need T --use T [--how T] [--keywords a,b]
+  set-recall accept <id> --taught [--question T] [--answer T] [--why T]
+  set-recall dismiss <id>
+  set-recall audit [--days N] [--replay-guard] [--show] [--json]
+  set-recall doctor --json                   the doctor/1 record for set-doctor
+
+The capability map is <set-core config dir>/capabilities.yaml (see
+templates/capabilities.example.yaml); the queue is <data dir>/set-core/recall/candidates.jsonl.
+Both stay on this machine.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import logging
+import os
+import sys
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(_ROOT, "lib"))
+
+from set_orch.recall import audit  # noqa: E402
+from set_orch.recall import candidates as cd  # noqa: E402
+from set_orch.recall import capabilities as cm  # noqa: E402
+
+
+def _when(ts: float) -> str:
+    return _dt.datetime.fromtimestamp(ts or 0).strftime("%Y-%m-%d %H:%M")
+
+
+def cmd_candidates(a) -> int:
+    gs = cd.groups(include_decided=a.all)
+    if not gs:
+        print("no recall candidates waiting")
+        return 0
+    print(f"{len(gs)} candidate group(s), most recurrent first:")
+    for g in gs:
+        state = "" if g.state == "waiting" else f"  [{g.state}]"
+        print(f"  {g.id}  ×{g.count}  {g.kind:12s} {g.project:28s} {_when(g.first)} → {_when(g.last)}{state}")
+        print(f"      {g.excerpt}")
+    print("accept: set-recall accept <id> --capability --need … --use … | --taught;  dismiss: set-recall dismiss <id>")
+    return 0
+
+
+def cmd_collect(a) -> int:
+    n = cd.collect()
+    print(f"queued {n} hand-answered relayed question(s)")
+    return 0
+
+
+def _group(gid: str):
+    g = cd.find_group(gid)
+    if g is None:
+        print(f"no candidate {gid}", file=sys.stderr)
+    return g
+
+
+def cmd_accept(a) -> int:
+    g = _group(a.id)
+    if g is None:
+        return 1
+    if a.capability:
+        if not (a.need and a.use):
+            print("--capability needs --need and --use", file=sys.stderr)
+            return 2
+        try:
+            path = cd.accept_capability(g, a.need, a.use, how=a.how or "",
+                                        keywords=[k.strip() for k in (a.keywords or "").split(",") if k.strip()])
+        except cm.MapError as e:
+            print(f"not accepted: {e}", file=sys.stderr)
+            return 1
+        print(f"accepted {g.id} into the capability map ({path}); role rules regenerated")
+        return 0
+    m = g.members[-1]
+    question = a.question or (m.get("text") if m.get("kind") == "relay-answer" else m.get("prev")) or ""
+    answer = a.answer or (m.get("answer") if m.get("kind") == "relay-answer" else m.get("text")) or ""
+    if not question.strip() or not answer.strip():
+        print("--taught needs a question and an answer (give --question/--answer)", file=sys.stderr)
+        return 2
+    try:
+        path = cd.accept_taught(g, question, answer, a.why or "")
+    except ValueError as e:
+        print(f"not accepted: {e}", file=sys.stderr)
+        return 1
+    print(f"accepted {g.id} as a taught rule: {path}")
+    return 0
+
+
+def cmd_dismiss(a) -> int:
+    g = _group(a.id)
+    if g is None:
+        return 1
+    cd.record_decision("dismiss", g)
+    print(f"dismissed {g.id} ({g.count} candidate(s))")
+    return 0
+
+
+def cmd_audit(a) -> int:
+    caps = cm.load_or_warn() if a.replay_guard else []
+    if a.replay_guard and not caps:
+        print("note: the capability map is empty or absent — the guard replay has nothing to match", file=sys.stderr)
+    r = audit.run(days=a.days, caps=caps, show=a.show)
+    r["replayed"] = bool(a.replay_guard)
+    print(json.dumps(r, ensure_ascii=False, indent=2) if a.json else audit.format_text(r))
+    return 0
+
+
+def cmd_doctor(a) -> int:
+    checks = []
+    state, notes = cm.check()
+    checks.append({"section": "recall", "name": "capability map",
+                   "status": {"valid": "ok", "absent": "skip"}.get(state, "fail"), "detail": notes[0],
+                   **({"fix": "fix the entry named above in capabilities.yaml, then set-project roles"}
+                      if state == "invalid" else {})})
+    n = cd.waiting_count()
+    if n:
+        checks.append({"section": "recall", "name": "candidates", "status": "warn",
+                       "detail": f"{n} recall candidate group(s) waiting", "fix": "set-recall candidates"})
+    out = {"schema": "doctor/1", "module": "set-recall", "checks": checks}
+    if a.json:
+        print(json.dumps(out))
+    else:
+        for c in checks:
+            print(f"  {c['status']:4s} {c['name']}: {c['detail']}" + (f" — {c['fix']}" if c.get("fix") else ""))
+    return 0
+
+
+def main(argv=None) -> int:
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    ap = argparse.ArgumentParser(prog="set-recall", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("candidates", help="waiting rule candidates, most recurrent first")
+    p.add_argument("--all", action="store_true", help="include accepted and dismissed groups")
+    p.set_defaults(fn=cmd_candidates)
+    sub.add_parser("collect", help="queue hand-answered relayed questions").set_defaults(fn=cmd_collect)
+    p = sub.add_parser("accept", help="accept a candidate group")
+    p.add_argument("id")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--capability", action="store_true", help="append an entry to the capability map")
+    g.add_argument("--taught", action="store_true", help="write a taught rule into the project")
+    for k in ("need", "use", "how", "keywords", "question", "answer", "why"):
+        p.add_argument(f"--{k}")
+    p.set_defaults(fn=cmd_accept)
+    p = sub.add_parser("dismiss", help="dismiss a candidate group")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_dismiss)
+    p = sub.add_parser("audit", help="measure recall over this machine's transcripts")
+    p.add_argument("--days", type=int, default=21)
+    p.add_argument("--replay-guard", action="store_true", help="replay the handback guard as a dry run")
+    p.add_argument("--show", action="store_true", help="print excerpts (terminal only)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_audit)
+    p = sub.add_parser("doctor", help="the doctor/1 record")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_doctor)
+    a = ap.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

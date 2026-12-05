@@ -308,7 +308,7 @@ install_scripts() {
 
     mkdir -p "$INSTALL_DIR"
 
-    local scripts=(set-common.sh set-paths set-project set-new set-work set-add set-list set-merge set-close set-version set-status set-focus set-config set-control set-control-gui set-control-init set-control-sync set-control-chat set-loop set-usage set-skill-start set-hook-stop set-hook-skill set-hook-activity set-hook-waveboard set-hook-question-relay set-hook-wait-detect set-hook-notify-relay set-hook-permission-relay set-hook-continue-relay set-hook-relay-supersede set-wave-board set-kb set-hook-checkout-guard set-leakscan set-hook-leakscan set-deploy-hooks set-openspec set-audit set-orchestrate set-manual set-e2e-report set-orch-core set-web-install set-discord-setup set-run-logs set-agent-owner set-glm set-verdict set-providers set-now set-fleet-idle-close set-fleet-ask set-fleet-owner-restart set-fleet-mandate set-auto-answer set-relay-backfill set-relay-webhook set-relay-discord set-relay-wire set-feed-watch set-doctor set-watchdog set-run-heavy set-hook-heavy-run)
+    local scripts=(set-common.sh set-paths set-project set-new set-work set-add set-list set-merge set-close set-version set-status set-focus set-config set-control set-control-gui set-control-init set-control-sync set-control-chat set-loop set-usage set-skill-start set-hook-stop set-hook-skill set-hook-activity set-hook-waveboard set-hook-question-relay set-hook-wait-detect set-hook-notify-relay set-hook-permission-relay set-hook-continue-relay set-hook-relay-supersede set-wave-board set-kb set-hook-checkout-guard set-leakscan set-hook-leakscan set-deploy-hooks set-openspec set-audit set-orchestrate set-manual set-e2e-report set-orch-core set-web-install set-discord-setup set-run-logs set-agent-owner set-glm set-verdict set-providers set-now set-fleet-idle-close set-fleet-ask set-fleet-owner-restart set-fleet-mandate set-auto-answer set-relay-backfill set-relay-webhook set-relay-discord set-relay-wire set-feed-watch set-doctor set-watchdog set-run-heavy set-hook-heavy-run set-recall set-hook-recall-correction set-hook-handback)
 
     # ── Retire the removed memory subsystem ────────────────────────────────
     # Stopping the SHIPPING of a script does not remove one already on the target's
@@ -723,15 +723,20 @@ install_skills() {
 # Deploy set-core (hooks, commands, skills) to all registered projects
 # Uses set-project init which handles both registration and deployment
 # set-doctor runs every module doctor declared in <config dir>/doctors.d (change
-# doctor-module-contract). set-core declares its own: set-kb. Idempotent; only rewrites when
-# the content differs.
+# doctor-module-contract). set-core declares its own: set-kb and set-recall (recall-delivery).
+# Idempotent; only rewrites when the content differs.
 install_doctor_declarations() {
     local cfg="${SET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/set-core}"
     local dir="$cfg/doctors.d"
-    local file="$dir/set-kb.json"
-    local want
-    want='{"module": "set-kb", "command": ["set-kb", "doctor", "--json"], "contract": "set-kb.doctor/1", "install": "./install.sh in a set-core checkout"}'
     mkdir -p "$dir" || { warn "could not create $dir"; return 0; }
+    _write_doctor_declaration "$dir/set-kb.json" \
+        '{"module": "set-kb", "command": ["set-kb", "doctor", "--json"], "contract": "set-kb.doctor/1", "install": "./install.sh in a set-core checkout"}'
+    _write_doctor_declaration "$dir/set-recall.json" \
+        '{"module": "set-recall", "command": ["set-recall", "doctor", "--json"], "contract": "doctor/1", "install": "./install.sh in a set-core checkout"}'
+}
+
+_write_doctor_declaration() {
+    local file="$1" want="$2"
     if [[ -f "$file" ]] && [[ "$(cat "$file")" == "$want" ]]; then
         info "doctor declaration current: $file"
         return 0
