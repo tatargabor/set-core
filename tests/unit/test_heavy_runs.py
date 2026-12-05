@@ -435,3 +435,223 @@ def test_a_docker_host_with_an_absolute_root_mounts_that_root():
     dock = hr.Host(name="d", ssh="x", executor="docker", root="/srv/offload")
     cmd = hr.executor_command(dock, rules, "/srv/offload/p", ".", "npm test")
     assert '-v "/srv/offload/p:/w"' in cmd
+
+
+# --------------------------------------------------------------------------- project-built run images
+
+def _project_tree(tmp_path, body="ARG SET_BASE\nFROM ${SET_BASE}\n"):
+    root = tmp_path / "tree"
+    (root / ".set-run-image").mkdir(parents=True)
+    (root / ".set-run-image" / "Dockerfile").write_text(body)
+    base = tmp_path / "base.Dockerfile"
+    base.write_text("FROM debian:bookworm-slim\n")
+    return root, base
+
+
+def test_a_project_dockerfile_is_found_in_the_tree_or_where_config_says(tmp_path):
+    root, _ = _project_tree(tmp_path)
+    assert hr.project_rules("p", cfg(), str(root)).dockerfile == ".set-run-image/Dockerfile"
+    assert hr.project_rules("p", cfg(), None).dockerfile == ""  # no tree, nothing to build from
+    (root / "ci").mkdir()
+    (root / "ci" / "run.Dockerfile").write_text("FROM x\n")
+    assert hr.project_rules("p", cfg(dockerfile="ci/run.Dockerfile"), str(root)).dockerfile == "ci/run.Dockerfile"
+    assert hr.project_rules("p", cfg(dockerfile="ci/missing"), str(root)).dockerfile == ""
+
+
+def test_a_docker_host_qualifies_with_a_dockerfile_or_an_image_not_neither():
+    """AC-5."""
+    dock = hr.Host(name="d", ssh="x", executor="docker", platform="linux")
+    rules = lambda image="", dockerfile="": hr.ProjectRules(True, ["linux"], image, "", [], dockerfile)  # noqa: E731
+    assert hr.host_qualifies(dock, rules(dockerfile=".set-run-image/Dockerfile")) is None
+    assert hr.host_qualifies(dock, rules(image="node:22")) is None
+    assert "needs the project's own" in hr.host_qualifies(dock, rules())
+
+
+def test_image_tags_follow_the_content_of_their_definitions(tmp_path):
+    """AC-2, AC-3: unchanged → same tags; a changed file in the project's image directory → a new
+    project tag and the same base tag; a changed base → both new."""
+    root, base = _project_tree(tmp_path)
+    rules = hr.ProjectRules(True, ["linux"], "", "", [], ".set-run-image/Dockerfile")
+    b1, p1 = hr.image_tags("My_Proj", str(root), rules, base)
+    assert (b1, p1) == hr.image_tags("My_Proj", str(root), rules, base)
+    assert p1.startswith("set-heavy-my_proj:") and b1.startswith("set-heavy-base:")
+    (root / ".set-run-image" / "extra.txt").write_text("a file the build copies")
+    b2, p2 = hr.image_tags("My_Proj", str(root), rules, base)
+    assert b2 == b1 and p2 != p1
+    base.write_text("FROM debian:trixie-slim\n")
+    b3, p3 = hr.image_tags("My_Proj", str(root), rules, base)
+    assert b3 != b1 and p3 != p2
+
+
+def _image_host(tmp_path, have):
+    """A fake host: `have` is the set of tags its docker holds; builds are recorded and then held."""
+    host = hr.Host(name="lx", ssh="x", executor="docker", platform="linux")
+    calls = []
+
+    def run(argv, **kw):
+        cmd = argv[-1]
+        if "docker image inspect" in cmd:
+            tag = cmd.split()[-3] if False else cmd.split("-f . ")[1].split()[0].strip("'")
+            return subprocess.CompletedProcess(argv, 0 if tag in have else 1, "", "")
+        calls.append(("ship" if "cat >" in cmd else "run", cmd))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    return host, run, calls
+
+
+def test_ensure_image_builds_only_what_the_host_lacks(tmp_path, monkeypatch):
+    """AC-1, AC-2: a host with neither image builds the base then the project image; once both
+    are there, nothing is built."""
+    root, base = _project_tree(tmp_path)
+    rules = hr.ProjectRules(True, ["linux"], "", "", [], ".set-run-image/Dockerfile")
+    base_tag, tag = hr.image_tags("proj", str(root), rules, base)
+    have = set()
+    host, run, calls = _image_host(tmp_path, have)
+    built = []
+
+    def fake_grouped(h, t, command, **kw):
+        built.append(command)
+        have.add(command.split(" -t ")[1].split()[0].strip("'"))
+        return 0
+    monkeypatch.setattr(hr, "run_grouped", fake_grouped)
+    assert hr.ensure_image(host, "proj", str(root), rules, run=run, base_file=base) == tag
+    assert len(built) == 2 and base_tag in built[0] and f"SET_BASE={base_tag}" in built[1] and tag in built[1]
+    assert '-f "$HOME/set-offload/proj/.set-run-image/Dockerfile" "$HOME/set-offload/proj/.set-run-image"' in built[1]
+    assert [c[0] for c in calls] == ["ship"]  # the base definition went over the connection
+    built.clear()
+    assert hr.ensure_image(host, "proj", str(root), rules, run=run, base_file=base) == tag
+    assert built == []
+
+
+def test_a_changed_project_image_does_not_rebuild_the_base(tmp_path, monkeypatch):
+    """AC-3 (the build half)."""
+    root, base = _project_tree(tmp_path)
+    rules = hr.ProjectRules(True, ["linux"], "", "", [], ".set-run-image/Dockerfile")
+    base_tag, old = hr.image_tags("proj", str(root), rules, base)
+    (root / ".set-run-image" / "Dockerfile").write_text("ARG SET_BASE\nFROM ${SET_BASE}\nRUN true\n")
+    have = {base_tag, old}
+    host, run, _ = _image_host(tmp_path, have)
+    built = []
+    monkeypatch.setattr(hr, "run_grouped", lambda h, t, command, **kw: built.append(command) or 0)
+    new = hr.ensure_image(host, "proj", str(root), rules, run=run, base_file=base)
+    assert new != old and len(built) == 1 and f"SET_BASE={base_tag}" in built[0]
+
+
+def test_a_failed_build_is_a_transport_failure(tmp_path, monkeypatch):
+    """AC-4: never a pass — run_heavy turns a TransportError into the local decision."""
+    root, base = _project_tree(tmp_path)
+    rules = hr.ProjectRules(True, ["linux"], "", "", [], ".set-run-image/Dockerfile")
+    host, run, _ = _image_host(tmp_path, set())
+    monkeypatch.setattr(hr, "run_grouped", lambda *a, **k: 1)
+    with pytest.raises(hr.TransportError, match="building the base image .* failed \\(exit 1\\)"):
+        hr.ensure_image(host, "proj", str(root), rules, run=run, base_file=base)
+
+
+def test_without_a_dockerfile_the_configured_image_is_used(tmp_path):
+    rules = hr.ProjectRules(True, ["linux"], "node:22", "", [], "")
+    host = hr.Host(name="lx", ssh="x", executor="docker", platform="linux")
+    assert hr.ensure_image(host, "proj", str(tmp_path), rules, run=lambda *a, **k: 1 / 0) == "node:22"
+
+
+def test_a_docker_run_uses_the_resolved_image_and_a_writable_home():
+    rules = hr.ProjectRules(True, ["linux"], "node:22", "", [], ".set-run-image/Dockerfile")
+    dock = hr.Host(name="d", ssh="x", executor="docker")
+    cmd = hr.executor_command(dock, rules, "set-offload/p", ".", "npm test", image="set-heavy-p:abc")
+    assert "-e HOME=/tmp " in cmd and cmd.endswith("set-heavy-p:abc sh -c 'npm test'")
+
+
+def test_a_new_image_runs_the_prepare_again(tmp_path, monkeypatch):
+    """AC-3 (the prepare half): the image tag is part of the prepare key."""
+    marks = {}
+
+    def run(argv, **kw):
+        cmd = argv[-1]
+        if cmd.startswith("cat "):
+            return subprocess.CompletedProcess(argv, 0 if "m" in marks else 1, marks.get("m", ""), "")
+        if "printf %s" in cmd:
+            marks["m"] = cmd.split("printf %s ")[1].split(" >")[0].strip("'")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    ran = []
+    monkeypatch.setattr(hr, "run_grouped", lambda *a, **k: ran.append(1) or 0)
+    rules = hr.ProjectRules(True, ["linux"], "", "uv sync", [], ".set-run-image/Dockerfile")
+    host = hr.Host(name="lx", ssh="x", executor="docker")
+    assert hr.prepare(host, "proj", str(tmp_path), rules, run=run, image="set-heavy-proj:aaa") is True
+    assert hr.prepare(host, "proj", str(tmp_path), rules, run=run, image="set-heavy-proj:aaa") is False
+    assert hr.prepare(host, "proj", str(tmp_path), rules, run=run, image="set-heavy-proj:bbb") is True
+    assert len(ran) == 2
+
+
+def _hook_host(before="", after=""):
+    return hr.Host(name="lx", ssh="x", executor="native", platform="linux", slots=1, before=before, after=after)
+
+
+def test_before_and_after_wrap_the_run_and_after_runs_whatever_happened(tmp_path, monkeypatch):
+    seen = []
+    run = lambda argv, **kw: seen.append(argv[-1]) or subprocess.CompletedProcess(argv, 0, "", "")  # noqa: E731
+    monkeypatch.setattr(hr, "_run_remote_inner", lambda *a, **k: seen.append("RUN") or 3)
+    rules = hr.ProjectRules(True, ["linux"], "", "", [])
+    host = _hook_host("vm-yield", "vm-restore")
+    assert hr.run_remote(host, "p", str(tmp_path), ".", ["npm test"], rules, run=run) == 3
+    assert [x if x == "RUN" else ("before" if "vm-yield" in x else "after") for x in seen] == ["before", "RUN", "after"]
+    assert "1>&2" in seen[0]  # hook output never mixes into the command's stdout
+
+    seen.clear()
+
+    def boom(*a, **k):
+        raise hr.TransportError("rsync to lx failed (exit 12)")
+    monkeypatch.setattr(hr, "_run_remote_inner", boom)
+    with pytest.raises(hr.TransportError):
+        hr.run_remote(host, "p", str(tmp_path), ".", ["npm test"], rules, run=run)
+    assert any("vm-restore" in x for x in seen)
+
+
+def test_a_refusing_before_hook_sends_the_run_back_and_still_restores(tmp_path, monkeypatch, capsys):
+    """A booked box: `before` exits 1 — the run never starts there, falls back, and `after` (idempotent) runs."""
+    seen = []
+
+    def run(argv, **kw):
+        seen.append(argv[-1])
+        return subprocess.CompletedProcess(argv, 1 if "vm-yield" in argv[-1] else 0, "", "")
+    monkeypatch.setattr(hr, "_run_remote_inner", lambda *a, **k: seen.append("RUN") or 0)
+    rules = hr.ProjectRules(True, ["linux"], "", "", [])
+    with pytest.raises(hr.TransportError, match="before hook on lx did not succeed"):
+        hr.run_remote(_hook_host("vm-yield", "vm-restore"), "p", str(tmp_path), ".", ["npm test"], rules, run=run)
+    assert "RUN" not in seen and any("vm-restore" in x for x in seen)
+
+
+def test_host_hooks_are_read_from_the_host_entry():
+    [h] = hr.hosts(cfg(hosts=[{**HOST, "before": " ~/hooks/yield ", "after": "~/hooks/restore"}]))
+    assert (h.before, h.after) == ("~/hooks/yield", "~/hooks/restore")
+
+
+def test_a_refusing_host_hands_the_run_to_the_next_host(tmp_path, capsys):
+    """AC-6, owner 2026-12-05: a booked box → the VPS. The real decision runs twice: the second
+    time without the host that refused."""
+    get = cfg(offload=True, hosts=[{**HOST, "name": "box", "platform": "linux"},
+                                   {**HOST, "name": "vps", "platform": "linux"}])
+    went = []
+
+    def remote(host, *a, **k):
+        went.append(host.name)
+        if host.name == "box":
+            raise hr.TransportError("the before hook on box did not succeed (1)")
+        return 0
+
+    def decide(**kw):
+        return hr.decide(machine=busy, probe=lambda h: 0.1, **kw)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)  # a real tree: only a git tree may leave
+
+    def no_waiting(_):
+        raise AssertionError("the run waited instead of going to the next host")
+    code = hr.run_heavy(["npm test"], cwd=str(tmp_path), get=get, base=tmp_path, decide_fn=decide, remote=remote,
+                        local=lambda *a, **k: 99, sleep=no_waiting)
+    assert code == 0 and went == ["box", "vps"]
+    assert "offload to box failed" in capsys.readouterr().err
+    assert hr.held_slots(tmp_path / "hosts" / "box", 1) == 0 and hr.held_slots(tmp_path / "hosts" / "vps", 1) == 0
+
+
+def test_hooks_run_here_with_the_host_named_in_their_environment(tmp_path):
+    """The booking that decides lives on the controller, so the hook runs here and gets the host."""
+    out = tmp_path / "env.txt"
+    host = hr.Host(name="box", ssh="box-ssh", before=f'echo "$SET_HEAVY_HOST $SET_HEAVY_SSH" > {out}; echo noise')
+    hr.host_hook(host, "before")
+    assert out.read_text().strip() == "box box-ssh"

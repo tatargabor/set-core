@@ -18,8 +18,9 @@ when it has one, else the project's `heavy_runs.image` — with the synced tree 
 working directory, as the caller's uid and with `HOME=/tmp`. It SHALL stream stdout and stderr and exit with the command's exit code. It SHALL NOT
 forward the caller's environment; a host entry's `env` (facts of that host, e.g. where its browser
 is) SHALL be set for every run there. The prepare SHALL be keyed by the lockfile hash, the
-prepare command AND the run image's tag, recorded beside the synced tree (inside it `rsync --delete` would remove it). A failure to sync, build, prepare or start SHALL fall back to the
-local decision (a slot or waiting) and be named on stderr, never reported as a pass.
+prepare command AND the run image's tag, recorded beside the synced tree (inside it `rsync --delete` would remove it). A failure to sync, build, prepare or start — a host's `before` hook refusing included — SHALL be
+named on stderr, never reported as a pass, and the run SHALL be decided again without that host:
+the next registered host that qualifies and has room, else the local decision (a slot or waiting).
 
 #### Scenario: uncommitted work is tested
 - **WHEN** the caller has an uncommitted edit and a new untracked test file
@@ -39,7 +40,11 @@ local decision (a slot or waiting) and be named on stderr, never reported as a p
 
 #### Scenario: shipping fails
 - **WHEN** the rsync over ssh fails
-- **THEN** the run falls back to the local decision and the failure is named on stderr
+- **THEN** the run is decided again without that host and the failure is named on stderr
+
+#### Scenario: the first host is booked, a second one is free
+- **WHEN** the first qualifying host's `before` hook refuses and a second registered host qualifies with room
+- **THEN** the run goes to the second host
 
 ## ADDED Requirements
 
@@ -72,3 +77,21 @@ failure, never a pass.
 #### Scenario: a build fails
 - **WHEN** the project image fails to build on the host
 - **THEN** the run falls back to the local decision and the failure is named on stderr
+
+### Requirement: A host can make room before a run and give it back after
+A host entry MAY carry a `before` and an `after` command, run in `bash` on the machine that runs
+`set-run-heavy` — where external state such as a booking lives — with `SET_HEAVY_HOST` and
+`SET_HEAVY_SSH` set and their output on stderr; they reach the host themselves. `before` SHALL run before anything else of the run there; a non-zero exit
+or a timeout (600 s) SHALL mean the host refuses this run. `after` SHALL run once `before` has
+started, whatever happened next — a refusal, a failure, a stop or an interrupt included — so both
+commands must be idempotent; a failing `after` SHALL be named on stderr and SHALL NOT change the
+run's exit code. What the commands do (for example shutting down a VM the host runs, when an
+external booking says it is free) belongs to the host, not to set-core.
+
+#### Scenario: the host makes room
+- **WHEN** a host's `before` exits 0
+- **THEN** the run proceeds there and `after` runs when it ends
+
+#### Scenario: the host is booked
+- **WHEN** a host's `before` exits non-zero
+- **THEN** nothing of the run starts there, `after` still runs, and the run is decided again without that host

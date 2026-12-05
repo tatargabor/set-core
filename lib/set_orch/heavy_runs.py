@@ -72,6 +72,14 @@ EXIT_TIMEOUT = 124  # what timeout(1) returns
 EXIT_INTERRUPTED = 130
 STOP_GRACE_S = 10
 PREPARE_LIMIT_S = 3600
+#: A `before` hook may have to wait for a VM to shut down; an `after` hook only starts things.
+HOOK_LIMIT_S = 600
+#: Outside `.set/`, which git ignores in set-core and in deployed trees: a Dockerfile there would be
+#: neither committed nor synced (change project-built-run-images, D4).
+DEFAULT_DOCKERFILE = ".set-run-image/Dockerfile"
+BASE_DOCKERFILE = Path(__file__).resolve().parents[2] / "templates" / "run-image" / "base.Dockerfile"
+#: Beside the synced trees, like the prepare marks: the base definition shipped to the host.
+BASE_DIR = ".set-heavy-base"
 #: Beside the synced trees: one file per running remote command holding its process group, so a
 #: stop reaches the whole remote tree. Measured 2026-12-05: killing the local runner left every
 #: remote test worker running — an ssh without a terminal does not pass the signal on.
@@ -137,6 +145,14 @@ class Host:
     #: every run; never the caller's environment. Measured 2026-12-05: a consumer's 523 browser
     #: tests skipped on the macOS host until `CHROME` named its Chromium.
     env: Dict[str, str] = field(default_factory=dict)
+    #: Commands run HERE, on the machine that runs set-run-heavy, around each run on this host
+    #: (change project-built-run-images): `before` makes room or refuses (a non-zero exit sends the
+    #: run to the next host, else this machine), `after` gives back what `before` took, whatever
+    #: happened to the run. Here, not on the host: what decides — a booking, a cloud API — lives on
+    #: the controller (measured 2026-12-05: the box bookings exist only here). They get
+    #: SET_HEAVY_HOST and SET_HEAVY_SSH, and reach the host themselves. Meant for a host with one slot.
+    before: str = ""
+    after: str = ""
 
 
 def hosts(get: Getter = local_config.get) -> List[Host]:
@@ -166,7 +182,9 @@ def hosts(get: Getter = local_config.get) -> List[Host]:
                             max_load_per_core=float(item.get("max_load_per_core")
                                                     or HOST_DEFAULTS["max_load_per_core"]),
                             env={str(k): str(v) for k, v in (item.get("env") or {}).items()
-                                 if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))}))
+                                 if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))},
+                            before=str(item.get("before") or "").strip(),
+                            after=str(item.get("after") or "").strip()))
         except (TypeError, ValueError):
             logger.warning("heavy runs: host %s has a bad number; skipped", item.get("name"))
     return out
@@ -179,20 +197,25 @@ class ProjectRules:
     image: str
     prepare: str
     prepare_key: List[str]
+    #: The project's own run-image Dockerfile, relative to the tree root, when it exists there.
+    dockerfile: str = ""
 
 
 def this_platform() -> str:
     return platform.system().lower()
 
 
-def project_rules(project: str, get: Getter = local_config.get) -> ProjectRules:
+def project_rules(project: str, get: Getter = local_config.get, root: Optional[str] = None) -> ProjectRules:
     platforms = [p.lower() for p in _list(get(K + "platforms", project=project, default=None))]
+    wanted = str(get(K + "dockerfile", project=project, default="") or "").strip() or DEFAULT_DOCKERFILE
+    dockerfile = wanted if root and (Path(root) / wanted).is_file() else ""
     return ProjectRules(
         offload=_truthy(get(K + "offload", project=project, default=None)),
         platforms=platforms or [this_platform()],
         image=str(get(K + "image", project=project, default="") or "").strip(),
         prepare=str(get(K + "prepare", project=project, default="") or "").strip(),
         prepare_key=_list(get(K + "prepare_key", project=project, default=None)),
+        dockerfile=dockerfile,
     )
 
 
@@ -390,15 +413,16 @@ def host_qualifies(host: Host, rules: ProjectRules) -> Optional[str]:
         return "the project has not opted in (heavy_runs.offload)"
     if host.platform not in rules.platforms:
         return f"platform {host.platform} not in the project's {','.join(rules.platforms)}"
-    if host.executor == "docker" and not rules.image:
-        return "a docker host needs the project's heavy_runs.image"
+    if host.executor == "docker" and not (rules.dockerfile or rules.image):
+        return f"a docker host needs the project's own {DEFAULT_DOCKERFILE} (or heavy_runs.dockerfile) or a heavy_runs.image"
     return None
 
 
 def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
            machine: Callable[[], Machine] = measure_machine,
            probe: Callable[[Host], Optional[float]] = probe_host,
-           base: Optional[Path] = None, can_offload: bool = True) -> Decision:
+           base: Optional[Path] = None, can_offload: bool = True, root: Optional[str] = None,
+           skip: Sequence[str] = ()) -> Decision:
     base = base or state_dir()
     m = machine()
     why = pressure(m, get)
@@ -409,9 +433,12 @@ def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
         why = f"all {int(_num(get, 'local_slots'))} local slots are held"
     if local_only or not can_offload:
         return Decision("wait", why=why + ("" if local_only else "; not a git tree, so it cannot leave"))
-    rules = project_rules(project, get)
+    rules = project_rules(project, get, root)
     reasons = []
     for host in hosts(get):
+        if host.name in skip:
+            reasons.append(f"{host.name}: refused or failed this run")
+            continue
         not_ok = host_qualifies(host, rules)
         if not_ok:
             reasons.append(f"{host.name}: {not_ok}")
@@ -561,7 +588,7 @@ def _home_path(path: str) -> str:
 
 
 def executor_command(host: Host, rules: ProjectRules, rdir: str, rel: str, text: str,
-                     name: Optional[str] = None) -> str:
+                     name: Optional[str] = None, image: Optional[str] = None) -> str:
     """The remote shell command that runs `text` in `rdir/rel` through the host's executor.
 
     `name` names the docker container so a stop can `docker kill` it; `--init` makes a signal the
@@ -571,8 +598,9 @@ def executor_command(host: Host, rules: ProjectRules, rdir: str, rel: str, text:
         sub = "/w" + (f"/{rel}" if rel and rel != "." else "")
         envs = "".join(f"-e {shlex.quote(k + '=' + v)} " for k, v in sorted(host.env.items()))
         named = f"--init --name {shlex.quote(name)} " if name else ""
-        return (f'docker run --rm {named}--user "$(id -u):$(id -g)" -v "{_home_path(rdir)}:/w" -w {shlex.quote(sub)} {envs}'
-                f"{shlex.quote(rules.image)} sh -c {shlex.quote(text)}")  # alpine images have no bash
+        # HOME=/tmp: the caller's uid has no home in the image, and git, uv and npm all want one.
+        return (f'docker run --rm {named}--user "$(id -u):$(id -g)" -v "{_home_path(rdir)}:/w" -w {shlex.quote(sub)} '
+                f"-e HOME=/tmp {envs}{shlex.quote(image or rules.image)} sh -c {shlex.quote(text)}")  # alpine images have no bash
     exports = "".join(f"export {k}={shlex.quote(v)}; " for k, v in sorted(host.env.items()))
     return "bash -lc " + shlex.quote(f"{exports}cd {shlex.quote(work)} && {text}")
 
@@ -599,14 +627,77 @@ def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
         raise TransportError(f"rsync to {host.name} failed (exit {res.returncode})")
 
 
+def _short(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+def image_tags(project: str, root: str, rules: ProjectRules,
+               base_file: Optional[Path] = None) -> Tuple[str, str]:
+    """(base tag, project tag), both named by the content of their definitions — a changed
+    definition is a new tag, so nothing is ever invalidated by hand."""
+    base_tag = f"set-heavy-base:{_short((base_file or BASE_DOCKERFILE).read_bytes())}"
+    h = hashlib.sha256(base_tag.encode() + b"\0" + rules.dockerfile.encode() + b"\0")
+    context = (Path(root) / rules.dockerfile).parent
+    for path in sorted(p for p in context.rglob("*") if p.is_file()):
+        h.update(str(path.relative_to(context)).encode() + b"\0" + path.read_bytes() + b"\0")
+    name = re.sub(r"[^a-z0-9_.-]", "-", project.lower()).strip("-.") or "project"
+    return base_tag, f"set-heavy-{name}:{h.hexdigest()[:12]}"
+
+
+def _has_image(host: Host, tag: str, run=subprocess.run) -> bool:
+    res = run(_ssh(host, f"docker image inspect -f . {shlex.quote(tag)} >/dev/null 2>&1"),
+              capture_output=True, text=True, timeout=30)
+    return res.returncode == 0
+
+
+def _build(host: Host, tag: str, command: str, what: str, run, popen) -> None:
+    print(f"set-run-heavy: building {what} {tag} on {host.name}", file=sys.stderr)
+    logger.info("heavy runs: building %s %s on %s", what, tag, host.name)
+    try:
+        code = run_grouped(host, run_tag(tag.split(":")[0]) + "-build", command, run=run, popen=popen,
+                           limit=PREPARE_LIMIT_S)
+    except RunLimit:
+        raise TransportError(f"building {what} {tag} on {host.name} passed {PREPARE_LIMIT_S} s and was stopped")
+    if code != 0:
+        raise TransportError(f"building {what} {tag} on {host.name} failed (exit {code})")
+
+
+def ensure_image(host: Host, project: str, root: str, rules: ProjectRules, run=subprocess.run,
+                 popen=subprocess.Popen, base_file: Optional[Path] = None) -> str:
+    """The image a docker run uses: the project's own, built on the host only when its tag is
+    missing there (and the base first, only when that is missing), else `heavy_runs.image`."""
+    if not rules.dockerfile:
+        return rules.image
+    base_file = base_file or BASE_DOCKERFILE
+    base_tag, tag = image_tags(project, root, rules, base_file)
+    if _has_image(host, tag, run=run):
+        return tag
+    if not _has_image(host, base_tag, run=run):
+        bdir = f"{host.root.rstrip('/')}/{BASE_DIR}"
+        shipped = run(_ssh(host, f'mkdir -p "{_home_path(bdir)}" && cat > "{_home_path(bdir)}/Dockerfile"'),
+                      input=base_file.read_text(), capture_output=True, text=True, timeout=30)
+        if shipped.returncode != 0:
+            raise TransportError(f"could not ship the base definition to {host.name} (exit {shipped.returncode})")
+        _build(host, base_tag, f'docker build -q -t {shlex.quote(base_tag)} "{_home_path(bdir)}"',
+               "the base image", run, popen)
+    rdir = remote_dir(host, project)
+    context = os.path.dirname(rules.dockerfile) or "."
+    _build(host, tag, f"docker build -q -t {shlex.quote(tag)} --build-arg SET_BASE={shlex.quote(base_tag)} "
+                      f'-f "{_home_path(rdir)}/{rules.dockerfile}" "{_home_path(rdir)}/{context}"',
+           "the project image", run, popen)
+    return tag
+
+
 def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subprocess.run,
-            popen=subprocess.Popen) -> bool:
+            popen=subprocess.Popen, image: Optional[str] = None) -> bool:
     """Run the project's prepare on the host when the lockfiles changed. True when it ran."""
     if not rules.prepare:
         return False
     rdir = remote_dir(host, project)
     # The prepare command is part of the key: a changed prepare must run even on an unchanged lockfile.
-    key = hashlib.sha256((lock_hash(root, rules.prepare_key) + "\0" + rules.prepare).encode()).hexdigest()[:16]
+    # The image is part of it too: a rebuilt image (another Python, other libraries) must re-prepare.
+    key = hashlib.sha256((lock_hash(root, rules.prepare_key) + "\0" + rules.prepare + "\0" + (image or "")
+                          ).encode()).hexdigest()[:16]
     mark = f"{host.root.rstrip('/')}/{PREPARE_MARKS}/{project}"
     seen = run(_ssh(host, f"cat {shlex.quote(mark)} 2>/dev/null"),
                capture_output=True, text=True, timeout=30)
@@ -615,7 +706,7 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
     print(f"set-run-heavy: preparing {project} on {host.name} (lockfiles changed)", file=sys.stderr)
     tag = run_tag(project) + "-prepare"
     try:
-        code = run_grouped(host, tag, executor_command(host, rules, rdir, ".", rules.prepare, name=tag),
+        code = run_grouped(host, tag, executor_command(host, rules, rdir, ".", rules.prepare, name=tag, image=image),
                            run=run, popen=popen, limit=PREPARE_LIMIT_S)
     except RunLimit:
         raise TransportError(f"prepare on {host.name} passed {PREPARE_LIMIT_S} s and was stopped")
@@ -713,13 +804,48 @@ def run_remote(host: Host, project: str, root: str, rel: str, argv: Sequence[str
     """Sync, prepare if needed, run; the command's exit code. TransportError before it started.
 
     124 when the run passed `limit`, 130 when interrupted — the remote tree is stopped in both."""
+    try:
+        if host.before:
+            host_hook(host, "before", run=run)  # raises TransportError when the host refuses
+        return _run_remote_inner(host, project, root, rel, argv, rules, run=run, popen=popen, limit=limit)
+    finally:
+        # Whenever `before` was even started — a refusal or an interrupt halfway through a VM
+        # shutdown included — so the host's scripts must be idempotent.
+        if host.after:
+            with shielded():
+                try:
+                    host_hook(host, "after", run=run)
+                except TransportError as exc:
+                    print(f"set-run-heavy: {exc}", file=sys.stderr)
+
+
+def host_hook(host: Host, which: str, run=subprocess.run) -> None:
+    """Run the host's `before` or `after` command on this machine; a non-zero exit or a timeout is
+    a TransportError naming the hook — for `before` that sends the run on to the next host."""
+    command = host.before if which == "before" else host.after
+    print(f"set-run-heavy: {host.name}: running its {which} hook", file=sys.stderr)
+    env = {**os.environ, "SET_HEAVY_HOST": host.name, "SET_HEAVY_SSH": host.ssh}
+    try:
+        # Its output goes to stderr: the command's stdout is the caller's to parse.
+        res = run(["bash", "-c", "{ " + command + "\n} 1>&2"], env=env, timeout=HOOK_LIMIT_S)
+        code = res.returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        code = type(exc).__name__
+    logger.info("heavy runs: %s hook on %s: %s", which, host.name, code)
+    if code != 0:
+        raise TransportError(f"the {which} hook on {host.name} did not succeed ({code})")
+
+
+def _run_remote_inner(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
+                      run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
     sync(host, project, root, run=run)
     try:
-        prepare(host, project, root, rules, run=run, popen=popen)
+        image = ensure_image(host, project, root, rules, run=run, popen=popen) if host.executor == "docker" else None
+        prepare(host, project, root, rules, run=run, popen=popen, image=image)
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED
     tag = run_tag(project)
-    cmd = executor_command(host, rules, remote_dir(host, project), rel, shell_text(argv), name=tag)
+    cmd = executor_command(host, rules, remote_dir(host, project), rel, shell_text(argv), name=tag, image=image)
     try:
         return run_grouped(host, tag, cmd, run=run, popen=popen, limit=limit)
     except RunLimit:
@@ -754,8 +880,10 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
     rel = os.path.relpath(os.path.realpath(cwd), os.path.realpath(root)) if root else "."
     start = clock()
     told = False
+    skipped: List[str] = []
     while True:
-        d = decide_fn(project=project, local_only=local_only, get=get, base=base, can_offload=root is not None)
+        d = decide_fn(project=project, local_only=local_only, get=get, base=base, can_offload=root is not None,
+                      root=root, skip=tuple(skipped))
         if d.where == "local":
             cpus = slot_cpus(d.slot.index, int(_num(get, "cpus_per_slot")), measure_machine().cpus)
             logger.info("heavy runs: %s runs locally in slot %d", project, d.slot.index)
@@ -771,14 +899,15 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
             print(f"set-run-heavy: this machine is busy ({d.why}); running on {d.host.name}", file=sys.stderr)
             began = clock()
             try:
-                code = remote(d.host, project, root, rel, argv, project_rules(project, get),
+                code = remote(d.host, project, root, rel, argv, project_rules(project, get, root),
                               limit=run_limit(get, project))
             except (TransportError, OSError, subprocess.TimeoutExpired) as exc:
+                # The next registered host gets its chance (a booked box → the VPS), then this machine.
                 print(f"set-run-heavy: offload to {d.host.name} failed: {exc or type(exc).__name__}; "
-                      f"back to the local decision", file=sys.stderr)
+                      f"trying the next host, else this machine", file=sys.stderr)
                 logger.warning("heavy runs: offload of %s to %s failed (%s)", project, d.host.name, type(exc).__name__)
                 d.slot.release()
-                local_only = True
+                skipped.append(d.host.name)
                 continue
             finally:
                 if d.slot is not None:
