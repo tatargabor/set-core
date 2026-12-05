@@ -1,0 +1,54 @@
+## 1. Measurement and configuration (core: `lib/set_orch/heavy_runs.py`)
+
+- [ ] 1.1 Machine measurement: load per core (`/proc/loadavg` + affinity-aware CPU count), available memory percent (`/proc/meminfo`), each injectable for tests [REQ: a-heavy-run-runs-locally-only-while-this-machine-has-room]
+- [ ] 1.2 Configuration readers over `set_orch.local_config`: thresholds, `local_slots`, `cpus_per_slot`, `hosts` (JSON list: name, ssh, root, executor, platform, slots, max_load_per_core), per-project `offload`, `platforms`, `image`, `prepare`, `prepare_key`, `patterns`; malformed values log a warning and fall back to defaults [REQ: a-project-leaves-the-machine-only-by-its-own-opt-in-and-platform]
+- [ ] 1.3 Project identity: registered name from the project registry by path, else the repository's top-level directory name [REQ: a-project-leaves-the-machine-only-by-its-own-opt-in-and-platform]
+
+## 2. Local slots
+
+- [ ] 2.1 Slot files under the machine-local state dir, held with a non-blocking `flock` for the whole run; a killed holder frees its slot [REQ: a-heavy-run-runs-locally-only-while-this-machine-has-room]
+- [ ] 2.2 CPU set per slot (disjoint where enough CPUs), the command run under `taskset -c`; standard streams inherited; exit code passed through [REQ: a-heavy-run-runs-locally-only-while-this-machine-has-room]
+
+## 3. The decision and waiting
+
+- [ ] 3.1 Decide: local slot with room → local; else qualifying host (opt-in, platform, image for docker, free host slot, measured load) → offload; else wait, re-measuring every 30 s, one stderr line saying why; `--local`, `--no-wait` (exit 75) [REQ: a-saturated-machine-offloads-to-a-registered-host-with-room-or-waits]
+- [ ] 3.2 Remote load probe over ssh, bounded at 10 s; unreachable means not qualifying [REQ: a-saturated-machine-offloads-to-a-registered-host-with-room-or-waits]
+
+## 4. Offload transport and executors
+
+- [ ] 4.1 Sync: `rsync -a --delete --exclude=/.git/ --exclude-from=<git's ignored list, root-anchored>` to `<root>/<project>/` over ssh [REQ: an-offloaded-run-is-the-same-tree-run-the-same-way-with-the-same-result]
+- [ ] 4.2 Prepare when the lockfile hash differs from the host's recorded one (recorded on the host after a successful prepare) [REQ: an-offloaded-run-is-the-same-tree-run-the-same-way-with-the-same-result]
+- [ ] 4.3 Executors: `native` (`bash -lc` in the synced dir + relative cwd), `docker` (`docker run --rm -v dir:/w -w /w/<rel> <image>`); stream output, return the exit code; no environment forwarded [REQ: an-offloaded-run-is-the-same-tree-run-the-same-way-with-the-same-result]
+- [ ] 4.4 A failed sync, prepare or start falls back to the local decision and is named on stderr [REQ: an-offloaded-run-is-the-same-tree-run-the-same-way-with-the-same-result]
+
+## 5. CLI, gate, ledger
+
+- [ ] 5.1 `bin/set-run-heavy` (`-- <command>`, `--local`, `--no-wait`, `--status` listing slots, hosts and their measured room) [REQ: a-saturated-machine-offloads-to-a-registered-host-with-room-or-waits]
+- [ ] 5.2 `bin/set-hook-heavy-run`: PreToolUse Bash gate; refuses a recognised heavy command not already through the runner only while saturated, naming the rewrite; any error allows [REQ: the-agent-gate-steers-a-direct-heavy-command-only-while-the-machine-is-saturated]
+- [ ] 5.3 Ledger: one JSON line per run (time, project, where, wait_s, run_s, exit), no command text or output [REQ: every-run-leaves-a-shape-only-ledger-entry]
+
+## 6. Tests and rollout
+
+- [ ] 6.1 Unit tests for decision, slots, CPU sets, opt-in/platform/image rules, gate, ledger shape; a test that proves the stash-and-rerun property for the decision [REQ: a-saturated-machine-offloads-to-a-registered-host-with-room-or-waits]
+- [ ] 6.2 Live check against the registered macOS host: an uncommitted edit and an untracked file reach the host, the remote exit code comes back, the second run syncs incrementally [REQ: an-offloaded-run-is-the-same-tree-run-the-same-way-with-the-same-result]
+- [ ] 6.3 Wire the gate into set-core's own `.claude/settings.json`; document the keys in the capability guide [REQ: the-agent-gate-steers-a-direct-heavy-command-only-while-the-machine-is-saturated]
+
+## Acceptance Criteria (from spec scenarios)
+
+- [ ] AC-1: WHEN a slot is free, load per core 0.3, 40 % memory available THEN the command runs here and the runner exits with its exit code [REQ: a-heavy-run-runs-locally-only-while-this-machine-has-room, scenario: room-on-this-machine]
+- [ ] AC-2: WHEN both local slots are held THEN the run does not start locally [REQ: a-heavy-run-runs-locally-only-while-this-machine-has-room, scenario: slots-full]
+- [ ] AC-3: WHEN a local slot runs a CPU-sized test runner THEN it sees at most cpus_per_slot CPUs [REQ: a-heavy-run-runs-locally-only-while-this-machine-has-room, scenario: a-slot-bounds-a-cpu-sized-worker-pool]
+- [ ] AC-4: WHEN a run holding a slot is killed THEN the slot is free with no clean-up [REQ: a-heavy-run-runs-locally-only-while-this-machine-has-room, scenario: a-crashed-run-frees-its-slot]
+- [ ] AC-5: WHEN saturated, opted in, host load per core 0.12 THEN the run goes to the host and stderr names it [REQ: a-saturated-machine-offloads-to-a-registered-host-with-room-or-waits, scenario: saturated-host-free]
+- [ ] AC-6: WHEN saturated and not opted in THEN it waits for a local slot and says why once [REQ: a-saturated-machine-offloads-to-a-registered-host-with-room-or-waits, scenario: saturated-nowhere-to-go]
+- [ ] AC-7: WHEN the host does not answer ssh in 10 s THEN it does not qualify [REQ: a-saturated-machine-offloads-to-a-registered-host-with-room-or-waits, scenario: an-unreachable-host]
+- [ ] AC-8: WHEN a project has no offload setting THEN its runs never leave [REQ: a-project-leaves-the-machine-only-by-its-own-opt-in-and-platform, scenario: not-opted-in]
+- [ ] AC-9: WHEN opted in for linux only and the host is darwin THEN not offloaded [REQ: a-project-leaves-the-machine-only-by-its-own-opt-in-and-platform, scenario: platform-mismatch]
+- [ ] AC-10: WHEN an uncommitted edit and an untracked test file exist THEN the host runs against both [REQ: an-offloaded-run-is-the-same-tree-run-the-same-way-with-the-same-result, scenario: uncommitted-work-is-tested]
+- [ ] AC-11: WHEN the host executor is docker and the image is set THEN the command runs in that image with the synced tree as cwd [REQ: an-offloaded-run-is-the-same-tree-run-the-same-way-with-the-same-result, scenario: a-docker-host]
+- [ ] AC-12: WHEN a docker host and no image THEN that host does not qualify [REQ: an-offloaded-run-is-the-same-tree-run-the-same-way-with-the-same-result, scenario: a-docker-host-without-an-image]
+- [ ] AC-13: WHEN the command exits 1 on the host THEN the runner exits 1 [REQ: an-offloaded-run-is-the-same-tree-run-the-same-way-with-the-same-result, scenario: the-remote-exit-code-is-the-result]
+- [ ] AC-14: WHEN the rsync fails THEN the run falls back to the local decision, named on stderr [REQ: an-offloaded-run-is-the-same-tree-run-the-same-way-with-the-same-result, scenario: shipping-fails]
+- [ ] AC-15: WHEN saturated and an agent runs `npm test` THEN refused with `set-run-heavy -- npm test` [REQ: the-agent-gate-steers-a-direct-heavy-command-only-while-the-machine-is-saturated, scenario: saturated-direct-test-run]
+- [ ] AC-16: WHEN the machine has room THEN `npm test` runs unchanged [REQ: the-agent-gate-steers-a-direct-heavy-command-only-while-the-machine-is-saturated, scenario: room-on-the-machine]
+- [ ] AC-17: WHEN a run finishes on a host, exit 0 after 40 s THEN one ledger entry names host, 40 s, exit 0, no command text [REQ: every-run-leaves-a-shape-only-ledger-entry, scenario: an-offloaded-run-is-recorded]
