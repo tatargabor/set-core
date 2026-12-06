@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-338 — `set-fleet-ask` cannot reach a project whose room with the asker has no member yet: `--batch` and a direct request are both refused
+- **state:** open.
+- **reported:** 2026-12-06 by this session, sending one request to eight projects.
+- **measured:** six sends went out; two `--batch` sends answered `not sent — the bus refused the request to <project>: sac: send: nobody in "dm-<project>--set-core" is called '<project>' — the room has: (nobody yet)`. A direct request to one of the two then found a live seat and was refused the same way, naming that seat (`<project>#<id>`), also after `sac dm <project>` had answered `"created": false` with the note "every session of both projects is in it, today's and tomorrow's — no join needed".
+- **fail direction:** loud for the sender (exit text says "not sent"), but with no way forward: the first contact with a project is exactly the case where the room is empty, so a request that can wait cannot be parked and a live seat cannot be addressed. The `sac dm` note states a membership the send does not see.
+- **fixed when:** in a registry with a project that never shared a room with the asker, `set-fleet-ask <project> "<text>" --batch` returns a held engagement id, and a direct request to its live seat is delivered; a test holds both.
+
 ### B-337 — `test_exactly_one_module_writes_and_it_is_the_migration_one` is red at HEAD: the provider package has had a second writer since the id-table refresh landed
 - **state:** open.
 - **reported:** 2026-12-06 by this session, running the provider tests for an unrelated one-line change.
