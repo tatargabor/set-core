@@ -485,3 +485,46 @@ def test_a_sub_agent_s_turn_is_not_the_parent_resuming(tmp_path):
         _assistant("s1", "Bash", "2026-08-20T08:02:00.000Z", sidechain=True),
     ])
     assert state.resumed_since(log, POINT) == state.NOT_RESUMED
+
+
+# --- A replayed request is not a turn (2026-12-06) ---------------------------------
+#
+# The runtime writes `api-request-blob` entries: no timestamp, no isSidechain, and a
+# `message` with role "assistant" that copies the request's tool_use blocks. One lands
+# AFTER the call's result, and the bounded tail often starts between the two. Every
+# finished desk on the fleet then read `working` on tool Bash, and idle-close kept it.
+
+def _blob(tool_id: str, name: str = "Bash", text: str = "") -> dict:
+    content = [{"type": "tool_use", "id": tool_id, "name": name}]
+    if text:
+        content.insert(0, {"type": "text", "text": text})
+    return {"type": "api-request-blob", "hash": "h",
+            "message": {"role": "assistant", "content": content}}
+
+
+def test_a_replayed_request_does_not_reopen_a_finished_call(tmp_path):
+    # The tail starts after the result: only the done turn and the blob are in it.
+    log = _log(tmp_path, [
+        {"type": "assistant", "timestamp": "2026-12-06T08:00:02.000Z",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "ALL DONE"}]}},
+        _blob("t1"),
+    ])
+    assert state.read_state(log).state == "quiet"
+
+
+def test_a_replayed_request_does_not_take_the_floor(tmp_path):
+    log = _log(tmp_path, [
+        {"type": "assistant", "timestamp": "2026-12-06T08:00:02.000Z",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "ALL DONE"}]}},
+        _blob("t1"),
+    ])
+    assert state.who_has_the_floor(log) == state.FLOOR_PERSON
+
+
+def test_a_replayed_request_is_not_the_excerpt():
+    from set_orch.fleet.state import _last_text
+    lines = [
+        _line("assistant", [{"type": "text", "text": "the real last word"}]),
+        json.dumps(_blob("t1", text="an old sentence copied into the request")),
+    ]
+    assert _last_text(lines) == ("the real last word", "agent")

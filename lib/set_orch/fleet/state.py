@@ -384,6 +384,26 @@ class AgentState:
     handover: Optional[str] = None
 
 
+#: The entry kinds that ARE the conversation. Anything else that carries a `message`
+#: is a copy of one, not a turn.
+TURN_ENTRY_TYPES = ("assistant", "user")
+
+
+def _replayed(entry: Dict) -> bool:
+    """True for a log entry that copies an earlier message instead of being a turn.
+
+    Measured 2026-12-06 on runtime-written session logs: an `api-request-blob` entry
+    (53 in one log, no `timestamp`, no `isSidechain`) carries `message` with
+    `role: "assistant"` and the request's `tool_use` blocks. It lands AFTER the
+    call's `tool_result`, and the bounded tail often starts between the two — so the
+    old call read as outstanding, a finished desk showed `working` with tool `Bash`,
+    and idle-close kept it as busy. An entry with no `type` stays a turn: fixtures
+    and older runtimes write the role only in `message`.
+    """
+    kind = entry.get("type")
+    return kind is not None and kind not in TURN_ENTRY_TYPES
+
+
 def _tail(path: str, limit: int = TAIL_BYTES) -> Optional[List[str]]:
     """The last `limit` bytes of a file, as whole lines.
 
@@ -435,6 +455,8 @@ def _last_text(lines: List[str], limit: int = EXCERPT_CHARS) -> tuple[Optional[s
             entry = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(entry, dict) or _replayed(entry):
+            continue
         message = entry.get("message")
         if not isinstance(message, dict):
             continue
@@ -480,6 +502,8 @@ def _last_handover(lines: List[str]) -> Optional[str]:
         try:
             entry = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(entry, dict) or _replayed(entry):
             continue
         message = entry.get("message")
         if not isinstance(message, dict):
@@ -741,7 +765,7 @@ def _outstanding_calls(lines: List[str]) -> tuple[Dict[str, dict], bool]:
         if not isinstance(entry, dict):
             continue
         saw = True
-        if entry.get("isSidechain"):
+        if entry.get("isSidechain") or _replayed(entry):
             continue
         content = (entry.get("message") or {}).get("content")
         if not isinstance(content, list):
@@ -840,6 +864,8 @@ def who_has_the_floor(session_log: Optional[str]) -> str:
         try:
             entry = json.loads(line)
         except (ValueError, TypeError):
+            continue
+        if not isinstance(entry, dict) or _replayed(entry):
             continue
         if entry.get("isSidechain"):
             continue  # a subagent's turn is not the parent's floor
