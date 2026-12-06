@@ -138,10 +138,10 @@ The usage page then showed 39 % of the week used 21 hours after the reset and th
   spent 72 % of its cost before its first edit; a plan-review chain on Opus is 14 % of the other.
   The items went to the desks that own them.
 
-## Re-measured after the restart (2026-12-06, 16:10–16:25)
+## Re-measured after the restart (2026-12-06, 16:10–16:23)
 
 Same scan (`scripts/usage_scan.py 2 rows.jsonl`), rows of the day bucketed per 5 minutes and model.
-⚠ A 15-minute window: it shows that the burn stopped, not what an hour costs now. The hourly
+⚠ A 13-minute window (the scan ran at 16:23, so the 16:20 row is three minutes): it shows that the burn stopped, not what an hour costs now. The hourly
 figure is owed after a working day on the new default.
 
 | 5 min from | Fable | Sonnet | total |
