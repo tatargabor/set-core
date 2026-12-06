@@ -46,7 +46,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
-from . import mandate_delivery, provider_record, scopes
+from . import lean_start, mandate_delivery, provider_record, scopes
 from ..providers import resolver as providers
 from ..providers.errors import (
     ConfigError, IncompleteCredential, MissingCredential, ProviderError,
@@ -674,6 +674,15 @@ class OwnerDaemon:
             argv = argv + list(plan.launch_args(argv))
             logger.info("fleet owner: %s -> %s", label, plan.describe())
 
+        # Lean start: machine-local list of plugins/servers to switch off. Before the
+        # mandate on purpose (the opening line must stay the last element).
+        lean, n_plugins, n_servers = await asyncio.to_thread(
+            lean_start.plan, params.get("project"))
+        if lean:
+            argv = argv + lean
+            logger.info("fleet owner: %s lean start (%d plugins disabled, %d servers denied)",
+                        label, n_plugins, n_servers)
+
         # The mandate travels as an ID and a KIND, never as text: the goal lives
         # in the dashboard's record and reaches the agent through the hook these
         # additions wire in. Nothing is persisted here, and no caller-supplied
@@ -716,7 +725,7 @@ class OwnerDaemon:
             try:
                 provider_record.record(
                     agent.unit, provider=plan.provider, model=plan.model,
-                    provenance=plan.provenance,
+                    provenance=plan.provenance, project=params.get("project"),
                 )
             except OSError as exc:
                 # The agent IS running. Failing the start here would report a
@@ -804,6 +813,19 @@ class OwnerDaemon:
                 resume_argv = base + list(extra)
             logger.info("fleet owner: recovering %s (record %s) -> %s",
                         unit, record_unit, plan.describe())
+
+        # Lean start on a resume. The project is the one the START recorded next to
+        # the provider (written for every start that named a project); a caller's
+        # `project` param is the fallback, and no project at all means the machine
+        # value, as before. Entries recorded before the field existed read as None.
+        lean_project = (recorded or {}).get("project") or params.get("project")
+        lean, n_plugins, n_servers = await asyncio.to_thread(lean_start.plan, lean_project)
+        if lean:
+            resume_argv = list(resume_argv or [
+                "claude", "--dangerously-skip-permissions",
+                "--resume", params["session_id"]]) + lean
+            logger.info("fleet owner: recovering %s lean (%d plugins disabled, "
+                        "%d servers denied)", unit, n_plugins, n_servers)
 
         # A resumed agent keeps the mandate its session held: the id goes back
         # into the environment and the session-start carrier back onto the argv.

@@ -480,6 +480,8 @@ def check_project(ctx: Context, name: str, entry: dict, claude_projects, sac_by_
         out.append(auto_clear.check(name, entry, path, registry, ctx.home, ctx.env))
         from set_doctor import start_load
         out.append(start_load.check(name, path))
+        from set_doctor import start_context
+        out.append(start_context.check(name, path, home=ctx.home))
     if module_skip:
         out.append(Check("project", "kb", "skip", module_skip, module="set-kb"))
     else:

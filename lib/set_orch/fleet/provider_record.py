@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 #: an input dict, so a field added upstream — a resolved environment, an argv,
 #: a credential — cannot reach the file by being passed along. The same
 #: discipline `roster.ENTRY_FIELDS` uses, for the same reason.
-ENTRY_FIELDS = ("provider", "model", "provenance", "recorded_at")
+ENTRY_FIELDS = ("provider", "model", "provenance", "recorded_at", "project")
 
 EMPTY: Dict[str, Any] = {"version": 1, "agents": {}}
 
@@ -113,6 +113,7 @@ def _write_atomically(payload: Dict[str, Any], path: str) -> None:
 
 def record(unit: str, *, provider: str, model: str,
            provenance: Optional[Dict[str, str]] = None,
+           project: Optional[str] = None,
            path: Optional[str] = None) -> None:
     """Write what one start decided. Called at the start, never at a read."""
     target = path or default_record_path()
@@ -125,6 +126,10 @@ def record(unit: str, *, provider: str, model: str,
         # cannot smuggle a structure through.
         "provenance": {str(k): str(v) for k, v in (provenance or {}).items()},
         "recorded_at": time.time(),
+        # The project the start was made for, so a resume config-resolves the same
+        # per-project values (lean start). A name, never a secret; None when the
+        # start named no project.
+        "project": project or None,
     }
     _write_atomically(document, target)
     logger.info("fleet providers: recorded %s on %s/%s", unit, provider, model)
