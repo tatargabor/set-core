@@ -1,0 +1,76 @@
+## IN SCOPE
+- Reading a candidate's or a thread's trace by script
+- Which observations close a thread, and which are only hints
+- What an unreadable trace does
+- When the check runs
+
+## OUT OF SCOPE
+- A model deciding that work is done
+- Closing by the owner (`drop`, in `thread-ledger`)
+- Traces in systems outside the project's repository (an issue tracker, a deployment)
+
+## ADDED Requirements
+
+### Requirement: A trace is read by a script
+For every open candidate or thread that carries trace text, the check SHALL look for: an
+OpenSpec change name of the project; a task number of such a change; a bug id matching the
+project's register; a file path inside the project. It SHALL then read, without a model: whether
+the change is archived; whether its tasks, or the named task, are ticked; the register entry's
+state line; whether a commit after the thread's `first_seen` has the change name or the bug id
+as a whole word in its subject; whether the file exists. The result SHALL be stored on the
+thread as one of `closed`, `still-open`, `hint`, `no-trace` or `unreadable`, with the
+observation.
+
+#### Scenario: A named task that is now ticked
+- **WHEN** a candidate's trace names task 5.2 of a change and that task is ticked
+- **THEN** the trace result is `closed` with "task 5.2 ticked"
+
+#### Scenario: A register entry still open
+- **WHEN** a candidate's trace names a bug id whose state line says open
+- **THEN** the trace result is `still-open`
+
+#### Scenario: No checkable trace
+- **WHEN** a candidate's trace text names no change, task, bug id or file
+- **THEN** the trace result is `no-trace`
+
+### Requirement: Only a specific trace closes a thread
+A thread SHALL be closed `by-trace` only on: the named change archived; every task of the named
+change ticked; the named task ticked; the named register entry's state fixed or closed; a commit
+after `first_seen` whose subject contains the change name or the bug id as a whole word. An
+existing file, or a commit that matches any other word of the trace, SHALL be stored as `hint`
+and SHALL NOT close the thread. The closing record SHALL say which observation closed it.
+
+#### Scenario: A file that exists
+- **WHEN** a candidate's trace names a file and the file exists
+- **THEN** the trace result is `hint` and the candidate stays open
+
+#### Scenario: A commit naming the bug id
+- **WHEN** a commit made after the candidate was first seen has the candidate's bug id in its subject
+- **THEN** the candidate is closed `by-trace` naming that commit
+
+#### Scenario: A commit matching a common word
+- **WHEN** a candidate's trace is "relay fix" and a later commit subject contains "relay"
+- **THEN** the candidate stays open
+
+### Requirement: A trace that cannot be read leaves the thread open
+When the register file is missing or does not match the declared shape, when a git call fails or
+times out, or when the change directory cannot be read, the result SHALL be `unreadable` with a
+reason, and the thread SHALL stay open. A trace that was `closed` on an earlier check and reads
+`still-open` now SHALL reopen the thread.
+
+#### Scenario: A register in another format
+- **WHEN** a project's register has no state line under the entry's heading
+- **THEN** the trace result is `unreadable: shape-not-recognised` and the candidate stays open
+
+#### Scenario: A task unticked again
+- **WHEN** a task that closed a thread is open again on a later check
+- **THEN** the thread reopens
+
+### Requirement: The check runs on every scan
+`set-threads scan` SHALL run the trace check for every open candidate and every open thread with
+trace text, for each project it scans, and SHALL report per project how many were closed, still
+open, hints, without a trace and unreadable.
+
+#### Scenario: A candidate finished the next day
+- **WHEN** a candidate was stored at night and its named change is archived the next morning
+- **THEN** the next hourly scan closes it `by-trace`

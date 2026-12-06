@@ -1,0 +1,70 @@
+## 1. Digest
+
+- [ ] 1.1 `lib/set_orch/threads/digest.py` from `docs/research/scripts/thread_session_digest.py`: person prompts by `promptSource`, dictation hand-over, last text of each agent turn, edited paths, commits at command position, end state, per-item caps [REQ: a-session-is-reduced-to-a-digest-before-any-model-reads-it]
+- [ ] 1.2 Tests with fixture transcripts: a dictated prompt, a heredoc containing `git commit`, a subagent record, a pasted long document [REQ: a-session-is-reduced-to-a-digest-before-any-model-reads-it]
+- [ ] 1.3 Session selection and cursor: two typed prompts, two hours quiet, grown-since-read, `threads.find.skip`, archived projects [REQ: only-settled-person-driven-sessions-are-read]
+
+## 2. Finder
+
+- [ ] 2.1 The finder prompt as a framework-owned file, from `docs/research/scripts/thread_finder_prompt.txt`, extended for a batch: fenced digests with session ids, a session id on every candidate, an explicit "none" line per session [REQ: a-candidate-without-an-exact-quote-is-dropped]
+- [ ] 2.2 Reader choice per project: GLM-5.3 through the `glm_read` runner, Sonnet through the Anthropic-only headless runner for `glm_read.deny` matches; batches per project up to `threads.find.batch_tokens` [REQ: the-reader-is-chosen-by-the-projects-rules]
+- [ ] 2.3 The admissibility gate: title, fixed state set, session id, whitespace-normalised substring against that session's digest; dropped counts per run and model [REQ: a-candidate-without-an-exact-quote-is-dropped]
+- [ ] 2.4 Store candidates in the ledger with origin `found`, state `candidate`, model, quote, state word, trace text; identity by session and quote [REQ: the-finder-returns-candidates-and-never-a-verdict]
+- [ ] 2.5 Unread handling: failure, timeout, unparseable answer, credit error ending the GLM part; cursor moves only past read sessions [REQ: an-unread-session-stays-unread]
+- [ ] 2.6 Tests for 2.2 to 2.5 with a stubbed runner, including "a denied project never reaches the GLM runner" asserted on the runner's call log [REQ: the-reader-is-chosen-by-the-projects-rules]
+- [ ] 2.7 Digest handling: piped to the runner; any temporary file under local state, mode 600, removed in a `finally`; a test lists the directory after a failing call [REQ: nothing-read-is-kept-outside-the-ledger]
+
+## 3. Trace check
+
+- [ ] 3.1 `lib/set_orch/threads/trace.py`: parse change name, task number, bug id and file path out of trace text against the project's own changes and register [REQ: a-trace-is-read-by-a-script]
+- [ ] 3.2 Read the observations: archived, tasks ticked, register state line (`threads.bug_register`, default `openspec/bugs/README.md`), commit subject with the name as a whole word after `first_seen`, file exists [REQ: a-trace-is-read-by-a-script]
+- [ ] 3.3 Closing rule: the five closing observations close `by-trace` with the observation; file and free-word matches are hints [REQ: only-a-specific-trace-closes-a-thread]
+- [ ] 3.4 Unreadable results and reopening [REQ: a-trace-that-cannot-be-read-leaves-the-thread-open]
+- [ ] 3.5 Hook the check into `set-threads scan` with the per-project summary [REQ: the-check-runs-on-every-scan]
+- [ ] 3.6 Tests: each closing observation, each hint, each unreadable reason, a common-word commit that must not close [REQ: only-a-specific-trace-closes-a-thread]
+
+## 4. Command and screen
+
+- [ ] 4.1 `set-threads find`, `find --dry-run`, sequential calls, `threads.find.max_calls`; `setup --find` installs the nightly timer at `threads.find.hour` [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time]
+- [ ] 4.2 `set-threads list --candidates` and the unread counts in `set-threads status` [REQ: candidates-are-shown-apart-until-judged]
+- [ ] 4.3 The candidates group on the fleet threads panel with quote, state word, trace result and Drop; web unit test; `pnpm build` in `web/` [REQ: candidates-are-shown-apart-until-judged]
+- [ ] 4.4 Log lines and the run summary carry counts, project keys, models and reason classes only; a test greps a fixture run's log for a fixture quote [REQ: nothing-read-is-kept-outside-the-ledger]
+
+## 5. Measurement
+
+- [ ] 5.1 Build the labelled set: ten sessions from three projects, at least two dictation-heavy; an independent Sonnet pass lists the open work of each from the full digest; review the lists by hand [REQ: a-candidate-without-an-exact-quote-is-dropped]
+- [ ] 5.2 Run the finder on the same ten; record found, missed, dropped-by-quote and wrong per model in this file [REQ: a-candidate-without-an-exact-quote-is-dropped]
+- [ ] 5.3 Run one real night on GLM-allowed projects; record calls, tokens, wall time, unread and dropped counts in this file [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time]
+- [ ] 5.4 The owner reads the candidates for a week on the panel; record his verdict on whether they are worth pushing before `thread-ledger-judge-act` is applied [REQ: candidates-are-shown-apart-until-judged]
+- [ ] 5.5 Add `set-threads find` to `.claude/rules/capability-guide.md` and the new settings to the config reference [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time]
+
+## Acceptance Criteria (from spec scenarios)
+
+- [ ] AC-1: WHEN a session's only request arrived through a dictation stop THEN the digest carries it as a dictated person prompt [REQ: a-session-is-reduced-to-a-digest-before-any-model-reads-it, scenario: a-dictated-prompt]
+- [ ] AC-2: WHEN a command writes a file whose text contains `git commit` THEN the digest lists no commit [REQ: a-session-is-reduced-to-a-digest-before-any-model-reads-it, scenario: a-script-body-that-mentions-a-commit]
+- [ ] AC-3: WHEN a transcript has `sdk` prompts only THEN no digest is built [REQ: only-settled-person-driven-sessions-are-read, scenario: a-headless-run]
+- [ ] AC-4: WHEN a transcript changed 20 minutes ago THEN the finder leaves it for a later run [REQ: only-settled-person-driven-sessions-are-read, scenario: a-session-still-running]
+- [ ] AC-5: WHEN a session was read and has not grown THEN no call is made for it [REQ: only-settled-person-driven-sessions-are-read, scenario: a-session-read-before-and-unchanged]
+- [ ] AC-6: WHEN a project matches `glm_read.deny` THEN its digests are read by Sonnet and no GLM call names them [REQ: the-reader-is-chosen-by-the-projects-rules, scenario: a-glm-denied-project]
+- [ ] AC-7: WHEN a GLM call fails with a credit error THEN no further GLM call is made and denied projects are still read by Sonnet [REQ: the-reader-is-chosen-by-the-projects-rules, scenario: glm-is-out-of-credit]
+- [ ] AC-8: WHEN a quote differs from the digest by one word THEN the candidate is not stored and the dropped count rises [REQ: a-candidate-without-an-exact-quote-is-dropped, scenario: a-paraphrased-quote]
+- [ ] AC-9: WHEN a candidate names session A and its quote is only in session B's digest THEN it is dropped [REQ: a-candidate-without-an-exact-quote-is-dropped, scenario: a-quote-from-another-session-of-the-same-batch]
+- [ ] AC-10: WHEN a candidate's state is `important` THEN it is dropped [REQ: a-candidate-without-an-exact-quote-is-dropped, scenario: an-unknown-state-word]
+- [ ] AC-11: WHEN a grown session returns a quote already stored THEN the ledger holds one candidate [REQ: the-finder-returns-candidates-and-never-a-verdict, scenario: the-same-finding-on-two-nights]
+- [ ] AC-12: WHEN a run stores 12 candidates THEN the fleet header count is unchanged [REQ: the-finder-returns-candidates-and-never-a-verdict, scenario: candidates-and-the-header]
+- [ ] AC-13: WHEN the call for three sessions times out THEN all three are read again next run [REQ: an-unread-session-stays-unread, scenario: a-timeout]
+- [ ] AC-14: WHEN the model answers that nothing is open THEN the session is marked read with zero candidates [REQ: an-unread-session-stays-unread, scenario: nothing-open]
+- [ ] AC-15: WHEN a run reaches `threads.find.max_calls` THEN it stops, reports what is left, and the next run continues [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time, scenario: the-budget-is-reached]
+- [ ] AC-16: WHEN the owner runs `find --dry-run` THEN planned reads are printed and no model is called [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time, scenario: dry-run]
+- [ ] AC-17: WHEN a run has finished THEN no digest file remains and the log has no quote or title [REQ: nothing-read-is-kept-outside-the-ledger, scenario: after-a-run]
+- [ ] AC-18: WHEN the owner runs `set-threads list` THEN no candidate is printed [REQ: candidates-are-shown-apart-until-judged, scenario: default-list]
+- [ ] AC-19: WHEN the owner opens the candidates group THEN each row shows its quote [REQ: candidates-are-shown-apart-until-judged, scenario: reading-the-candidates]
+- [ ] AC-20: WHEN a trace names task 5.2 and it is ticked THEN the result is `closed` with "task 5.2 ticked" [REQ: a-trace-is-read-by-a-script, scenario: a-named-task-that-is-now-ticked]
+- [ ] AC-21: WHEN a trace names a bug id whose state says open THEN the result is `still-open` [REQ: a-trace-is-read-by-a-script, scenario: a-register-entry-still-open]
+- [ ] AC-22: WHEN trace text names no change, task, bug id or file THEN the result is `no-trace` [REQ: a-trace-is-read-by-a-script, scenario: no-checkable-trace]
+- [ ] AC-23: WHEN a trace names a file that exists THEN the result is `hint` and the candidate stays open [REQ: only-a-specific-trace-closes-a-thread, scenario: a-file-that-exists]
+- [ ] AC-24: WHEN a later commit subject has the candidate's bug id THEN the candidate closes `by-trace` naming the commit [REQ: only-a-specific-trace-closes-a-thread, scenario: a-commit-naming-the-bug-id]
+- [ ] AC-25: WHEN the trace is "relay fix" and a later commit subject contains "relay" THEN the candidate stays open [REQ: only-a-specific-trace-closes-a-thread, scenario: a-commit-matching-a-common-word]
+- [ ] AC-26: WHEN a register has no state line under the entry THEN the result is `unreadable: shape-not-recognised` and the candidate stays open [REQ: a-trace-that-cannot-be-read-leaves-the-thread-open, scenario: a-register-in-another-format]
+- [ ] AC-27: WHEN a task that closed a thread is open again THEN the thread reopens [REQ: a-trace-that-cannot-be-read-leaves-the-thread-open, scenario: a-task-unticked-again]
+- [ ] AC-28: WHEN a candidate's named change is archived the next morning THEN the next hourly scan closes it `by-trace` [REQ: the-check-runs-on-every-scan, scenario: a-candidate-finished-the-next-day]

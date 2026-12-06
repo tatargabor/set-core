@@ -1,0 +1,123 @@
+## Context
+
+Step two and three of the thread ledger: a cheap model reads session digests and names
+candidates, a script checks whether each candidate has been finished since. The prototype is in
+`docs/research/scripts/` (`thread_session_digest.py`, `thread_finder_prompt.txt`) and was run
+on three sessions.
+
+What the probe measured, and what it did not:
+
+- 19 of 25 candidates carried an exact quote; the other 6 are dropped by a string comparison.
+- Of 10 candidates checked by hand, 5 were still open and 5 had been closed by a trace a script
+  can read. One of the 5 still-open ones had an inexact quote: the gate drops a true item.
+- About 16 000 of the 20 000 input tokens per call were the harness, not the digest.
+- **Recall was not measured**, nor a session that is mostly dictated Hungarian, nor any project
+  other than this one.
+
+The model-routing rule binds this change: GLM reads and never returns a verdict; a project whose
+rules forbid GLM is not read by GLM; a verdict comes from Anthropic.
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- Every settled person-driven session is read once, by the model its project allows.
+- What the finder returns can be checked by a string comparison before it is stored.
+- A candidate that was finished since closes by itself.
+- The owner can read the candidates for a week and say whether they are worth pushing.
+
+**Non-Goals:**
+
+- Deciding that a candidate is real, merging duplicates, writing the one-line ask
+  (`thread-ledger-judge-act`).
+- The header count, the now card, Discord.
+- Reading tool output, file contents or subagent transcripts: the digest leaves them out.
+
+## Decisions
+
+**D1 — The digest is built by script and is the only thing a model sees.** Person prompts with
+`promptSource` `typed` or `queued`; the text a dictation hands over (it arrives as the result of
+a tool call, not as a prompt — the first prototype dropped every dictation); the last text block
+of each agent turn; paths of files written or edited; commit subjects; the end state. Subagent
+records are left out. Per-item length caps keep a pasted document from filling the digest.
+
+**D2 — A commit is counted only at command position.** The prototype counted a script body that
+contained the words `git commit` as a commit. The pattern anchors on the start of the command or
+after a separator, and the wrong input is a test fixture.
+
+**D3 — Sessions of one project share a call, up to `threads.find.batch_tokens`.** The harness
+floor was 16 100 tokens per call against 4 000 to 8 000 of digest. Each digest in a batch is
+fenced with its session id and every candidate names the session it came from; the quote is
+checked against that session's digest only. Alternative considered: a direct API call without
+the harness — rejected for now, because the deny rule, the credit-exhaustion handling and the
+credentials already live in the `glm_read` runner, and a second path would have to copy them.
+
+**D4 — The reader is chosen per project by an existing rule, not a new one.** GLM-5.3 unless
+`glm_read.deny` matches the project; then Sonnet through the Anthropic-only headless runner
+(the one `set-verdict` uses, which removes the GLM endpoint, token and alias keys);
+`threads.find.skip` reads nothing. The owner's decision of 2026-12-06 is the Sonnet branch.
+GLM-5.3-flash is not used: it measured no better at more tokens and more time.
+
+**D5 — The quote rule is the admissibility gate, and it is allowed to drop true items.** A
+candidate is stored only when its quote, with whitespace normalised, is a substring of the
+digest of the session it names. The probe shows this costs some true items. The other
+direction — storing what cannot be checked — is how the removed memory subsystem filled with
+noise. The dropped count is reported per run so the cost stays visible.
+
+**D6 — A candidate is not a thread yet.** It is stored in the same ledger with origin `found`
+and state `candidate`, carrying the quote, the model's state word, the trace text and the
+session id. It does not count on the header and is not pushed. `thread-ledger-judge-act` turns
+candidates into threads or rejects them.
+
+**D7 — The cursor moves only past a session that was read.** A call that fails, times out or
+returns no parseable line leaves every session of that batch unread. GLM out of credit
+(`[1113]`, `[1302]`) ends the GLM part of the night; the Sonnet part still runs. A session
+unread for three nights is read by Sonnet. Sonnet is allowed wherever GLM is, so this fallback
+never sends a tree to a model its rules forbid; the reverse fallback, to GLM, does not exist.
+
+**D8 — A session is read when it is settled, and again when it grows.** Settled means quiet for
+two hours. A session that grows later is digested again whole; candidates are keyed by session
+and quote, so the same finding is the same record.
+
+**D9 — Only a specific trace closes.** Closing traces: the named change is archived; every task
+of the named change is ticked; the named task is ticked; the named register entry's state line
+says fixed or closed; a commit after the session's end whose subject contains the change name or
+the bug id as a whole word. A file that exists and a commit matching a free word are recorded as
+hints and close nothing. The fail direction that matters is closing real work as done.
+
+**D10 — The bug register is read through a declared shape.** Default: a Markdown file with one
+`### <ID> —` heading per entry and a `- **state:**` line below it, at the path in
+`threads.bug_register` (per project), falling back to `openspec/bugs/README.md`. A file that
+does not match is `unreadable`, and an unreadable trace leaves the candidate open.
+
+**D11 — One call at a time, at night.** A measurement fan-out saturated this machine once. The
+run is sequential, starts at `threads.find.hour`, and stops at `threads.find.max_calls`.
+
+**D12 — Recall is measured before the candidates are trusted.** A labelled set of ten sessions
+(three projects, at least two dictation-heavy) is listed for open work by an independent Sonnet
+pass over the full digest and reviewed by hand; the finder's result on the same ten is compared
+and the numbers go into this change. No threshold is set in advance; the owner reads the result.
+
+## Risks / Trade-offs
+
+- [GLM invents an item] → the quote rule; the item is dropped and counted.
+- [GLM paraphrases a true item] → dropped; visible in the dropped count; a rising share is a
+  reason to change the prompt, not the gate.
+- [A session's words leave the machine to a second provider] → only where `glm_read.deny` does
+  not match; the deny list is the existing, owner-maintained boundary.
+- [The digest is written somewhere] → it is piped to the runner; where a temporary file is
+  unavoidable it is under the local state directory, mode 600, removed after the call.
+- [The same item in ten sessions] → ten candidates until the judge merges them; they are not
+  pushed anywhere in this change.
+- [The night run does not finish] → the cursor; the next night continues; `status` shows the
+  unread count.
+
+## Migration Plan
+
+Additive. Without `set-threads setup --find` no model is called. Removing the timer stops it;
+candidates already stored stay in the ledger and can be dropped in bulk.
+
+## Open Questions
+
+- Whether the three-night Sonnet fallback is worth its cost, or an unread session should simply
+  wait for GLM credit. Decided after the first weeks of unread counts.

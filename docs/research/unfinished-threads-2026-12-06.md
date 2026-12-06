@@ -257,12 +257,20 @@ For scale: the account's usage on 2026-12-05/06 was 327 M Opus and Sonnet tokens
 
 It is a new capability, so it goes through OpenSpec; each of the four is a change of its own.
 
-**Decisions that are the owner's:**
+**Decided by the owner on 2026-12-06, through the question relay:**
 
-- GLM-denied trees are a third of the sessions: Sonnet reads them at night, or they get
-  step 1 only. Recommended: Sonnet, the volume is small.
-- Whether the daily push goes to the existing Discord board or stays on the now card.
-- Whether `session-distillation` (0 of 52) is dropped, or kept as a separate piece of work.
+- All four are planned now, as four OpenSpec changes, without implementation:
+  `thread-ledger-collect`, `thread-ledger-find`, `thread-ledger-judge-act`,
+  `thread-ledger-meetings-shared`.
+- GLM-denied trees (a third of the sessions): **Sonnet reads them at night.**
+- The result goes to **the now card and the existing Discord board**; no new page.
+- `session-distillation` (0 of 52) **stays a separate piece of work**; this feature does not
+  touch it.
+
+**Changed while planning:** the ledger is kept in the user's local state directory
+(`~/.local/state/set-core/threads/`), not in each project's `.set/threads/` as proposed above.
+Writing into other projects' trees would depend on each of them ignoring that folder
+(`thread-ledger-collect`, design D1).
 
 ## Reproduce
 
