@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-332 — under `heavy_runs.prefer remote`, `--local` and a full host both send the run back to this machine
+- **state:** open — fix in progress 2026-12-06 (this session).
+- **reported:** 2026-12-06 ~15:25 by the owner, with a process list: this machine at load 19–27 running node test runners and headless browsers while the main run host stood idle („megint ez a gép terhel pedig [the run host] meg üresen áll tesztekre?”, „miért nem kapcsolt be a heavy run stratégia?”, „network gyors, szinkeljen a tavoli gépre és mehetnek a futások tesztek ott ez votl a terv”).
+- **measured:** `set-run-heavy --status`: this machine load/core 0.87, the main host 0.01 with 1/8 slots held. The process chain of the node test runners (`ps`, parent by parent) ends in `set-run-heavy --local -- npm run check` under an agent session: `decide()` skips every host when `local_only` is set, with no condition. Ledger, 24 h: the two busiest opted-in projects ran 149 and 132 runs locally against 148 and 81 on a host. A second path gives the same result without the flag: under `prefer remote`, when no host takes the run, `decide()` falls through to a local slot if this machine has room.
+- **fail direction:** silent — the run succeeds, nothing says it stayed here, and the owner's desktop carries the load the hosts were registered for.
+- **fixed when:** under `prefer remote`, for an opted-in tree that can leave, `--local` without a stated reason is refused and with one is recorded in the ledger; a host that is merely full makes the run wait for it rather than run here; tests hold both, each seen failing on the old code.
+
+### B-331 — the heavy-run ledger drops the `why` it was changed to record
+- **state:** open — fix in progress 2026-12-06 (this session).
+- **reported:** 2026-12-06 by this session, while measuring B-332.
+- **measured:** `6f3643a7` made `run()` pass `"why": d.why` to `record()` for a local run, but `record()` filters every entry through `allowed = {"at", "project", "where", "wait_s", "run_s", "exit"}` (`lib/set_orch/heavy_runs.py`). Counted in the live ledger: **0 of 899 entries** carry `why`, 46 local runs in the last two hours among them.
+- **fail direction:** false absence — the question the field was added for ("why did this run stay here?") still has no answer, and the commit reads as if it did.
+- **fixed when:** a test writes a local run through `record()` into the real file and reads `why` back; a proof run on this machine shows the field in the ledger's last line.
+
 ### B-330 — auto-clear clears a session whose background agent is still running; the owner wants a /compact there, never a /clear
 - **state:** open — requested from set-claude-handoff (owner of `templates/clear-gate.mjs` and `watch-auto-clear.sh`; set-core deploys copies under `.claude/hooks/`) via `set-fleet-ask`, 2026-12-06.
 - **reported:** 2026-12-06 by the owner: „handoff auto-clear ha van hater agent akkor viszont clear nem jó csak compact”.
