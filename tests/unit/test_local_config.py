@@ -76,6 +76,68 @@ class TestValuesLiveOutsideEveryRepository:
         assert json.loads(machine.read_text())["k"] == "v"
 
 
+class TestTheWriteIsAtomic:
+    """A reader must never see a half-written config file: an empty file
+    reads as "nothing is set" for every key at once."""
+
+    def test_a_write_that_fails_leaves_the_old_file_whole(self, cfgdir, monkeypatch):
+        lc.set_value("k", "old")
+        before = (cfgdir / "config.json").read_text()
+
+        def refuse(src, dst):
+            raise OSError("no move")
+
+        monkeypatch.setattr(lc.os, "replace", refuse)
+        with pytest.raises(OSError):
+            lc.set_value("k", "new")
+        assert (cfgdir / "config.json").read_text() == before
+        assert [p.name for p in cfgdir.iterdir() if p.is_file()] == ["config.json"]
+
+    def test_a_write_leaves_one_owner_only_file(self, cfgdir):
+        lc.set_value("k", "v")
+        lc.set_value("k2", "v2")
+        assert [p.name for p in cfgdir.iterdir() if p.is_file()] == ["config.json"]
+        assert (cfgdir / "config.json").stat().st_mode & 0o777 == 0o600
+        assert lc.get("k") == "v" and lc.get("k2") == "v2"
+
+
+class TestMachineFileState:
+    """W-C: the machine config file's own state, told apart from its values —
+    `get` reads a damaged file as "unset", so a caller that must not mistake
+    a broken file for an empty one asks this instead."""
+
+    def test_a_missing_file_is_absent(self, cfgdir):
+        assert lc.machine_file_state() == "absent"
+
+    def test_a_good_file_is_ok(self, cfgdir):
+        lc.set_value("k", "v")
+        assert lc.machine_file_state() == "ok"
+
+    @pytest.mark.parametrize("text", [
+        "{",           # invalid JSON
+        "[1, 2]",      # valid JSON that is not an object
+        "[]",          # the empty list is still not an object
+        '"x"',         # a string is not an object either
+    ])
+    def test_a_broken_or_non_object_file_is_unreadable(self, cfgdir, text):
+        machine = cfgdir / "config.json"
+        machine.parent.mkdir(parents=True, exist_ok=True)
+        machine.write_text(text)
+        assert lc.machine_file_state() == "unreadable"
+
+    def test_an_unreadable_path_is_unreadable(self, cfgdir):
+        if os.geteuid() == 0:
+            pytest.skip("root reads every file")
+        machine = cfgdir / "config.json"
+        machine.parent.mkdir(parents=True, exist_ok=True)
+        machine.write_text("{}")
+        machine.chmod(0o000)
+        try:
+            assert lc.machine_file_state() == "unreadable"
+        finally:
+            machine.chmod(0o600)
+
+
 class TestTheListingMasks:
     def test_entries_never_carry_the_value_itself(self, cfgdir):
         secret = "super-secret-token-value"

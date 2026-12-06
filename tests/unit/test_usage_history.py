@@ -715,3 +715,285 @@ def test_a_failed_line_is_counted_even_when_the_pass_does_not_finish(tmp_path):
     snapshot = history.snapshot("1h")
     assert snapshot["state"] == "scanning", "the pass was cut short"
     assert snapshot["failed_lines"] == 1, "and the line it lost is still counted"
+
+
+# ---- the report a remote host is read in --------------------------------------
+
+def test_export_has_exactly_the_report_keys_and_no_directory(tmp_path):
+    history, projects = _make(tmp_path)
+    (projects / "s.jsonl").write_text(
+        _line(request_id="r1") + "\n"
+        + _line(model="glm-5.3", request_id=None, message_id="msg_g") + "\n")
+    history.scan_once()
+
+    report = history.export()
+    assert set(report) == {"v", "bucket_seconds", "buckets", "models", "unkeyed",
+                           "unreadable_files", "failed_lines", "last_error"}
+    assert report["v"] == 1 and isinstance(report["v"], int)
+    assert report["bucket_seconds"] == 300
+    assert report["last_error"] is None
+    # Bucket starts as decimal strings of multiples of 300, six ints per family.
+    starts = list(report["buckets"])
+    assert starts and all(key.isdigit() and int(key) % 300 == 0 for key in starts)
+    for families in report["buckets"].values():
+        for vector in families.values():
+            assert isinstance(vector, list) and len(vector) == 6
+            assert all(isinstance(n, int) and not isinstance(n, bool) for n in vector)
+    assert report["models"]["glm"] == ["glm-5.3"]
+
+    text = json.dumps(report)
+    assert "secret-project-name" not in text
+    assert str(tmp_path) not in text
+
+
+def test_parts_is_a_copy_mutating_it_changes_nothing(tmp_path):
+    history, projects = _make(tmp_path)
+    (projects / "s.jsonl").write_text(_line(request_id="r1") + "\n")
+    history.scan_once()
+    before = history.snapshot("1h")["totals"]
+
+    parts = history.parts()
+    for start in list(parts["buckets"]):
+        parts["buckets"][start]["sonnet"][0] += 99
+    parts["models"].setdefault("sonnet", []).append("tampered")
+    parts["state"] = "not-running"
+    parts["unkeyed"] += 5
+
+    after = history.snapshot("1h")
+    assert after["totals"] == before
+    assert after["state"] == "ready"
+    assert after["unkeyed"] == 0
+    assert history.parts()["models"]["sonnet"] == ["claude-sonnet-5-5"]
+
+
+def _stamp(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _run_script(config_dir, timeout=60):
+    """The collector's own file, run the way a remote scan runs it.
+
+    `-S` as well as `-I`: the editable install keeps site-packages importable
+    under `-I` alone, so an absolute `set_orch.*` import inside the file would
+    pass here and fail on a host with only the standard library.
+    """
+    import subprocess
+    import sys
+
+    import set_orch.usage.history as history_module
+    with open(history_module.__file__, "rb") as source:
+        return subprocess.run([sys.executable, "-I", "-S", "-"], stdin=source,
+                              env={**os.environ, "CLAUDE_CONFIG_DIR": str(config_dir)},
+                              capture_output=True, timeout=timeout)
+
+
+def test_the_script_imports_the_standard_library_only():
+    """The file is shipped to a host's bare `python3 -`: every top-level
+    import must be a standard-library module, and nothing may be relative."""
+    import ast
+    import sys
+    from pathlib import Path
+
+    import set_orch.usage.history as history_module
+
+    tree = ast.parse(Path(history_module.__file__).read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            assert not node.level, "a relative import breaks on the host"
+            if node.module:
+                imported.add(node.module.split(".")[0])
+    assert imported, "the premise: the file imports something"
+    non_standard = imported - set(sys.stdlib_module_names)
+    assert not non_standard, f"history.py imports non-stdlib modules: {sorted(non_standard)}"
+
+
+def test_export_clamps_what_the_parser_rejects(tmp_path):
+    """A collector that saw a 300-character model name and 70 distinct
+    `other` names must still export a report the server side accepts."""
+    from set_orch.usage.remote import parse_report
+
+    history, projects = _make(tmp_path)
+    lines = [_line(model="m" * 300, request_id="r_long")]
+    for i in range(70):
+        lines.append(_line(model=f"unk-{i:02d}", request_id=f"r_{i}"))
+    (projects / "s.jsonl").write_text("\n".join(lines) + "\n")
+    history.scan_once()
+
+    report = history.export()
+    names = report["models"]["other"]
+    assert len(names) <= 64 and all(len(name) <= 128 for name in names)
+    parsed = parse_report(json.dumps(report).encode())
+    assert parsed["models"]["other"] == names
+
+
+def test_export_deduplicates_names_that_share_a_128_character_prefix(tmp_path):
+    """Truncate, then de-duplicate, then sort, then cut to 64: two names
+    whose first 128 characters match must not appear twice in the report."""
+    history, projects = _make(tmp_path)
+    (projects / "s.jsonl").write_text(
+        _line(model="m" * 128 + "a", request_id="r1", timestamp=_ts(-60)) + "\n"
+        + _line(model="m" * 128 + "b", request_id="r2", timestamp=_ts(-60)) + "\n")
+    history.scan_once()
+
+    report = history.export()
+
+    assert report["models"]["other"] == ["m" * 128], "one name, not two"
+    from set_orch.usage.remote import parse_report
+    parsed = parse_report(json.dumps(report).encode())
+    assert parsed["models"]["other"] == ["m" * 128]
+
+
+def test_the_local_answer_clamps_model_names_like_the_export(tmp_path):
+    """R-e: `parts()` bounds model names with the ONE rule the export uses
+    (`_clamp_names`) — a 300-character name and a 70-name family come out of
+    the LOCAL answer clamped too, not only out of the report."""
+    from set_orch.usage.remote import parse_report
+
+    history, projects = _make(tmp_path)
+    lines = [_line(model="m" * 300, request_id="r_long")]
+    for i in range(70):
+        lines.append(_line(model=f"unk-{i:02d}", request_id=f"r_{i}"))
+    (projects / "s.jsonl").write_text("\n".join(lines) + "\n")
+    history.scan_once()
+
+    snapshot = history.snapshot("1h")
+    names = snapshot["models"]["other"]
+    assert len(names) <= 64, "the local answer keeps at most 64 names"
+    assert all(len(name) <= 128 for name in names), "and no name over 128"
+    report = history.export()
+    assert names == report["models"]["other"], "one rule, one result"
+    parse_report(json.dumps(report).encode())
+
+
+def test_the_collector_stops_adding_names_at_a_memory_bound(tmp_path):
+    """R-e: a family's set of distinct names is bounded in MEMORY — 300
+    distinct names are not all held (the answer shows at most 64 anyway), and
+    the bound costs no counts."""
+    history, projects = _make(tmp_path)
+    lines = [_line(model=f"unk-{i:04d}", request_id=f"r_{i}")
+             for i in range(300)]
+    (projects / "s.jsonl").write_text("\n".join(lines) + "\n")
+    history.scan_once()
+
+    assert len(history._models["other"]) <= 256, "the set is bounded"
+    snapshot = history.snapshot("1h")
+    assert len(snapshot["models"]["other"]) <= 64
+    assert snapshot["totals"]["other"]["requests"] == 300, \
+        "the counts are unaffected by the name bound"
+
+
+def test_a_very_long_model_name_is_stored_cut_to_128(tmp_path):
+    """N-4: the cut happens BEFORE the name enters the collector's set, so
+    the 256-name bound also bounds memory; the printable check runs on the
+    cut name. A 10 000-character name is stored as at most 128 characters."""
+    history, projects = _make(tmp_path)
+    (projects / "s.jsonl").write_text(
+        _line(model="m" * 10000, request_id="r1") + "\n")
+    history.scan_once()
+
+    stored = history._models["other"]
+    assert len(stored) == 1
+    assert all(len(name) <= 128 for name in stored)
+    assert next(iter(stored)) == "m" * 128
+
+
+def test_the_name_rule_cuts_before_it_checks():
+    """N-A: the rule is cut-to-128 FIRST, then the printable check on the
+    cut. A 200-character name whose only unprintable character lies past
+    position 128 survives as its first 128 (printable) characters — a
+    check-first order (the pre-N-4 shape) drops the name whole. Names that
+    share their first 128 characters merge, here as in the collector's set."""
+    from set_orch.usage.history import _clamp_names
+
+    bad_late = "m" * 150 + "\t" + "x" * 49
+    assert len(bad_late) == 200 and bad_late.isprintable() is False
+    assert _clamp_names([bad_late]) == ["m" * 128], \
+        "the cut survives; only its own 128 characters are judged"
+    assert _clamp_names([bad_late, "m" * 128 + "tail"]) == ["m" * 128], \
+        "two names sharing their first 128 characters merge into one"
+
+
+def test_many_and_long_model_names_on_the_local_answer(tmp_path):
+    """The spec's scenario "Many and long model names", on the LOCAL answer:
+    300 distinct names for one family, one of them 500 characters — at most
+    64 names, none longer than 128, and the family's request count is that
+    of all 300."""
+    history, projects = _make(tmp_path)
+    lines = [_line(model="m" * 500, request_id="r_long")]
+    for i in range(299):
+        lines.append(_line(model=f"unk-{i:04d}", request_id=f"r_{i}"))
+    (projects / "s.jsonl").write_text("\n".join(lines) + "\n")
+    history.scan_once()
+
+    snapshot = history.snapshot("1h")
+    names = snapshot["models"]["other"]
+    assert len(names) <= 64, "at most 64 names for the family"
+    assert all(len(name) <= 128 for name in names), "none longer than 128"
+    assert snapshot["totals"]["other"]["requests"] == 300, \
+        "the family's request count is that of all 300"
+
+
+def test_a_model_name_that_cannot_be_encoded_is_dropped_from_the_answer(tmp_path):
+    """A lone surrogate next to a family word loads out of the transcript's
+    `\\udXXX` escape, so the record counts — but the name cannot survive the
+    answer's UTF-8 encoding and is dropped where names are collected."""
+    from set_orch.usage.remote import parse_report
+
+    history, projects = _make(tmp_path)
+    # Built with chr(): a lone surrogate in a string literal breaks the
+    # test file's own compilation under pytest's assertion rewrite.
+    line = _line(model=chr(0xD800) + "sonnet", request_id="r1", timestamp=_ts(-60))
+    assert "\\ud800" in line, "the premise: the escape is what the file holds"
+    (projects / "s.jsonl").write_text(line + "\n")
+    history.scan_once()
+
+    snapshot = history.snapshot("1h")
+    assert snapshot["totals"]["sonnet"]["requests"] == 1, "the record counts"
+    assert snapshot["models"]["sonnet"] == [], "the name does not travel"
+    # The exact serialisation an HTTP answer goes through.
+    json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+
+    report = history.export()
+    assert report["models"].get("sonnet", []) == []
+    assert parse_report(json.dumps(report).encode())["models"].get("sonnet") == []
+
+
+def test_the_script_prints_one_report_equal_to_the_in_process_export(tmp_path):
+    projects = tmp_path / "projects" / SECRET
+    projects.mkdir(parents=True)
+    now = time.time()
+    # One keyed record and one GLM-style record (message.id, no requestId):
+    # both must be counted, once each, on either side of the comparison.
+    (projects / "s.jsonl").write_text(
+        _line(request_id="r1", timestamp=_stamp(now - 60)) + "\n"
+        + _line(model="glm-5.3", request_id=None, message_id="msg_g",
+                timestamp=_stamp(now - 60)) + "\n")
+    history = UsageHistory(projects_dir=projects, now=lambda: now)
+    history.scan_once()
+
+    done = _run_script(tmp_path)
+
+    assert done.returncode == 0, done.stderr
+    # One JSON object and nothing else on stdout.
+    assert done.stdout.endswith(b"\n")
+    assert done.stdout.count(b"\n") == 1
+    assert json.loads(done.stdout) == history.export()
+    assert b"secret-project-name" not in done.stdout
+    assert str(tmp_path).encode() not in done.stdout
+    assert json.loads(done.stdout)["models"]["glm"] == ["glm-5.3"]
+
+
+def test_the_script_without_a_transcripts_directory_reports_the_error(tmp_path):
+    empty = tmp_path / "empty-config"
+    empty.mkdir()
+
+    done = _run_script(empty)
+
+    assert done.returncode == 0, done.stderr
+    report = json.loads(done.stdout)
+    assert report["last_error"] == "transcript-directory-not-found"
+    assert report["buckets"] == {}

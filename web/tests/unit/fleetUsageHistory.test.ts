@@ -4,25 +4,38 @@
  * drawn as a full bar" and "a quiet range that still shows bars" live HERE,
  * where a test can see them, not inside a render.
  */
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 
 import {
   FAMILY_COLOR,
   FAMILY_ORDER,
+  LOCAL_SOURCE,
   amountOf,
   bucketLabel,
   bucketTotal,
   chartState,
   familyColor,
   formatTokens,
+  hostCauseText,
+  hostSources,
+  incompleteSources,
+  isHostAnswer,
   labelledBuckets,
   percentText,
   layoutStacks,
   rangeShares,
+  rememberedSource,
+  rememberableSource,
+  sourceChoices,
+  sourceIssues,
+  sourceLabel,
+  sourcesErrorShort,
+  sourcesErrorText,
   type FamilyFigures,
   type HistoryBucket,
   type UsageFamily,
   type UsageHistory,
+  type UsageSourceInfo,
 } from '../../src/lib/fleetUsageHistory'
 
 function fig(over: Partial<FamilyFigures> = {}): FamilyFigures {
@@ -470,5 +483,305 @@ describe('a week that starts at a local midnight', () => {
     })
     expect(labelledBuckets(h)[0]).toBe(0)
     expect(labelledBuckets(h).length).toBe(7)
+  })
+})
+
+// ---- the source choice (usage-history-remote-hosts) ----
+
+function srcInfo(name: string, kind: 'local' | 'host', over: Partial<UsageSourceInfo> = {}): UsageSourceInfo {
+  return { name, kind, state: 'ready', scanned_at: null, last_error: null, ...over }
+}
+
+describe('the source choices', () => {
+  const hosts = [srcInfo('buildbox', 'host'), srcInfo('laptop', 'host')]
+  const withSources = (over: Partial<UsageHistory> = {}) =>
+    history({ source: 'local', sources: [srcInfo('local', 'local'), ...hosts], ...over })
+
+  it('offers this machine, each host by its configured name, and all of them, in that order', () => {
+    expect(sourceChoices(withSources())).toEqual([
+      { value: 'local', label: 'This machine' },
+      { value: 'buildbox', label: 'buildbox' },
+      { value: 'laptop', label: 'laptop' },
+      { value: 'all', label: 'All' },
+    ])
+  })
+
+  it('offers nothing when the answer lists no host, and nothing for an older server', () => {
+    expect(sourceChoices(history({ source: 'local', sources: [srcInfo('local', 'local')] }))).toEqual([])
+    // An older server sends neither `source` nor `sources`.
+    expect(sourceChoices(history())).toEqual([])
+  })
+
+  it('skips a host whose name is local or all, so the choices hold no duplicate keys', () => {
+    // The server refuses such names; the screen must not offer a second chip
+    // with the same key if one ever arrives anyway.
+    const h = history({
+      source: 'local',
+      sources: [srcInfo('local', 'local'), srcInfo('local', 'host'), srcInfo('all', 'host'), srcInfo('buildbox', 'host')],
+    })
+    expect(sourceChoices(h).map(c => c.value)).toEqual(['local', 'buildbox', 'all'])
+  })
+
+  it('hostSources names the host entries only, none for an older server', () => {
+    expect(hostSources(withSources()).map(h => h.name)).toEqual(['buildbox', 'laptop'])
+    expect(hostSources(history())).toEqual([])
+  })
+
+  it('sourceLabel names this machine, all sources, or the host itself', () => {
+    expect(sourceLabel('local')).toBe('This machine')
+    expect(sourceLabel('all')).toBe('All sources')
+    expect(sourceLabel('buildbox')).toBe('buildbox')
+  })
+
+  it('isHostAnswer is true only for a source that is neither local nor all', () => {
+    expect(isHostAnswer(withSources({ source: 'buildbox' }))).toBe(true)
+    expect(isHostAnswer(withSources({ source: 'local' }))).toBe(false)
+    expect(isHostAnswer(withSources({ source: 'all' }))).toBe(false)
+    expect(isHostAnswer(history())).toBe(false)
+  })
+})
+
+describe('hostCauseText', () => {
+  it('words every error the contract names', () => {
+    expect(hostCauseText('unreachable')).toBe('the host cannot be reached')
+    expect(hostCauseText('scan-failed')).toBe('the scan failed on the host')
+    expect(hostCauseText('report-malformed')).toBe("the host's report could not be read")
+    expect(hostCauseText('transcript-directory-not-found')).toBe('no transcripts were found on the host')
+  })
+
+  it('passes any other word through in parentheses, and says nothing for null', () => {
+    expect(hostCauseText('ssh-quit')).toBe('the scan failed (ssh-quit)')
+    expect(hostCauseText(null)).toBe('')
+  })
+})
+
+describe('sourceIssues', () => {
+  it('is empty for any source that is not all of them, and for an older server', () => {
+    const hosts = [srcInfo('buildbox', 'host', { state: 'scanning', last_error: 'unreachable' })]
+    expect(sourceIssues(history({ source: 'buildbox', sources: [srcInfo('local', 'local'), ...hosts] }))).toEqual([])
+    expect(sourceIssues(history())).toEqual([])
+  })
+
+  it('names a host that was never read as not included, cause "not read yet"', () => {
+    const h = history({
+      source: 'all',
+      sources: [srcInfo('local', 'local'), srcInfo('buildbox', 'host', { state: 'scanning', last_error: null })],
+    })
+    expect(sourceIssues(h)).toEqual([
+      { name: 'buildbox', included: false, asOf: null, cause: 'not read yet' },
+    ])
+  })
+
+  it('words the cause of a host that was never read because it cannot be reached', () => {
+    const h = history({
+      source: 'all',
+      sources: [srcInfo('local', 'local'), srcInfo('buildbox', 'host', { state: 'scanning', last_error: 'unreachable' })],
+    })
+    expect(sourceIssues(h)).toEqual([
+      { name: 'buildbox', included: false, asOf: null, cause: 'the host cannot be reached' },
+    ])
+  })
+
+  it('names a host on old counts as included, with the time of its last successful scan', () => {
+    const h = history({
+      source: 'all',
+      sources: [srcInfo('local', 'local'),
+        srcInfo('buildbox', 'host', { state: 'ready', scanned_at: '2026-12-06T07:30:00Z', last_error: 'unreachable' })],
+    })
+    expect(sourceIssues(h)).toEqual([
+      { name: 'buildbox', included: true, asOf: '2026-12-06T07:30:00Z', cause: 'the host cannot be reached' },
+    ])
+  })
+
+  it('is empty when every host was read with no error', () => {
+    const h = history({
+      source: 'all',
+      sources: [srcInfo('local', 'local'), srcInfo('buildbox', 'host'), srcInfo('laptop', 'host')],
+    })
+    expect(sourceIssues(h)).toEqual([])
+  })
+
+  it('names a host that is not running as not included, with the cause of its error', () => {
+    const h = history({
+      source: 'all',
+      sources: [srcInfo('local', 'local'),
+        srcInfo('buildbox', 'host', { state: 'not-running', last_error: 'unreachable' })],
+    })
+    expect(sourceIssues(h)).toEqual([
+      { name: 'buildbox', included: false, asOf: null, cause: 'the host cannot be reached' },
+    ])
+  })
+
+  it('names a not-running host that named no error as not read yet', () => {
+    const h = history({
+      source: 'all',
+      sources: [srcInfo('local', 'local'),
+        srcInfo('buildbox', 'host', { state: 'not-running', last_error: null })],
+    })
+    expect(sourceIssues(h)).toEqual([
+      { name: 'buildbox', included: false, asOf: null, cause: 'not read yet' },
+    ])
+  })
+})
+
+describe('sourcesErrorText', () => {
+  it('words the two words the contract names, each with its own sentence', () => {
+    expect(sourcesErrorText(history({ sources_error: 'config-unreadable' })))
+      .toBe('The list of hosts could not be read; hosts may be missing from the choice.')
+    expect(sourcesErrorText(history({ sources_error: 'entries-skipped' })))
+      .toBe('Some entries of the host list cannot be used; hosts may be missing from the choice.')
+  })
+
+  it('words any word the screen does not know as an unreadable list, never as no problem', () => {
+    // A newer server may name a cause this screen has never heard of: the
+    // choice may be missing a host either way, so the word must still mark it.
+    expect(sourcesErrorText(history({ sources_error: 'something-new' })))
+      .toBe('The list of hosts could not be read; hosts may be missing from the choice.')
+  })
+
+  it('is null for null, an empty string and an absent value (an older server)', () => {
+    expect(sourcesErrorText(history({ sources_error: null }))).toBeNull()
+    expect(sourcesErrorText(history({ sources_error: '' }))).toBeNull()
+    expect(sourcesErrorText(history())).toBeNull()
+  })
+
+  it('carries the same decision in short, for the warning mark\'s title', () => {
+    expect(sourcesErrorShort(history({ sources_error: 'config-unreadable' }))).toBe('host list could not be read')
+    expect(sourcesErrorShort(history({ sources_error: 'entries-skipped' }))).toBe('some host list entries cannot be used')
+    expect(sourcesErrorShort(history({ sources_error: 'something-new' }))).toBe('host list could not be read')
+    expect(sourcesErrorShort(history({ sources_error: null }))).toBeNull()
+    expect(sourcesErrorShort(history({ sources_error: '' }))).toBeNull()
+    expect(sourcesErrorShort(history())).toBeNull()
+  })
+})
+
+describe('incompleteSources', () => {
+  it('is true for an all answer with a host that was not read', () => {
+    const h = history({
+      source: 'all',
+      sources: [srcInfo('local', 'local'), srcInfo('buildbox', 'host', { state: 'scanning', last_error: null })],
+    })
+    expect(incompleteSources(h)).toBe(true)
+  })
+
+  it('is true for an all answer over an unreadable or skipped host list, for the wording only', () => {
+    const h = history({ source: 'all', sources: [srcInfo('local', 'local')], sources_error: 'config-unreadable' })
+    expect(incompleteSources(h)).toBe(true)
+    expect(incompleteSources(
+      history({ source: 'all', sources: [srcInfo('local', 'local')], sources_error: 'entries-skipped' }))).toBe(true)
+    // The wording borrows the fact; the detail's list of hosts does not: no
+    // host is invented to carry the cause.
+    expect(sourceIssues(h)).toEqual([])
+  })
+
+  it('is false for a sources_error on another source, for a clean all answer, and for an older server', () => {
+    expect(incompleteSources(
+      history({ source: 'local', sources: [srcInfo('local', 'local')], sources_error: 'config-unreadable' }))).toBe(false)
+    expect(incompleteSources(history({
+      source: 'buildbox',
+      sources: [srcInfo('local', 'local'), srcInfo('buildbox', 'host')],
+      sources_error: 'config-unreadable',
+    }))).toBe(false)
+    expect(incompleteSources(
+      history({ source: 'all', sources: [srcInfo('local', 'local'), srcInfo('buildbox', 'host')] }))).toBe(false)
+    expect(incompleteSources(history())).toBe(false)
+  })
+
+  it('is true for a host on old counts: its counts end at its last successful scan, so the range was not read to its end', () => {
+    // W5-1: an included-but-stale host is not a host that spent nothing — for
+    // the `all` fold and for a host chosen alone alike.
+    const staleHost = srcInfo('buildbox', 'host', {
+      state: 'ready', scanned_at: '2026-12-06T07:30:00Z', last_error: 'unreachable',
+    })
+    expect(incompleteSources(history({
+      source: 'all',
+      sources: [srcInfo('local', 'local'), staleHost],
+    }))).toBe(true)
+    expect(incompleteSources(history({
+      source: 'buildbox',
+      last_error: 'unreachable',
+      sources: [srcInfo('local', 'local'), staleHost],
+    }))).toBe(true)
+  })
+
+  it('is true for a single host whose own entry in sources is stale, and for one on an older answer', () => {
+    // The entry decides when the answer lists it; an older server that does
+    // not names the error on the answer itself.
+    expect(incompleteSources(history({
+      source: 'buildbox',
+      sources: [srcInfo('local', 'local'),
+        srcInfo('buildbox', 'host', { state: 'ready', scanned_at: '2026-12-06T07:30:00Z', last_error: 'scan-failed' })],
+    }))).toBe(true)
+    expect(incompleteSources(history({ source: 'buildbox', last_error: 'unreachable' }))).toBe(true)
+  })
+
+  it('is false for a quiet all answer whose every host was read cleanly, whatever the local error', () => {
+    // The local collector's own `last_error` is the same shape as a host's, but
+    // this machine's figures are what they are: the wording decides on HOSTS.
+    expect(incompleteSources(history({
+      source: 'all',
+      last_error: 'PermissionError',
+      sources: [srcInfo('local', 'local'), srcInfo('buildbox', 'host')],
+    }))).toBe(false)
+    expect(incompleteSources(
+      history({ source: 'local', last_error: 'PermissionError' }))).toBe(false)
+  })
+})
+
+describe('the remembered source', () => {
+  beforeEach(() => localStorage.clear())
+
+  it('accepts any host name: a non-empty string of at most 64 characters', () => {
+    localStorage.setItem('k', 'buildbox')
+    expect(rememberedSource('k')).toBe('buildbox')
+    const longest = 'b'.repeat(64)
+    localStorage.setItem('k', longest)
+    expect(rememberedSource('k')).toBe(longest)
+  })
+
+  it('falls back to this machine for a missing, an empty and an over-long value', () => {
+    localStorage.removeItem('k')
+    expect(rememberedSource('k')).toBe(LOCAL_SOURCE)
+    localStorage.setItem('k', '')
+    expect(rememberedSource('k')).toBe(LOCAL_SOURCE)
+    localStorage.setItem('k', 'b'.repeat(65))
+    expect(rememberedSource('k')).toBe(LOCAL_SOURCE)
+  })
+
+  it('draws the same line for what is stored and what is read back', () => {
+    expect(rememberableSource('buildbox')).toBe(true)
+    expect(rememberableSource('b'.repeat(64))).toBe(true)
+    expect(rememberableSource('')).toBe(false)
+    expect(rememberableSource('b'.repeat(65))).toBe(false)
+  })
+})
+
+describe('a host as the source, in the chart state', () => {
+  it('words the cause of a host that cannot be reached', () => {
+    const state = chartState(
+      history({ source: 'buildbox', state: 'scanning', last_error: 'unreachable' }), false, 1)
+    expect(state.kind).toBe('unavailable')
+    expect(state.kind === 'unavailable' && state.note).toBe('usage history unavailable: the host cannot be reached')
+  })
+
+  it('words a host whose own pass named its error', () => {
+    const state = chartState(
+      history({ source: 'buildbox', state: 'scanning', last_error: 'transcript-directory-not-found' }), false, 1)
+    expect(state.kind).toBe('unavailable')
+    expect(state.kind === 'unavailable' && state.note)
+      .toBe('usage history unavailable: no transcripts were found on the host')
+  })
+
+  it('still reads as scanning while a host\'s first scan runs with no error', () => {
+    const state = chartState(
+      history({ source: 'buildbox', state: 'scanning', last_error: null }), false, 1)
+    expect(state.kind).toBe('scanning')
+  })
+
+  it('keeps the local answer\'s own words, exactly as before', () => {
+    const state = chartState(
+      history({ state: 'scanning', last_error: 'transcript-directory-not-found' }), false, 1)
+    expect(state.kind === 'unavailable' && state.note)
+      .toBe('usage history unavailable: transcript-directory-not-found')
   })
 })

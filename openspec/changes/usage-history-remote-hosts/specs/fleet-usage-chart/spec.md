@@ -49,7 +49,21 @@ host listed in the answer is in the `scanning` state or carries an error, the ch
 show one warning mark on the header's line, and the detail SHALL state for each such host, by
 name, whether it is not included (state `scanning`) or included with counts as of a stated
 time (state `ready` with an error), and why. A host in such a state SHALL NOT be presented as
-a host that spent nothing.
+a host that spent nothing. When the answer carries a `sources_error`, the chart view SHALL show the same one warning mark
+on the header's line, whichever source is chosen, and the detail SHALL say what is wrong with
+the list of hosts and that hosts may be missing from the choice: that the list could not be
+read (`config-unreadable`, and any word the screen does not know), or that some of its entries
+cannot be used (`entries-skipped`). While the answer carries a `sources_error` and the source
+is all of them, a range with no counts SHALL be worded as no usage on the sources that were
+read, never as nothing recorded: a host missing from the list was not read. The same wording
+SHALL be used for a range with no counts when a host in the answer is `ready` with an error:
+its counts end at its last successful scan, so the range was not read to its end. While the
+chart is still reading or is unavailable, the header's line shows no chart and no separate
+warning mark; the host list's fault SHALL then be named in the title and the accessible name
+of the mark that is shown.
+
+An answer that names another source than the one that was asked for SHALL be treated as a
+failed read of the chosen source and SHALL NOT be drawn.
 
 #### Scenario: A host that cannot be reached, chosen alone
 - **WHEN** the chosen source is a host whose state is `scanning` and whose error is `unreachable`
@@ -67,19 +81,44 @@ a host that spent nothing.
 - **WHEN** the chosen source is all of them and one host is `ready` with the error `unreachable`
 - **THEN** the detail names that host as included with counts as of its last successful scan
 
+#### Scenario: The host list cannot be read
+- **WHEN** the answer's `sources_error` is `config-unreadable` and the chosen source is this machine
+- **THEN** the header's line shows one warning mark, and the detail says the list of hosts could not be read
+
+#### Scenario: All sources over an unreadable host list, nothing counted
+- **WHEN** the chosen source is all of them, the answer's `sources_error` is `config-unreadable`, and the range holds no counts
+- **THEN** the header's line and the detail say there is no usage on the sources read, and do not say nothing was recorded
+
+#### Scenario: A host with old counts and an empty range
+- **WHEN** the chosen source is a host that is `ready` with the error `unreachable`, and the chosen range holds no counts
+- **THEN** the chart view says there is no usage on the sources read, with the warning mark, and does not say nothing was recorded
+
+#### Scenario: The host list's fault while the chart is unavailable
+- **WHEN** the chart is unavailable and the answer's `sources_error` is `config-unreadable`
+- **THEN** the unavailable mark's title and accessible name carry the cause and that the host list could not be read, and no second mark is shown
+
+#### Scenario: An answer for another source
+- **WHEN** the chart asks for `buildbox` and the answer says its source is `laptop`
+- **THEN** the answer is not drawn and the chart shows the read of `buildbox` as failed
+
+#### Scenario: An entry of the host list was skipped
+- **WHEN** the answer's `sources_error` is `entries-skipped`
+- **THEN** the header's line shows one warning mark, and the detail says some entries of the host list cannot be used
+
 #### Scenario: All sources, every host read
 - **WHEN** the chosen source is all of them and every host is `ready` with no error
 - **THEN** no warning mark is shown for the sources
 
 ### Requirement: The detail says what the figures of a host leave out
-Whenever the chosen source is a host or all of them, the detail SHALL state, in one sentence
-under the chart, that a host's figures count only the sessions of the account this machine
-signs in to the host with, and that other accounts on the host are not included.
+Whenever the figures drawn are those of a host or of all sources, the detail SHALL state, in
+one sentence under the chart, that a host's figures count only the sessions of the account this
+machine signs in to the host with, and that other accounts on the host are not included. While
+a newly chosen source is still being read, the sentence follows the figures that are drawn.
 
 #### Scenario: A host is the source
-- **WHEN** the chosen source is a host
+- **WHEN** a host's figures are drawn
 - **THEN** the detail states that other accounts on the host are not included
 
 #### Scenario: This machine is the source
-- **WHEN** the chosen source is this machine
+- **WHEN** this machine's figures are drawn
 - **THEN** the detail does not show that sentence

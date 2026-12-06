@@ -40,6 +40,10 @@ export const FAMILY_ORDER: UsageFamily[] = ['opus', 'sonnet', 'fable', 'haiku', 
 export type UsageRange = '1h' | '6h' | '24h' | '7d'
 export const USAGE_RANGES: UsageRange[] = ['1h', '6h', '24h', '7d']
 
+/** The source values that are not a host name: this machine, and the fold of every source. */
+export const LOCAL_SOURCE = 'local'
+export const ALL_SOURCES = 'all'
+
 /** `share` — each non-empty bucket fills the height; `amount` — against the range's max. */
 export type UsageScale = 'share' | 'amount'
 
@@ -63,6 +67,20 @@ export interface HistoryBucket {
   by: Partial<Record<UsageFamily, FamilyFigures>>
 }
 
+/**
+ * One source the endpoint can answer for: this machine, or a configured host.
+ * `state`/`scanned_at`/`last_error` are that source's own — for a host they say
+ * whether its counts are current, old, or not there at all, which is never the
+ * same as "it spent nothing".
+ */
+export interface UsageSourceInfo {
+  name: string
+  kind: 'local' | 'host'
+  state: 'ready' | 'scanning' | 'not-running'
+  scanned_at: string | null
+  last_error: string | null
+}
+
 /** The history endpoint's whole answer. `state` is the collector's own word. */
 export interface UsageHistory {
   state: 'ready' | 'scanning' | 'not-running'
@@ -82,6 +100,18 @@ export interface UsageHistory {
   /** Files the last pass could not read, and lines it could not ingest. Counts only. */
   unreadable_files: number
   failed_lines: number
+  /** The source this answer was folded from. Absent on an older server, which is read as `local`. */
+  source?: string
+  /** Every configured source, the local one first. Absent on an older server, which has no host. */
+  sources?: UsageSourceInfo[]
+  /**
+   * Why the server's own host list is not usable: it could not be read
+   * (`config-unreadable`), or some of its entries were skipped
+   * (`entries-skipped`) — either way the hosts offered in the choice may be
+   * missing. `null`, absent (an older server) and an empty string all mean
+   * "no such problem".
+   */
+  sources_error?: string | null
 }
 
 /**
@@ -298,16 +328,13 @@ export function chartState(
     return { kind: 'unavailable', note: 'usage history unavailable: the endpoint did not answer' }
   }
   if (history.state === 'not-running') {
-    return {
-      kind: 'unavailable',
-      note: `usage history unavailable: ${history.last_error ?? 'the collector is not running'}`,
-    }
+    return { kind: 'unavailable', note: `usage history unavailable: ${unavailableCause(history)}` }
   }
   if (history.state === 'scanning') {
     // A first pass that FAILED also reads `scanning`, forever. With an error
     // named it is not "still reading" — it is a collector that cannot read.
     if (history.last_error) {
-      return { kind: 'unavailable', note: `usage history unavailable: ${history.last_error}` }
+      return { kind: 'unavailable', note: `usage history unavailable: ${unavailableCause(history)}` }
     }
     // A read that fails while the collector was still scanning must not sit
     // behind "reading" for ever: the scanning state carries its age too.
@@ -318,6 +345,19 @@ export function chartState(
     return { kind: 'quiet', history, staleAt }
   }
   return { kind: 'ready', history, staleAt }
+}
+
+/**
+ * The cause behind an unavailable mark. A HOST's error words are ssh words the
+ * reader cannot act on (`unreachable`, `scan-failed`): they are worded here.
+ * A local answer keeps its own words, exactly as before.
+ */
+function unavailableCause(history: UsageHistory): string {
+  if (isHostAnswer(history)) {
+    const cause = hostCauseText(history.last_error)
+    if (cause) return cause
+  }
+  return history.last_error ?? 'the collector is not running'
 }
 
 /**
@@ -347,6 +387,178 @@ export function remembered<T extends string>(key: string, allowed: readonly T[],
 
 export function remember(key: string, value: string): void {
   try { globalThis.localStorage?.setItem(key, value) } catch { /* a preference never breaks the header */ }
+}
+
+/**
+ * The remembered source choice. Unlike `remembered` the value is not from a
+ * fixed list — a host name is whatever the machine configures — so any
+ * non-empty string of at most 64 characters is accepted. An endpoint that does
+ * not know it answers `unknown-source`, and the chart falls back to this
+ * machine; an empty or over-long value never leaves the browser.
+ */
+export function rememberedSource(key: string): string {
+  try {
+    const raw = globalThis.localStorage?.getItem(key)
+    if (typeof raw === 'string' && rememberableSource(raw)) return raw
+  } catch {
+    /* a preference never breaks the header */
+  }
+  return LOCAL_SOURCE
+}
+
+/**
+ * True when a source value may be remembered: a non-empty string of at most
+ * 64 characters. The SAME limit decides what is stored and what is read back,
+ * so a value that goes in always comes out — an over-long name works for the
+ * session and is never written down.
+ */
+export function rememberableSource(value: string): boolean {
+  return value.length > 0 && value.length <= 64
+}
+
+/** One offered source: the value sent as `source`, and the word shown for it. */
+export interface SourceChoice {
+  value: string
+  label: string
+}
+
+/** The configured hosts in the answer; none for an older server that sends no `sources`. */
+export function hostSources(history: UsageHistory): UsageSourceInfo[] {
+  return (history.sources ?? []).filter(s => s.kind === 'host')
+}
+
+/**
+ * The sources worth offering: this machine, each host by its configured name,
+ * and all of them. A host the server refuses to name `local` or `all` is
+ * skipped, so the list never holds a duplicate key if one ever arrives. With
+ * no host listed there is nothing to choose — the chart reads this machine
+ * and the choice stays out of the detail.
+ */
+export function sourceChoices(history: UsageHistory): SourceChoice[] {
+  const hosts = hostSources(history)
+    .filter(h => h.name !== LOCAL_SOURCE && h.name !== ALL_SOURCES)
+  if (hosts.length === 0) return []
+  return [
+    { value: LOCAL_SOURCE, label: 'This machine' },
+    ...hosts.map(h => ({ value: h.name, label: h.name })),
+    { value: ALL_SOURCES, label: 'All' },
+  ]
+}
+
+/** The source in words: `This machine`, `All sources`, or the host's own name. */
+export function sourceLabel(source: string): string {
+  if (source === LOCAL_SOURCE) return 'This machine'
+  if (source === ALL_SOURCES) return 'All sources'
+  return source
+}
+
+/**
+ * A host's error word, worded for the reader. The wire words are ssh words;
+ * `unreachable` on a screen says nothing to somebody watching the fleet.
+ */
+export function hostCauseText(error: string | null): string {
+  switch (error) {
+    case null: return ''
+    case 'unreachable': return 'the host cannot be reached'
+    case 'scan-failed': return 'the scan failed on the host'
+    case 'report-malformed': return "the host's report could not be read"
+    case 'transcript-directory-not-found': return 'no transcripts were found on the host'
+    default: return `the scan failed (${error})`
+  }
+}
+
+/** True when the answer is folded from one host's counts: a `source` that is neither local nor all. */
+export function isHostAnswer(history: UsageHistory): boolean {
+  const s = history.source
+  return s !== undefined && s !== LOCAL_SOURCE && s !== ALL_SOURCES
+}
+
+/** One host of the `all` source that is not a current measurement, and why. */
+export interface SourceIssue {
+  name: string
+  included: boolean
+  asOf: string | null
+  cause: string
+}
+
+/**
+ * The hosts the `all` answer does not carry in full: one per host in any state
+ * other than `ready` (not included — its counts are not there), and per host
+ * that is `ready` with an error (included, but the counts are as old as
+ * `scanned_at`). Empty for every other source, and when every host was read
+ * cleanly — a host in these states is never allowed to read as a host that
+ * spent nothing.
+ */
+export function sourceIssues(history: UsageHistory): SourceIssue[] {
+  if (history.source !== ALL_SOURCES) return []
+  const issues: SourceIssue[] = []
+  for (const host of hostSources(history)) {
+    if (host.state !== 'ready') {
+      issues.push({
+        name: host.name,
+        included: false,
+        asOf: null,
+        cause: host.last_error ? hostCauseText(host.last_error) : 'not read yet',
+      })
+    } else if (host.last_error) {
+      issues.push({ name: host.name, included: true, asOf: host.scanned_at, cause: hostCauseText(host.last_error) })
+    }
+  }
+  return issues
+}
+
+/**
+ * What is wrong with the server's own host list, worded for the reader — or
+ * null when there is nothing wrong. The answer's `sources_error` decides the
+ * sentence: the list could not be read (`config-unreadable`, and any word the
+ * screen does not know), or some of its entries cannot be used
+ * (`entries-skipped`). Either way the hosts offered in the detail may be
+ * missing, so the choice must not read as a complete list. `null`, absent
+ * (an older server) and an empty string all decide "no such problem".
+ */
+export function sourcesErrorText(history: UsageHistory): string | null {
+  const word = history.sources_error
+  if (typeof word !== 'string' || word.length === 0) return null
+  return word === 'entries-skipped'
+    ? 'Some entries of the host list cannot be used; hosts may be missing from the choice.'
+    : 'The list of hosts could not be read; hosts may be missing from the choice.'
+}
+
+/**
+ * The same, in short, for the one warning mark's title on the header's line:
+ * the line has no room for the sentence, the detail below the click has it.
+ */
+export function sourcesErrorShort(history: UsageHistory): string | null {
+  const word = history.sources_error
+  if (typeof word !== 'string' || word.length === 0) return null
+  return word === 'entries-skipped' ? 'some host list entries cannot be used' : 'host list could not be read'
+}
+
+/**
+ * True when the answer's sources were not read to the end of the range, so a
+ * quiet range over them is not a measurement of it: a host of the `all` fold
+ * that was not read or is included with counts as of its last successful scan,
+ * the chosen host's own read failed (its counts end at its last successful
+ * scan), or — on the `all` fold — a `sources_error`, whose missing hosts have
+ * no name the detail could list. This is for the WORDING only: it never adds a
+ * host to `sourceIssues`, so the detail's list of hosts stays decided by that
+ * function alone. A quiet range over such an answer is worded as no usage on
+ * the sources read, never as nothing recorded — a source that was not read to
+ * the end of the range is not a source that spent nothing. A `sources_error`
+ * over this machine or over one clean host does not decide it: what was read,
+ * was read whole.
+ */
+export function incompleteSources(history: UsageHistory): boolean {
+  // The `all` fold: a host not included at all, or included on old counts.
+  if (sourceIssues(history).length > 0) return true
+  // One host chosen alone: its own read failed, so its counts stop at its last
+  // successful scan. The entry in `sources` decides when the answer lists it;
+  // an older server that does not names the error on the answer itself.
+  if (isHostAnswer(history)) {
+    const own = hostSources(history).find(h => h.name === history.source)
+    if (own ? !!own.last_error : !!history.last_error) return true
+  }
+  return history.source === ALL_SOURCES && sourcesErrorShort(history) !== null
 }
 
 /** The buckets that get a time label: about eight, or the first bucket of each local day over a week. */

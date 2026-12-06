@@ -27,6 +27,7 @@ from .astra import KIND_ASTRA, AstraUsageClient, discover_astra_account
 from .glm import KIND_GLM, GlmUsageClient, discover_glm_account
 from .history import UsageHistory, not_running_snapshot
 from .poller import DEFAULT_INTERVAL_SECONDS, UsagePoller, UsageSource
+from .remote import RemoteUsageHistory, answer_for
 from .client import (
     AccountUsage,
     UsageClient,
@@ -66,6 +67,8 @@ __all__ = [
     "UsageSource",
     "UsageHistory",
     "not_running_snapshot",
+    "RemoteUsageHistory",
+    "answer_for",
     "default_sources",
     "DEFAULT_INTERVAL_SECONDS",
 ]

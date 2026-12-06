@@ -37,7 +37,7 @@ from pydantic import BaseModel
 
 from ..usage.accounts import purge_accounts
 from ..usage.chrome_scan import RescanBusy, rescan
-from ..usage.history import not_running_snapshot
+from ..usage.remote import UnknownSource, answer_for
 
 logger = logging.getLogger(__name__)
 
@@ -153,17 +153,27 @@ def usage_accounts(request: Request) -> Dict[str, Any]:
 
 @router.get("/api/usage/history")
 def usage_history(request: Request,
-                  range: Literal["1h", "6h", "24h", "7d"] = "24h") -> Dict[str, Any]:
-    """Token usage over a named range, answered from the collector's memory.
+                  range: Literal["1h", "6h", "24h", "7d"] = "24h",
+                  source: str = "local") -> Dict[str, Any]:
+    """Token usage over a named range, for a chosen source, from memory.
 
-    Reading this never opens a transcript — the collector the server started
-    at boot owns the scanning, which is the point of it existing. A server
-    whose collector failed to start answers `not-running` with the range's
-    empty bucket list, so the screen can draw the shape and name the state
-    instead of showing an error. The `range` literal rejects anything outside
-    the four names with a 422, before any collector is consulted.
+    Reading this never opens a transcript and never starts an ssh process —
+    the local collector and the remote scanner the server started at boot
+    own all scanning, which is the point of them existing. `source` is
+    `local` (the default), `all`, or a configured host's name; anything else
+    is 404 `unknown-source`. Every answer carries `source` and `sources`
+    (the local source first, then every configured host), so the screen
+    learns which sources exist without a second endpoint.
+
+    A server whose local collector failed to start answers `not-running`
+    with the range's empty bucket list, so the screen can draw the shape and
+    name the state instead of showing an error. The `range` literal rejects
+    anything outside the four names with a 422, before any collector is
+    consulted. No host's ssh alias is in any answer.
     """
     collector = getattr(request.app.state, "usage_history", None)
-    if collector is None:
-        return not_running_snapshot(range)
-    return collector.snapshot(range)
+    remote = getattr(request.app.state, "usage_remote", None)
+    try:
+        return answer_for(source, range, collector, remote)
+    except UnknownSource:
+        raise HTTPException(status_code=404, detail="unknown-source")

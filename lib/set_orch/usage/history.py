@@ -37,7 +37,14 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["UsageHistory", "not_running_snapshot"]
+__all__ = ["UsageHistory", "not_running_snapshot", "REPORT_VERSION", "build_answer",
+           "report"]
+
+#: The version of the report `export()` writes and `parse_report` (on the
+#: server side, in `remote.py`) checks. Bumped when the report's shape changes:
+#: an older report then reads as malformed instead of being counted under a
+#: shape it does not have.
+REPORT_VERSION = 1
 
 #: One pass every minute. The buckets it fills are half-hour wide at the
 #: default range; a minute of latency is invisible there.
@@ -87,6 +94,46 @@ class TranscriptDirectoryMissing(RuntimeError):
 
 #: The largest figure taken at face value — see `_count`.
 _FIGURE_CEILING = 10 ** 12
+
+#: The most DISTINCT names one family's set ever holds in memory. The answer
+#: and the export clamp to 64 anyway (see `_clamp_names`), so names beyond
+#: this bound could never travel; holding them is pure memory cost.
+_MAX_FAMILY_NAMES = 256
+
+
+def _model_name_ok(name: str) -> bool:
+    """A model name an answer can carry: non-empty, printable, encodable.
+
+    A lone surrogate in a transcript's model field loads out of a `\\udXXX`
+    escape, passes `isinstance(name, str)` — and makes
+    `json.dumps(..., ensure_ascii=False).encode("utf-8")` raise, which is
+    how every HTTP answer that includes the name is rendered. Such a name is
+    dropped where model names are collected for output, so one garbled
+    record cannot take the whole answer down.
+    """
+    if not name or not name.isprintable():
+        return False
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _clamp_names(names) -> List[str]:
+    """Model names an answer or a report can carry — ONE rule (R-e).
+
+    Cut a name to 128 characters, drop the cut that is empty or not
+    printable, de-duplicate, sort, keep the first 64 — in that order, so
+    two names that share their first 128 characters merge into one here
+    (N-A), the cut is deterministic and the list never shows one name
+    twice. This mirrors what the server side's `parse_report` accepts, so
+    good local data is never rejected as a malformed report, and the LOCAL
+    answer is bounded the same way the export is: one transcript record
+    with a model id of any length must not make every later answer carry it.
+    """
+    return sorted({cut for cut in (name[:128] for name in names)
+                   if _model_name_ok(cut)})[:64]
 
 
 def _count(value: object) -> int:
@@ -147,16 +194,6 @@ def _figures(vals: List[int]) -> Dict[str, object]:
         "raw": raw,
         "weighted": weighted,
     }
-
-
-def _empty_buckets(bucket_seconds: int, bucket_count: int,
-                   now_epoch: float) -> List[Dict[str, object]]:
-    """Every bucket of the range, aligned to the bucket size, ending with the
-    bucket that contains now — so the last one is the period in progress."""
-    last_start = int(now_epoch // bucket_seconds) * bucket_seconds
-    first_start = last_start - (bucket_count - 1) * bucket_seconds
-    return [{"t": _iso(first_start + i * bucket_seconds), "by": {}}
-            for i in range(bucket_count)]
 
 
 class UsageHistory:
@@ -303,7 +340,23 @@ class UsageHistory:
             slot[_CW1H] += cw1h
             slot[_OUTPUT] += output
             self._seen[key] = (bucket, output)
-            self._models.setdefault(family, set()).add(str(message.get("model")))
+            # R-e: a family stops ADDING names once it holds 256 distinct ones.
+            # The answer keeps at most 64 of them anyway, so a memory bound on
+            # the collector's set loses nothing that could ever be shown.
+            family_names = self._models.setdefault(family, set())
+            if len(family_names) < _MAX_FAMILY_NAMES:
+                # N-4 / N-A: the name is cut to 128 characters BEFORE it is
+                # checked and before it enters the set — the 256-name bound
+                # then bounds memory too — and the printable check runs on
+                # the cut name, the exact string an answer could carry. The
+                # cut comes FIRST, so a long name whose only unprintable
+                # character lies past position 128 is stored and shown cut
+                # (before N-4 such a name was dropped whole), and two names
+                # that share their first 128 characters merge into one slot
+                # here instead of two.
+                stored_name = str(message.get("model"))[:128]
+                if _model_name_ok(stored_name):
+                    family_names.add(stored_name)
 
     # ---- scanning --------------------------------------------------------
 
@@ -461,81 +514,153 @@ class UsageHistory:
 
     # ---- reading ---------------------------------------------------------
 
+    def parts(self) -> Dict[str, object]:
+        """A copy of the collector's counts, taken under the lock.
+
+        This is the shape `build_answer` takes, and it is the SAME shape for
+        this machine's collector, for a remote host's counts and for the
+        merged `all` answer (see `remote.py`), so the three answers come out
+        of one mould and cannot drift in shape. A copy, not a view: the caller
+        may fold, sum and mutate what it holds without touching the collector.
+        """
+        with self._lock:
+            return {
+                "buckets": {start: {family: list(vals) for family, vals in families.items()}
+                            for start, families in self._buckets.items()},
+                # R-e: the LOCAL answer bounds model names the same way the
+                # export does — one rule, `_clamp_names`, on the one path
+                # every local answer and the export read. A name that cannot
+                # survive the answer's JSON encoding, a name of any length,
+                # and a family with unboundedly many names all stop here.
+                "models": {family: _clamp_names(names)
+                           for family, names in self._models.items()},
+                "state": self._state,
+                "scanned_at": self._scanned_at,
+                "last_error": self._last_error,
+                "unkeyed": self._unkeyed,
+                "unreadable_files": self._unreadable_files,
+                "failed_lines": self._failed_lines,
+            }
+
     def snapshot(self, range_name: str = "24h") -> Dict[str, object]:
         """The collected counts for a named range. Reads no file.
 
         The bucket list carries every bucket of the range, empty ones
         included, so a gap is drawn as a gap and not as a missing bar.
         """
-        if range_name not in RANGES:
-            raise ValueError(f"unknown range: {range_name!r}")
-        bucket_seconds, bucket_count = RANGES[range_name]
-        now_epoch = self._now()
-        last_start = int(now_epoch // bucket_seconds) * bucket_seconds
-        first_start = last_start - (bucket_count - 1) * bucket_seconds
+        parts = self.parts()
+        return build_answer(buckets=parts["buckets"], models=parts["models"],
+                            state=parts["state"], scanned_at=parts["scanned_at"],
+                            last_error=parts["last_error"], unkeyed=parts["unkeyed"],
+                            unreadable_files=parts["unreadable_files"],
+                            failed_lines=parts["failed_lines"],
+                            range_name=range_name, now_epoch=self._now())
 
-        with self._lock:
-            stored = {start: {family: list(vals) for family, vals in families.items()}
-                      for start, families in self._buckets.items()}
-            models = {family: sorted(names) for family, names in self._models.items()}
-            state = self._state
-            scanned_at = self._scanned_at
-            last_error = self._last_error
-            unkeyed = self._unkeyed
-            unreadable_files = self._unreadable_files
-            failed_lines = self._failed_lines
+    def export(self) -> Dict[str, object]:
+        """The report a remote scan reads: counts only, no place and no time.
 
-        # Fold the 5-minute collection buckets into the range's buckets. The
-        # range check runs on the FOLDED target: with a 30-minute range bucket
-        # a 5-minute start can sit after `last_start` and still belong to it.
-        folded: Dict[int, Dict[str, List[int]]] = {}
-        for start, families in stored.items():
-            target = int(start // bucket_seconds) * bucket_seconds
-            if target < first_start or target > last_start:
-                continue
-            for family, vals in families.items():
-                slot = folded.setdefault(target, {}).setdefault(family, [0] * 6)
-                for index in range(6):
-                    slot[index] += vals[index]
-
-        totals_acc: Dict[str, List[int]] = {}
-        for families in folded.values():
-            for family, vals in families.items():
-                slot = totals_acc.setdefault(family, [0] * 6)
-                for index in range(6):
-                    slot[index] += vals[index]
-
-        buckets = []
-        for index in range(bucket_count):
-            start = first_start + index * bucket_seconds
-            families = folded.get(start, {})
-            buckets.append({
-                "t": _iso(start),
-                "by": {family: _figures(families[family])
-                       for family in FAMILY_ORDER if family in families},
-            })
-
-        families_list = [f for f in FAMILY_ORDER
-                         if any(totals_acc.get(f, [0] * 6))]
+        Exactly the fields the server side's `parse_report` accepts, so one
+        builder's output is the other's checked input. Bucket starts become
+        decimal strings because JSON keys are strings. No `scanned_at`: the
+        receiving side stamps its OWN clock (a scan time from another
+        machine's clock would not be comparable with the local one), and no
+        path, directory or file name — the shape has no field they could
+        occupy, same as the endpoint's answer.
+        """
+        parts = self.parts()
+        # R-e: `parts()` already clamps the model lists through `_clamp_names`
+        # — the one rule the local answer and this export share — to exactly
+        # what the server side's `parse_report` accepts: one transcript record
+        # with a model id longer than 128 characters, or more than 64 distinct
+        # names in one family, would otherwise make every report from this
+        # host `report-malformed` for as long as the retention window holds
+        # the record — good data, rejected.
+        models = parts["models"]
         return {
-            "state": state,
-            "range": range_name,
-            "bucket_seconds": bucket_seconds,
-            "from": _iso(first_start),
-            "to": _iso(last_start + bucket_seconds),
-            "families": families_list,
-            "models": {family: models.get(family, []) for family in families_list},
-            "buckets": buckets,
-            "totals": {family: _figures(totals_acc[family])
-                       for family in families_list},
-            "weights": dict(WEIGHTS),
-            "weights_note": WEIGHTS_NOTE,
-            "scanned_at": scanned_at,
-            "last_error": last_error,
-            "unkeyed": unkeyed,
-            "unreadable_files": unreadable_files,
-            "failed_lines": failed_lines,
+            "v": REPORT_VERSION,
+            "bucket_seconds": BUCKET_SECONDS,
+            "buckets": {str(start): {family: list(vals) for family, vals in families.items()}
+                        for start, families in parts["buckets"].items()},
+            "models": models,
+            "unkeyed": parts["unkeyed"],
+            "unreadable_files": parts["unreadable_files"],
+            "failed_lines": parts["failed_lines"],
+            "last_error": parts["last_error"],
         }
+
+
+def build_answer(*, buckets, models, state, scanned_at, last_error, unkeyed,
+                 unreadable_files, failed_lines, range_name,
+                 now_epoch) -> Dict[str, object]:
+    """Fold 5-minute collection buckets into one range's answer.
+
+    The one builder behind the local `snapshot()`, behind a single host's
+    answer and behind the merged `all` answer, so the three cannot differ in
+    shape. `buckets` is `{bucket_start_epoch: {family: [6 ints]}}`; `models`
+    maps a family to any iterable of names, sorted here so a caller cannot
+    order them differently than the local collector does.
+
+    The bucket list carries every bucket of the range, empty ones included,
+    so a gap is drawn as a gap and not as a missing bar.
+    """
+    if range_name not in RANGES:
+        raise ValueError(f"unknown range: {range_name!r}")
+    bucket_seconds, bucket_count = RANGES[range_name]
+    last_start = int(now_epoch // bucket_seconds) * bucket_seconds
+    first_start = last_start - (bucket_count - 1) * bucket_seconds
+
+    # Fold the 5-minute collection buckets into the range's buckets. The
+    # range check runs on the FOLDED target: with a 30-minute range bucket
+    # a 5-minute start can sit after `last_start` and still belong to it.
+    folded: Dict[int, Dict[str, List[int]]] = {}
+    for start, families in buckets.items():
+        target = int(start // bucket_seconds) * bucket_seconds
+        if target < first_start or target > last_start:
+            continue
+        for family, vals in families.items():
+            slot = folded.setdefault(target, {}).setdefault(family, [0] * 6)
+            for index in range(6):
+                slot[index] += vals[index]
+
+    totals_acc: Dict[str, List[int]] = {}
+    for families in folded.values():
+        for family, vals in families.items():
+            slot = totals_acc.setdefault(family, [0] * 6)
+            for index in range(6):
+                slot[index] += vals[index]
+
+    bucket_list = []
+    for index in range(bucket_count):
+        start = first_start + index * bucket_seconds
+        families = folded.get(start, {})
+        bucket_list.append({
+            "t": _iso(start),
+            "by": {family: _figures(families[family])
+                   for family in FAMILY_ORDER if family in families},
+        })
+
+    sorted_models = {family: sorted(names) for family, names in models.items()}
+    families_list = [f for f in FAMILY_ORDER
+                     if any(totals_acc.get(f, [0] * 6))]
+    return {
+        "state": state,
+        "range": range_name,
+        "bucket_seconds": bucket_seconds,
+        "from": _iso(first_start),
+        "to": _iso(last_start + bucket_seconds),
+        "families": families_list,
+        "models": {family: sorted_models.get(family, []) for family in families_list},
+        "buckets": bucket_list,
+        "totals": {family: _figures(totals_acc[family])
+                   for family in families_list},
+        "weights": dict(WEIGHTS),
+        "weights_note": WEIGHTS_NOTE,
+        "scanned_at": scanned_at,
+        "last_error": last_error,
+        "unkeyed": unkeyed,
+        "unreadable_files": unreadable_files,
+        "failed_lines": failed_lines,
+    }
 
 
 def not_running_snapshot(range_name: str = "24h") -> Dict[str, object]:
@@ -544,26 +669,29 @@ def not_running_snapshot(range_name: str = "24h") -> Dict[str, object]:
     The bucket list is still present — the reader must be able to tell from
     `state` alone that an empty bucket here is not a measurement.
     """
-    if range_name not in RANGES:
-        raise ValueError(f"unknown range: {range_name!r}")
-    bucket_seconds, bucket_count = RANGES[range_name]
-    now_epoch = time.time()  # one reading, so from/to and the buckets agree
-    last_start = int(now_epoch // bucket_seconds) * bucket_seconds
-    return {
-        "state": "not-running",
-        "range": range_name,
-        "bucket_seconds": bucket_seconds,
-        "from": _iso(last_start - (bucket_count - 1) * bucket_seconds),
-        "to": _iso(last_start + bucket_seconds),
-        "families": [],
-        "models": {},
-        "buckets": _empty_buckets(bucket_seconds, bucket_count, now_epoch),
-        "totals": {},
-        "weights": dict(WEIGHTS),
-        "weights_note": WEIGHTS_NOTE,
-        "scanned_at": None,
-        "last_error": "collector-not-running",
-        "unkeyed": 0,
-        "unreadable_files": 0,
-        "failed_lines": 0,
-    }
+    # One clock reading, so from/to and the buckets agree.
+    return build_answer(buckets={}, models={}, state="not-running", scanned_at=None,
+                        last_error="collector-not-running", unkeyed=0,
+                        unreadable_files=0, failed_lines=0,
+                        range_name=range_name, now_epoch=time.time())
+
+
+def report(projects_dir=None) -> Dict[str, object]:
+    """One pass over a transcripts directory, as the `__main__` block runs it.
+
+    This is the form a remote host's usage is read in: the collector's own
+    source file, shipped to `python3 -` over ssh, makes one pass and prints
+    `export()` as JSON. The failure boundary is `_pass` on purpose: a missing
+    transcript directory becomes the report's error word instead of a
+    traceback on stdout, which the reader would count as a malformed report
+    and lose the reason for.
+    """
+    collector = UsageHistory(projects_dir=projects_dir)
+    collector._pass()
+    return collector.export()
+
+
+if __name__ == "__main__":
+    import sys
+    sys.stdout.write(json.dumps(report()))
+    sys.stdout.write("\n")

@@ -64,6 +64,18 @@ async def lifespan(app: FastAPI):
         app.state.usage_history = None
         print(f"[SET] Usage history startup failed: {e}", flush=True)
 
+    # Start the remote usage scanner the same way: one thread that reads the
+    # configured hosts' usage over ssh every five minutes — see
+    # lib/set_orch/usage/remote.py. Reading /api/usage/history never starts a
+    # process; an empty host list (the default) contacts no host at all.
+    try:
+        from .usage import RemoteUsageHistory
+        app.state.usage_remote = RemoteUsageHistory()
+        app.state.usage_remote.start()
+    except Exception as e:
+        app.state.usage_remote = None
+        print(f"[SET] Usage remote startup failed: {type(e).__name__}", flush=True)
+
     # Start Discord bot if configured
     discord_bot = None
     try:
@@ -150,6 +162,15 @@ async def lifespan(app: FastAPI):
             await asyncio.to_thread(history.stop)
     except Exception as e:
         print(f"[SET] Usage history stop failed: {type(e).__name__}", flush=True)
+    try:
+        usage_remote = getattr(app.state, "usage_remote", None)
+        if usage_remote is not None:
+            import asyncio
+            # Off the event loop for the same reason: stop() joins the scan
+            # thread, and a scan in flight is ended rather than waited for.
+            await asyncio.to_thread(usage_remote.stop)
+    except Exception as e:
+        print(f"[SET] Usage remote stop failed: {type(e).__name__}", flush=True)
     try:
         from .api.lifecycle import shutdown as service_shutdown
         await service_shutdown()

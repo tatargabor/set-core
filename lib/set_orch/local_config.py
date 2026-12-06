@@ -96,6 +96,25 @@ def get(key: str, project: str | None = None, default=None):
     return default
 
 
+def machine_file_state() -> str:
+    """The machine config file's state: ``"absent"``, ``"ok"`` or ``"unreadable"``.
+
+    ``"unreadable"`` covers a file that exists but cannot be read, is not
+    valid JSON, or is valid JSON that is not an object. A caller that must
+    tell a broken file from a missing one — :func:`get` reads both as the
+    default, and "unset" out of a damaged file is a silent failure — asks
+    this before trusting that ``None``.
+    """
+    path = machine_file()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "absent"
+    except (OSError, ValueError):
+        return "unreadable"
+    return "ok" if isinstance(data, dict) else "unreadable"
+
+
 def set_value(key: str, value, project: str | None = None) -> Path:
     """Write one key, MERGING into the existing file — never replacing it.
 
@@ -117,8 +136,21 @@ def set_value(key: str, value, project: str | None = None) -> Path:
 
     old = data.get(key)
     data[key] = value
-    path.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n",
-                    encoding="utf-8")
+    # Written beside the file and moved over it: a reader never sees a half-written file.
+    # A truncate-then-write left a moment in which the file was empty, and an empty file
+    # reads as "nothing is set" for every key at once.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=1, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     os.chmod(path, 0o600)
     os.chmod(path.parent, 0o700)
     logger.info("local_config: set %s%s (%r -> %r)", key,

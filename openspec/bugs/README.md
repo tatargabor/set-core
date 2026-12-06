@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-343 — a host list set through the environment is reported `config-unreadable` when the machine config file is damaged, although the list itself was read
+- **state:** open
+- **reported:** 2026-12-06 by a sonnet review of the usage-history-remote-hosts change (round 6 of the backend).
+- **measured:** by reading, not run. `lib/set_orch/usage/remote.py` `scan_round` asks `local_config.machine_file_state()` first and treats `unreadable` as an unreadable host list. `local_config.get` answers from the environment (`SETCORE_USAGE_HISTORY_HOSTS`) before it opens any file, so with that variable set the list is readable while the round still scans nothing.
+- **fail direction:** closed — hosts are not scanned and the answer says why, in the wrong word. Nothing is drawn as current that is not.
+- **fixed when:** a test sets the environment variable to a valid list, damages `config.json`, runs a round, and the host is scanned with no `sources_error`
+
+### B-342 — a usage host whose registration raises in a round keeps its state, counts and alias digest in the collector until the server stops
+- **state:** open
+- **reported:** 2026-12-06 by the same review.
+- **measured:** by reading, not run. `RemoteUsageHistory.scan_round` guards each host's registration on its own; a host that raises is left out of the new order, and the cleanup of departed hosts works from the names of the list, where it still stands. Its entries in `_state`, `_buckets` and `_ssh` stay. It is not listed as a source meanwhile, and a later good registration brings its old counts back until its next scan.
+- **fail direction:** a leak, and for one round old counts shown with the state they had; the alias digest still catches a changed alias.
+- **fixed when:** a test makes one host's registration raise in a round and asserts that host has no entry in the three maps after it
+
 ### B-341 — an ended question's forum post never leaves Discord: forum mode only renames, archives and locks it, about four minutes after the answer
 - **state:** open
 - **reported:** 2026-12-06 by the owner, with a screenshot of the forum channel showing five permission posts one to two minutes old that he had already answered on the machine: „discordos üzeneteket is kelene frissiteni mert ezekert közben megvalaszolhatom itt is a gelep és discordon nem tűnnek el. igazaból discordon el is kelene tunjon a kartya ne maradjon ott a veégtelenségig”.
