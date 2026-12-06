@@ -60,18 +60,43 @@ def repo_root(cwd: Optional[str] = None, run: Runner = subprocess.run) -> str:
     return here
 
 
+class _NotAList(ValueError):
+    """A setting that looks like a JSON list and is not one."""
+
+
 def _list(value: Any) -> List[str]:
+    """A list setting as its entries. `set-config` stores what was typed, so a list
+    arrives as a Python list, as comma-separated text, or as the TEXT of a JSON list
+    (`["a-*"]`). The JSON text used to be split on commas, which made one entry of the
+    whole bracketed string — an entry no project name matches. Raises
+    :class:`_NotAList` for text that opens like a JSON list and does not parse to one."""
     if value is None:
         return []
     if isinstance(value, str):
-        return [v.strip() for v in value.split(",") if v.strip()]
+        text = value.strip()
+        if text.startswith("["):
+            import json
+            try:
+                parsed = json.loads(text)
+            except ValueError as exc:
+                raise _NotAList(text[:1]) from exc
+            if not isinstance(parsed, list):
+                raise _NotAList(text[:1])
+            return [str(v).strip() for v in parsed if str(v).strip()]
+        return [v.strip() for v in text.split(",") if v.strip()]
     return [str(v).strip() for v in value if str(v).strip()]
 
 
 def denied_by(project: str, get: Getter = local_config.get) -> Optional[str]:
     """The `glm_read.deny` entry that forbids GLM in this project, or None."""
     raw = get("glm_read.deny", default=None)
-    entries = list(DEFAULT_DENY) if raw is None else _list(raw)
+    try:
+        entries = list(DEFAULT_DENY) if raw is None else _list(raw)
+    except _NotAList:
+        # A deny list that cannot be read denies: the other reading allows GLM everywhere.
+        logger.warning("glm read: glm_read.deny is not a readable list; GLM is refused "
+                       "in every project until it is")
+        return "glm_read.deny (unreadable)"
     for entry in entries:
         if fnmatch.fnmatchcase(project, entry):
             return entry

@@ -199,3 +199,32 @@ def test_the_deployed_rule_names_the_reader_and_the_steering_split():
     assert "set-glm-read" in reading and "exit 3" in reading and "exit 4" in reading
     steering = next(line for line in rule.splitlines() if line.startswith("| steering"))
     assert "`sonnet`" in steering and "`fable` subagent" in steering and "review" in steering
+
+
+# --------------------------------------------------------------------------- the deny list as stored
+
+def _get_with(value):
+    return lambda key, default=None, **_kw: value if key == "glm_read.deny" else default
+
+
+def test_a_deny_list_stored_as_json_text_still_denies():
+    """Wrong pattern (measured 2026-12-07 on a machine where `set-config set glm_read.deny
+    '["aiplus-*"]'` had been run): the stored value is the TEXT of a JSON list, it was
+    split on commas into the single entry `["aiplus-*"]`, no name matched it, and GLM
+    was allowed in every project the list was written to keep it out of."""
+    get = _get_with('["aiplus-*"]')
+    assert gr.denied_by("aiplus-demo", get) == "aiplus-*"
+    assert gr.denied_by("acme-app", get) is None
+    assert gr.denied_by("aiplus-demo", _get_with('["x-*", "aiplus-*"]')) == "aiplus-*"
+
+
+def test_the_other_stored_forms_of_the_deny_list_keep_working():
+    assert gr.denied_by("aiplus-demo", _get_with(["aiplus-*"])) == "aiplus-*"
+    assert gr.denied_by("aiplus-demo", _get_with("x-*, aiplus-*")) == "aiplus-*"
+    assert gr.denied_by("aiplus-demo", _get_with(None)) == "aiplus-*"      # the default
+    assert gr.denied_by("aiplus-demo", _get_with("[]")) is None            # an explicit empty list
+
+
+def test_a_deny_list_that_cannot_be_read_denies_everywhere():
+    for broken in ('["aiplus-*"', '[1, ', '["a" "b"]'):
+        assert gr.denied_by("acme-app", _get_with(broken)) is not None
