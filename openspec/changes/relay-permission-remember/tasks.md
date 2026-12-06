@@ -23,9 +23,13 @@
 
 - [x] 4.1 A `sonnet` review of every GLM-written diff before it is committed; findings fixed first [REQ: a-rule-is-checked-before-it-is-sent]
 - [x] 4.2 Stash-and-rerun or a mutation run: the automatic-writer guard, the Deny guard and the whole-Bash refusal each have a test that fails without them [REQ: the-hook-returns-allow-with-the-rule]
-- [ ] 4.3 Look at the built panel: a permission row with a suggestion, one without, the 422 text [REQ: the-panel-offers-the-rule-beside-allow]
+- [x] 4.3 Look at the built panel: a permission row with a suggestion, one without, the 422 text [REQ: the-panel-offers-the-rule-beside-allow]
 - [ ] 4.4 The live measurement: an interactive session in a scratch repository, a prompt allowed with a rule from the panel, the rule present in that repository's local settings, a second covered call that raises no prompt; the outcome written into this file with the commands [REQ: the-effect-is-measured-on-a-live-session]
-- [ ] 4.5 The capability guide's relay rows say that a permission row can store a rule [REQ: the-panel-offers-the-rule-beside-allow]
+  - 4.3, seen 2026-12-06 on the built panel at the local dashboard, with two fixture rows fed through a `fetch` override in the page (no session, no server state): a row with a kept rule shows Allow, Deny, the input holding `Bash(npm test)` and an enabled **Allow + remember**; a row without one shows the placeholder and the control disabled until a rule is typed; a 422 `rule-unavailable` shows "Not sent: No rule can be stored for this prompt: …" on the row and leaves the controls; a 200 turns the row into "Sent: «Allow» with 1 rule to remember". The request bodies were `{"answers": ["Allow"], "teach": [], "remember": {"rules": [{"toolName": "Bash", "ruleContent": …}]}}`.
+  - 4.4 is NOT done and is the operator's to do: it needs a person to answer a real permission prompt (and, in a scratch repository, to accept the folder-trust dialog); an agent does not approve a permission prompt on the operator's behalf. Either way of measuring it:
+    - on the next real permission row: click **Allow + remember**, then run `grep -n "remembered rule" ~/.local/share/set-core/question-relay/relay.log | tail -3` (expect "allow with 1 remembered rule(s)") and read `permissions.allow` in that project's `.claude/settings.local.json`; the same call must not come back as a prompt;
+    - or in a scratch repository whose `.claude/settings.local.json` sets `permissions.defaultMode` to `default` and wires `bin/set-hook-permission-relay` on `PermissionRequest`: start `claude`, ask it to run `ssh -V` (the pattern check leaves it to a person), click **Allow + remember**, read the file, ask for `ssh -V` again — no row may appear.
+- [x] 4.5 The capability guide's relay rows say that a permission row can store a rule [REQ: the-panel-offers-the-rule-beside-allow]
 
 ## Acceptance Criteria (from spec scenarios)
 
