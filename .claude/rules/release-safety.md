@@ -100,6 +100,15 @@ registry slugs (the owner's own company names were allowlisted there on 2026-08-
 such a name in the deny-list makes it fire in a public repo again. Only a `literal:` allow
 line — deliberate and line-local — silences a deny finding.
 
+**Declared build output** (B-206, 2026-12-06): a minifier hands out two-letter names, and one of
+them is sooner or later a machine name token, so a rebuilt bundle blocked at commit by chance.
+A line `generated:<glob>` in the allow file (for this repository: `generated:web/dist/assets/*.js`)
+declares build output: the env-marker CONTENT category skips those files in the staged and the
+range scan, and every other category and the file-name check still read them. Nothing is exempt
+without the line, and only the machine-local allow file can hold it. The glob names a directory,
+a `*` never crosses a `/`, and it ends in `.js`, `.mjs` or `.css` (no `.map`: a source map carries
+source text); a wider line is ignored and the scan says so. Every use is announced on the output.
+
 **Output is masked:** category, `file:line`, and an excerpt of the matched value (first and
 last two characters plus the length). The line is never printed, `--json` carries no raw
 text, and names inside a reported path are masked too. Tag messages are scanned for

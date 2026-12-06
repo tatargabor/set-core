@@ -83,6 +83,7 @@ IT REPORTS WHAT IT COULD NOT CHECK
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -473,6 +474,51 @@ def sh(args, cwd=None):
     except (FileNotFoundError, NotADirectoryError, PermissionError):
         return ""
     return p.stdout
+
+
+#: What a `generated:` allow line may name: a path GLOB of build output, in a directory,
+#: ending in one of these. Anything wider is ignored and announced — an entry such as
+#: `generated:*` would switch the env-marker category off for hand-written files too.
+# No `.map`: a source map carries the original source text (`sourcesContent`).
+GENERATED_SUFFIXES = (".js", ".mjs", ".css")
+
+
+def generated_globs(allow):
+    """The `generated:<glob>` lines of the allow file: (accepted globs, refused entries).
+
+    B-206: a minifier hands out two-letter names, and one of them is sooner or later the
+    machine's login name. A bundle is not prose anybody wrote, and the source it is built
+    from is still scanned. The exemption covers the env-marker CONTENT category only, and
+    only for paths the machine's owner declared in the allow file — nothing is exempt by
+    default, and every other category still reads these files.
+    """
+    accepted, refused = [], []
+    for entry in sorted(allow):
+        if not entry.startswith("generated:"):
+            continue
+        glob = entry[len("generated:"):].strip()
+        tail = glob.rsplit("/", 1)[-1]
+        if ("/" in glob and not glob.startswith(("/", "*", "?", "["))
+                and ".." not in glob.split("/")
+                and tail.endswith(GENERATED_SUFFIXES)):
+            accepted.append(glob)
+        else:
+            refused.append(glob)
+    return accepted, refused
+
+
+def generated_by(path, globs):
+    """The declared glob a repo-relative path falls under, or None. Case-folded like the allow file.
+
+    Matched segment by segment: a `*` never crosses a `/`, so `web/dist/assets/*.js` names
+    the files of that one directory and `web/*.js` does not reach `web/src/lib/x.js`.
+    """
+    parts = path.lower().split("/")
+    for glob in globs:
+        want = glob.split("/")
+        if len(want) == len(parts) and all(fnmatch.fnmatchcase(p, w) for p, w in zip(parts, want)):
+            return glob
+    return None
 
 
 def load_allow():
@@ -1297,6 +1343,19 @@ def main():
     findings = []
     added = {}                     # path -> added lines (staged / range modes)
 
+    # B-206: declared build output skips the env-marker CONTENT category, and nothing
+    # else. Counted and announced below — an exemption that is used silently is a blind
+    # spot nobody knows about.
+    gen_globs, gen_refused = generated_globs(allow)
+    gen_skipped = {}               # path -> the declared glob it fell under
+
+    def checks_for(path):
+        glob = generated_by(path, gen_globs) if (env_check and gen_globs) else None
+        if glob is not None:
+            gen_skipped[path] = glob
+            return checks
+        return commit_checks
+
     # --- which content -------------------------------------------------------
     if mode == "message":
         try:
@@ -1312,11 +1371,11 @@ def main():
         added = diff_added_lines(cwd, ["--cached"])
         new_paths = {p for p, s in entries if s in "AC"}
         for f in sorted(new_paths):
-            scan_blob(cwd, f, commit_checks, findings, self_paths)
+            scan_blob(cwd, f, checks_for(f), findings, self_paths)
         for path, pairs in added.items():
             if path in new_paths:
                 continue           # already scanned whole
-            _scan_pairs(pairs, path, commit_checks, findings)
+            _scan_pairs(pairs, path, checks_for(path), findings)
         files = [p for p, _ in entries]
     elif mode == "tree":
         files = tracked_files(cwd)
@@ -1368,7 +1427,19 @@ def main():
             for path, pairs in added.items():
                 if path in self_paths:
                     continue
+                if checks_for(path) is checks:
+                    continue       # declared build output: no env-marker content check
                 _scan_pairs(pairs, path, [("env-marker", env_check)], findings)
+
+    if gen_refused:
+        gate_notes.append(
+            f"{len(gen_refused)} `generated:` allow line(s) ignored — a glob must name "
+            f"build output inside a directory and end in one of {', '.join(GENERATED_SUFFIXES)}")
+    if gen_skipped:
+        gate_notes.append(
+            f"env-marker content check not applied to {len(gen_skipped)} declared build "
+            f"file(s) under {', '.join(sorted(set(gen_skipped.values())))} "
+            f"(`generated:` in the allow file); every other check read them")
 
     # --- file NAMES ----------------------------------------------------------
     name_checks = [(c if c == "consumer-name" else f"{c}:filename", rx)
