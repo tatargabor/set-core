@@ -198,4 +198,4 @@ def test_the_deployed_rule_names_the_reader_and_the_steering_split():
     reading = next(line for line in rule.splitlines() if "reading in bulk" in line).lower()
     assert "set-glm-read" in reading and "exit 3" in reading and "exit 4" in reading
     steering = next(line for line in rule.splitlines() if line.startswith("| steering"))
-    assert "`sonnet`" in steering and "`opus` subagent" in steering and "review" in steering
+    assert "`sonnet`" in steering and "`fable` subagent" in steering and "review" in steering
