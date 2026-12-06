@@ -6,6 +6,7 @@ Dated documents capture a point-in-time investigation — the conclusions may be
 
 | Document | Topic |
 |---|---|
+| [Unfinished Threads (2026-12-06)](unfinished-threads-2026-12-06.md) | Finding work that was asked for and never finished: what sessions, handoffs, mandates and open changes already record, a GLM finder probe with a quote gate, and a thread ledger proposal for the fleet |
 | [Claude Practices Review (2026-11-28)](claude-practices-review-2026-11-28.md) | Anthropic's current Claude Code / agent guidance vs our scaffold, fleet, bus and the AI+ family: fail-open gates, effort, near-done changes, more/fewer agents, hooks, gates |
 | [Token Optimization Analysis (2026-04-09)](token-optimization-analysis-2026-04-09.md) | Claude token usage deep-dive: session-restart bug, cache tier decode, efficiency rule impact, Max-plan vs API-key cost framing |
 | [Template Divergence Elimination (2026-03-28)](template-divergence-elimination-2026-03-28.md) | Consumer template drift investigation and cleanup strategy |

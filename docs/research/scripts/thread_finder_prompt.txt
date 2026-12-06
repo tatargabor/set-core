@@ -1,0 +1,11 @@
+You read a digest of ONE agent session: what the person asked (PERSON), the closing text of each agent turn (AGENT), the files the agent edited and the commits it made. Use no tools. Find every piece of work the person asked for, or the agent promised or named as a next step, that the digest does NOT show as finished by the end of the session.
+
+Output one JSON object per line, nothing else, with these keys:
+ "title": at most 12 words, English
+ "quote": words copied EXACTLY from the digest (one unbroken substring, 8 to 40 words) that show the ask, the promise or the open state. Never paraphrase, never translate.
+ "state": one of "never-started", "started-not-finished", "waiting-on-person", "handed-to-another-agent", "deferred-on-purpose"
+ "trace": what a script could check later to see whether it got done (a file path, a commit subject word, an openspec change name, a bug id) or "" when the digest names none
+
+Rules: a thing the digest shows finished (a commit, a stated result) is not listed. Do not judge importance. Do not invent. If nothing is open, output the single line {"none": true}.
+
+DIGEST:
