@@ -1,7 +1,24 @@
 # usage-history-remote Specification
 
 ## Purpose
-TBD - created by archiving change usage-history-remote-hosts. Update Purpose after archive.
+Token usage of other machines as sources of the usage history: the dashboard runs the
+collector's own file on each host named in the machine config, over ssh, takes counts only, and
+answers for this machine, one host or all of them. A host that was not read is a state of its
+own, never a quiet host. The collector and its counting rules are `usage-history`; the screen
+is `fleet-usage-chart`.
+
+## IN SCOPE
+- A machine-config list of hosts whose Claude Code token usage is read over ssh
+- One scan per host every five minutes, counted by the same code as the local history
+- A state per host that keeps "not reached", "not read yet" and "old counts" apart from "nothing was spent"
+- The history endpoint's `source` choice: this machine, one host, or all of them
+
+## OUT OF SCOPE
+- Transcripts of any account on a host other than the one the ssh alias signs in as
+- Installing, writing or keeping anything on a host
+- Counting one request once across two sources (a request is counted once per source)
+- A breakdown by project, session or agent on a host (the report has no such dimension)
+- Hosts reached by anything other than the operator's own ssh configuration
 
 ## Requirements
 
