@@ -69,3 +69,14 @@ The tool SHALL produce a triage input from untriaged findings and SHALL run the 
 #### Scenario: Triage run
 - **WHEN** `set-glm-review --triage` runs with untriaged findings
 - **THEN** the findings are passed to `set-verdict` and each is marked triaged only after it answers
+
+### Requirement: A read that cannot be trusted is marked as such
+A commit's marker SHALL be `read` only when GLM's answer ended with the END line; otherwise the marker SHALL say `read-incomplete` or `read-unparsed`, and merge and empty commits SHALL carry their own markers.
+
+#### Scenario: Prose instead of findings
+- **WHEN** GLM answers with prose and no finding objects
+- **THEN** the marker is `read-unparsed`, not `read`
+
+#### Scenario: Corrupt cursor
+- **WHEN** the cursor file exists but is empty
+- **THEN** the run reports an error and reads nothing
