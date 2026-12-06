@@ -19,7 +19,9 @@ choose the model for the WORK, not by habit:
   tudom resetelnim azért van fable”): no session, subagent, headless run or agent definition names
   `opus`. An agent definition with `model: opus` starts on Opus whatever the machine default is —
   on 2026-12-06 a grep found 25 of them in 13 trees after every session had already been moved
-  off Opus. Where the work needs more than `sonnet`, the explicit choice is `fable`. Check a tree
+  off Opus. Where the work needs more than `sonnet`, the explicit choice is `fable` — decided per
+  piece of work by the level of ability it needs („a mi milyne modellre megy a tudásszinet alapján
+  kell eldönteni”), with the reason written next to the choice, never as a blanket. Check a tree
   with `grep -rlE '^model: *(opus|claude-opus)' .claude/agents .claude/skills .claude/commands`.
 - **Why reading goes to GLM** (measured 2026-12-05/06, 24 h, every session on the owner's
   machine): 75–78 % of the Opus cost was re-reading context, at 215–245k tokens per call, while
