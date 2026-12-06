@@ -297,7 +297,7 @@ def _sidecar_while_waiting(w: World, inp) -> Dict:
 
 
 def test_a_prompt_with_a_suggestion(tmp_path):
-    """AC-1: the rule Bash / npm test is readable for that call while it waits."""
+    """The rule Bash / npm test is readable for that call while it waits."""
     w = World(tmp_path, answer="Allow", answer_after=2)
     seen = _sidecar_while_waiting(w, {**perm_input(), **suggest(NPM)})
     assert seen["tool"] == "Bash"
@@ -305,14 +305,14 @@ def test_a_prompt_with_a_suggestion(tmp_path):
 
 
 def test_a_prompt_without_a_suggestion(tmp_path):
-    """AC-2: it waits as before, and no rule is kept for it (the sidecar still names the tool)."""
+    """It waits as before, and no rule is kept for it (the sidecar still names the tool)."""
     w = World(tmp_path, answer="Allow", answer_after=2)
     seen = _sidecar_while_waiting(w, perm_input())
     assert seen["rules"] == [] and seen["tool"] == "Bash"
 
 
 def test_a_suggestion_of_another_kind(tmp_path):
-    """AC-3: entries of any other type keep nothing."""
+    """Entries of any other type keep nothing."""
     w = World(tmp_path, answer="Allow", answer_after=2)
     inp = {**perm_input(), "permission_suggestions": [{"type": "defaultMode", "mode": "acceptEdits"}]}
     seen = _sidecar_while_waiting(w, inp)
@@ -352,7 +352,7 @@ def test_kept_rules_of_a_malformed_payload_keeps_nothing_and_never_raises(payloa
 
 @pytest.mark.parametrize("path", ["answered", "handed back", "timed out", "answered in the terminal"])
 def test_the_prompt_is_answered(tmp_path, path):
-    """AC-4: the kept rules are gone with the waiting record, on every end path."""
+    """The kept rules are gone with the waiting record, on every end path."""
     inp = {**perm_input(), **suggest(NPM)}
     if path == "answered":
         w = World(tmp_path, answer="Deny", answer_after=1)
@@ -391,7 +391,7 @@ def test_an_orphaned_record_takes_its_kept_rules_with_it(tmp_path):
 
 
 def test_allow_with_a_rule(tmp_path):
-    """AC-15: one addRules entry, behavior allow, destination localSettings, that rule."""
+    """One addRules entry, behavior allow, destination localSettings, that rule."""
     w = World(tmp_path, answer="Allow", answer_after=1, extra={"via": qr.REMEMBER_VIA, "remember": {"rules": [NPM]}})
     out = decision(w.decide(inp={**perm_input(), **suggest(NPM)}))
     assert out["behavior"] == "allow"
@@ -400,13 +400,13 @@ def test_allow_with_a_rule(tmp_path):
 
 
 def test_plain_allow(tmp_path):
-    """AC-16: without remember, the exact decision it printed before."""
+    """Without remember, the exact decision it printed before."""
     w = World(tmp_path, answer="Allow", answer_after=1, extra={"remember": None})
     assert decision(w.decide(inp={**perm_input(), **suggest(NPM)})) == {"behavior": "allow"}
 
 
 def test_a_rule_in_an_automatic_answer(tmp_path):
-    """AC-17: an answer file that names its writer never yields a permission update."""
+    """An answer file that names its writer never yields a permission update."""
     for by in ("auto-answer", "permission-verdict"):
         w = World(tmp_path, answer="Allow", answer_after=1,
                   extra={"by": by, "via": qr.REMEMBER_VIA, "remember": {"rules": [NPM]}})
@@ -414,7 +414,7 @@ def test_a_rule_in_an_automatic_answer(tmp_path):
 
 
 def test_a_rule_that_fails_the_hook_s_check(tmp_path, caplog):
-    """AC-18: a rule whose tool name holds a space → plain Allow, a warning without the rule."""
+    """A rule whose tool name holds a space → plain Allow, a warning without the rule."""
     caplog.set_level("WARNING", logger="set_orch.fleet.question_relay")
     w = World(tmp_path, answer="Allow", answer_after=1,
               extra={"via": qr.REMEMBER_VIA, "remember": {"rules": [{"toolName": "Bad Tool", "ruleContent": "secret-ish"}]}})
@@ -425,7 +425,7 @@ def test_a_rule_that_fails_the_hook_s_check(tmp_path, caplog):
 
 
 def test_deny_with_a_rule_in_the_file(tmp_path):
-    """AC-19: Deny with rules in the file is Deny, and carries no permission update."""
+    """Deny with rules in the file is Deny, and carries no permission update."""
     w = World(tmp_path, answer="Deny", answer_after=1, extra={"remember": {"rules": [NPM]}})
     out = decision(w.decide(inp={**perm_input(), **suggest(NPM)}))
     assert out["behavior"] == "deny" and "updatedPermissions" not in out

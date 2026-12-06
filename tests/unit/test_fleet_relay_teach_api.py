@@ -307,7 +307,7 @@ def allow(rules):
 
 
 def test_detail_of_a_permission_prompt_carries_the_kept_rules(world):
-    """AC-5, the data half: the detail's remember_rules is what fills the panel's input."""
+    """The data half: the detail's remember_rules is what fills the panel's input."""
     from set_orch.api import fleet_relay_teach as api
     wait(world, kind="permission")
     remember(world)
@@ -315,7 +315,7 @@ def test_detail_of_a_permission_prompt_carries_the_kept_rules(world):
 
 
 def test_detail_of_a_permission_prompt_without_kept_rules(world):
-    """AC-6, the data half: no kept rule reads as an empty list; an ordinary question has no field."""
+    """The data half: no kept rule reads as an empty list; an ordinary question has no field."""
     from set_orch.api import fleet_relay_teach as api
     wait(world, kind="permission")
     assert api.question_relay_detail(CID)["remember_rules"] == []
@@ -324,7 +324,7 @@ def test_detail_of_a_permission_prompt_without_kept_rules(world):
 
 
 def test_the_suggestion_as_it_came(world):
-    """AC-9: the kept rule unchanged is written with the answer."""
+    """The kept rule unchanged is written with the answer."""
     from set_orch.api import fleet_relay_teach as api
     wait(world, kind="permission")
     remember(world)
@@ -333,7 +333,6 @@ def test_the_suggestion_as_it_came(world):
 
 
 def test_an_edited_rule_for_the_same_tool(world):
-    """AC-10."""
     from set_orch.api import fleet_relay_teach as api
     wait(world, kind="permission")
     remember(world)
@@ -343,7 +342,7 @@ def test_an_edited_rule_for_the_same_tool(world):
 
 
 def test_a_rule_for_another_tool(world):
-    """AC-11: a rule naming another tool than the prompt's is refused, nothing written."""
+    """A rule naming another tool than the prompt's is refused, nothing written."""
     from set_orch.api import fleet_relay_teach as api
     wait(world, kind="permission")
     remember(world)
@@ -358,7 +357,7 @@ def test_a_rule_for_another_tool(world):
                                   {"toolName": "Bash", "ruleContent": " : ** : "},
                                   {"toolName": "Bash"}])
 def test_a_rule_that_allows_every_bash_command(world, rule):
-    """AC-12: `Bash`, `Bash()` and `Bash(*)` — none a kept rule — are refused."""
+    """`Bash`, `Bash()` and `Bash(*)` — none a kept rule — are refused."""
     from set_orch.api import fleet_relay_teach as api
     wait(world, kind="permission")
     remember(world)
@@ -369,7 +368,6 @@ def test_a_rule_that_allows_every_bash_command(world, rule):
 
 
 def test_a_rule_with_deny(world):
-    """AC-13."""
     from set_orch.api import fleet_relay_teach as api
     wait(world, kind="permission")
     remember(world)
@@ -381,7 +379,6 @@ def test_a_rule_with_deny(world):
 
 
 def test_a_rule_on_an_ordinary_question(world):
-    """AC-14."""
     from set_orch.api import fleet_relay_teach as api
     wait(world)
     remember(world)

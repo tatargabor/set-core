@@ -23,7 +23,9 @@ SHALL NOT be kept. What was kept SHALL be removed when the waiting record is rem
 path, and when the hook that kept it ends, whether or not the waiting record is still its own;
 what a killed hook left behind, a temporary file of an unfinished write included, SHALL be
 removed after a day, and a write that fails SHALL leave no temporary file. The file SHALL be
-readable by its owner only: it holds command text. A payload without suggestions SHALL be relayed exactly as before.
+readable by its owner only: it holds command text. The hook SHALL keep the name of the tool the prompt asks for
+with every permission prompt, with an empty rule list when nothing was suggested: the answer
+route checks a typed rule against it. A payload without suggestions SHALL be relayed exactly as before.
 
 #### Scenario: A prompt with a suggestion
 - **WHEN** a Bash permission prompt whose payload suggests the allow rule `npm test` is relayed

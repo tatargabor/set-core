@@ -127,7 +127,7 @@ export const REMEMBER_REFUSALS: Record<string, string> = {
   'rule-shape': 'A rule is malformed: a tool name of letters, digits, "_" and "-" (at most 200 characters), a specifier of at most 2000 characters.',
   'rule-tool': 'A rule that is not the kept suggestion must name the tool this prompt asks for.',
   'rule-unavailable': 'No rule can be stored for this prompt: what its hook kept is missing or unreadable. Plain Allow still works.',
-  'rule-too-broad': 'A Bash rule must say what it allows — a bare "Bash", "Bash()" or "Bash(*)" would allow every command.',
+  'rule-too-broad': 'A rule must say what it allows — a bare tool name, "Tool()" or "Tool(*)" would allow every call of that tool.',
   'rule-not-allow': 'A rule can only be sent together with Allow.',
   'rule-not-permission': 'A rule can only be sent on a permission prompt.',
 }
