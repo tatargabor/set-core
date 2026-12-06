@@ -458,7 +458,8 @@ Status after the review: ✅ done, ▶ next, ⏸ needs the owner or another desk
    rules are on that desk's board) and one client tree with an edited `globs:` rule.
    `rule-hygiene` (path-scoped, deployed at init) teaches the habits when an agent edits
    instructions. The fix for a warning is the source, never a higher budget.
-9. **Re-measure in one week** with the same method, weighted, and append the result here.
+9. ✅ **Re-measure in one week** with the same method, weighted — done 2026-12-06, with a replay
+   of reset thresholds: [`token-usage-2026-12-06.md`](token-usage-2026-12-06.md).
 
 What the review removed: an auto-answer pre-check at a lower effort ON THE FORK (it would
 re-write the forked cache), and any global env export of an effort level (it would beat every
