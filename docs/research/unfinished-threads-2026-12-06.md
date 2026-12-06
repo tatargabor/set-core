@@ -47,7 +47,7 @@ All counts are from this machine on 2026-12-06. The scripts are in
 | handoff files on disk in all registered projects | 845 in 34 of 74 projects; 309 older than 30 days | `find` over the registry's paths |
 | OpenSpec changes with a `tasks.md`, all registered projects | 486; **383 have open tasks (4842 tasks)**; 317 are partly done; 283 not touched for 14 days | `grep -c '^- \[ \]'` and the file's mtime |
 | fleet work mandates, 13 days | 482; 476 ended — 449 `agent-done`, 17 `stopped`, 10 `ended`; 295 carry a `done_when` | `fleet-mandates.json` |
-| fleet idle-close records | 43, every one with an `open_work` field filled | `fleet-closes.json` |
+| fleet idle-close records | 44; the `open_work` field is present on every one and reads `unmeasured: not-declared` on every one, so there is nothing to collect from it today. *(Corrected 2026-12-06 while implementing: the first reading counted a non-empty field as content.)* | `fleet-closes.json` |
 | requests between projects | 870; 711 answered, **103 failed, 39 held**, 17 withdrawn | `fleet-engagements.json` |
 | person sessions in trees where GLM is not allowed (`glm_read.deny`) | 82 of 236 (34 %) | project directory name against the deny pattern |
 
@@ -64,7 +64,7 @@ handoff, not that the work in it was done.
 | open OpenSpec changes | the tasks not ticked, and how long the file has been still | no |
 | handoff files | section 1 "Open work" (a table), section 3 "Blocked", section 5 "Next steps" — a fixed template | no for "nobody took it up"; yes for "is item 3 done" |
 | the mandate record | why each agent was started (`goal`), and `done_when` on 61 % of them | no |
-| idle-close records | `open_work` at the moment the fleet closed a session | no |
+| idle-close records | `open_work` at the moment the fleet closed a session — unmeasured on every record today | no |
 | the engagement ledger | a request to another project that failed or is held | no |
 | the bug register | entries whose state is open | no |
 

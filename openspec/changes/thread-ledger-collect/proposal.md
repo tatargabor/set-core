@@ -16,9 +16,10 @@ say and the fleet shows the count.
 ## What Changes
 
 - A new CLI, `set-threads`, with `scan`, `list`, `status`, `drop`, `later` and `setup`.
-- `scan` reads five sources for every registered project that is not archived:
+- `scan` reads six sources for every registered project that is not archived:
   open OpenSpec changes with open tasks and no commit for a set number of days; handoff files
-  no other session took up; fleet closing records that carry open work; requests between
+  no other session took up; fleet closing records that carry open work; work mandates that
+  ended without the agent reporting done and that nobody continued; requests between
   projects that failed or are held too long; person-driven sessions that ended inside a tool
   call or on an unanswered prompt.
 - Each finding is a **thread**: one record with a stable id, a source, a pointer to where it

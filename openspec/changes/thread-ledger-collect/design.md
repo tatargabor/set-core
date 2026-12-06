@@ -63,6 +63,43 @@ The header is `HANDOFF: … ID: <id>`. Two patterns were measured wrong and are 
 The header test still under-reports orphans when a survey session prints headers. That is the
 safe direction for a first list: it shows fewer handoffs, and every one it shows is real.
 
+**D3a — A handoff is judged only when its writer session is known, and facts outlive the
+transcript.** Measured on the first real scan (2026-12-06): 237 handoff threads, 217 of them
+files older than 31 days. The session store on that machine reached back about 60 days (1 of
+11 763 transcripts was older), and the first version read only the last 30 on a first run, so
+for most of those files no transcript had been read that could show who took them up — the
+instrument's reach was shorter than the corpus, and it reported an absence. Two changes
+followed. A handoff whose writer session is unknown is not judged. And every transcript the
+store holds is read once: the 30-day bound saved seven seconds of a one-minute first read and
+cost every older handoff its writer. The cache of transcript facts (ids and counts, no text)
+keeps a transcript's facts after the store deletes the file, or every open handoff thread
+would flip when its writer ages out.
+
+**D3b — "Resumed" is measured, not read.** The closing record's store has no resume marker; a
+resume goes through the roster restore. The first version waited for a `resumed_at` field that
+nothing writes. A close counts as resumed when the closed session's transcript changed more
+than two minutes after the close. On this machine today every closing record's open work reads
+`unmeasured: not-declared`, so the source finds nothing; it stays because it is free and
+becomes useful as mandates declare a scope.
+
+**D3c — An ended mandate nobody continued is its own source.** The first design left the
+mandate record out on the belief that closing records cover it. They do not: the closing-record
+store holds agents that had no mandate, and a mandated agent's closing record sits on the
+mandate itself (`ended.closing`), with its open work measured. The owner found the gap by hand
+on 2026-12-06: an agent's process exited by itself three minutes after it wrote a handoff, one
+task unticked, and nothing said so (B-347). Over 13 days 27 of 476 ended work mandates ended
+without `agent-done`. The threshold is one hour, not a day: here the fleet itself closed the
+work, so there is nothing to wait for. A mandate counts as continued when its session went on,
+or when a handoff of its session entered another session — the owner restarted that agent as a
+new session that loaded the handoff, and the old session never grew.
+
+**D3d — A thread is closed only on an observation.** Three review rounds on this change found
+the same shape again and again: an error, a permission problem or an unreadable file read as
+"nothing there", and "nothing there" closed threads. The merge therefore closes a thread only
+when its source hands over an evidence line for it; a thread that was neither found nor given a
+line stays, and is counted as kept. For the same reason an unreadable ledger file is moved
+aside or left alone, never overwritten: an empty ledger would reopen every dropped thread.
+
 **D4 — A person-driven session has two or more prompts whose `promptSource` is `typed` or
 `queued`.** Counting any two prompts let SDK-driven runs in (584 sessions, 159 "cut off"); the
 person-typed count is 236 and 14. A session is judged only after 24 hours of quiet, so a
@@ -70,7 +107,8 @@ session the fleet restores after a restart is not listed.
 
 **D5 — No hook and no queue.** `session-distillation` planned a `SessionEnd` hook that queues
 transcripts. A scan of seven days of transcripts by modification time took 9 seconds. The scan
-keeps a cursor (size and mtime per transcript) so an hourly run reads only what changed.
+keeps a cache (size and mtime per transcript) so an hourly run reads only what changed:
+measured, a first scan of 49 projects took 56 seconds and the next one 7.
 
 **D6 — Sources read through the modules that own the data.** Closing records through
 `fleet/close_record.py`, engagements through `fleet/engagement.py`, the registry and ref
@@ -101,7 +139,8 @@ which is the bug register's rule too. The file stays small: hundreds of records 
   bulk `drop --source request --project P` exists.
 - [The transcript format changes] → a transcript with no `promptSource` field at all makes the
   session source report "shape not recognised" for that project instead of counting zero.
-- [The scan is slow on a large session store] → the cursor; the first run reads 30 days only.
+- [The scan is slow on a large session store] → the facts cache; a first read of a 15 GB store
+  took about a minute.
 - [Titles from private projects on the owner's screen] → they are the owner's own data, shown
   locally; logs and the API's status fields carry counts and ids only.
 

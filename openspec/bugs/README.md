@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+
+### B-347 — an agent the owner reaped after a clean self-exit is recorded with `cause-unmeasured`, and its end with work open tells nobody
+- **state:** open. The second half (the end shows up nowhere) is task 2.8 of the open change `thread-ledger-collect` (the `mandate` source); the first half (the cause) has no owner yet.
+- **reported:** 2026-12-06 by the owner, about a consumer project's agent: „bezarta a sessiont de semmi sem folytatta", and to the restarted agent: „ez magatol meghalt".
+- **measured:** the same evening, read-only. The agent owner's journal: `fleet owner: reaped <label> (pid …, exited cleanly)` at 21:07:13, one second after the transcript's last records (a `queue-operation` enqueue and a `system` record at 21:07:12), and three minutes after the session wrote a handoff (auto-clear log: `arm` at 21:04:11, then two `skip … not typing this pass`). The mandate's `ended.closing` for the same end: `reason: ended`, `cause: {unmeasured: cause-unmeasured}`, `open_work: {change: …, unticked: 1, ticked: 15}`, `focus: handoff … written`. `close_record.measure_cause` reads the cause from the systemd scope (`LoadState == loaded` and not active); a transient scope is unloaded the moment its process exits, so the branch cannot be taken for a self-exit, and the exit status the owner just logged is not passed in. WHY the process exited is not measured: no OOM line in the kernel log for that window, exit status clean.
+- **fail direction:** an absence that reads as "nothing known". The fleet saw a clean exit with one task unticked and a handoff armed, and recorded the cause as unmeasured; nothing restarted the agent and nothing told the owner, who found it by looking. The successor never loaded the handoff by itself.
+- **fixed when:** the closing record of an agent the owner reaped carries what the owner observed (exited cleanly / exit code / signal), with a test on the builder; and an end that is not `agent-done` with nothing continuing the session appears as an open thread within the hour (`thread-ledger-collect`).
+
 ### B-346 — an answer delivered by session, without the call it was meant for, can land on the session's NEXT prompt
 - **state:** open
 - **reported:** 2026-12-06 by a sonnet review of the relay-permission-remember change (round 3); the race is older than that change.
