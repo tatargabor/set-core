@@ -28,10 +28,19 @@ class TeachItem(BaseModel):
     explanation: str = ""
 
 
+class RememberBody(BaseModel):
+    #: The rules an Allow + remember answer carries (relay-permission-remember). Loosely
+    #: typed on purpose: a malformed rule must reach `check_rules`, which answers with a
+    #: fixed reason word the panel can show — a pydantic shape error could not.
+    rules: List[Any] = []
+
+
 class AnswerBody(BaseModel):
     answers: List[str]
     #: Questions whose answer is also taught as a project rule (fleet-relay-board).
     teach: List[TeachItem] = []
+    #: Rules to store with an Allow on a permission prompt (relay-permission-remember).
+    remember: Optional[RememberBody] = None
 
 
 class TeachBody(BaseModel):
@@ -88,7 +97,7 @@ def _detail(call_id: str) -> Dict[str, Any]:
     else:
         waits_for = "answer"
     first = (decider or {}).get("questions") or [{}]
-    return {
+    out = {
         "id": call_id, "session_id": waiting.get("session_id"), "project": waiting.get("project"),
         "root": cwd or None,
         "kind": waiting.get("kind") or "question", "questions": waiting.get("questions"),
@@ -99,6 +108,13 @@ def _detail(call_id: str) -> Dict[str, Any]:
         "teach": {"allowed": why_not is None, "reason": why_not or "",
                   "prefill": first[0].get("choice") or ""},
     }
+    if (waiting.get("kind") or "") == qr.KIND_PERMISSION:
+        # relay-permission-remember: the kept rules fill the panel's input. The sidecar is
+        # gone once the call ends, and the field is only for a permission call.
+        rec = qr.read_remember(call_id)
+        rules = rec.get("rules") if isinstance(rec, dict) else None
+        out["remember_rules"] = rules if isinstance(rules, list) else []
+    return out
 
 
 @router.get("/api/fleet/question-relay/{call_id}/detail")
@@ -139,6 +155,27 @@ def question_relay_answer(call_id: str, body: AnswerBody) -> Dict[str, Any]:
     waiting = rt.find_waiting(call_id)
     if waiting is None:
         raise HTTPException(status_code=404, detail="the question is no longer waiting on the relay")
+    remember_payload: Optional[Dict[str, Any]] = None
+    if body.remember is not None:
+        # relay-permission-remember: checked BEFORE anything is written, so a refused rule
+        # leaves no answer behind and the panel can show the reason word.
+        if (waiting.get("kind") or "") != qr.KIND_PERMISSION:
+            raise HTTPException(status_code=422, detail="rule-not-permission")
+        given = [a.strip() for a in body.answers if isinstance(a, str)]
+        if given != [qr.PERMISSION_OPTIONS[0]]:
+            raise HTTPException(status_code=422, detail="rule-not-allow")
+        rec = qr.read_remember(call_id)
+        if not rec or not rec.get("tool"):
+            # Without the prompt's tool name the rule cannot be checked, and the hook would
+            # drop it anyway: refuse here so the panel never reports it as sent. Its own
+            # word: "names another tool" would be a false reason for a missing sidecar (a
+            # hook started before this capability shipped keeps none).
+            raise HTTPException(status_code=422, detail="rule-unavailable")
+        reason = qr.check_rules(body.remember.rules, rec["tool"], rec.get("rules") or [])
+        if reason is not None:
+            raise HTTPException(status_code=422, detail=reason)
+        remember_payload = {"rules": [{"toolName": r["toolName"], "ruleContent": r.get("ruleContent", "")}
+                                      for r in body.remember.rules]}
     if waiting.get("kind") == "permission":
         # D4 (fleet-relay-answer-own) kept free text out: the runtime reads only the two fixed
         # answers. fleet-relay-permission-buttons lets exactly those two through, as the board's
@@ -146,7 +183,7 @@ def question_relay_answer(call_id: str, body: AnswerBody) -> Dict[str, Any]:
         given = [a.strip() for a in body.answers if isinstance(a, str)]
         if body.teach or len(given) != 1 or given[0] not in qr.PERMISSION_OPTIONS:
             raise HTTPException(status_code=409, detail="a permission prompt is answered with Allow or Deny")
-        body = AnswerBody(answers=given)
+        body = AnswerBody(answers=given, remember=body.remember)
     taught: Optional[Dict[str, Any]] = None
     items = []
     if body.teach:
@@ -160,11 +197,15 @@ def question_relay_answer(call_id: str, body: AnswerBody) -> Dict[str, Any]:
             if not text:
                 raise HTTPException(status_code=409, detail="the decider has no record of that question's text")
             items.append((text, body.answers[t.index], t.explanation))
-    why = qr.deliver_answers(str(waiting.get("session_id") or ""), body.answers)
+    # `call_id`: the write refuses when the session's waiting call is no longer this one, so
+    # an answer — and above all a rule — never lands on a prompt the operator did not see.
+    why = qr.deliver_answers(str(waiting.get("session_id") or ""), body.answers,
+                             remember=remember_payload, call_id=call_id)
     if why is not None:
         raise HTTPException(status_code=409, detail=why)
-    logger.info("fleet api: own answer to %s — %d answer(s), %d taught", qr._safe_id(call_id)[-12:],
-                len(body.answers), len(items))
+    logger.info("fleet api: own answer to %s — %d answer(s), %d taught, %d rule(s)",
+                qr._safe_id(call_id)[-12:], len(body.answers), len(items),
+                len((remember_payload or {}).get("rules") or []))
     if items:
         taught = rt.teach_rules(call_id, str(waiting.get("cwd") or ""), items).as_dict()
     return {"answered": True, "count": len(body.answers), "teach": taught}

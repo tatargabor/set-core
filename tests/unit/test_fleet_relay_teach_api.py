@@ -284,3 +284,260 @@ def test_detail_shows_every_citation_with_its_class_line_and_verdict(world):
     assert first["source"] == "decision" and first["path"] == "CLAUDE.md" and first["line"] == 2
     assert first["in_tree"] is True and first["checked"] is True
     assert second["source"] == "operator" and second["checked"] is False
+
+
+# --------------------------------------------------------------------------- relay-permission-remember
+
+NPM = {"toolName": "Bash", "ruleContent": "npm test"}
+
+
+def remember(world, tool="Bash", rules=None):
+    """The hook's sidecar for a waiting permission prompt (what `permission()` writes)."""
+    qr.write_remember(CID, tool, [NPM] if rules is None else rules, world / "state")
+
+
+def answer_written(world):
+    path = qr.answer_file(world / "state" / "answers", CID, "Q1")
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def allow(rules):
+    from set_orch.api import fleet_relay_teach as api
+    return api.AnswerBody(answers=["Allow"], remember=api.RememberBody(rules=rules))
+
+
+def test_detail_of_a_permission_prompt_carries_the_kept_rules(world):
+    """AC-5, the data half: the detail's remember_rules is what fills the panel's input."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    assert api.question_relay_detail(CID)["remember_rules"] == [NPM]
+
+
+def test_detail_of_a_permission_prompt_without_kept_rules(world):
+    """AC-6, the data half: no kept rule reads as an empty list; an ordinary question has no field."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    assert api.question_relay_detail(CID)["remember_rules"] == []
+    wait(world)  # an ordinary question
+    assert "remember_rules" not in api.question_relay_detail(CID)
+
+
+def test_the_suggestion_as_it_came(world):
+    """AC-9: the kept rule unchanged is written with the answer."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    assert api.question_relay_answer(CID, allow([NPM]))["answered"] is True
+    assert answer_written(world) == {"valasz": "Allow", "remember": {"rules": [NPM]}, "via": qr.REMEMBER_VIA}
+
+
+def test_an_edited_rule_for_the_same_tool(world):
+    """AC-10."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    rule = {"toolName": "Bash", "ruleContent": "cat > /tmp/*"}
+    api.question_relay_answer(CID, allow([rule]))
+    assert answer_written(world)["remember"] == {"rules": [rule]}
+
+
+def test_a_rule_for_another_tool(world):
+    """AC-11: a rule naming another tool than the prompt's is refused, nothing written."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow([{"toolName": "Write", "ruleContent": "/etc/*"}]))
+    assert refused.value.status_code == 422 and refused.value.detail == "rule-tool"
+    assert answer_written(world) is None
+
+
+@pytest.mark.parametrize("rule", [{"toolName": "Bash", "ruleContent": ""},
+                                  {"toolName": "Bash", "ruleContent": "*"},
+                                  {"toolName": "Bash", "ruleContent": " : ** : "},
+                                  {"toolName": "Bash"}])
+def test_a_rule_that_allows_every_bash_command(world, rule):
+    """AC-12: `Bash`, `Bash()` and `Bash(*)` — none a kept rule — are refused."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow([rule]))
+    assert refused.value.status_code == 422 and refused.value.detail == "rule-too-broad"
+    assert answer_written(world) is None
+
+
+def test_a_rule_with_deny(world):
+    """AC-13."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, api.AnswerBody(
+            answers=["Deny"], remember=api.RememberBody(rules=[NPM])))
+    assert refused.value.status_code == 422 and refused.value.detail == "rule-not-allow"
+    assert answer_written(world) is None
+
+
+def test_a_rule_on_an_ordinary_question(world):
+    """AC-14."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world)
+    remember(world)
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow([NPM]))
+    assert refused.value.status_code == 422 and refused.value.detail == "rule-not-permission"
+    assert answer_written(world) is None
+
+
+@pytest.mark.parametrize("rules,count_word", [([], "rule-count"),
+                                             ([NPM] * 9, "rule-count"),
+                                             ([{"toolName": "Bad Tool", "ruleContent": "x"}], "rule-shape"),
+                                             ([{"toolName": "Bash", "ruleContent": 5}], "rule-shape"),
+                                             (["Bash(npm test)"], "rule-shape"),
+                                             ([{"toolName": "B", "ruleContent": "x" * 2001}], "rule-shape")])
+def test_a_rule_out_of_shape_or_count_is_refused(world, rules, count_word):
+    """The fixed reason words of the shared check; a 422 writes no answer file."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow(rules))
+    assert refused.value.status_code == 422 and refused.value.detail == count_word
+    assert answer_written(world) is None
+
+
+def test_the_hook_reads_what_the_route_wrote(world):
+    """The route's answer file, read back the way the hook's `wait_one` reads it."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    api.question_relay_answer(CID, allow([NPM]))
+    got = qr.read_answer(world / "state" / "answers", CID, "Q1")
+    assert got["rules"] == [NPM] and got["by"] is None and got["via"] == qr.REMEMBER_VIA
+    assert qr.check_rules(got["rules"], "Bash", [NPM]) is None
+
+
+# --------------------------------------------------------------------------- remember: the review round
+
+@pytest.mark.parametrize("tool,rule", [
+    ("Write", {"toolName": "Write", "ruleContent": ""}),
+    ("Write", {"toolName": "Write"}),
+    ("Write", {"toolName": "Write", "ruleContent": "*"}),
+    ("Edit", {"toolName": "Edit", "ruleContent": "**"}),
+    ("Read", {"toolName": "Read", "ruleContent": " : "})])
+def test_a_rule_that_covers_every_call_of_any_tool(world, tool, rule):
+    """C: the breadth refusal is not Bash-only."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world, tool=tool, rules=[])
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow([rule]))
+    assert refused.value.status_code == 422 and refused.value.detail == "rule-too-broad"
+    assert answer_written(world) is None
+
+
+def test_an_edited_rule_with_a_line_break_is_refused(world):
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow([{"toolName": "Bash", "ruleContent": "echo a\nrm b"}]))
+    assert refused.value.status_code == 422 and refused.value.detail == "rule-shape"
+    assert answer_written(world) is None
+
+
+def test_a_kept_rule_with_a_line_break_is_sent_as_it_came(world):
+    from set_orch.api import fleet_relay_teach as api
+    kept = {"toolName": "Bash", "ruleContent": "echo a\nrm b"}
+    wait(world, kind="permission")
+    remember(world, rules=[kept])
+    api.question_relay_answer(CID, allow([kept]))
+    assert answer_written(world)["remember"] == {"rules": [kept]}
+
+
+@pytest.mark.parametrize("sidecar", ["absent", "no-tool", "unreadable"])
+def test_a_rule_the_route_cannot_check_is_refused(world, sidecar):
+    """D: without the prompt's tool name nothing is written and the panel hears rule-unavailable."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    if sidecar == "no-tool":
+        qr.write_remember(CID, "", [NPM], world / "state")
+    elif sidecar == "unreadable":
+        path = qr.remember_path(CID, world / "state")
+        path.parent.mkdir(parents=True)
+        path.write_text("not json")
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow([NPM]))
+    assert refused.value.status_code == 422 and refused.value.detail == "rule-unavailable"
+    assert answer_written(world) is None
+
+
+def test_a_tampered_sidecar_does_not_break_the_route(world):
+    """E: odd values in the sidecar are dropped on read; the route answers, never a 500."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    path = qr.remember_path(CID, world / "state")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"tool": ["x"], "rules": [
+        {"toolName": {"a": 1}}, 5, {"toolName": "Bash", "ruleContent": "npm test"}]}))
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow([NPM]))
+    assert refused.value.detail == "rule-unavailable"  # the tool in the sidecar is not a string: unchecked
+    path.write_text(json.dumps({"tool": "Bash", "rules": [
+        {"toolName": {"a": 1}}, 5, {"toolName": "Bash", "ruleContent": "npm test"}]}))
+    assert api.question_relay_detail(CID)["remember_rules"] == [NPM]
+    assert api.question_relay_answer(CID, allow([NPM]))["answered"] is True
+    assert qr.check_rules([NPM], "Bash", [{"toolName": {"a": 1}}, 5, [1]]) is None
+
+
+def test_the_answer_file_carries_the_routes_mark_and_is_private(world):
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    api.question_relay_answer(CID, allow([NPM]))
+    path = qr.answer_file(world / "state" / "answers", CID, "Q1")
+    assert json.loads(path.read_text())["via"] == "fleet-api"
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+# --------------------------------------------------------------------------- remember: review round 2
+
+def test_a_rule_never_lands_on_the_prompt_that_took_the_session_meanwhile(world, monkeypatch):
+    """The route checks call A's rules; the session moves to prompt B before the write.
+
+    Nothing may be written for B: the operator never saw it, and an Allow + rule there would
+    store a standing permission for a command nobody read.
+    """
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember(world)
+    other = "relay-47f1763f-ffffffffffff"
+    real_check = qr.check_rules
+
+    def check_then_the_session_moves_on(*args, **kwargs):
+        verdict = real_check(*args, **kwargs)
+        wait(world, kind="permission", id=other)  # the same session, its next prompt
+        return verdict
+
+    monkeypatch.setattr(qr, "check_rules", check_then_the_session_moves_on)
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow([NPM]))
+    assert refused.value.status_code == 409
+    assert answer_written(world) is None
+    assert not qr.answer_file(world / "state" / "answers", other, "Q1").exists()
+
+
+def test_a_plain_allow_does_not_land_on_another_prompt_either(world, monkeypatch):
+    from set_orch.api import fleet_relay_teach as api
+    from set_orch.fleet import relay_teach as rt
+    wait(world, kind="permission")
+    other = "relay-47f1763f-ffffffffffff"
+    seen = rt.find_waiting(CID, world / "state")
+    wait(world, kind="permission", id=other)
+    monkeypatch.setattr(rt, "find_waiting", lambda call_id, base=None: seen)
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, api.AnswerBody(answers=["Allow"]))
+    assert refused.value.status_code == 409
+    assert not qr.answer_file(world / "state" / "answers", other, "Q1").exists()

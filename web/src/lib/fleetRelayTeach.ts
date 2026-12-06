@@ -50,6 +50,16 @@ export interface DetailQuestion {
   references: DetailReference[]
 }
 
+/**
+ * A kept permission rule (relay-permission-remember): Claude Code's own suggestion for a
+ * permission prompt, as a tool name and the specifier that narrows it (`ruleContent` may be
+ * an empty string — a rule for the whole tool).
+ */
+export interface RememberRule {
+  toolName: string
+  ruleContent: string
+}
+
 export interface RelayDetail {
   id: string
   project: string | null
@@ -62,6 +72,8 @@ export interface RelayDetail {
   waits_for: 'answer' | 'countdown' | 'release' | string
   decider: { state: string | null; method: string | null; seconds_left: number | null; questions: DetailQuestion[] } | null
   teach: { allowed: boolean; reason: string; prefill: string }
+  /** relay-permission-remember: the kept rules of a waiting permission prompt (absent = none). */
+  remember_rules?: RememberRule[]
 }
 
 export interface TeachResult {
@@ -74,6 +86,13 @@ export interface TeachResult {
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '')
+/** relay-permission-remember: tolerant of a missing field or an entry that is not two strings. */
+const parseRememberRules = (v: unknown): RememberRule[] =>
+  Array.isArray(v)
+    ? v.filter((r): r is RememberRule => !!r && typeof r === 'object'
+      && typeof (r as Record<string, unknown>).toolName === 'string'
+      && typeof (r as Record<string, unknown>).ruleContent === 'string')
+    : []
 const strOrNull = (v: unknown): string | null => (typeof v === 'string' ? v : null)
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 
@@ -124,6 +143,7 @@ export function parseDetail(d: unknown): RelayDetail | null {
       })),
     } : null,
     teach: { allowed: t.allowed === true, reason: str(t.reason), prefill: str(t.prefill) },
+    remember_rules: parseRememberRules(o.remember_rules),
   }
 }
 

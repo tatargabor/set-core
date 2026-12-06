@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  answerable, boardChoices, composeAnswer, composeMulti, oneClick, PERMISSION_ANSWERS, permissionButtons, readyToSend, rowStatus, statusCounts, taughtLine, verdictSentence,
+  answerable, boardChoices, composeAnswer, composeMulti, keptRules, oneClick, parseRules, PERMISSION_ANSWERS,
+  permissionButtons, readyToSend, rememberDisabled, rememberRefusal, rowStatus, ruleText, rulesReadOnly, statusCounts,
+  taughtLine, verdictSentence,
 } from '../../src/lib/fleetRelayBoard'
 import type { WaitingQuestion } from '../../src/lib/fleetRelay'
-import { parseDetail, type DetailQuestion } from '../../src/lib/fleetRelayTeach'
+import { parseDetail, type DetailQuestion, type RememberRule } from '../../src/lib/fleetRelayTeach'
 
 const q = (over: Partial<DetailQuestion> = {}): DetailQuestion => ({
   key: 'Q1', question: 'Melyik menjen előbb?', options: ['Előbb a devauth-os felvétel', 'Előbb a UNAS (Recommended)'],
@@ -201,5 +203,86 @@ describe('fleet-relay-board: a multi-select question is collected, not sent by t
     expect(readyToSend([composeMulti([], ['A'], '')], 1)).toBe(false)
     expect(readyToSend([composeMulti(['A'], ['A'], '')], 1)).toBe(true)
     expect(readyToSend([composeMulti([], ['A'], 'note')], 1)).toBe(true)
+  })
+})
+
+describe('relay-permission-remember: the rule text and its checks', () => {
+  const pair = (toolName: string, ruleContent: string): RememberRule => ({ toolName, ruleContent })
+
+  it('ruleText writes Tool(specifier), a bare Tool for an empty specifier, one rule per line', () => {
+    expect(ruleText([pair('Bash', 'npm test')])).toBe('Bash(npm test)')
+    expect(ruleText([pair('WebFetch', '')])).toBe('WebFetch')
+    expect(ruleText([pair('Bash', 'npm test'), pair('Write', '/tmp/*'), pair('Bash', '')]))
+      .toBe('Bash(npm test)\nWrite(/tmp/*)\nBash')
+  })
+
+  it('parseRules reads a bare tool and a Tool(specifier); blank lines are ignored; the specifier keeps its spaces', () => {
+    expect(parseRules('Bash')).toEqual({ rules: [pair('Bash', '')], error: '' })
+    expect(parseRules('  Bash(npm test)  ')).toEqual({ rules: [pair('Bash', 'npm test')], error: '' })
+    expect(parseRules('Bash( npm test )')).toEqual({ rules: [pair('Bash', ' npm test ')], error: '' })
+    expect(parseRules('\nBash(npm test)\n\r\n\nWrite(/etc/*)\n'))
+      .toEqual({ rules: [pair('Bash', 'npm test'), pair('Write', '/etc/*')], error: '' })
+  })
+
+  it('round trip: parseRules(ruleText(rules)) keeps specifiers with brackets, quotes and spaces', () => {
+    const rules = [
+      pair('Bash', 'echo "(a)"'),
+      pair('Bash', 'cat > /tmp/* # "quoted" (nested)'),
+      pair('WebFetch', ''),
+      pair('Bash', 'npm test'),
+    ]
+    expect(parseRules(ruleText(rules))).toEqual({ rules, error: '' })
+  })
+
+  it('each malformed line is an error naming its line number', () => {
+    expect(parseRules('Bash(npm test) extra')).toEqual({ rules: [], error: 'Line 1: text after the closing ")"' })
+    expect(parseRules('(npm test)')).toEqual({ rules: [], error: 'Line 1: no tool name before "("' })
+    expect(parseRules('Bash(npm test')).toEqual({ rules: [], error: 'Line 1: "(" without a closing ")"' })
+    expect(parseRules('Bash(npm test)\n\nWrite(/tmp/*)\nBash(echo "("'))
+      .toEqual({ rules: [], error: 'Line 4: "(" without a closing ")"' })
+  })
+
+  it('a kept specifier with a line break makes the input read-only', () => {
+    expect(rulesReadOnly([pair('Bash', 'a &&\nb')])).toBe(true)
+    expect(rulesReadOnly([pair('Bash', 'a'), pair('Write', 'b\rc')])).toBe(true)
+    expect(rulesReadOnly([pair('Bash', 'npm test')])).toBe(false)
+    expect(rulesReadOnly([])).toBe(false)
+  })
+
+  it('keptRules drops what is not two strings, and survives a missing or malformed field', () => {
+    expect(keptRules({})).toEqual([])
+    expect(keptRules({ remember_rules: 'nope' })).toEqual([])
+    expect(keptRules({ remember_rules: null })).toEqual([])
+    expect(keptRules({
+      remember_rules: [pair('Bash', 'npm test'), 3, null, { toolName: 'Bash' }, { toolName: 1, ruleContent: 'x' }, ['Bash', 'x']],
+    })).toEqual([pair('Bash', 'npm test')])
+  })
+
+  it('the detail carries the kept rules through parseDetail, dropping malformed entries', () => {
+    const d = detail([], {
+      kind: 'permission', decider: null,
+      remember_rules: [pair('Bash', 'npm test'), { toolName: 5, ruleContent: 'x' }],
+    })
+    expect(keptRules(d)).toEqual([pair('Bash', 'npm test')])
+    expect(keptRules(detail([], { kind: 'permission', decider: null }))).toEqual([])
+  })
+
+  it('the control is disabled while the text is empty or only blank lines', () => {
+    expect(rememberDisabled('')).toBe(true)
+    expect(rememberDisabled('   ')).toBe(true)
+    expect(rememberDisabled(' \n\n  ')).toBe(true)
+    expect(rememberDisabled('Bash')).toBe(false)
+    expect(rememberDisabled('Bash(npm test)\n')).toBe(false)
+  })
+
+  it('every refusal reason word has its own sentence; an unknown word shows as it came', () => {
+    for (const w of ['rule-count', 'rule-shape', 'rule-tool', 'rule-unavailable', 'rule-too-broad', 'rule-not-allow', 'rule-not-permission']) {
+      const s = rememberRefusal(w)
+      expect(s).not.toBe(w)
+      expect(s.trim().length).toBeGreaterThan(10)
+    }
+    expect(rememberRefusal('rule-not-permission')).toContain('permission prompt')
+    expect(rememberRefusal('rule-not-allow')).toContain('Allow')
+    expect(rememberRefusal('something-new')).toBe('something-new')
   })
 })

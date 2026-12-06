@@ -5,7 +5,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 
 import FleetRelayBoard from '../../src/components/FleetRelayBoard'
 import type { WaitingQuestion } from '../../src/lib/fleetRelay'
@@ -97,5 +97,232 @@ describe('FleetRelayBoard multi-select (B-273)', () => {
     fireEvent.click(a)
     await waitFor(() => expect(posts.length).toBe(1))
     expect(posts[0].body).toEqual({ answers: ['A jelenlegi'], teach: [] })
+  })
+})
+
+describe('FleetRelayBoard permission remember (relay-permission-remember)', () => {
+  let posts: Array<{ url: string; body: Record<string, unknown> }>
+  /** The kept rules the detail carries; `undefined` = the key is absent (an older server). */
+  let rules: Array<{ toolName: string; ruleContent: string }> | undefined
+  let release: boolean
+  let answerStatus: number
+  let answerDetail: unknown
+
+  const permissionDetail = () => ({
+    id: 'relay-abc12345-deadbeef', session_id: 'sess-1', project: 'proj', root: null, kind: 'permission', questions: 0,
+    seconds: 42, release_requested: release, waits_for: 'answer', decider: null,
+    teach: { allowed: false, reason: 'a permission prompt', prefill: '' },
+    ...(rules === undefined ? {} : { remember_rules: rules }),
+  })
+  /** Another waiting call, an ordinary question the decider has no record of. */
+  const otherDetail = {
+    id: 'relay-ffff0000-12345678', session_id: 'sess-2', project: 'proj', root: null, kind: 'question', questions: 0,
+    seconds: 10, release_requested: false, waits_for: 'answer', decider: null,
+    teach: { allowed: false, reason: '', prefill: '' },
+  }
+
+  beforeEach(() => {
+    posts = []
+    rules = [{ toolName: 'Bash', ruleContent: 'npm test' }]
+    release = false
+    answerStatus = 200
+    answerDetail = null
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/detail'))
+        return new Response(JSON.stringify(String(url).includes('relay-ffff0000') ? otherDetail : permissionDetail()), { status: 200 })
+      posts.push({ url: String(url), body: JSON.parse(String(init?.body ?? '{}')) })
+      return answerStatus === 200
+        ? new Response(JSON.stringify({ answered: true, count: 1, teach: null }), { status: 200 })
+        : new Response(JSON.stringify({ detail: answerDetail }), { status: answerStatus })
+    }))
+  })
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  /** Wait until the permission row's detail was read `n` times and each answer was applied. */
+  const permDetailRead = async (n: number) => {
+    const reads = () => (fetch as unknown as { mock: { calls: unknown[][]; results: { value: Promise<unknown> }[] } }).mock
+    const mine = () => reads().calls.map((c, i) => ({ url: String(c[0]), i }))
+      .filter(c => c.url.endsWith('/detail') && c.url.includes('relay-abc12345'))
+    await waitFor(() => expect(mine().length).toBeGreaterThanOrEqual(n))
+    await act(async () => {
+      await Promise.all(mine().map(c => reads().results[c.i].value))
+      await new Promise(r => setTimeout(r, 0))
+    })
+  }
+
+  const row = async () => {
+    const view = render(<FleetRelayBoard waiting={[waiting({ kind: 'permission' })]} busy={false} decideBound={120}
+                                          onRelease={() => {}} onAnswered={() => {}} />)
+    await waitFor(() => expect(view.getByRole('button', { name: 'Allow' })).toBeTruthy())
+    return view
+  }
+
+  it('a row with a suggestion: the input holds Bash(npm test) and the control is enabled', async () => {
+    const view = await row()
+    const input = view.getByLabelText('Permission rule to remember') as HTMLTextAreaElement
+    expect(input.value).toBe('Bash(npm test)')
+    expect(input.getAttribute('placeholder')).toBe('Bash(npm test:*)')
+    expect(input.readOnly).toBe(false)
+    const btn = view.getByRole('button', { name: 'Allow + remember' }) as HTMLButtonElement
+    expect(btn.disabled).toBe(false)
+    expect(view.getByText(/Claude Code is asked to store the rule in the project's local settings/)).toBeTruthy()
+    expect(view.getByRole('button', { name: 'Deny' })).toBeTruthy()
+  })
+
+  it('a row without a suggestion: the input is empty, the control disabled until a rule is typed', async () => {
+    rules = undefined
+    const view = await row()
+    const input = view.getByLabelText('Permission rule to remember') as HTMLTextAreaElement
+    expect(input.value).toBe('')
+    const btn = view.getByRole('button', { name: 'Allow + remember' }) as HTMLButtonElement
+    expect(btn.disabled).toBe(true)
+    fireEvent.change(input, { target: { value: 'Bash(npm run build)' } })
+    expect(btn.disabled).toBe(false)
+  })
+
+  it('plain Allow sends exactly today\'s body: no remember key even though the input holds a rule', async () => {
+    const view = await row()
+    expect((view.getByLabelText('Permission rule to remember') as HTMLTextAreaElement).value).toBe('Bash(npm test)')
+    fireEvent.click(view.getByRole('button', { name: 'Allow' }))
+    await waitFor(() => expect(posts.length).toBe(1))
+    expect(posts[0].body).toEqual({ answers: ['Allow'], teach: [] })
+    expect(Object.keys(posts[0].body)).not.toContain('remember')
+  })
+
+  it('handed back to the terminal: neither the input nor the control shows', async () => {
+    release = true
+    const view = render(<FleetRelayBoard waiting={[waiting({ kind: 'permission', release_requested: true })]} busy={false}
+                                         decideBound={120} onRelease={() => {}} onAnswered={() => {}} />)
+    // Wait for the detail itself: words that are on the row before it loads would let the
+    // three negatives below pass on a row that has not got its detail yet.
+    await permDetailRead(1)
+    expect(view.queryByLabelText('Permission rule to remember')).toBeNull()
+    expect(view.queryByRole('button', { name: 'Allow + remember' })).toBeNull()
+    expect(view.queryByRole('button', { name: 'Allow' })).toBeNull()
+  })
+
+  it('Allow + remember sends the exact body with the parsed rule', async () => {
+    const view = await row()
+    fireEvent.change(view.getByLabelText('Permission rule to remember'), { target: { value: 'Bash(npm test)\nBash(npm run build)' } })
+    fireEvent.click(view.getByRole('button', { name: 'Allow + remember' }))
+    await waitFor(() => expect(posts.length).toBe(1))
+    expect(posts[0].body).toEqual({
+      answers: ['Allow'], teach: [],
+      remember: { rules: [{ toolName: 'Bash', ruleContent: 'npm test' }, { toolName: 'Bash', ruleContent: 'npm run build' }] },
+    })
+  })
+
+  it('a 422 shows the refusal sentence and the row stays answerable', async () => {
+    answerStatus = 422
+    answerDetail = 'rule-tool'
+    const view = await row()
+    fireEvent.click(view.getByRole('button', { name: 'Allow + remember' }))
+    await waitFor(() => expect(view.getByText(/must name the tool this prompt asks for/)).toBeTruthy())
+    expect(posts.length).toBe(1)
+    expect(view.getByRole('button', { name: 'Allow' })).toBeTruthy()          // the row is still answerable
+    expect((view.getByLabelText('Permission rule to remember') as HTMLTextAreaElement).value).toBe('Bash(npm test)')
+  })
+
+  it('a kept specifier with a line break: read-only input, the kept rules sent unchanged', async () => {
+    rules = [{ toolName: 'Bash', ruleContent: 'cat <<EOF\nhello\nEOF' }]
+    const view = await row()
+    const input = view.getByLabelText('Permission rule to remember') as HTMLTextAreaElement
+    expect(input.value).toBe('Bash(cat <<EOF\nhello\nEOF)')
+    expect(input.readOnly).toBe(true)
+    fireEvent.click(view.getByRole('button', { name: 'Allow + remember' }))
+    await waitFor(() => expect(posts.length).toBe(1))
+    expect(posts[0].body).toEqual({
+      answers: ['Allow'], teach: [],
+      remember: { rules: [{ toolName: 'Bash', ruleContent: 'cat <<EOF\nhello\nEOF' }] },
+    })
+  })
+
+  it('a re-read of the detail does not overwrite the typed text', async () => {
+    const permRow = waiting({ kind: 'permission' })
+    const other = waiting({ id: 'relay-ffff0000-12345678', session_id: 'sess-2', kind: 'question' })
+    let waitingList = [permRow]
+    const view = render(<FleetRelayBoard waiting={waitingList} busy={false} decideBound={120}
+                                         onRelease={() => {}} onAnswered={() => {}} />)
+    await waitFor(() => expect(view.getByRole('button', { name: 'Allow' })).toBeTruthy())
+    const input = view.getByLabelText('Permission rule to remember') as HTMLTextAreaElement
+    expect(input.value).toBe('Bash(npm test)')
+    fireEvent.change(input, { target: { value: 'Bash(npm run build)' } })
+    // A new row arrives: every detail is re-read at once, ours with a different suggestion.
+    rules = [{ toolName: 'Bash', ruleContent: 'entirely different' }]
+    waitingList = [permRow, other]
+    view.rerender(<FleetRelayBoard waiting={waitingList} busy={false} decideBound={120}
+                                   onRelease={() => {}} onAnswered={() => {}} />)
+    await permDetailRead(2)
+    expect((view.getByLabelText('Permission rule to remember') as HTMLTextAreaElement).value).toBe('Bash(npm run build)')
+  })
+
+  /** Re-render with a second row, which makes the board read every detail again. */
+  const reread = async (view: ReturnType<typeof render>, n: number) => {
+    view.rerender(<FleetRelayBoard waiting={[waiting({ kind: 'permission' }),
+                                             waiting({ id: 'relay-ffff0000-12345678', session_id: 'sess-2', kind: 'question' })]}
+                                   busy={false} decideBound={120} onRelease={() => {}} onAnswered={() => {}} />)
+    await permDetailRead(n)
+  }
+
+  it('an untouched input follows the detail: a suggestion that arrives later fills it', async () => {
+    rules = []
+    const view = await row()
+    const input = () => view.getByLabelText('Permission rule to remember') as HTMLTextAreaElement
+    expect(input().value).toBe('')
+    rules = [{ toolName: 'Bash', ruleContent: 'npm test' }]
+    await reread(view, 2)
+    expect(input().value).toBe('Bash(npm test)')
+  })
+
+  it('a read-only rule that changed is shown as it now is, and what is sent is what is shown', async () => {
+    rules = [{ toolName: 'Bash', ruleContent: 'cat <<EOF\none\nEOF' }]
+    const view = await row()
+    const input = () => view.getByLabelText('Permission rule to remember') as HTMLTextAreaElement
+    expect(input().value).toBe('Bash(cat <<EOF\none\nEOF)')
+    rules = [{ toolName: 'Bash', ruleContent: 'cat <<EOF\ntwo\nEOF' }]
+    await reread(view, 2)
+    expect(input().readOnly).toBe(true)
+    expect(input().value).toBe('Bash(cat <<EOF\ntwo\nEOF)')
+    fireEvent.click(view.getByRole('button', { name: 'Allow + remember' }))
+    await waitFor(() => expect(posts.length).toBe(1))
+    expect((posts[0].body.remember as { rules: { ruleContent: string }[] }).rules[0].ruleContent).toBe('cat <<EOF\ntwo\nEOF')
+  })
+
+  it('a 422 whose detail is not a reason word says the status, never "[object Object]"', async () => {
+    answerStatus = 422
+    answerDetail = [{ loc: ['body', 'remember'], msg: 'field required' }]
+    const view = await row()
+    fireEvent.click(view.getByRole('button', { name: 'Allow + remember' }))
+    await waitFor(() => expect(view.getByText('Not sent: HTTP 422')).toBeTruthy())
+    expect(view.queryByText(/object Object/)).toBeNull()
+  })
+
+  it('a refusal is taken off the row when the rule is edited', async () => {
+    answerStatus = 422
+    answerDetail = 'rule-too-broad'
+    const view = await row()
+    fireEvent.change(view.getByLabelText('Permission rule to remember'), { target: { value: 'Bash(*)' } })
+    fireEvent.click(view.getByRole('button', { name: 'Allow + remember' }))
+    await waitFor(() => expect(view.getByText(/^Not sent:/)).toBeTruthy())
+    fireEvent.change(view.getByLabelText('Permission rule to remember'), { target: { value: 'Bash(npm test)' } })
+    expect(view.queryByText(/^Not sent:/)).toBeNull()
+    answerStatus = 200
+    fireEvent.click(view.getByRole('button', { name: 'Allow + remember' }))
+    await waitFor(() => expect(view.getByText('Sent: «Allow» with 1 rule to remember')).toBeTruthy())
+  })
+
+  it('plain Allow reports the answer alone', async () => {
+    const view = await row()
+    fireEvent.click(view.getByRole('button', { name: 'Allow' }))
+    await waitFor(() => expect(view.getByText('Sent: «Allow»')).toBeTruthy())
+  })
+
+  it('a malformed line: the error shows on the row and nothing is sent', async () => {
+    const view = await row()
+    fireEvent.change(view.getByLabelText('Permission rule to remember'), { target: { value: 'Bash(npm test) oops' } })
+    fireEvent.click(view.getByRole('button', { name: 'Allow + remember' }))
+    await waitFor(() => expect(view.getByText('Line 1: text after the closing ")"')).toBeTruthy())
+    expect(posts).toEqual([])
+    expect(view.getByRole('button', { name: 'Allow' })).toBeTruthy()
   })
 })

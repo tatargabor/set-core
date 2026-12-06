@@ -68,6 +68,27 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-346 — an answer delivered by session, without the call it was meant for, can land on the session's NEXT prompt
+- **state:** open
+- **reported:** 2026-12-06 by a sonnet review of the relay-permission-remember change (round 3); the race is older than that change.
+- **measured:** by reading, not run. `deliver_answer(session_id, text)` reads the session's CURRENT waiting record and writes to its id. Three callers pass no call id: `rt.teach` (`lib/set_orch/fleet/relay_teach.py`), the automatic writer (`lib/set_orch/fleet/auto_answer_worker.py`, which has the call id in scope) and `lib/set_orch/api/now.py`. The dashboard's answer route passes the call id since relay-permission-remember and is refused with 409 instead.
+- **fail direction:** an answer written for question A answers question B, which nobody judged. No rule can travel this way: only the route writes one, and it names the call.
+- **fixed when:** `deliver_answer` takes the call id, the three callers pass it, and a test replaces the waiting record between a caller's read and the write and asserts nothing is written for the new call
+
+### B-345 — a failed re-read of a relay row's detail takes the row's controls away for up to five seconds
+- **state:** open
+- **reported:** 2026-12-06 by a sonnet review of the relay-permission-remember panel change; the defect is older than that change.
+- **measured:** by reading, not run. `web/src/components/FleetRelayBoard.tsx`: the 5 s read stores the error text in `details[id]` when a detail read fails, so the row's detail is not an object, and everything drawn from it — Allow, Deny, the options, a rule being typed — is unmounted until the next good read. Typed text survives in state; the focus does not.
+- **fail direction:** a control disappears under the pointer; nothing wrong is sent.
+- **fixed when:** a component test makes the second detail read fail and asserts the row's buttons and the focused input are still there, with the failure said on the row
+
+### B-344 — the relay board keeps ONE "sending" id for all rows, so a click on a second row re-enables the first row's buttons while its answer is in flight
+- **state:** open
+- **reported:** 2026-12-06 by the same review; older than that change, widened by its second control on a permission row.
+- **measured:** by reading, not run. `web/src/components/FleetRelayBoard.tsx`: `sending` is a single string. Row A in flight sets it to A; a click on row B sets it to B, which enables A's buttons again; A's `finally` then sets it to null and enables B's mid-flight. A second answer to A (Allow after Allow + remember, or Deny after Allow) can then be sent; which one the server acts on was not measured.
+- **fail direction:** a second answer where one was meant; with the new control, an Allow that follows an Allow + remember may arrive without the rule or with it, by order of arrival.
+- **fixed when:** the in-flight state is a set of ids, and a component test holds row A's request open, clicks row B, and asserts row A's buttons stay disabled
+
 ### B-343 — a host list set through the environment is reported `config-unreadable` when the machine config file is damaged, although the list itself was read
 - **state:** open
 - **reported:** 2026-12-06 by a sonnet review of the usage-history-remote-hosts change (round 6 of the backend).

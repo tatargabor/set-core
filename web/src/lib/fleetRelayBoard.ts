@@ -9,7 +9,7 @@
  */
 
 import type { WaitingQuestion } from './fleetRelay'
-import type { DetailQuestion, DetailReference, RelayDetail } from './fleetRelayTeach'
+import type { DetailQuestion, DetailReference, RelayDetail, RememberRule } from './fleetRelayTeach'
 
 export interface BoardChoice {
   /** What is sent — exactly the option text, so the agent sees its own option back. */
@@ -59,6 +59,82 @@ export function permissionButtons(d: RelayDetail): boolean {
 /** Whether the board offers any free answer control (options, text, teach) for the call. */
 export function answerable(d: RelayDetail): boolean {
   return d.kind !== 'permission' && !d.release_requested
+}
+
+// ------------------------------------------------------------------ relay-permission-remember
+//
+// The rule beside Allow (owner, 2026-12-06: „kellene input hogy ezt akkor epitse be al allow
+// utan az adott agent legközelebb ne kerdezzen"). The input holds `permissions.allow`
+// notation, so what the operator reads is what lands in the project's local settings.
+
+/** The input's text: `Tool(specifier)` per rule — a bare `Tool` for an empty specifier, one per line. */
+export function ruleText(rules: readonly RememberRule[]): string {
+  return rules.map(r => (r.ruleContent ? `${r.toolName}(${r.ruleContent})` : r.toolName)).join('\n')
+}
+
+/**
+ * One line read as a rule: `Tool(specifier)` from the FIRST `(` to the LAST `)` (so
+ * `Bash(echo "(a)")` keeps its specifier `echo "(a)"`), or a bare tool name. The line is
+ * trimmed, the specifier is not. Returns the rule or an error naming the line's number.
+ */
+function parseRuleLine(line: string, n: number): RememberRule | string {
+  const t = line.trim()
+  const first = t.indexOf('(')
+  if (first === -1) return { toolName: t, ruleContent: '' }
+  const last = t.lastIndexOf(')')
+  const name = t.slice(0, first).trim()
+  if (!name) return `Line ${n}: no tool name before "("`
+  if (last < first) return `Line ${n}: "(" without a closing ")"`
+  if (t.slice(last + 1)) return `Line ${n}: text after the closing ")"`
+  return { toolName: name, ruleContent: t.slice(first + 1, last) }
+}
+
+/** The input's text as rule pairs, or why it cannot be read — blank lines are ignored. */
+export function parseRules(text: string): { rules: RememberRule[]; error: string } {
+  const out: RememberRule[] = []
+  const lines = text.split(/\r\n|\r|\n/)
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].trim()) continue
+    const r = parseRuleLine(lines[i], i + 1)
+    if (typeof r === 'string') return { rules: [], error: r }
+    out.push(r)
+  }
+  return { rules: out, error: '' }
+}
+
+/** The kept rules of a detail, tolerant of a missing or malformed field (an older server). */
+export function keptRules(detail: { remember_rules?: unknown }): RememberRule[] {
+  const v = detail.remember_rules
+  if (!Array.isArray(v)) return []
+  return v.filter((r): r is RememberRule => !!r && typeof r === 'object'
+    && typeof (r as Record<string, unknown>).toolName === 'string'
+    && typeof (r as Record<string, unknown>).ruleContent === 'string')
+}
+
+/** A kept specifier with a line break: a line is the separator, so such rules are sent as they came. */
+export function rulesReadOnly(rules: readonly RememberRule[]): boolean {
+  return rules.some(r => r.ruleContent.includes('\n') || r.ruleContent.includes('\r'))
+}
+
+/** The Allow + remember control is disabled while the input is empty or only blank lines. */
+export function rememberDisabled(text: string): boolean {
+  return text.trim().length === 0
+}
+
+/** What a 422 reason word of the answer route means, as a sentence on the row. */
+export const REMEMBER_REFUSALS: Record<string, string> = {
+  'rule-count': 'No rule arrived, or more than eight — send one to eight rules.',
+  'rule-shape': 'A rule is malformed: a tool name of letters, digits, "_" and "-" (at most 200 characters), a specifier of at most 2000 characters.',
+  'rule-tool': 'A rule that is not the kept suggestion must name the tool this prompt asks for.',
+  'rule-unavailable': 'No rule can be stored for this prompt: what its hook kept is missing or unreadable. Plain Allow still works.',
+  'rule-too-broad': 'A Bash rule must say what it allows — a bare "Bash", "Bash()" or "Bash(*)" would allow every command.',
+  'rule-not-allow': 'A rule can only be sent together with Allow.',
+  'rule-not-permission': 'A rule can only be sent on a permission prompt.',
+}
+
+/** The sentence for a refusal word; an unknown word shows as it came. */
+export function rememberRefusal(word: string): string {
+  return REMEMBER_REFUSALS[word] ?? word
 }
 
 /** A several-question call is sent once every question holds an answer. */

@@ -31,6 +31,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -349,6 +350,30 @@ def _write_json(path: Path, data: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _write_json_private(path: Path, data: Dict[str, Any]) -> None:
+    """Like `_write_json`, but the file is created with mode 0600 (it holds command text)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A name of its own per write (created 0600, exclusively): two writers of one target —
+    # a double click on the panel — must not truncate each other's temp file.
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(json.dumps(data, indent=1) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        # A write that failed must not leave its temp file: it holds command text.
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 #: What a live relay carrier's command line contains. A carrier missing here has its record
 #: read as orphaned and removed — which the bridge takes as a release and closes the post
 #: mid-wait. B-192: a list of carrier NAMES is a copy held by a different, long-lived
@@ -493,6 +518,21 @@ def _prune_ended(folder: Path, now: float, real: float) -> None:
                 pass
 
 
+def _prune_remember(folder: Path, real: float) -> None:
+    """Drop kept-rule sidecars a day old: the leftovers of a hook that was killed before it
+    could clean up, its temp file (`<id>.json.tmp`) included. A younger file is never
+    touched; never raises."""
+    try:
+        for old in folder.glob("*.json*"):
+            try:
+                if real - old.stat().st_mtime > ENDED_RETENTION_S:
+                    old.unlink()
+            except OSError:
+                continue
+    except Exception as exc:  # never raises over bookkeeping
+        logger.warning("question relay: could not prune kept rules (%s)", type(exc).__name__)
+
+
 def record_ended(call_id: str, base: Optional[Path] = None,
                  wall: Callable[[], float] = time.time) -> None:
     """Record that a call's wait ended — the id and the time ONLY, never any text.
@@ -523,6 +563,7 @@ def record_ended(call_id: str, base: Optional[Path] = None,
             due = True                      # no marker yet: the pass is due
         if due:
             _prune_ended(folder, now, real)
+            _prune_remember(base / "remember", real)
             try:
                 marker.touch()
             except OSError:
@@ -553,6 +594,16 @@ def _clear_waiting(session_id: str, base: Path, record_end: bool = True) -> None
         record = None
     if record_end and isinstance(record, dict) and record.get("id"):
         record_ended(str(record["id"]), base)
+    # relay-permission-remember: the kept suggested rules live exactly as long as the waiting
+    # record — every path that removes the record removes them with it (answered, handed
+    # back, timeout, replaced, orphaned). The id is taken from the record being removed, so
+    # a successor's sidecar is never touched.
+    if isinstance(record, dict) and record.get("id"):
+        try:
+            remember_path(str(record["id"]), base).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("question relay: could not remove the kept rules of %s: %s",
+                           _safe_id(str(record["id"])), type(exc).__name__)
     for path in (waiting_path(session_id, base), release_path(session_id, base)):
         try:
             path.unlink()
@@ -644,6 +695,191 @@ def answer_by(answer_dir: Path, cid: str, key: str) -> Optional[str]:
     return by if isinstance(by, str) and by.strip() else None
 
 
+#: The mark `deliver_answers` writes beside a `remember` it wrote. The hook honours a
+#: `remember` only from a file that carries exactly this, so no other writer of an answer
+#: file (the chat bridge, the automatic writers) can reach the rule path.
+REMEMBER_VIA = "fleet-api"
+
+
+def read_answer(answer_dir: Path, cid: str, key: str) -> Optional[Dict[str, Any]]:
+    """One parse of an answer file: `{"text", "by", "via", "rules"}`, or None without usable text.
+
+    `rules` is the `remember.rules` list, and only when the SAME file carries
+    `via == REMEMBER_VIA` and names no writer (`by`); otherwise None. Loose on purpose: the
+    hook re-checks every entry with `check_rules` before acting on it.
+    """
+    path = answer_file(answer_dir, cid, key)
+    try:
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("question relay: answer %s unreadable: %s", path.name, type(exc).__name__)
+        return None
+    if not isinstance(data, dict):
+        return None
+    value = data.get("valasz")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    by = data.get("by")
+    by = by if isinstance(by, str) and by.strip() else None
+    via = data.get("via")
+    via = via if isinstance(via, str) else None
+    remember = data.get("remember")
+    rules = remember.get("rules") if isinstance(remember, dict) else None
+    if not (isinstance(rules, list) and via == REMEMBER_VIA and by is None):
+        rules = None
+    return {"text": value.strip(), "by": by, "via": via, "rules": rules}
+
+
+# ── the kept permission rules (relay-permission-remember) ──────────────────────────────
+#
+# A relayed permission prompt keeps Claude Code's own suggested allow rule while it waits,
+# so the panel can offer "Allow + remember": the operator allows the call and the rule is
+# stored in the project's local settings by the runtime itself. The rules are command text,
+# so they live in a sidecar of the waiting record — never in the record, which stays free of
+# command text on purpose.
+
+#: At most this many kept rules, and this many accepted by one answer.
+RULES_MAX = 8
+#: A rule's tool name must match this, and its specifier must stay within this many characters.
+RULE_TOOL_RE = re.compile(r"[A-Za-z0-9_-]{1,200}\Z")
+RULE_SPEC_MAX = 2000
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+#: A sidecar bigger than this is not read (8 rules of 2000 characters fit with room to spare).
+REMEMBER_FILE_MAX = 256 * 1024
+
+
+def remember_path(call_id: str, base: Optional[Path] = None) -> Path:
+    return (base or state_dir()) / "remember" / f"{_safe_id(call_id)}.json"
+
+
+def write_remember(call_id: str, tool: str, rules: List[Dict[str, str]],
+                   base: Optional[Path] = None) -> None:
+    """Keep a permission prompt's rules beside its waiting record.
+
+    Written for every permission prompt, kept rules or not: the route that checks an
+    operator-sent rule needs the prompt's own tool name, and the record must not carry it
+    (it names a tool, the sidecar is the per-call folder's business). Removed with the
+    waiting record, on every path. Never raises over bookkeeping.
+    """
+    try:
+        _write_json_private(remember_path(call_id, base), {"tool": str(tool or ""), "rules": rules})
+    except OSError as exc:
+        logger.warning("question relay [%s]: could not keep the suggested rules (%s)",
+                       _safe_id(call_id)[-12:], type(exc).__name__)
+
+
+def read_remember(call_id: str, base: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """The sidecar of a waiting permission prompt, sanitised; None when there is none.
+
+    Returns `{"tool": str, "rules": [...]}`: the tool a string, the rules only the dicts
+    holding a string `toolName` and a string `ruleContent`, at most `RULES_MAX`. The file is
+    the hook's own, but anything else in that folder must not be able to break a reader.
+    Never raises (a directory, a list, a huge or non-JSON file all read as None).
+    """
+    try:
+        path = remember_path(call_id, base)
+        if path.stat().st_size > REMEMBER_FILE_MAX:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # OSError, ValueError, RecursionError, a directory
+        return None
+    if not isinstance(data, dict):
+        return None
+    tool = data.get("tool")
+    raw = data.get("rules")
+    rules: List[Dict[str, str]] = []
+    if isinstance(raw, list):
+        for r in raw:
+            if (isinstance(r, dict) and isinstance(r.get("toolName"), str)
+                    and isinstance(r.get("ruleContent"), str)):
+                rules.append({"toolName": r["toolName"], "ruleContent": r["ruleContent"]})
+                if len(rules) >= RULES_MAX:
+                    break
+    return {"tool": tool if isinstance(tool, str) else "", "rules": rules}
+
+
+def kept_rules(hook_input: Any) -> List[Dict[str, str]]:
+    """The allow rules Claude Code itself suggested for a permission prompt.
+
+    From `permission_suggestions`, the `addRules` entries with behavior `allow` only, as
+    `{"toolName", "ruleContent"}` pairs: at most `RULES_MAX` in all, a rule whose tool name
+    or specifier is not a string dropped, a specifier over `RULE_SPEC_MAX` characters
+    dropped. An absent `ruleContent` key counts as an empty specifier (a rule that names a
+    tool and nothing else); a key that is PRESENT but not a string is dropped — the runtime
+    wrote something it does not stand behind. Anything malformed keeps nothing and never
+    raises: a broken suggestion must not break the relay.
+    """
+    suggestions = hook_input.get("permission_suggestions") if isinstance(hook_input, dict) else None
+    if not isinstance(suggestions, list):
+        return []
+    out: List[Dict[str, str]] = []
+    for entry in suggestions:
+        if not isinstance(entry, dict) or entry.get("type") != "addRules" or entry.get("behavior") != "allow":
+            continue  # entries of any other kind (a mode change, a directory grant) are not kept
+        rules = entry.get("rules")
+        if not isinstance(rules, list):
+            continue
+        for rule in rules:
+            if len(out) >= RULES_MAX:
+                break
+            if not isinstance(rule, dict):
+                continue
+            name = rule.get("toolName")
+            if not isinstance(name, str):
+                continue
+            if "ruleContent" in rule:
+                content = rule["ruleContent"]
+                if not isinstance(content, str):
+                    continue
+            else:
+                content = ""
+            if len(content) > RULE_SPEC_MAX:
+                continue
+            out.append({"toolName": name, "ruleContent": content})
+    return out
+
+
+def check_rules(rules: Any, tool: str, kept: Any) -> Optional[str]:
+    """Whether an answer's rules may be sent to the runtime; None when every one passes.
+
+    The one check the route and the hook share, returning a fixed reason word the panel can
+    show: `rule-count` (not 1..8 rules), `rule-shape` (a rule that is not two strings, a
+    tool name outside `[A-Za-z0-9_-]{1,200}`, a specifier over 2000 characters, a control character in an edited specifier), `rule-tool`
+    (a rule naming a tool other than the prompt's), `rule-too-broad` (a rule, for any tool, whose
+    specifier is empty or made only of `*`, `:` and spaces). A rule equal to a kept rule
+    character for character is what the terminal's own dialog would have stored, so it
+    passes the tool and breadth checks — the shape check still applies to it.
+    """
+    if not isinstance(rules, list) or not (1 <= len(rules) <= RULES_MAX):
+        return "rule-count"
+    kept_pairs = set()
+    if isinstance(kept, list):
+        for r in kept:
+            if (isinstance(r, dict) and isinstance(r.get("toolName"), str)
+                    and isinstance(r.get("ruleContent"), str)):
+                kept_pairs.add((r["toolName"], r["ruleContent"]))
+    for rule in rules:
+        if not isinstance(rule, dict):
+            return "rule-shape"
+        name = rule.get("toolName")
+        if not isinstance(name, str) or not RULE_TOOL_RE.match(name):
+            return "rule-shape"
+        content = rule["ruleContent"] if "ruleContent" in rule else ""
+        if not isinstance(content, str) or len(content) > RULE_SPEC_MAX:
+            return "rule-shape"
+        if (name, content) in kept_pairs:
+            continue  # as the terminal's own dialog would have stored it, line breaks included
+        if _CONTROL_RE.search(content):
+            return "rule-shape"
+        if isinstance(tool, str) and tool and name != tool:
+            return "rule-tool"
+        if not content.strip("*: "):
+            return "rule-too-broad"
+    return None
+
+
 def collect_answers(answer_dir: Path, cid: str, count: int) -> List[Optional[str]]:
     """Each question's answer text, or None where it has not arrived (or is unreadable/empty)."""
     out: List[Optional[str]] = []
@@ -691,7 +927,9 @@ def waiting_record(session_id: str, base: Optional[Path] = None) -> Optional[Dic
     return None
 
 
-def deliver_answers(session_id: str, texts: List[str], base: Optional[Path] = None) -> Optional[str]:
+def deliver_answers(session_id: str, texts: List[str], base: Optional[Path] = None,
+                    remember: Optional[Dict[str, Any]] = None,
+                    call_id: Optional[str] = None) -> Optional[str]:
     """Answer a waiting call — every question of it — through the relay's own answer store.
 
     The same files the chat bridge writes (`answers/<id>__Q<n>.json`, `{"valasz": …}`): the
@@ -700,12 +938,25 @@ def deliver_answers(session_id: str, texts: List[str], base: Optional[Path] = No
     applies. (The free-text route refuses a permission prompt itself; the send button's
     one-click Allow/Deny comes through here and stays allowed.) Logs carry the session and
     the count, never the text.
+
+    `remember` (relay-permission-remember) is the rules an Allow + remember answer carries,
+    written beside `valasz` for a PERMISSION call only — the caller has already checked them;
+    this guard keeps a rule out of any other kind of answer whatever called this.
+
+    `call_id` is the call the caller looked at. The record is read again here, and a session
+    can have moved to its NEXT prompt between the caller's check and this write: without the
+    comparison a rule checked against one prompt would be stored for another, which nobody
+    saw. A caller that names the call gets a refusal instead.
     """
     record = waiting_record(session_id, base)
     if record is None:
         return "no relayed question is waiting for that agent"
+    if call_id is not None and str(record.get("id") or "") != call_id:
+        return "the agent has moved on to another question"
     if record.get("release_requested"):
         return "the question was already handed back to the terminal"
+    if remember is not None and record.get("kind") != KIND_PERMISSION:
+        return "only a permission prompt can be answered with a rule"
     count = int(record.get("questions") or 0)
     cleaned = [t.strip() for t in texts if isinstance(t, str)]
     if count != len(cleaned):
@@ -717,7 +968,15 @@ def deliver_answers(session_id: str, texts: List[str], base: Optional[Path] = No
         return "nothing to deliver"
     answer_dir = (base or state_dir()) / "answers"
     for i, text in enumerate(cleaned, start=1):
-        _write_json(answer_file(answer_dir, cid, f"Q{i}"), {"valasz": text})
+        payload: Dict[str, Any] = {"valasz": text}
+        if remember is not None:
+            # The positive mark: the hook honours `remember` only from a file that says it
+            # came through this route. The file holds command text, so it is private.
+            payload["remember"] = remember
+            payload["via"] = REMEMBER_VIA
+            _write_json_private(answer_file(answer_dir, cid, f"Q{i}"), payload)
+        else:
+            _write_json(answer_file(answer_dir, cid, f"Q{i}"), payload)
     logger.info("question relay [%s]: %d answer(s) handed over from the fleet (%s)",
                 _safe_id(session_id)[:8], count, cid)
     return None
@@ -1387,10 +1646,15 @@ def wait_one(record: Dict[str, Any], *, get: Getter, clock: Callable[[], float],
         if reason:
             logger.info("question relay %s [%s]: %s; released", kind, sid, reason)
             return None
-        text = collect_answers(answer_dir, cid, 1)[0]
+        answer = read_answer(answer_dir, cid, "Q1")
+        text = answer["text"] if answer is not None else None
         if text is not None:
             if note is not None:
-                note["by"] = answer_by(answer_dir, cid, "Q1")
+                # One parse decides everything: who wrote the answer and what rules it carries
+                # come from the same read as its text. `remember` is None unless the file
+                # carries the route's mark (relay-permission-remember).
+                note["by"] = answer["by"]
+                note["remember"] = answer["rules"]
             answer_file(answer_dir, cid, "Q1").unlink(missing_ok=True)
             reason = stale()
             if reason:
@@ -1572,11 +1836,40 @@ def permission_question(project: str, sid: str, hook_input: Dict[str, Any],
     return "\n".join(lines)
 
 
-def permission_output(text: str) -> Dict[str, Any]:
-    """Fail closed: only the literal Allow option allows."""
+def permission_output(text: str, *, cid: str = "", tool: str = "", by: Optional[str] = None,
+                      remember: Optional[List[Any]] = None,
+                      kept: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
+    """Fail closed: only the literal Allow option allows.
+
+    With `remember` (relay-permission-remember): an Allow that names no writer (`by` empty —
+    every automatic writer names itself) and whose rules pass `check_rules` carries one
+    permission update, so the runtime stores the rules in the project's local settings and
+    stops asking for the calls they cover. A refused rule keeps the plain Allow and logs a
+    warning with the reason word only — never the rule's text, which is command text. Deny
+    and any other answer never carry an update, whatever the answer file holds. Without
+    `remember` the decision is byte-for-byte what it was before.
+    """
     answer = text.strip()
     if answer == PERMISSION_OPTIONS[0]:
         decision: Dict[str, Any] = {"behavior": "allow"}
+        if isinstance(remember, list) and remember and not (by or "").strip():
+            try:
+                reason = check_rules(remember, tool, kept or [])
+                if reason is None:
+                    update = [{
+                        "type": "addRules",
+                        "rules": [{"toolName": r["toolName"], "ruleContent": r.get("ruleContent", "")}
+                                  for r in remember],
+                        "behavior": "allow", "destination": "localSettings"}]
+                    logger.info("question relay permission [%s]: allow with %d remembered rule(s)",
+                                _safe_id(cid)[-12:] or "-", len(remember))
+                    decision["updatedPermissions"] = update
+                else:
+                    logger.warning("question relay permission [%s]: remembered rule refused (%s); "
+                                   "allowed without a rule", _safe_id(cid)[-12:] or "-", reason)
+            except Exception as exc:  # the hook runs on every prompt: odd input is a plain Allow
+                logger.warning("question relay permission [%s]: remembered rule unusable (%s); "
+                               "allowed without a rule", _safe_id(cid)[-12:] or "-", type(exc).__name__)
     elif answer == PERMISSION_OPTIONS[1]:
         decision = {"behavior": "deny", "message": "The owner denied this from the relay channel."}
     else:
@@ -1622,7 +1915,6 @@ def permission(hook_input: Dict[str, Any], *,
                            project_name=lambda _cwd: project, wall=wall, base=base)
     if record is None:
         return None
-
     def stale() -> Optional[str]:
         if resolved_calls(read_entries(transcript), str(tool), tool_input) - baseline:
             return "answered in the terminal first"
@@ -1631,7 +1923,19 @@ def permission(hook_input: Dict[str, Any], *,
     # The record exists from here on, so the `finally:` must open HERE. Measured 2026-12-05 on a
     # slower host: a signal during the verdict pass (its first import is slow on a cold tree)
     # raised SystemExit before the old `try:` around the wait and left the record behind.
+    note: Dict[str, Any] = {}
+    kept: List[Dict[str, str]] = []
     try:
+        try:
+            # relay-permission-remember: keep the runtime's own suggested allow rules beside
+            # the record (the record itself stays free of command text). Bookkeeping only:
+            # whatever fails here, the prompt is relayed exactly as before.
+            kept = kept_rules(hook_input)
+            write_remember(str(record.get("id")), str(tool), kept, base)
+        except Exception as exc:
+            kept = []
+            logger.warning("question relay permission [%s]: kept rules unavailable (%s)",
+                           sid, type(exc).__name__)
         try:  # the verdict pass may only ADD an Allow; any failure of its own leaves the human
             from . import permission_verdict
             command = _text(tool_input.get("command")) if isinstance(tool_input, dict) \
@@ -1641,7 +1945,17 @@ def permission(hook_input: Dict[str, Any], *,
         except Exception as exc:
             logger.warning("question relay permission [%s]: verdict pass failed (%s); left to the human",
                            sid, type(exc).__name__)
-        text = wait_one(record, get=get, clock=clock, sleep=sleep, base=base, stale=stale)
+        text = wait_one(record, get=get, clock=clock, sleep=sleep, base=base, stale=stale, note=note)
     finally:
         clear_own(record, base)
-    return permission_output(text) if text is not None else None
+        # The sidecar never outlives its call, whether or not the waiting record is still
+        # this hook's own. The id is unique per call, so this cannot be another call's.
+        try:
+            remember_path(str(record.get("id")), base).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("question relay permission [%s]: could not remove the kept rules (%s)",
+                           sid, type(exc).__name__)
+    if text is None:
+        return None
+    return permission_output(text, cid=str(record.get("id")), tool=str(tool),
+                             by=note.get("by"), remember=note.get("remember"), kept=kept)

@@ -26,7 +26,9 @@ this is the person answering. Logs SHALL carry the call id and counts only, neve
 
 ### Requirement: The relay board answers a permission prompt with Allow or Deny
 On a permission prompt that was not handed back to the terminal, the relay board SHALL show
-exactly two controls, **Allow** and **Deny**, and no option, free-text or teach control. One
+the two answer controls **Allow** and **Deny**, and no option, free-text or teach control; the
+rule input and the **Allow + remember** control of `relay-permission-remember` stand beside
+them and are that capability's. One
 click SHALL send that word at once as the operator's own answer and the row SHALL report it as
 sent. The row's status SHALL keep saying the prompt is never answered automatically.
 

@@ -20,7 +20,10 @@ suggestion entries whose type is `addRules` and whose behavior is `allow`, as to
 specifier pairs. It SHALL keep at most 8 rules and SHALL drop a rule whose tool name or specifier
 is not a string or whose specifier is longer than 2000 characters. Entries of any other type
 SHALL NOT be kept. What was kept SHALL be removed when the waiting record is removed, on every
-path. A payload without suggestions SHALL be relayed exactly as before.
+path, and when the hook that kept it ends, whether or not the waiting record is still its own;
+what a killed hook left behind, a temporary file of an unfinished write included, SHALL be
+removed after a day, and a write that fails SHALL leave no temporary file. The file SHALL be
+readable by its owner only: it holds command text. A payload without suggestions SHALL be relayed exactly as before.
 
 #### Scenario: A prompt with a suggestion
 - **WHEN** a Bash permission prompt whose payload suggests the allow rule `npm test` is relayed
@@ -33,6 +36,14 @@ path. A payload without suggestions SHALL be relayed exactly as before.
 #### Scenario: A suggestion of another kind
 - **WHEN** the payload suggests only a mode change
 - **THEN** no rule is kept
+
+#### Scenario: Another carrier took the session over
+- **WHEN** the hook ends after its waiting record was replaced by another call's
+- **THEN** the rules it kept for its own call are gone
+
+#### Scenario: A hook killed in the middle of a write
+- **WHEN** a temporary file of a kept-rules write is more than a day old
+- **THEN** it is removed, and a younger one is left alone
 
 #### Scenario: The prompt is answered
 - **WHEN** the prompt is answered, handed back to the terminal, or its hook ends for any other reason
@@ -70,10 +81,14 @@ The answer route SHALL accept, on a permission prompt, the answer `Allow` togeth
 of rules, and SHALL refuse the request with status 422, writing nothing, unless every rule
 passes: there are 1 to 8 rules; each has a tool name of letters, digits, `_` and `-` (at most
 200 characters) and a specifier of at most 2000 characters; a rule that is not one of the kept
-rules, character for character, SHALL name the tool the prompt asks for; and a Bash rule that is
-not one of the kept rules SHALL have a specifier that is not empty and is not made only of `*`,
-`:` and spaces. A rule SHALL NOT be accepted with `Deny`, with a question that is not a
-permission prompt, or with any other answer text. The rule text of the input SHALL be read as
+rules, character for character, SHALL name the tool the prompt asks for, SHALL have a specifier
+that is not empty and is not made only of `*`, `:` and spaces, whatever the tool, and SHALL hold
+no control character in its specifier. When the route cannot read what was kept for the call,
+or it names no tool, the route SHALL refuse the rule with a reason of its own, not the one for
+a rule that names another tool: it cannot check it. A rule SHALL NOT be accepted with `Deny`, with a question that is not a
+permission prompt, or with any other answer text. The answer, with or without a rule, SHALL be
+written only for the call the request names: when the session's waiting call is no longer that
+one at the moment of writing, the route SHALL answer 409 and write nothing, for either call. The rule text of the input SHALL be read as
 `Tool(specifier)` from the first `(` to the last `)`, or as a bare tool name.
 
 #### Scenario: The suggestion as it came
@@ -92,6 +107,18 @@ permission prompt, or with any other answer text. The rule text of the input SHA
 - **WHEN** the operator sends `Bash`, `Bash()` or `Bash(*)`, none of them a kept rule
 - **THEN** the status is 422 and no answer is written
 
+#### Scenario: A rule for the whole of another tool
+- **WHEN** the prompt is for Write and the operator sends `Write`, `Write()` or `Write(*)`, none of them a kept rule
+- **THEN** the status is 422 and no answer is written
+
+#### Scenario: The kept rules cannot be read
+- **WHEN** the operator sends a rule for a prompt whose kept rules are missing or unreadable
+- **THEN** the status is 422 and no answer is written
+
+#### Scenario: The session moved to its next prompt
+- **WHEN** the rules of a request pass the check and the session's waiting call is replaced by another permission prompt before the answer is written
+- **THEN** the status is 409 and no answer is written for either call
+
 #### Scenario: A rule with Deny
 - **WHEN** a request carries `Deny` and a rule
 - **THEN** the status is 422 and no answer is written
@@ -101,14 +128,19 @@ permission prompt, or with any other answer text. The rule text of the input SHA
 - **THEN** the status is 422 and no answer is written
 
 ### Requirement: The hook returns Allow with the rule
-When the answer the permission hook acts on is `Allow`, carries rules, and names no writer other
-than the operator, the hook's decision SHALL be Allow with one permission update: type
+When the answer the permission hook acts on is `Allow`, carries rules, carries the mark the
+dashboard's answer route writes with them, and names no writer, the hook's decision SHALL be
+Allow with one permission update: type
 `addRules`, behavior `allow`, destination `localSettings`, and those rules. The hook SHALL check
 the rules again by the same rules as the route, without the kept-rule exemption when nothing was
 kept; when the check fails it SHALL return Allow with no permission update and SHALL log a
 warning without the rule's text. An answer of `Deny`, or any other text, SHALL never carry a
 permission update. An answer written by the decider, by the permission verdict pass or by the
-chat bridge SHALL never carry one, whatever the answer file holds.
+chat bridge SHALL never carry one, whatever the answer file holds: without the route's mark a
+rule in the file is ignored. The answer, its writer, its mark and its rules SHALL be taken from
+one reading of the answer file. Nothing in keeping, reading or checking a rule SHALL make the
+hook fail: on anything unexpected the prompt is relayed and answered as it was before this
+capability.
 
 #### Scenario: Allow with a rule
 - **WHEN** the operator's answer is `Allow` with the rule `Bash` / `npm test`
@@ -121,6 +153,14 @@ chat bridge SHALL never carry one, whatever the answer file holds.
 #### Scenario: A rule in an automatic answer
 - **WHEN** an answer file names an automatic writer and holds rules
 - **THEN** the hook's decision carries no `updatedPermissions`
+
+#### Scenario: A rule without the route's mark
+- **WHEN** an answer file holds `Allow` and rules, names no writer, and does not carry the mark of the dashboard's answer route
+- **THEN** the hook's decision is Allow and carries no `updatedPermissions`
+
+#### Scenario: Keeping the rules fails
+- **WHEN** reading the prompt's suggestions raises an error
+- **THEN** the prompt is relayed and waits as before, and an Allow answer is a plain Allow
 
 #### Scenario: A rule that fails the hook's check
 - **WHEN** the answer is `Allow` with a rule whose tool name holds a space
