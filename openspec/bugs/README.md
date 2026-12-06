@@ -69,7 +69,7 @@ consumer's name, path, or content.
 ## Open
 
 ### B-339 — when the process table cannot be read, the direct heavy-run count is 0: the gate reads a blind machine as an idle one
-- **state:** open, DECIDED 2026-12-06 by the owner through the question relay: an unreadable process table counts as saturated ("Telítettnek számít") — the run goes to a host or waits, bounded. Being built as the change `heavy-runs-blind-is-saturated`.
+- **state:** closed (`c881ad18`) — decided 2026-12-06 by the owner through the question relay: an unreadable process table counts as saturated ("Telítettnek számít"). `direct_runs()` returns `None` for unreadable; `decide`, `saturated` and `--status` treat it as no local room; the wait is bounded by `max_wait_s`, then the run starts locally and the ledger says so. Tests: `test_an_unreadable_process_table_is_unknown_not_zero` and the blind-table tests of `tests/unit/test_heavy_runs.py` (142 passed); change `heavy-runs-blind-is-saturated`, verified on sonnet (0 findings above suggestion) and archived, so the rule is in `openspec/specs/heavy-run-offload/spec.md`.
 - **reported:** 2026-12-06 by a sonnet review of the B-333 follow-up.
 - **measured:** `lib/set_orch/heavy_runs.py`, `direct_runs`: `return 0` when the snapshot is `None`, and its `except` returns 0 too; the docstring states it ("the behaviour before this count existed"). The spec promises fail-toward-busy per tree (an unreadable member counts the tree), not for the table as a whole.
 - **fail direction:** open — a failed `ps` lets the gate admit direct heavy runs on a machine that may already be saturated. `--status` now says the table was unreadable instead of printing a bare 0 (same follow-up), so the blind state is at least visible.
