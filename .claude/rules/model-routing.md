@@ -8,12 +8,12 @@ choose the model for the WORK, not by habit:
 | work | model |
 |---|---|
 | read-only search, codebase survey, spec verify, code review | `sonnet` — pass `model: "sonnet"` on the Agent call. It ranked first here, ahead of Opus, with the fewest false claims |
-| anything that returns a verdict (PASS/FAIL, approve, ready to archive) | `sonnet` or `opus`, **never GLM** — GLM returned PASS on a change that could not be archived |
+| anything that returns a verdict (PASS/FAIL, approve, ready to archive) | `sonnet` or `fable`, **never GLM** — GLM returned PASS on a change that could not be archived |
 | a bounded fix whose test defines "done" | `sonnet`, then a `sonnet` review of the diff — **not GLM**: on 2026-11-29, 5 of 14 GLM-written commits were defective, all 5 fail-open, while almost every one had tests that failed without it (same doc, "The first night on GLM desks, reviewed") |
 | bulk mechanical steps whose output a command or Claude checks — gathering, condensing, scans, first drafts, test vectors | GLM-5.3 (`set-glm -p --model glm-5.3`) |
 | **reading in bulk** — many files, a log, test output, a large diff, a bus history — inside an Anthropic session | `set-glm-read "<question>" [paths]`: GLM reads, only a short digest with `path:line` references enters your context. Exit 3 = GLM not allowed in this project, exit 4 = GLM out of credit → read it yourself or use a `sonnet` subagent. A digest is a lead: check the one line you rely on |
-| steering — a desk, a coordinating session, a bus answer | `sonnet` (owner, 2026-12-06: „sonnet vezérlésre”); call an `opus` subagent for the hard code, and every commit gets a `sonnet` review |
-| a hard or cross-cutting fix, design | `opus` |
+| steering — a desk, a coordinating session, a bus answer | `sonnet` (owner, 2026-12-06: „sonnet vezérlésre”); call a `fable` subagent for the hard code, and every commit gets a `sonnet` review |
+| a hard or cross-cutting fix, design | `fable` — not `opus` (owner, 2026-12-06: the weekly Opus quota runs out, Fable has its own quota and resets; new fleet agents and sessions default to `fable`) |
 
 - **Why reading goes to GLM** (measured 2026-12-05/06, 24 h, every session on the owner's
   machine): 75–78 % of the Opus cost was re-reading context, at 215–245k tokens per call, while
