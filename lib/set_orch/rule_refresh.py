@@ -46,6 +46,7 @@ import json
 import os
 import sys
 import time
+from typing import Dict, List, Optional, Tuple
 
 MAX_FILE_BYTES = 200 * 1024
 #: Claude Code truncates an additionalContext string at 10 000 characters, so stay under it.
