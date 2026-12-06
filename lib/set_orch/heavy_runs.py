@@ -1267,6 +1267,12 @@ PS_TIMEOUT_S = 2.0
 #: `bash -c` whose heredoc body merely named a test runner (measured 2026-12-05, live table).
 SHELLS = frozenset({"bash", "sh", "dash", "zsh", "ksh", "fish", "-bash", "-sh", "-zsh"})
 
+#: B-333: a recognised tree younger than this is always counted (it may still be starting); an
+#: older one is skipped only when its lifetime CPU stayed under the fraction below. Measured:
+#: four test-runner trees at 0.0–0.3 % CPU, 6–26 minutes old, filled both local slots at load 0.09.
+DIRECT_RUN_MIN_AGE_S = 300.0
+DIRECT_RUN_IDLE_CPU_FRACTION = 0.01
+
 
 def _ps_table() -> Optional[str]:
     try:
@@ -1303,15 +1309,79 @@ def _proc_argv(pid: int) -> Optional[str]:
     return " ".join([os.path.basename(parts[0])] + parts[1:])
 
 
+def _parse_stat(text: str) -> Optional[Tuple[int, int, int]]:
+    """(utime, stime, starttime) in clock ticks from the text of /proc/<pid>/stat, or None when it
+    is malformed. `comm` may hold spaces and parens, so the fixed-width fields start after the LAST
+    ')': state lands at index 0, so utime (field 14) is 11, stime (15) 12, starttime (22) 19."""
+    try:
+        fields = text[text.rindex(")") + 1:].split()
+        return int(fields[11]), int(fields[12]), int(fields[19])
+    except (ValueError, IndexError):
+        return None
+
+
+def _proc_cpu_age(pid: int) -> Optional[Tuple[float, float]]:
+    """(cpu seconds, age in seconds) of one process from /proc, or None when unreadable — the caller
+    then counts the tree (B-333: never under-count on an error). Age is CLOCK_BOOTTIME minus the
+    start time, both on the boot clock: no wall-clock term for an NTP step to skew."""
+    try:
+        parsed = _parse_stat(Path(f"/proc/{pid}/stat").read_text())
+        ticks = os.sysconf("SC_CLK_TCK")
+        if parsed is None or ticks <= 0:
+            return None
+        utime, stime, starttime = parsed
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        return (utime + stime) / ticks, max(0.0, now - starttime / ticks)
+    except (OSError, ValueError, AttributeError):  # AttributeError: no CLOCK_BOOTTIME here
+        return None
+
+
+def _idle_tree(cpu_age: Callable[[int], Optional[Tuple[float, float]]], pid: int,
+               children: Dict[int, List[int]]) -> bool:
+    """Whether the tree under `pid` has been idle its whole life (B-333): the CPU seconds of the
+    root and ALL its live descendants, summed, are under DIRECT_RUN_IDLE_CPU_FRACTION of the root's
+    age, and the root is at least DIRECT_RUN_MIN_AGE_S old. Any member that cannot be read, or an
+    error, answers False — it fails toward 'busy', never toward a free slot."""
+    try:
+        members, stack = [], [pid]
+        seen = {pid}
+        while stack and len(members) < 4096:
+            q = stack.pop()
+            members.append(q)
+            for c in children.get(q, ()):
+                if c not in seen:
+                    seen.add(c)
+                    stack.append(c)
+        root = cpu_age(pid)
+        if root is None:
+            return False
+        age_s = root[1]
+        if age_s < DIRECT_RUN_MIN_AGE_S:
+            return False
+        total = 0.0
+        for m in members:
+            read = root if m == pid else cpu_age(m)
+            if read is None:
+                return False
+            total += read[0]
+        return total < DIRECT_RUN_IDLE_CPU_FRACTION * age_s
+    except Exception as exc:  # noqa: BLE001 — same fail direction as an unreadable /proc
+        logger.debug("heavy runs: idle check failed (%s); tree counted", type(exc).__name__)
+        return False
+
+
 def direct_runs(get: Getter = local_config.get, ps: Callable[[], Optional[str]] = _ps_table,
                 self_pid: Optional[int] = None,
-                argv: Callable[[int], Optional[str]] = _proc_argv) -> int:
+                argv: Callable[[int], Optional[str]] = _proc_argv,
+                cpu_age: Callable[[int], Optional[Tuple[float, float]]] = _proc_cpu_age) -> int:
     """Heavy runs going on this machine WITHOUT the runner, one per process tree (B-318).
 
     Read from the live process table, so a run started seconds ago counts although the one-minute
     load average has not seen it yet. Not counted: a tree under `set-run-heavy` (it holds a slot),
-    and anything in the asking process's own ancestry (a heavy script that calls the runner must not
-    block itself). Any failure counts zero — the behaviour before this count existed."""
+    anything in the asking process's own ancestry (a heavy script that calls the runner must not
+    block itself), and — B-333 — a tree older than DIRECT_RUN_MIN_AGE_S whose root and live
+    descendants together stayed under DIRECT_RUN_IDLE_CPU_FRACTION of a CPU over its lifetime. Any failure counts zero — the
+    behaviour before this count existed."""
     try:
         text = ps()
         if text is None:
@@ -1335,6 +1405,9 @@ def direct_runs(get: Getter = local_config.get, ps: Callable[[], Optional[str]] 
         while p in parent and p not in mine:
             mine.add(p)
             p = parent[p]
+        children: Dict[int, List[int]] = {}
+        for c, par in parent.items():
+            children.setdefault(par, []).append(c)
         pats = patterns(get)
         heavy = {pid for pid, a in args.items()
                  if a.split(" ", 1)[0] not in SHELLS
@@ -1351,6 +1424,9 @@ def direct_runs(get: Getter = local_config.get, ps: Callable[[], Optional[str]] 
                 continue
             if any(a in heavy for a in chain):
                 continue  # counted once, at the top of its tree
+            if _idle_tree(cpu_age, pid, children):
+                logger.debug("heavy runs: direct run pid %d idle since it started; not counted", pid)
+                continue
             logger.debug("heavy runs: direct run pid %d", pid)
             count += 1
         return count

@@ -925,8 +925,9 @@ _BASE = [(1, 0, "/sbin/init"), (2057, 1, "/lib/systemd/systemd --user"),
          (100, 2057, "/bin/bash -c set-hook-heavy-run"), (101, 100, "python3 /x/bin/set-hook-heavy-run")]
 
 
-def count(*rows, ps=None, argv=lambda pid: None):
-    return _REAL_DIRECT_RUNS(get=cfg(), ps=ps or _table(*_BASE, *rows), self_pid=101, argv=argv)
+def count(*rows, ps=None, argv=lambda pid: None, cpu_age=lambda pid: None):
+    return _REAL_DIRECT_RUNS(get=cfg(), ps=ps or _table(*_BASE, *rows), self_pid=101, argv=argv,
+                             cpu_age=cpu_age)
 
 
 def test_a_direct_run_counts_once_per_tree():
@@ -947,7 +948,8 @@ def test_the_asking_process_and_a_shell_are_not_runs():
     'any ancestor is mine' rule counted nothing at all."""
     assert count((210, 2057, "/bin/bash -c cat <<'EOF' ran pytest yesterday EOF")) == 0
     rows = [(1, 0, "/sbin/init"), (400, 1, "npm test"), (401, 400, "python3 /x/bin/set-run-heavy -- pytest")]
-    assert _REAL_DIRECT_RUNS(get=cfg(), ps=_table(*rows), self_pid=401, argv=lambda p: None) == 0
+    assert _REAL_DIRECT_RUNS(get=cfg(), ps=_table(*rows), self_pid=401, argv=lambda p: None,
+                             cpu_age=lambda p: None) == 0
     assert count((240, 2057, "npm test")) == 1  # a sibling under the shared user manager DOES count
 
 
@@ -974,6 +976,113 @@ def test_an_unreadable_process_table_counts_zero():
     assert count(ps=lambda: "garbage line\nnot numbers here at all") == 0
     good = _table(*_BASE, (250, 2057, "npm test"))()
     assert count(ps=lambda: "x y garbage line\n" + good) == 1  # a bad line costs only itself
+
+
+# ------------------------------------------------------- idle direct runs are not counted (B-333)
+# `stat` hands the reader (cpu seconds over the tree root's lifetime, age in seconds); None or a
+# raise means /proc could not be read, which must count the tree (fail toward busy).
+
+def test_an_idle_old_tree_is_not_counted():
+    """A recognised tree older than 5 minutes under 1 % lifetime CPU holds no slot."""
+    assert count((260, 2057, "npm test"), cpu_age=lambda pid: (0.9, 600.0)) == 0  # 0.15 % CPU
+
+
+def test_a_busy_old_tree_is_counted():
+    assert count((261, 2057, "npm test"), cpu_age=lambda pid: (60.0, 600.0)) == 1  # 10 % CPU
+
+
+def test_a_young_idle_tree_is_counted():
+    """Under 5 minutes a tree is always counted — it may still be starting."""
+    assert count((262, 2057, "npm test"), cpu_age=lambda pid: (0.0, 299.0)) == 1
+
+
+def test_an_unreadable_cpu_or_age_counts_the_tree():
+    def boom(pid):
+        raise OSError("no such process")
+    assert count((263, 2057, "npm test"), cpu_age=lambda pid: None) == 1
+    assert count((264, 2057, "npm test"), cpu_age=boom) == 1
+
+
+def test_a_mix_of_idle_and_busy_trees():
+    """Tree 270 is busy only through its CHILD (root 0.5 s); 280 and 290-old are idle; 295 is young."""
+    table = {270: (0.5, 600.0), 271: (30.0, 600.0), 280: (0.5, 900.0), 290: (0.0, 120.0)}
+    asked = []
+
+    def reader(pid):
+        asked.append(pid)
+        return table[pid]
+    assert count((270, 2057, "npm test"), (271, 270, "node --test src"),      # busy via its child
+                 (280, 2057, "node --test src"),                              # idle old tree
+                 (290, 2057, "python3 -m pytest tests"),                      # young tree
+                 cpu_age=reader) == 2
+    assert 271 in asked  # the child's value was consulted
+
+
+def test_an_idle_wrapper_root_with_a_busy_child_is_counted():
+    """B-333 review: `npm test` -> sh -> runner. The root burns ~0 CPU; the tree burns 400 %."""
+    table = {300: (0.5, 600.0), 301: (0.1, 600.0), 302: (2400.0, 590.0)}
+    assert count((300, 2057, "npm test"), (301, 300, "sh -c vitest run"),
+                 (302, 301, "node /x/vitest.mjs run"), cpu_age=lambda pid: table[pid]) == 1
+
+
+def test_a_root_and_every_child_idle_and_old_is_not_counted():
+    table = {310: (0.5, 600.0), 311: (0.1, 600.0), 312: (0.2, 590.0)}
+    assert count((310, 2057, "npm test"), (311, 310, "sh -c vitest run"),
+                 (312, 311, "node /x/vitest.mjs run"), cpu_age=lambda pid: table[pid]) == 0
+
+
+def test_one_unreadable_descendant_counts_the_tree():
+    table = {320: (0.5, 600.0), 321: None, 322: (0.1, 590.0)}
+    assert count((320, 2057, "npm test"), (321, 320, "sh -c vitest run"),
+                 (322, 321, "node /x/vitest.mjs run"), cpu_age=lambda pid: table[pid]) == 1
+
+    def boom(pid):
+        if pid == 331:
+            raise OSError("gone")
+        return (0.0, 600.0)
+    assert count((330, 2057, "npm test"), (331, 330, "sh -c x"), cpu_age=boom) == 1
+
+
+def test_age_exactly_at_the_threshold_is_old_enough_to_judge():
+    age = hr.DIRECT_RUN_MIN_AGE_S
+    assert count((340, 2057, "npm test"), cpu_age=lambda pid: (0.0, age)) == 0
+    assert count((341, 2057, "npm test"), cpu_age=lambda pid: (0.0, age - 0.01)) == 1
+
+
+def test_cpu_fraction_exactly_at_the_threshold_is_busy_and_counted():
+    age = 1000.0
+    at = hr.DIRECT_RUN_IDLE_CPU_FRACTION * age
+    assert count((350, 2057, "npm test"), cpu_age=lambda pid: (at, age)) == 1
+    assert count((351, 2057, "npm test"), cpu_age=lambda pid: (at - 0.01, age)) == 0
+
+
+# ---- the /proc/<pid>/stat parser (pure) ----
+
+def _stat(comm="npm", utime=10, stime=5, starttime=777):
+    # pid (comm) state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime
+    # cutime cstime priority nice threads itrealvalue starttime vsize rss ...
+    return (f"123 ({comm}) S 1 123 123 0 -1 4194304 100 0 0 0 {utime} {stime} 0 0 20 0 1 0 "
+            f"{starttime} 1000 50 18446744073709551615")
+
+
+def test_parse_stat_normal_line():
+    assert hr._parse_stat(_stat()) == (10, 5, 777)
+
+
+def test_parse_stat_comm_with_spaces_and_parens():
+    assert hr._parse_stat(_stat(comm="a b) (c")) == (10, 5, 777)
+
+
+def test_parse_stat_malformed_is_none():
+    assert hr._parse_stat("123 (npm) S 1 123 123 0") is None          # truncated
+    assert hr._parse_stat(_stat(utime="x")) is None                    # non-numeric
+    assert hr._parse_stat(_stat(starttime="y")) is None
+    assert hr._parse_stat("no parens at all") is None
+    assert hr._parse_stat("") is None
+
+
+def test_proc_cpu_age_unreadable_pid_is_none():
+    assert hr._proc_cpu_age(2 ** 22 + 12345) is None
 
 
 def test_a_held_slot_plus_a_direct_run_stop_the_runner_taking_a_slot(tmp_path):
