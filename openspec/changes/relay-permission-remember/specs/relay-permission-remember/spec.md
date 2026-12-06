@@ -1,0 +1,141 @@
+## IN SCOPE
+- Keeping Claude Code's own suggested permission rule while a relayed permission prompt waits
+- An input and a control on the relay panel's permission row that allow the call and send a rule
+- The check a rule passes before it is sent to Claude Code
+- Who may send a rule: a person, from the dashboard
+
+## OUT OF SCOPE
+- A rule sent from the chat bridge, by the decider or by the permission verdict pass
+- Deny rules, mode changes and directory grants (the other kinds of permission update)
+- Destinations other than the project's local settings
+- Listing, editing or removing rules that were stored earlier
+- Writing a settings file from set-core (Claude Code stores the rule)
+
+## ADDED Requirements
+
+### Requirement: The hook keeps the suggested rule while the prompt waits
+When a `PermissionRequest` is handed to the relay and its payload carries
+`permission_suggestions`, the hook SHALL keep, beside the waiting record, the rules of the
+suggestion entries whose type is `addRules` and whose behavior is `allow`, as tool name and
+specifier pairs. It SHALL keep at most 8 rules and SHALL drop a rule whose tool name or specifier
+is not a string or whose specifier is longer than 2000 characters. Entries of any other type
+SHALL NOT be kept. What was kept SHALL be removed when the waiting record is removed, on every
+path. A payload without suggestions SHALL be relayed exactly as before.
+
+#### Scenario: A prompt with a suggestion
+- **WHEN** a Bash permission prompt whose payload suggests the allow rule `npm test` is relayed
+- **THEN** the rule `Bash` / `npm test` is readable for that call while it waits
+
+#### Scenario: A prompt without a suggestion
+- **WHEN** a permission prompt whose payload carries no `permission_suggestions` is relayed
+- **THEN** it waits as before, and no rule is kept for it
+
+#### Scenario: A suggestion of another kind
+- **WHEN** the payload suggests only a mode change
+- **THEN** no rule is kept
+
+#### Scenario: The prompt is answered
+- **WHEN** the prompt is answered, handed back to the terminal, or its hook ends for any other reason
+- **THEN** the kept rules are gone with the waiting record
+
+### Requirement: The panel offers the rule beside Allow
+The detail of a waiting permission prompt SHALL carry the kept rules. On a permission row that
+was not handed back to the terminal, the relay panel SHALL show, beside Allow and Deny, one
+input for a permission rule and one control, **Allow + remember**. The input SHALL be prefilled
+with the kept rules written as `Tool(specifier)`, one per line, or `Tool` for a rule without a
+specifier, and SHALL be editable; with no kept rule it SHALL be empty with an example as its
+placeholder. When a kept specifier holds a line break the input SHALL be read-only, because a
+line is the separator. The control SHALL be disabled while the input is empty. The row SHALL say
+that the rule is stored in the project's local settings and applies to later prompts of that
+project. Allow and Deny SHALL keep working as before: Allow runs the call once and sends no rule.
+
+#### Scenario: A row with a suggestion
+- **WHEN** a permission prompt with the kept rule `Bash` / `npm test` waits on the panel
+- **THEN** its row shows Allow, Deny, an input holding `Bash(npm test)` and the Allow + remember control
+
+#### Scenario: A row without a suggestion
+- **WHEN** a permission prompt with no kept rule waits on the panel
+- **THEN** the input is empty and the Allow + remember control is disabled
+
+#### Scenario: Plain Allow
+- **WHEN** the operator clicks Allow on a row whose input holds a rule
+- **THEN** `Allow` is sent with no rule
+
+#### Scenario: Handed back to the terminal
+- **WHEN** the permission prompt was handed back to the terminal
+- **THEN** its row shows neither the input nor the control
+
+### Requirement: A rule is checked before it is sent
+The answer route SHALL accept, on a permission prompt, the answer `Allow` together with a list
+of rules, and SHALL refuse the request with status 422, writing nothing, unless every rule
+passes: there are 1 to 8 rules; each has a tool name of letters, digits, `_` and `-` (at most
+200 characters) and a specifier of at most 2000 characters; a rule that is not one of the kept
+rules, character for character, SHALL name the tool the prompt asks for; and a Bash rule that is
+not one of the kept rules SHALL have a specifier that is not empty and is not made only of `*`,
+`:` and spaces. A rule SHALL NOT be accepted with `Deny`, with a question that is not a
+permission prompt, or with any other answer text. The rule text of the input SHALL be read as
+`Tool(specifier)` from the first `(` to the last `)`, or as a bare tool name.
+
+#### Scenario: The suggestion as it came
+- **WHEN** the operator sends Allow + remember with the kept rule unchanged
+- **THEN** the answer is written with that rule
+
+#### Scenario: An edited rule for the same tool
+- **WHEN** the prompt is for Bash and the operator sends `Bash(cat > /tmp/*)`
+- **THEN** the answer is written with the rule `Bash` / `cat > /tmp/*`
+
+#### Scenario: A rule for another tool
+- **WHEN** the prompt is for Bash and the operator sends `Write(/etc/*)`, which is not a kept rule
+- **THEN** the status is 422 and no answer is written
+
+#### Scenario: A rule that allows every Bash command
+- **WHEN** the operator sends `Bash`, `Bash()` or `Bash(*)`, none of them a kept rule
+- **THEN** the status is 422 and no answer is written
+
+#### Scenario: A rule with Deny
+- **WHEN** a request carries `Deny` and a rule
+- **THEN** the status is 422 and no answer is written
+
+#### Scenario: A rule on an ordinary question
+- **WHEN** a request for a call that is not a permission prompt carries a rule
+- **THEN** the status is 422 and no answer is written
+
+### Requirement: The hook returns Allow with the rule
+When the answer the permission hook acts on is `Allow`, carries rules, and names no writer other
+than the operator, the hook's decision SHALL be Allow with one permission update: type
+`addRules`, behavior `allow`, destination `localSettings`, and those rules. The hook SHALL check
+the rules again by the same rules as the route, without the kept-rule exemption when nothing was
+kept; when the check fails it SHALL return Allow with no permission update and SHALL log a
+warning without the rule's text. An answer of `Deny`, or any other text, SHALL never carry a
+permission update. An answer written by the decider, by the permission verdict pass or by the
+chat bridge SHALL never carry one, whatever the answer file holds.
+
+#### Scenario: Allow with a rule
+- **WHEN** the operator's answer is `Allow` with the rule `Bash` / `npm test`
+- **THEN** the hook prints an Allow decision whose `updatedPermissions` is one `addRules` entry with behavior `allow`, destination `localSettings` and that rule
+
+#### Scenario: Plain Allow
+- **WHEN** the operator's answer is `Allow` with no rule
+- **THEN** the hook prints the Allow decision it printed before, with no `updatedPermissions`
+
+#### Scenario: A rule in an automatic answer
+- **WHEN** an answer file names an automatic writer and holds rules
+- **THEN** the hook's decision carries no `updatedPermissions`
+
+#### Scenario: A rule that fails the hook's check
+- **WHEN** the answer is `Allow` with a rule whose tool name holds a space
+- **THEN** the decision is Allow with no `updatedPermissions`, and a warning is logged that does not contain the rule
+
+#### Scenario: Deny with a rule in the file
+- **WHEN** an answer file holds `Deny` and rules
+- **THEN** the decision is Deny and carries no `updatedPermissions`
+
+### Requirement: The effect is measured on a live session
+Before this capability is called done, it SHALL be measured on a real interactive Claude Code
+session: after Allow + remember, the asking project's local settings hold the rule, and a second
+call the rule covers runs without a permission prompt. If Claude Code does not store a rule sent
+by a hook, the capability SHALL NOT be shipped as working; the finding goes to the bug register.
+
+#### Scenario: The second call
+- **WHEN** a call was allowed with a rule from the panel and the session makes a second call the rule covers
+- **THEN** no permission prompt is relayed for the second call

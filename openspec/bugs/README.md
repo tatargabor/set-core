@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-341 — an ended question's forum post never leaves Discord: forum mode only renames, archives and locks it, about four minutes after the answer
+- **state:** open
+- **reported:** 2026-12-06 by the owner, with a screenshot of the forum channel showing five permission posts one to two minutes old that he had already answered on the machine: „discordos üzeneteket is kelene frissiteni mert ezekert közben megvalaszolhatom itt is a gelep és discordon nem tűnnek el. igazaból discordon el is kelene tunjon a kartya ne maradjon ott a veégtelenségig”.
+- **measured:** read-only, the same evening. `lib/set_orch/fleet/relay_discord.py`: an ended forum post goes through `_archive_post` → `Discord.close_post`, one `PATCH` of the thread with a new name, `archived: true`, `locked: true`; there is no thread delete anywhere in forum mode (the archived change `2026-12-01-relay-discord-forum-board`, decision D4, chose archive on purpose). Discord's forum list keeps showing archived posts. The bridge's log for one post: posted 18:14:30, "closed, no longer waits" 18:16:30, "post archived (locked)" 18:18:34 — four minutes: the 120 s grace after posting (`GRACE_S`), then the 120 s linger (`DEFAULT_LINGER_S`), each rounded up by the 60 s poll timer. `set-relay-discord status` at that moment: 4 open posts, 3 waiting for archiving, none with a waiting record, no refusal recorded. Not measured: what the forum list showed for each of the five posts, and whether the bot may delete a thread (it locks them, which needs the same permission).
+- **fail direction:** nothing is lost; a question that is over keeps asking for attention. The capability guide's "ended cards leave after 2 min" is true of board mode only.
+- **fixed when:** an ended forum post is deleted (a `DELETE` of the thread) after its linger, with a test on the route called; a post answered on the machine is gone from the forum list within the linger plus one poll; the guide's row says what forum mode does.
+
 ### B-340 — the usage scan counted no GLM request at all: it keyed a request on `requestId`, which a GLM record does not carry
 - **state:** fixed 2026-12-06 (this commit) — `docs/research/scripts/usage_scan.py` keys on `requestId`, or on `message.id` where a provider sends none. Rerun over 24 h: 18 251 requests where the old key gave 18 097; GLM 144 requests, 2.3 M weighted, 0.4 % of the day.
 - **reported:** 2026-12-06 by a peer session of this project (the usage-history chart thread), over the bus; it measured 1327 GLM requests in 7 days that the scan never saw.
