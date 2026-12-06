@@ -8,7 +8,7 @@
 # handoff package's reload and arm hooks, and nothing of the base set. See the block
 # after _merge_hooks_additively.
 #
-# Deploys 3 hook events (4 entries) to <target-dir>/.claude/settings.json:
+# Deploys 5 hook events to <target-dir>/.claude/settings.json:
 #   - PreToolUse[AskUserQuestion]: question relay, off unless this machine turns it on
 #     (timeout: 3600s — it may wait for an answer from a chat channel)
 #   - PreToolUse[Bash]: heavy-run gate (offload-heavy-runs) — refuses a direct test or
@@ -21,6 +21,10 @@
 #     the owner a step the machine capability map covers; switch `recall.handback_guard`
 #     (timeout: 10s)
 #     + wave-board push reminder (timeout: 15s)
+#   - SessionStart / PostToolUse / UserPromptSubmit: rule refresh (rule-refresh-hook) — delivers an
+#     always-loaded instruction file that changed while the session ran; never blocks (timeout: 5s).
+#     The command is guarded (`command -v … || exit 0`) so a host where `install.sh` has not been
+#     re-run shows no hook error (exit 127) after every tool call.
 #     + wait detector (timeout: 60s; acts only while the question relay is on)
 #
 # It REMOVES, on every run, the skill-tracking hooks retired by `hook-diet`
@@ -144,6 +148,35 @@ hook_json=$(cat << 'HOOKJSON'
             "type": "command",
             "command": "set-hook-recall-correction",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "command -v set-hook-rule-refresh >/dev/null 2>&1 || exit 0; exec set-hook-rule-refresh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v set-hook-rule-refresh >/dev/null 2>&1 || exit 0; exec set-hook-rule-refresh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v set-hook-rule-refresh >/dev/null 2>&1 || exit 0; exec set-hook-rule-refresh",
+            "timeout": 5
           }
         ]
       }
@@ -212,7 +245,8 @@ _merge_hooks_additively() {
         # so it does not depend on ~/.local/bin (B-322). That is the same hook as the bare
         # name: matched as such, and the form the tree chose is kept.
         def canon:
-            sub("^\"?\\$CLAUDE_PROJECT_DIR/bin/(?<n>[^\" ]+)\"?"; "\(.n)");
+            sub("^command -v (?<n>set-hook-[a-z-]+) >/dev/null 2>&1 \\|\\| exit 0; exec set-hook-[a-z-]+$"; "\(.n)")
+            | sub("^\"?\\$CLAUDE_PROJECT_DIR/bin/(?<n>[^\" ]+)\"?"; "\(.n)");
         def is_legacy_cmd:
             (.command // "") | test("^set-hook-memory-(warmstart|recall|pretool|posttool|save)");
         def is_memory_cmd:
@@ -358,7 +392,7 @@ fi
 _has_hook() {
     jq -e --arg ev "$1" --arg m "$2" --arg n "$3" '
         .hooks[$ev][]? | select($m == "" or .matcher == $m) | .hooks[]?
-        | select((.command // "") | sub("^\"?\\$CLAUDE_PROJECT_DIR/bin/"; "") | sub("\"$"; "") == $n)
+        | select((.command // "") | sub("^command -v set-hook-[a-z-]+ >/dev/null 2>&1 \\|\\| exit 0; exec "; "") | sub("^\"?\\$CLAUDE_PROJECT_DIR/bin/"; "") | sub("\"$"; "") == $n)
     ' "$settings_file" &>/dev/null
 }
 
@@ -378,7 +412,10 @@ if [[ -f "$settings_file" ]]; then
         && _has_hook Stop '' set-hook-wait-detect \
         && _has_hook PreToolUse Bash set-hook-heavy-run \
         && _has_hook UserPromptSubmit '' set-hook-recall-correction \
-        && _has_hook Stop '' set-hook-handback; then
+        && _has_hook Stop '' set-hook-handback \
+        && _has_hook UserPromptSubmit '' set-hook-rule-refresh \
+        && _has_hook PostToolUse '' set-hook-rule-refresh \
+        && _has_hook SessionStart '' set-hook-rule-refresh; then
         has_base=true
     fi
 

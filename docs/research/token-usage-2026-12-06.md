@@ -112,3 +112,28 @@ replay cannot see lost precision or redone work. Saved share of the main-session
    as they are: ~4 %, and the least certain figure here.
 
 Nothing here moves a supervising session to a smaller model.
+
+## What changed the same afternoon (2026-12-06, 15:20–17:00)
+
+The usage page then showed 39 % of the week used 21 hours after the reset and the Fable bar at
+9 % after 35 minutes of Fable sessions (18 M weighted). The 327 M Opus and Sonnet tokens of those
+21 hours moved the weekly bar by at most 39 %, so Fable draws several times more per token.
+
+- **Default model:** sonnet at medium effort, in the CLI settings (owner) and in the fleet's
+  provider default. The workers started after that still came up on Fable with `model from
+  request` in the owner's log: a running controller session named the model in its own start
+  calls. A default does not reach a session that carries the old instruction in its context.
+- **Routing rule** (`73589dae`): GLM-5.3 codes bounded work again under a sonnet review of every
+  diff; fable only by explicit choice.
+- **Lean start** (`fd32bea3`): fleet starts drop configured plugins and MCP servers, −13.5 k
+  measured in this tree; `set-doctor` gains `start-context`. Active after the agent owner restarts.
+- **Heavy runs** (`86f20df9`, B-331/B-332): `--local` needs a reason under prefer remote, a full
+  host is waited for (10 min at most), the ledger records why a run stayed. B-334: one project's
+  host runs fail 45 % of the time, 11 with exit 127 — the likely reason sessions passed `--local`.
+- **Rule refresh hook:** a changed always-loaded instruction file reaches running sessions as
+  context, once. Proven in one live process: with the hook the answer followed the edited rule,
+  without it the session kept the old text. A resumed session re-reads its instructions by itself.
+- **Procedure review of the two busiest trees** (a Sonnet subagent over the same rows): 70 fleet
+  workers in one tree cost 69 % of it, 26 of them never edited a file, and the median worker has
+  spent 72 % of its cost before its first edit; a plan-review chain on Opus is 14 % of the other.
+  The items went to the desks that own them.

@@ -13,6 +13,11 @@
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-recall-correction\"",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-rule-refresh\"",
+            "timeout": 5
           }
         ]
       }
@@ -85,6 +90,11 @@
           {
             "type": "command",
             "command": "S=\"$(command -v sac || echo \"$HOME/.local/bin/sac\")\"; [ -x \"$S\" ] && SET_AGENT_NAME=set-core SET_AGENT_ROOM=wpc-board,set \"$S\" hook heartbeat || true"
+          },
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-rule-refresh\"",
+            "timeout": 5
           }
         ]
       },
@@ -148,6 +158,15 @@
       }
     ],
     "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-rule-refresh\"",
+            "timeout": 5
+          }
+        ]
+      },
       {
         "hooks": [
           {
