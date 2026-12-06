@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-334 — heavy runs of one opted-in project fail on the run host twice as often as locally, 11 of them with exit 127
+- **state:** open — the project's desk was asked (batched) which command exits 127.
+- **reported:** 2026-12-06 by this session's procedure review (a Sonnet subagent over the heavy-run ledger, 24 h).
+- **measured:** ledger, 24 h, one project: 67 of 148 host runs ended non-zero (45 %), 11 with exit 127, against 22 % of its local runs. The ledger holds exit codes only, so a red run that was meant to be red is counted too; exit 127 is not that — a command was missing on the host.
+- **fail direction:** an agent sees a run fail on the host for a reason that is not in its code, and passes `--local` next time — the likely carrier of B-332's local runs. With B-332 fixed the agent must state that reason, which will show how often this is it.
+- **fixed when:** the missing command is named and the project's run image or prepare step carries it; the project's host exit-127 count over a day is zero.
+
 ### B-333 — idle test-runner trees count as direct heavy runs and hold both local slots
 - **state:** open.
 - **reported:** 2026-12-06 14:12 by a peer session over the bus (a FACT, read 15:45).
@@ -76,14 +83,14 @@ consumer's name, path, or content.
 - **fixed when:** a recognised tree that has used under ~1 % CPU for five minutes is not counted (test with a fake process table carrying CPU time and age), and `set-run-heavy --status` names what it counted.
 
 ### B-332 — under `heavy_runs.prefer remote`, `--local` and a full host both send the run back to this machine
-- **state:** open — fix in progress 2026-12-06 (this session).
+- **state:** fixed 2026-12-06 (this commit; OpenSpec change `heavy-runs-remote-first`) — under prefer remote, for an opted-in tree with a qualifying host, `--local` without `--because "<reason>"` exits 2 and with one is ledgered; a host that is full, reachable and within its load limit makes the run wait for it, at most `heavy_runs.max_wait_s` (600 s), then this machine. 101 tests pass; the full-host, unreachable-full, overloaded-full, bounded-wait and refusal tests were seen failing (two of them hanging) on the old code. An independent Sonnet review found the unbounded wait, the unprobed full host and the refusal with no qualifying host; all three are in the fix.
 - **reported:** 2026-12-06 ~15:25 by the owner, with a process list: this machine at load 19–27 running node test runners and headless browsers while the main run host stood idle („megint ez a gép terhel pedig [the run host] meg üresen áll tesztekre?”, „miért nem kapcsolt be a heavy run stratégia?”, „network gyors, szinkeljen a tavoli gépre és mehetnek a futások tesztek ott ez votl a terv”).
 - **measured:** `set-run-heavy --status`: this machine load/core 0.87, the main host 0.01 with 1/8 slots held. The process chain of the node test runners (`ps`, parent by parent) ends in `set-run-heavy --local -- npm run check` under an agent session: `decide()` skips every host when `local_only` is set, with no condition. Ledger, 24 h: the two busiest opted-in projects ran 149 and 132 runs locally against 148 and 81 on a host. A second path gives the same result without the flag: under `prefer remote`, when no host takes the run, `decide()` falls through to a local slot if this machine has room.
 - **fail direction:** silent — the run succeeds, nothing says it stayed here, and the owner's desktop carries the load the hosts were registered for.
 - **fixed when:** under `prefer remote`, for an opted-in tree that can leave, `--local` without a stated reason is refused and with one is recorded in the ledger; a host that is merely full makes the run wait for it rather than run here; tests hold both, each seen failing on the old code.
 
 ### B-331 — the heavy-run ledger drops the `why` it was changed to record
-- **state:** open — fix in progress 2026-12-06 (this session).
+- **state:** fixed 2026-12-06 (this commit) — `why` passes `record()`'s filter. The old test read `decide().why` and never went through `record()`; the new ones read the real `ledger.jsonl`. Live: `set-run-heavy --local --because "ledger proof for the why field" -- true` left `"why": "local only (--local): ledger proof for the why field"` in the ledger's last line.
 - **reported:** 2026-12-06 by this session, while measuring B-332.
 - **measured:** `6f3643a7` made `run()` pass `"why": d.why` to `record()` for a local run, but `record()` filters every entry through `allowed = {"at", "project", "where", "wait_s", "run_s", "exit"}` (`lib/set_orch/heavy_runs.py`). Counted in the live ledger: **0 of 899 entries** carry `why`, 46 local runs in the last two hours among them.
 - **fail direction:** false absence — the question the field was added for ("why did this run stay here?") still has no answer, and the commit reads as if it did.

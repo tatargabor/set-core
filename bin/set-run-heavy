@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """set-run-heavy — run a heavy command where there is room (change offload-heavy-runs).
 
-    set-run-heavy [--local] [--no-wait] -- <command> [args...]
+    set-run-heavy [--local --because "<reason>"] [--no-wait] -- <command> [args...]
     set-run-heavy -- "npm test && npm run build"      # one argument = a shell command line
     set-run-heavy --status                            # slots, this machine, the hosts
+
+--local keeps the run on this machine. Where the machine prefers a host (heavy_runs.prefer remote)
+and the project may leave, it needs --because "<reason>" (also --because=<reason>); without it
+the run is refused with exit 2. The reason goes into the ledger. --because needs --local.
 
 With room here it runs in a local slot on its own CPU set. When this machine is saturated it
 offloads to a registered host the project opted into, or waits. Exit code = the command's;
@@ -51,10 +55,22 @@ def main(argv: list) -> int:
     if argv[:1] == ["--status"]:
         return status()
     local_only = no_wait = False
+    because = None
     while argv and argv[0] != "--":
         flag = argv.pop(0)
         if flag == "--local":
             local_only = True
+        elif flag == "--because" or flag.startswith("--because="):
+            if flag == "--because":
+                if not argv or argv[0] == "--" or argv[0].startswith("--"):
+                    print("set-run-heavy: --because needs a reason", file=sys.stderr)
+                    return 2
+                because = argv.pop(0)
+            else:
+                because = flag.split("=", 1)[1]
+                if because.startswith("--"):
+                    print("set-run-heavy: --because needs a reason, not another option", file=sys.stderr)
+                    return 2
         elif flag == "--no-wait":
             no_wait = True
         elif flag in ("-h", "--help"):
@@ -63,13 +79,19 @@ def main(argv: list) -> int:
         else:
             print(f"set-run-heavy: unknown option {flag}; the command goes after --", file=sys.stderr)
             return 2
+    if because is not None and not local_only:
+        print("set-run-heavy: --because only goes with --local", file=sys.stderr)
+        return 2
+    if because is not None and not because.strip():
+        print("set-run-heavy: --because needs a reason", file=sys.stderr)
+        return 2
     command = argv[1:]
     if not command:
-        print("set-run-heavy: no command (usage: set-run-heavy [--local] [--no-wait] -- <command>)", file=sys.stderr)
+        print("set-run-heavy: no command (usage: set-run-heavy [--local --because <reason>] [--no-wait] -- <command>)", file=sys.stderr)
         return 2
     hr.install_stop_signals()
     try:
-        return hr.run_heavy(command, local_only=local_only, no_wait=no_wait)
+        return hr.run_heavy(command, local_only=local_only, no_wait=no_wait, because=because or "")
     except KeyboardInterrupt:  # interrupted while waiting for room: nothing of ours is running
         print("set-run-heavy: interrupted", file=sys.stderr)
         return hr.EXIT_INTERRUPTED

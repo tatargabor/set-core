@@ -824,12 +824,48 @@ def test_a_machine_that_prefers_remote_sends_an_idle_run_to_a_free_host(tmp_path
     d.slot.release()
 
 
-def test_with_every_host_full_the_run_stays_here(tmp_path):
-    """AC-2."""
+def test_with_every_host_unreachable_the_run_stays_here(tmp_path):
+    """AC-2, narrowed 2026-12-06: a host that cannot ever take the run sends it to a local slot."""
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"),
+               probe=lambda h: None)
+    assert d.where == "local" and "unreachable" in d.why
+    d.slot.release()
+
+
+def test_a_full_host_makes_the_run_wait_instead_of_going_home(tmp_path):
+    """Measured 2026-12-06: under prefer remote a full host sent runs to a local slot."""
     held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
     d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"))
-    assert d.where == "local"
-    d.slot.release(); held.release()
+    assert d.where == "wait" and "mini" in d.why and "slots are held" in d.why
+    assert hr.held_slots(tmp_path / "local", 2) == 0
+    held.release()
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"))
+    assert d.where == "host"
+    d.slot.release()
+
+
+def test_a_full_host_next_to_an_unreachable_one_still_waits(tmp_path):
+    other = {**HOST, "name": "other"}
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST, other], offload="true", platforms="darwin"),
+               probe=lambda h: None if h.name == "other" else 0.1)
+    assert d.where == "wait" and "mini" in d.why
+    held.release()
+
+
+def test_the_wait_loop_takes_the_host_when_its_slot_frees(tmp_path):
+    _git_tree(tmp_path)
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    get = cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin")
+    ran = []
+
+    def sleep(_):
+        held.release()
+    code = hr.run_heavy(["x"], cwd=str(tmp_path), get=get, base=tmp_path, sleep=sleep,
+                        decide_fn=lambda **k: hr.decide(machine=roomy, probe=lambda h: 0.1, **k),
+                        local=lambda *a, **k: ran.append("local") or 0,
+                        remote=lambda host, *a, **k: ran.append(host.name) or 0)
+    assert code == 0 and ran == ["mini"]
 
 
 def test_a_project_that_may_not_leave_is_decided_as_before(tmp_path):
@@ -1030,13 +1066,188 @@ def test_a_main_checkout_still_syncs_its_git_directory_whole_b324(tmp_path):
 def test_a_local_slot_says_why_the_run_did_not_leave(tmp_path):
     """Measured 2026-12-05: an opted-in project ran most runs here under prefer remote, and the
     ledger could not tell why. Each local decision now carries its reason."""
-    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
-    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"))
-    assert d.where == "local" and "mini: its 1 slots are held" in d.why
-    d.slot.release(); held.release()
+    d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"),
+               probe=lambda h: None)
+    assert d.where == "local" and "mini: unreachable" in d.why
+    d.slot.release()
     d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], platforms="darwin"))
     assert d.where == "local" and "not opted in" in d.why
     d.slot.release()
     d = decide(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"), local_only=True)
     assert d.where == "local" and d.why == "local only (--local)"
     d.slot.release()
+
+
+# --------------------------------------------------------------------------- the ledger keeps the reason (2026-12-06)
+
+def test_record_writes_why_into_the_ledger_file(tmp_path):
+    """The earlier why-test only looked at decide(); record() dropped `why` before the file."""
+    hr.record({"at": 1.0, "project": "p", "where": "local", "why": "not opted in", "exit": 0, "junk": 1}, tmp_path)
+    [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert entry["why"] == "not opted in" and "junk" not in entry
+
+
+def test_a_local_run_reaches_the_ledger_with_its_why(tmp_path):
+    seq = iter([hr.Decision("local", why="no host qualifies", slot=hr.take_slot(tmp_path / "local", 2))])
+    hr.run_heavy(["x"], cwd=str(tmp_path), get=cfg(), base=tmp_path, decide_fn=lambda **k: next(seq),
+                 local=lambda *a, **k: 0)
+    [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert entry["why"] == "no host qualifies"
+
+
+# --------------------------------------------------------------------------- --local needs a reason under prefer remote
+
+def _local_run(tmp_path, get, **kw):
+    ran = []
+    code = hr.run_heavy(["x"], cwd=str(tmp_path), get=get, base=tmp_path, local_only=True,
+                        decide_fn=lambda **k: hr.Decision("local", why="local only (--local)",
+                                                          slot=hr.take_slot(tmp_path / "local", 2)),
+                        local=lambda *a, **k: ran.append(1) or 0, **kw)
+    return code, ran
+
+
+def _git_tree(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+
+
+def test_local_without_a_reason_is_refused_for_an_opted_in_tree_under_prefer_remote(tmp_path, capsys):
+    _git_tree(tmp_path)
+    code, ran = _local_run(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"))
+    assert code == 2 and ran == []
+    assert "--because" in capsys.readouterr().err
+
+
+def test_local_with_a_reason_runs_and_ledgers_it(tmp_path):
+    _git_tree(tmp_path)
+    code, ran = _local_run(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"),
+                           because="needs a\nlocal service " + "x" * 200)
+    assert code == 0 and ran == [1]
+    [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert entry["why"].startswith("local only (--local): needs a local service")
+    assert "\n" not in entry["why"] and len(entry["why"]) <= len("local only (--local): ") + 120
+
+
+def test_local_needs_no_reason_when_the_machine_does_not_prefer_remote_or_the_tree_cannot_leave(
+        tmp_path, tmp_path_factory):
+    _git_tree(tmp_path)
+    assert _local_run(tmp_path, cfg(hosts=[HOST], offload="true"))[0] == 0
+    assert _local_run(tmp_path, cfg(prefer="remote", hosts=[HOST]))[0] == 0
+    plain = tmp_path_factory.mktemp("plain")
+    assert _local_run(plain, cfg(prefer="remote", hosts=[HOST], offload="true"))[0] == 0
+
+
+def test_the_cli_rejects_because_without_local(capsys):
+    import importlib.machinery, importlib.util
+    path = str(Path(hr.__file__).resolve().parents[2] / "bin" / "set-run-heavy")
+    loader = importlib.machinery.SourceFileLoader("set_run_heavy_cli", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("set_run_heavy_cli", loader))
+    loader.exec_module(mod)
+    assert mod.main(["--because", "x", "--", "true"]) == 2
+    assert "--local" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- review round (2026-12-06)
+
+PREFER = dict(prefer="remote", offload="true", platforms="darwin")
+
+
+def test_a_full_host_that_is_unreachable_does_not_cause_a_wait(tmp_path):
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    d = decide(tmp_path, cfg(hosts=[HOST], **PREFER), probe=lambda h: None)
+    assert d.where == "local"
+    d.slot.release(); held.release()
+
+
+def test_a_full_host_over_its_load_limit_does_not_cause_a_wait(tmp_path):
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    d = decide(tmp_path, cfg(hosts=[HOST], **PREFER), probe=lambda h: 0.95)
+    assert d.where == "local"
+    d.slot.release(); held.release()
+
+
+def test_the_wait_for_a_full_host_is_bounded_by_max_wait_s(tmp_path):
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    get = cfg(hosts=[HOST], max_wait_s=600, **PREFER)
+    d = hr.decide(project="proj", local_only=False, get=get, machine=roomy, probe=lambda h: 0.1, base=tmp_path,
+                  waited_s=100)
+    assert d.where == "wait"
+    d = hr.decide(project="proj", local_only=False, get=get, machine=roomy, probe=lambda h: 0.1, base=tmp_path,
+                  waited_s=700)
+    assert d.where == "local" and "waited 700 s for a full host" in d.why
+    d.slot.release(); held.release()
+
+
+def test_a_run_waiting_for_a_full_host_goes_local_after_max_wait_s(tmp_path):
+    _git_tree(tmp_path)
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    now = [1000.0]
+    ran = []
+
+    def sleep(_):
+        now[0] += 400
+    hr.run_heavy(["x"], cwd=str(tmp_path), get=cfg(hosts=[HOST], max_wait_s=600, **PREFER), base=tmp_path,
+                 sleep=sleep, clock=lambda: now[0],
+                 decide_fn=lambda **k: hr.decide(machine=roomy, probe=lambda h: 0.1, **k),
+                 local=lambda *a, **k: ran.append("local") or 0, remote=lambda *a, **k: ran.append("host") or 0)
+    assert ran == ["local"]
+    [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert "for a full host" in entry["why"]
+    held.release()
+
+
+def test_a_failed_offload_then_a_full_second_host_waits_at_most_max_wait_s(tmp_path):
+    _git_tree(tmp_path)
+    other = {**HOST, "name": "other"}
+    held = hr.take_slot(tmp_path / "hosts" / "other", 1)
+    now = [0.0]
+    ran = []
+
+    def remote(host, *a, **k):
+        ran.append(host.name)
+        raise hr.TransportError("boom")
+
+    def sleep(_):
+        now[0] += 400
+    code = hr.run_heavy(["x"], cwd=str(tmp_path), get=cfg(hosts=[HOST, other], max_wait_s=600, **PREFER),
+                        base=tmp_path, sleep=sleep, clock=lambda: now[0],
+                        decide_fn=lambda **k: hr.decide(machine=roomy, probe=lambda h: 0.1, **k),
+                        local=lambda *a, **k: ran.append("local") or 0, remote=remote)
+    assert code == 0 and ran == ["mini", "local"]
+    held.release()
+
+
+def test_no_wait_against_a_full_host_exits_75(tmp_path):
+    _git_tree(tmp_path)
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    code = hr.run_heavy(["x"], cwd=str(tmp_path), get=cfg(hosts=[HOST], **PREFER), base=tmp_path, no_wait=True,
+                        decide_fn=lambda **k: hr.decide(machine=roomy, probe=lambda h: 0.1, **k))
+    assert code == hr.EXIT_NO_WAIT == 75
+    held.release()
+
+
+def test_local_needs_no_reason_when_no_host_qualifies(tmp_path):
+    _git_tree(tmp_path)
+    assert _local_run(tmp_path, cfg(prefer="remote", offload="true"))[0] == 0
+    assert _local_run(tmp_path, cfg(prefer="remote", offload="true", hosts=[HOST], platforms="linux"))[0] == 0
+
+
+def _cli():
+    import importlib.machinery, importlib.util
+    path = str(Path(hr.__file__).resolve().parents[2] / "bin" / "set-run-heavy")
+    loader = importlib.machinery.SourceFileLoader("set_run_heavy_cli2", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("set_run_heavy_cli2", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def test_the_cli_takes_because_in_the_equals_form(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(hr, "run_heavy", lambda command, **k: seen.update(k) or 0)
+    monkeypatch.setattr(hr, "install_stop_signals", lambda: None)
+    assert _cli().main(["--local", "--because=needs a service", "--", "true"]) == 0
+    assert seen["because"] == "needs a service"
+
+
+def test_the_cli_rejects_a_reason_that_is_another_flag(capsys):
+    assert _cli().main(["--because", "--local", "--", "true"]) == 2
+    assert "reason" in capsys.readouterr().err

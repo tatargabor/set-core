@@ -50,6 +50,9 @@ DEFAULTS: Dict[str, Any] = {
     "local_slots": 2,
     "cpus_per_slot": 8,
     "wait_poll_s": 30,
+    #: Under `prefer remote` a run waits at most this long for a FULL host before it takes a local
+    #: slot (when this machine has room). 0 = take a local slot at once.
+    "max_wait_s": 600,
     #: A run that passes this many seconds is stopped (0 = no limit). Measured 2026-12-05: browser
     #: tests that hung on a host held its slot with no end; per project with `--project`.
     "max_run_s": 3600,
@@ -497,6 +500,7 @@ class Decision:
     why: str = ""
     slot: Optional[Slot] = None
     host: Optional[Host] = None
+    full: bool = False              # a wait for a host that is only full (bounded by max_wait_s)
 
 
 def host_qualifies(host: Host, rules: ProjectRules) -> Optional[str]:
@@ -517,10 +521,19 @@ def prefers_remote(get: Getter = local_config.get) -> bool:
     return str(get(K + "prefer", default="local") or "local").strip().lower() == "remote"
 
 
+class _Reasons(list):
+    """The skip reasons as prose, plus `full`: the hosts skipped ONLY because every slot is held
+    (a structured marker, so nothing matches prose)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.full: List[str] = []
+
+
 def _host_decision(rules: "ProjectRules", why: str, get: Getter, probe: Callable[[Host], Optional[float]],
                    base: Path, skip: Sequence[str]) -> Tuple[Optional[Decision], List[str]]:
     """The first registered host that qualifies and has room, else None and the reasons."""
-    reasons: List[str] = []
+    reasons = _Reasons()
     for host in hosts(get):
         if host.name in skip:
             reasons.append(f"{host.name}: refused or failed this run")
@@ -531,7 +544,16 @@ def _host_decision(rules: "ProjectRules", why: str, get: Getter, probe: Callable
             continue
         slot = take_slot(base / "hosts" / host.name, host.slots)
         if slot is None:
+            # Full counts only for a host that is reachable and within its load limit; a hung or
+            # overloaded host with held slots will not take this run when a slot frees.
+            load = probe(host)
             reasons.append(f"{host.name}: its {host.slots} slots are held")
+            if load is None:
+                reasons[-1] += " and it is unreachable"
+            elif load > host.max_load_per_core:
+                reasons[-1] += f" and its load per core is {load:.2f}"
+            else:
+                reasons.full.append(host.name)
             continue
         load = probe(host)
         if load is None or load > host.max_load_per_core:
@@ -561,17 +583,25 @@ def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
            machine: Callable[[], Machine] = measure_machine,
            probe: Callable[[Host], Optional[float]] = probe_host,
            base: Optional[Path] = None, can_offload: bool = True, root: Optional[str] = None,
-           skip: Sequence[str] = (), direct_count: Callable[[], int] = None) -> Decision:
+           skip: Sequence[str] = (), direct_count: Callable[[], int] = None, waited_s: float = 0.0) -> Decision:
     direct_count = direct_count or (lambda: direct_runs(get))
     base = base or state_dir()
     rules = None
     reasons: List[str] = []
+    full_wait = ""
     if prefers_remote(get) and not local_only and can_offload:
         rules = project_rules(project, get, root)
         if rules.offload:
             d, reasons = _host_decision(rules, PREFER_WHY, get, probe, base, skip)
             if d is not None:
                 return d
+            if reasons.full and waited_s < _num(get, "max_wait_s"):
+                # A full host is busy, not gone: wait for its slot instead of loading this machine,
+                # but only up to max_wait_s.
+                return Decision("wait", full=True,
+                                why="; ".join(reasons) + " (waiting for a slot there; heavy_runs.prefer remote)")
+            if reasons.full:
+                full_wait = f"waited {int(waited_s)} s for a full host ({', '.join(reasons.full)}); "
     m = machine()
     why = pressure(m, get)
     if why is None:
@@ -579,8 +609,8 @@ def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
         direct = direct_count()
         slot = take_slot(base / "local", n) if held_slots(base / "local", n) + direct < n else None
         if slot is not None:
-            return Decision("local", slot=slot,
-                            why=_local_why(local_only, can_offload, prefers_remote(get), rules, reasons))
+            return Decision("local", slot=slot, why=full_wait +
+                            _local_why(local_only, can_offload, prefers_remote(get), rules, reasons))
         why = slots_why(n, held_slots(base / "local", n), direct)
     if local_only or not can_offload:
         return Decision("wait", why=why + ("" if local_only else "; not a git tree, so it cannot leave"))
@@ -1043,7 +1073,7 @@ def _run_remote_inner(host: Host, project: str, root: str, rel: str, argv: Seque
 
 def record(entry: Dict[str, Any], base: Optional[Path] = None) -> None:
     base = base or state_dir()
-    allowed = {"at", "project", "where", "wait_s", "run_s", "exit"}
+    allowed = {"at", "project", "where", "why", "wait_s", "run_s", "exit"}
     try:
         base.mkdir(parents=True, exist_ok=True)
         with open(base / "ledger.jsonl", "a", encoding="utf-8") as fh:
@@ -1054,21 +1084,41 @@ def record(entry: Dict[str, Any], base: Optional[Path] = None) -> None:
 
 # --------------------------------------------------------------------------- the runner
 
+def _a_host_could_take(project: str, get: Getter, root: str) -> bool:
+    """The project opted in and at least one registered host qualifies for it (configuration only)."""
+    rules = project_rules(project, get, root)
+    return rules.offload and any(host_qualifies(h, rules) is None for h in hosts(get))
+
+
 def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: bool = False, no_wait: bool = False,
               get: Getter = local_config.get, base: Optional[Path] = None,
               decide_fn: Callable[..., Decision] = decide, sleep=time.sleep, clock=time.time,
-              local=run_local, remote=run_remote) -> int:
+              local=run_local, remote=run_remote, because: str = "") -> int:
     cwd = cwd or os.getcwd()
     base = base or state_dir()
     root = repo_root(cwd)
     project = project_name(root or cwd)
+    because = " ".join(because.split())[:120]
+    if local_only and not because and root is not None and prefers_remote(get) and _a_host_could_take(
+            project, get, root):
+        print("set-run-heavy: this machine sends this project's heavy runs to a host, and --local keeps "
+              "this one here.\nDrop --local so the run goes to a host, or say why it must stay here: "
+              "--local --because \"<reason>\" (e.g. it needs a service that only runs on this machine).",
+              file=sys.stderr)
+        return 2
     rel = os.path.relpath(os.path.realpath(cwd), os.path.realpath(root)) if root else "."
     start = clock()
     told = False
     skipped: List[str] = []
+    full_since: Optional[float] = None
     while True:
+        extra = {"waited_s": clock() - full_since} if full_since is not None else {}
         d = decide_fn(project=project, local_only=local_only, get=get, base=base, can_offload=root is not None,
-                      root=root, skip=tuple(skipped))
+                      root=root, skip=tuple(skipped), **extra)
+        if d.where == "wait" and d.full:
+            full_since = clock() if full_since is None else full_since
+        elif d.where != "wait":
+            full_since = None
         if d.where == "local":
             cpus = slot_cpus(d.slot.index, int(_num(get, "cpus_per_slot")), measure_machine().cpus)
             logger.info("heavy runs: %s runs locally in slot %d", project, d.slot.index)
@@ -1077,7 +1127,8 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
                 code = local(argv, cpus, limit=run_limit(get, project))
             finally:
                 d.slot.release()
-            record({"at": began, "project": project, "where": "local", "why": d.why,
+            why = f"{d.why}: {because}" if local_only and because else d.why
+            record({"at": began, "project": project, "where": "local", "why": why,
                     "wait_s": round(began - start, 1), "run_s": round(clock() - began, 1), "exit": code}, base)
             return code
         if d.where == "host":
@@ -1092,7 +1143,6 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
                 print(f"set-run-heavy: offload to {d.host.name} failed: {exc or type(exc).__name__}; "
                       f"trying the next host, else this machine", file=sys.stderr)
                 logger.warning("heavy runs: offload of %s to %s failed (%s)", project, d.host.name, type(exc).__name__)
-                d.slot.release()
                 skipped.append(d.host.name)
                 continue
             finally:
