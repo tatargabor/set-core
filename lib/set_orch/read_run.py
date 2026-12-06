@@ -3,7 +3,9 @@
 Every API call re-reads the session's whole context. Measured 2026-12-06: most tool-using calls
 carry exactly one tool call, and runs of three or more consecutive single read-only calls at a
 context of ~190k tokens were roughly half of the main-session cost. A start-up rule is not followed
-that deep into a session, so this PostToolUse hook (`bin/set-hook-read-run`) says it when it occurs.
+that deep into a session, so this PostToolUse hook says it when it occurs. It runs through
+`bin/set-hook-post-tool` (change post-tool-hook-entry, together with the rule refresh); the standalone
+`bin/set-hook-read-run` still works.
 
 Counting. Per session (and per agent) a tiny state file holds the length of the current run of
 read-only STEPS. A tool call is read-only when it is Read, Grep, Glob, or a Bash command whose every
@@ -41,8 +43,8 @@ id, no command text; `project` is the project DIRECTORY NAME (local file, mode 0
 lock FILE NAMES carry the sanitised session and agent id.
 
 Kill switch: `read_run` = off, 0, false or no (case-insensitive), as env `SETCORE_READ_RUN`, in the
-project file or in the machine file of the set-core config directory. `bin/set-hook-read-run` checks
-it BEFORE this module loads, with its own minimal json read (kept in step with `_config_value`; a test
+project file or in the machine file of the set-core config directory. `bin/set-hook-read-run` and
+`bin/set-hook-post-tool` check it BEFORE this module loads, with its own minimal json read (kept in step with `_config_value`; a test
 runs both on the same files). A config file that exists but cannot be read or parsed DISABLES the
 hook (fail closed). Known limit, as for rule-refresh: the per-project value is looked up by the
 project directory's NAME, so a git worktree with another directory name ignores a value set for its

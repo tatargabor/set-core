@@ -93,12 +93,7 @@
           },
           {
             "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-rule-refresh\"",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-read-run\"",
+            "command": "\"$CLAUDE_PROJECT_DIR/bin/set-hook-post-tool\"",
             "timeout": 5
           }
         ]

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""set-hook-post-tool — the one PostToolUse entry of change post-tool-hook-entry.
+
+Serves rule-refresh and read-run in a single process (see lib/set_orch/post_tool.py), so a tool call
+costs one interpreter start instead of two. Always exits 0 and prints nothing on any error: a broken
+hook must never cost a tool call.
+
+Each hook keeps its own kill switch, checked HERE with a minimal json read of the config files
+`local_config` would read, BEFORE any module loads; a module is imported only if its hook is on, and
+when both are off nothing is imported at all. The two rules are kept in step with the modules:
+  - rule-refresh (`SETCORE_RULE_REFRESH`, key `rule_refresh`): off only when the value is "off"; the
+    first value found (env, project file, machine file) decides; an unreadable file counts as unset.
+  - read-run (`SETCORE_READ_RUN`, key `read_run`): off for off/0/false/no; a config file that exists
+    but cannot be read or parsed counts as OFF (fail closed).
+The old programs set-hook-rule-refresh and set-hook-read-run stay as standalone commands.
+"""
+import io
+import os
+import sys
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_READ_RUN_OFF = ("off", "0", "false", "no")
+
+
+def _load_config(path):
+    """The parsed dict; None when the file is absent; raises when it exists and is unusable."""
+    import json
+
+    try:
+        handle = open(path, encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    with handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    return data
+
+
+def _enabled(event: dict):
+    """(rule_refresh_on, read_run_on)."""
+    env = os.environ
+    rule_env, run_env = env.get("SETCORE_RULE_REFRESH"), env.get("SETCORE_READ_RUN")
+    rule_off = None if rule_env is None else rule_env.strip().lower() == "off"
+    run_off = None if run_env is None else run_env.strip().lower() in _READ_RUN_OFF
+    if rule_off is None or run_off is None:
+        base = env.get("SET_CONFIG_DIR") or (os.path.join(env["XDG_CONFIG_HOME"], "set-core") if env.get("XDG_CONFIG_HOME")
+                                             else os.path.join(env.get("HOME") or os.path.expanduser("~"), ".config", "set-core"))
+        project = env.get("CLAUDE_PROJECT_DIR") or event.get("cwd") or ""
+        machine = os.path.join(base, "config.json")
+        if rule_off is None:
+            files = [os.path.join(base, "projects", os.path.basename(project) + ".json"), machine]
+            rule_off = False
+            for path in files:
+                try:
+                    data = _load_config(path)
+                except Exception:  # noqa: BLE001 — an unreadable file is "unset" for this hook
+                    data = None
+                if data is not None and data.get("rule_refresh") is not None:
+                    rule_off = str(data["rule_refresh"] or "").strip().lower() == "off"
+                    break
+        if run_off is None:
+            files = [os.path.join(base, "projects", os.path.basename(project.rstrip("/")) + ".json"), machine]
+            run_off = False
+            try:
+                found = [_load_config(path) for path in files]  # both read before deciding, as in settings()
+            except Exception:  # noqa: BLE001 — fail closed
+                run_off = True
+            else:
+                for data in found:
+                    if data is not None and data.get("read_run") is not None:
+                        run_off = str(data["read_run"]).strip().lower() in _READ_RUN_OFF
+                        break
+    return (not rule_off), (not run_off)
+
+
+def _debug(what: str, exc: BaseException) -> None:
+    """With SET_LOG_LEVEL=DEBUG the reason goes to stderr, as the old programs printed it; otherwise silence."""
+    if os.environ.get("SET_LOG_LEVEL", "").upper() == "DEBUG":
+        try:
+            print(f"post-tool {what}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        except Exception:  # noqa: BLE001 — a diagnostic must not cost the tool call
+            pass
+
+
+def main() -> int:
+    try:
+        import json
+
+        text = sys.stdin.read()
+        try:
+            event = json.loads(text)
+            if not isinstance(event, dict):
+                return 0
+            rule_on, run_on = _enabled(event)
+        except BaseException as exc:  # noqa: BLE001 — unreadable input: nothing to say
+            _debug("could not read the event or the switches, failed open", exc)
+            return 0
+        if not (rule_on or run_on):
+            return 0
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_post_tool", os.path.join(_ROOT, "lib", "set_orch", "post_tool.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["_post_tool"] = module
+        spec.loader.exec_module(module)
+        return module.main(io.StringIO(text), rule_refresh=rule_on, read_run=run_on)
+    except BaseException as exc:  # noqa: BLE001
+        _debug("failed open", exc)
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

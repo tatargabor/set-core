@@ -2,7 +2,9 @@
 
 Claude Code loads CLAUDE.md and the always-loaded rules when a session starts. A session that
 started before an edit keeps the old text until it is cleared or restarted. This module is the
-logic behind `bin/set-hook-rule-refresh`, wired for three events:
+logic behind `bin/set-hook-rule-refresh`, wired for three events. SessionStart and UserPromptSubmit run
+that program; the PostToolUse leg runs through `bin/set-hook-post-tool` (change post-tool-hook-entry), which
+calls `handle` below in the same process as the read-run hook, and the standalone program still works:
 
 - SessionStart: record a baseline (path, stat, hash, text) of every always-loaded instruction file.
 - PostToolUse and UserPromptSubmit: compare with the baseline; on a change emit the change as
@@ -34,7 +36,8 @@ Subagents share the parent's session id and carry an `agent_id`; each gets its o
 stores hashes only, so a changed file is announced to a subagent as "re-read <path>". Subagent
 baselines are pruned after 24 hours.
 
-Known limit: the per-project kill switch (`rule_refresh off`) is looked up by the project
+Known limit (kept in step by `bin/set-hook-post-tool`, which checks the switch before loading this
+module, and by a parity test): the per-project kill switch (`rule_refresh off`) is looked up by the project
 directory's NAME, so a git worktree with another directory name ignores a value set for its main
 project. Set it machine-wide, through `SETCORE_RULE_REFRESH`, or for the worktree's own name.
 

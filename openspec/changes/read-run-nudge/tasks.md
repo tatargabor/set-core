@@ -15,7 +15,7 @@
 
 - [x] 3.1 Live: one headless stream-json session, three separate reads; hook on reports the notice, `SETCORE_READ_RUN=off` does not
 - [ ] 3.2 After a week: read `ledger.jsonl` and compare the follow-up single reads with the pre-hook share of single-read runs
-- [ ] 3.3 Decide whether one process should serve both PostToolUse hooks (rule-refresh and this one)
+- [x] 3.3 Decide whether one process should serve both PostToolUse hooks (rule-refresh and this one) — yes, change `post-tool-hook-entry` (`set-hook-post-tool`; ~38 ms to ~20 ms per call)
 - [ ] 3.4 Replace the 1.5 s "came alone" proxy with a measurement at fire time: group the last assistant entries of the transcript tail by message id and fire only when each of the last N tool-using messages carried exactly one tool call (first review, W4)
 - [ ] 3.5 Cap the notices per session and back off when the follow-up window shows the notice was ignored (first review, W6)
 

@@ -26,8 +26,15 @@
 #     The command is guarded (`command -v … || exit 0`) so a host where `install.sh` has not been
 #     re-run shows no hook error (exit 127) after every tool call.
 #     + wait detector (timeout: 60s; acts only while the question relay is on)
-#   - PostToolUse: read-run nudge (read-run-nudge) — reminds a deep session that runs single
-#     read-only lookups one call at a time; guarded like the rule refresh; never blocks (timeout: 5s)
+#   - PostToolUse: ONE command, set-hook-post-tool (post-tool-hook-entry) — runs the rule refresh
+#     and the read-run nudge (read-run-nudge: reminds a deep session that runs single read-only
+#     lookups one call at a time) in one process; guarded like the rule refresh; never blocks
+#     (timeout: 5s). A tree that still carries the framework's own two PostToolUse commands
+#     (set-hook-rule-refresh + set-hook-read-run, bare, guarded or project-bin form) is MIGRATED:
+#     exactly those two are removed from every PostToolUse entry (an entry left empty is dropped) and
+#     the one is added to the first matcher-less entry; any other hook is left in place. The
+#     project-bin form is kept only where the tree has its own bin/set-hook-post-tool; otherwise the
+#     guarded bare form is added.
 #
 # It REMOVES, on every run, the skill-tracking hooks retired by `hook-diet`
 # (set-hook-skill, set-hook-activity, set-hook-stop, and the old activity-track.sh path).
@@ -165,12 +172,7 @@ hook_json=$(cat << 'HOOKJSON'
         "hooks": [
           {
             "type": "command",
-            "command": "command -v set-hook-rule-refresh >/dev/null 2>&1 || exit 0; exec set-hook-rule-refresh",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "command -v set-hook-read-run >/dev/null 2>&1 || exit 0; exec set-hook-read-run",
+            "command": "command -v set-hook-post-tool >/dev/null 2>&1 || exit 0; exec set-hook-post-tool",
             "timeout": 5
           }
         ]
@@ -244,8 +246,14 @@ deploy_json="$hook_json"
 # Args: $1 settings file, $2 desired hooks object, $3 purge_legacy, $4 strip_memory
 _merge_hooks_additively() {
     local file="$1" desired="$2" purge="$3" strip="$4"
+    # The project-bin form of the one PostToolUse command is used ONLY where the tree really has the
+    # program in its own bin/; otherwise the guarded bare form is added, which no-ops safely where the
+    # program is missing (an unguarded command that is not there exits 127 after every tool call).
+    local post_pb=false
+    [[ -f "$TARGET_DIR/bin/set-hook-post-tool" && -x "$TARGET_DIR/bin/set-hook-post-tool" ]] && post_pb=true
 
     jq --argjson desired "$desired" \
+       --argjson post_pb "$post_pb" \
        --argjson purge "$purge" \
        --argjson strip "$strip" '
         # A tree may wire a base hook from its own bin/ ("$CLAUDE_PROJECT_DIR/bin/<name>")
@@ -254,6 +262,25 @@ _merge_hooks_additively() {
         def canon:
             sub("^command -v (?<n>set-hook-[a-z-]+) >/dev/null 2>&1 \\|\\| exit 0; exec set-hook-[a-z-]+$"; "\(.n)")
             | sub("^\"?\\$CLAUDE_PROJECT_DIR/bin/(?<n>[^\" ]+)\"?"; "\(.n)");
+        # post-tool-hook-entry: the framework own two PostToolUse commands, in any wiring form,
+        # are replaced by the one command. Only when the desired set carries the one command
+        # (so the --auto-clear merge, which does not, never drops them without a replacement).
+        def old_post_cmd:
+            ((.command // "") | canon) as $c | ($c == "set-hook-rule-refresh" or $c == "set-hook-read-run");
+        def is_post_tool_cmd:
+            ((.command // "") | canon) == "set-hook-post-tool";
+        def migrate_post($arr; $want):
+            if ([ $want[]? | (.hooks // [])[] | select(is_post_tool_cmd) ] | length) == 0
+               or ([ $arr[]? | (.hooks // [])[] | select(old_post_cmd) ] | length) == 0
+            then {arr: $arr, want: $want}
+            else
+                ([ $arr[]? | (.hooks // [])[] | select(old_post_cmd) | .command // "" ]) as $old
+                | { arr: [ $arr[]? | .hooks = [ (.hooks // [])[] | select((old_post_cmd) | not) ] ],
+                    want: (if $post_pb and any($old[]; startswith("\"$CLAUDE_PROJECT_DIR/bin/"))
+                           then [ $want[] | .hooks = [ (.hooks // [])[]
+                                    | if is_post_tool_cmd then .command = "\"$CLAUDE_PROJECT_DIR/bin/set-hook-post-tool\"" else . end ] ]
+                           else $want end) }
+            end;
         def is_legacy_cmd:
             (.command // "") | test("^set-hook-memory-(warmstart|recall|pretool|posttool|save)");
         def is_memory_cmd:
@@ -297,7 +324,11 @@ _merge_hooks_additively() {
         .hooks = (
             reduce ($desired | to_entries[]) as $ev (
                 (.hooks // {});
-                .[$ev.key] = merge_entries(prune(.[$ev.key] // []); $ev.value)
+                migrate_post((.[$ev.key] // []); $ev.value) as $m
+                | if $ev.key == "PostToolUse"
+                  then .[$ev.key] = merge_entries(prune($m.arr); $m.want)
+                  else .[$ev.key] = merge_entries(prune(.[$ev.key] // []); $ev.value)
+                  end
             )
             # Events set-core does not ship (a project-only event) keep their entries,
             # but still honour an explicit purge/strip request. `.key` is bound first:
@@ -421,8 +452,7 @@ if [[ -f "$settings_file" ]]; then
         && _has_hook UserPromptSubmit '' set-hook-recall-correction \
         && _has_hook Stop '' set-hook-handback \
         && _has_hook UserPromptSubmit '' set-hook-rule-refresh \
-        && _has_hook PostToolUse '' set-hook-rule-refresh \
-        && _has_hook PostToolUse '' set-hook-read-run \
+        && _has_hook PostToolUse '' set-hook-post-tool \
         && _has_hook SessionStart '' set-hook-rule-refresh; then
         has_base=true
     fi
@@ -445,8 +475,34 @@ if [[ -f "$settings_file" ]]; then
                     "$settings_file" 2>/dev/null || echo 0)
     [[ "$retired_count" -gt 0 ]] && has_old_activity=true
 
+    # The framework's own two PostToolUse commands (post-tool-hook-entry): a tree that still
+    # carries either is not canonical; the merge below replaces them with the one command.
+    old_post_count=$(jq '[.hooks.PostToolUse[]? | .hooks[]? | (.command // "")
+                          | sub("^command -v set-hook-[a-z-]+ >/dev/null 2>&1 \\|\\| exit 0; exec "; "")
+                          | sub("^\"?\\$CLAUDE_PROJECT_DIR/bin/"; "") | sub("\"$"; "")
+                          | select(. == "set-hook-rule-refresh" or . == "set-hook-read-run")] | length' \
+                    "$settings_file" 2>/dev/null || echo 0)
+
+    # An old command inside an entry WITH a matcher is removed too (they are framework commands
+    # wherever they sit); say so, because the new command goes to the matcher-less entry.
+    old_post_matcher=$(jq '[.hooks.PostToolUse[]? | select((.matcher // "") != "") | .hooks[]? | (.command // "")
+                          | sub("^command -v set-hook-[a-z-]+ >/dev/null 2>&1 \\|\\| exit 0; exec "; "")
+                          | sub("^\"?\\$CLAUDE_PROJECT_DIR/bin/"; "") | sub("\"$"; "")
+                          | select(. == "set-hook-rule-refresh" or . == "set-hook-read-run")] | length' \
+                    "$settings_file" 2>/dev/null || echo 0)
+    # A tree that ran the old two from its OWN bin/ and has no bin/set-hook-post-tool gets the guarded
+    # bare command: it runs only where set-core's program is on PATH, and is a silent no-op elsewhere
+    # (a teammate's or a CI checkout). Say so — the alternative, an unguarded command, exits 127.
+    old_post_pb=$(jq '[.hooks.PostToolUse[]? | .hooks[]? | (.command // "")
+                       | select(test("^\"?\\$CLAUDE_PROJECT_DIR/bin/set-hook-(rule-refresh|read-run)\"?$"))] | length' \
+                 "$settings_file" 2>/dev/null || echo 0)
+    if [[ "$old_post_pb" -gt 0 ]] && ! [[ -f "$TARGET_DIR/bin/set-hook-post-tool" && -x "$TARGET_DIR/bin/set-hook-post-tool" ]]; then
+        _info "  post-tool hook: this tree ran rule-refresh/read-run from its own bin/; it has no executable bin/set-hook-post-tool, so the combined hook is wired by name and runs only where set-hook-post-tool is on PATH. Add the program to the tree's bin/ to keep it self-contained."
+    fi
+    [[ "$old_post_matcher" -gt 0 ]] && _info "  post-tool hook: removed $old_post_matcher old rule-refresh/read-run command(s) from a PostToolUse entry with a matcher; the combined set-hook-post-tool runs on every PostToolUse event"
+
     # Already canonical? Base hooks present, no memory hook anywhere, no retired hook.
-    if $has_base && ! $has_memory && ! $has_old_activity; then
+    if $has_base && ! $has_memory && ! $has_old_activity && [[ "$old_post_count" -eq 0 ]]; then
         return 0 2>/dev/null || exit 0
     fi
 

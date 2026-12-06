@@ -25,8 +25,7 @@ PROJECT_BIN_BASE = {"hooks": {
     ],
     "UserPromptSubmit": [{"matcher": "", "hooks": [{"type": "command", "command": pbin("set-hook-recall-correction"), "timeout": 5},
                                                        {"type": "command", "command": pbin("set-hook-rule-refresh"), "timeout": 5}]}],
-    "PostToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": pbin("set-hook-rule-refresh"), "timeout": 5},
-                                              {"type": "command", "command": pbin("set-hook-read-run"), "timeout": 5}]}],
+    "PostToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": pbin("set-hook-post-tool"), "timeout": 5}]}],
     "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": pbin("set-hook-rule-refresh"), "timeout": 5}]}],
     "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": pbin("set-hook-waveboard"), "timeout": 15},
                                        {"type": "command", "command": pbin("set-hook-wait-detect"), "timeout": 60},
@@ -73,3 +72,47 @@ def test_a_merge_keeps_the_project_bin_form_and_adds_no_bare_twin(tmp_path):
     assert "set-hook-stop" not in cmds
     assert not any(c.startswith("set-hook-") for c in cmds), cmds
     assert cmds.count(pbin("set-hook-heavy-run")) == 1
+
+
+GUARDED_POST_TOOL = "command -v set-hook-post-tool >/dev/null 2>&1 || exit 0; exec set-hook-post-tool"
+
+
+def _old_two_in_project_bin_form(tmp_path):
+    content = json.loads(json.dumps(PROJECT_BIN_BASE))
+    content["hooks"]["PostToolUse"] = [{"matcher": "", "hooks": [
+        {"type": "command", "command": "my-own"},
+        {"type": "command", "command": pbin("set-hook-rule-refresh"), "timeout": 5},
+        {"type": "command", "command": pbin("set-hook-read-run"), "timeout": 5}]}]
+    return _tree(tmp_path, content)
+
+
+def test_w1_a_tree_without_its_own_post_tool_program_gets_the_guarded_bare_command(tmp_path):
+    """post-tool-hook-entry W1: the old two in project-bin form and NO bin/set-hook-post-tool in the tree.
+    An unguarded project-bin command would exit 127 after every tool call and drop both hooks."""
+    settings = _old_two_in_project_bin_form(tmp_path)
+    assert not (settings.parent.parent / "bin" / "set-hook-post-tool").exists()
+    assert deploy(settings.parent.parent, tmp_path).returncode == 0
+    post = [h["command"] for e in json.loads(settings.read_text())["hooks"]["PostToolUse"] for h in e["hooks"]]
+    assert post == ["my-own", GUARDED_POST_TOOL]
+    # the resulting command line, run where the program is not on PATH, is a clean no-op
+    proc = subprocess.run(["/bin/sh", "-c", post[-1]], capture_output=True, text=True, input="{}",
+                          env={"PATH": "/nonexistent", "CLAUDE_PROJECT_DIR": str(settings.parent.parent)})
+    assert proc.returncode == 0 and proc.stdout == "" and proc.stderr == ""
+    again = settings.read_text()
+    deploy(settings.parent.parent, tmp_path)
+    assert settings.read_text() == again
+
+
+def test_a_tree_with_its_own_post_tool_program_keeps_the_project_bin_form(tmp_path):
+    """post-tool-hook-entry: the form the tree chose is kept when the program is really in its bin/."""
+    settings = _old_two_in_project_bin_form(tmp_path)
+    program = settings.parent.parent / "bin" / "set-hook-post-tool"
+    program.parent.mkdir()
+    program.write_text("#!/bin/sh\nexit 0\n")
+    program.chmod(0o755)
+    assert deploy(settings.parent.parent, tmp_path).returncode == 0
+    post = [h["command"] for e in json.loads(settings.read_text())["hooks"]["PostToolUse"] for h in e["hooks"]]
+    assert post == ["my-own", pbin("set-hook-post-tool")]
+    again = settings.read_text()
+    deploy(settings.parent.parent, tmp_path)
+    assert settings.read_text() == again
