@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-339 — when the process table cannot be read, the direct heavy-run count is 0: the gate reads a blind machine as an idle one
+- **state:** open — the fail direction is a decision, not only a fix: counting "unknown" as saturated would steer every heavy command to the offload path whenever `ps` fails.
+- **reported:** 2026-12-06 by a sonnet review of the B-333 follow-up.
+- **measured:** `lib/set_orch/heavy_runs.py`, `direct_runs`: `return 0` when the snapshot is `None`, and its `except` returns 0 too; the docstring states it ("the behaviour before this count existed"). The spec promises fail-toward-busy per tree (an unreadable member counts the tree), not for the table as a whole.
+- **fail direction:** open — a failed `ps` lets the gate admit direct heavy runs on a machine that may already be saturated. `--status` now says the table was unreadable instead of printing a bare 0 (same follow-up), so the blind state is at least visible.
+- **fixed when:** the owner's choice is recorded in the spec's requirement for the direct-run count, and a test with a failing `ps` holds whichever value was chosen.
+
 ### B-338 — `set-fleet-ask` cannot reach a project whose room with the asker has no member yet: `--batch` and a direct request are both refused
 - **state:** open.
 - **reported:** 2026-12-06 by this session, sending one request to eight projects.
