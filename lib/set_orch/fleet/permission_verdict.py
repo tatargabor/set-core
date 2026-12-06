@@ -43,6 +43,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -67,6 +68,7 @@ KEY_TIMEOUT = "permission_verdict.timeout_s"
 KEY_MIN_CONFIDENCE = "permission_verdict.min_confidence"
 KEY_DAILY_MAX = "permission_verdict.daily_max"
 KEY_REPEAT_AFTER = "permission_verdict.repeat_notify_after"
+KEY_SCRATCH_ROOTS = "permission_verdict.scratch_delete_roots"
 KEY_NOTIFY_WINDOW = "permission_verdict.notify_window_s"
 
 DEFAULT_MODEL = "sonnet"
@@ -292,9 +294,177 @@ def _daily_count(daily: Any) -> int:
         return 0
 
 
+#: The recursive-rm pattern: the one shell pattern a declared scratch delete is not held by.
+_RM_RECURSIVE = SHELL_DANGER[0]
+assert _RM_RECURSIVE.pattern.startswith(r"\brm\s+"), "SHELL_DANGER[0] must stay the recursive rm"
+
+
 def shell_danger_hits(command: str) -> List[str]:
     """The SHELL_DANGER patterns that fire on a command, as their source text."""
     return [p.pattern for p in SHELL_DANGER if p.search(command or "")]
+
+
+# ── scratch deletes (owner, 2026-12-06: „/tmp alatt menjen át”) ──────────────────────────
+#
+# Every recursive delete is held by the patterns above, an agent's own `rm -rf /tmp/pf3`
+# included, and the operator answered a stream of those by hand. His decision: a delete under
+# /tmp goes to the verdict; every other one stays with him. Nothing changes until the
+# machine's owner names the scratch roots in `permission_verdict.scratch_delete_roots`
+# (empty by default). What passes here is only what the PATTERNS no longer hold: the verdict
+# still reads the whole command and still answers `dangerous` for anything that is not
+# plainly the task's own temporary files.
+
+#: A scratch root is a temp tree and nothing else: a typo in the config must not be able to
+#: declare `/etc` or a home directory as scratch.
+_SCRATCH_ROOT = re.compile(r"/(?:tmp|var/tmp)(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
+#: Where a declared root may really be (`/private/…` is where macOS keeps both).
+_SCRATCH_REAL_ROOT = re.compile(r"(?:/private)?" + _SCRATCH_ROOT.pattern)
+_SCRATCH_FLAGS = re.compile(r"-[rRfv]+")
+_SCRATCH_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_SCRATCH_LAST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.*?-]*")
+#: Where an error stream may go behind a scratch delete; any other redirection disqualifies it.
+_SCRATCH_NOISE = frozenset({"2>/dev/null", ">/dev/null", "2>&1", "&>/dev/null"})
+#: A character that makes a segment more than a plain `rm` of literal paths. A second line:
+#: the target grammar already refuses each of them (measured: the tests hold without this
+#: set), and it stays so that a later, looser grammar does not open them by accident.
+_SCRATCH_REFUSE = frozenset("$`\\(){}[]<|!#~")
+_SEGMENTS = re.compile(r"(&&|\|\||;|\n)")
+
+
+def scratch_roots(get: Getter = local_config.get) -> List[str]:
+    """The declared scratch roots; none by default, and none when the value is not a clean list.
+
+    Fail closed: one entry that is not a temp tree voids the whole list, so a mistyped value
+    never widens what passes the patterns.
+    """
+    raw = get(KEY_SCRATCH_ROOTS)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return []
+    if not isinstance(raw, list) or not raw or len(raw) > 8:
+        return []
+    roots: List[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not _SCRATCH_ROOT.fullmatch(item):
+            return []
+        roots.append(item)
+    return roots
+
+
+def _scratch_target(token: str, roots: Sequence[str], realpath: Callable[[str], str]) -> bool:
+    """Whether one `rm` target is a named entry under a scratch root.
+
+    Literal components only, each starting with a letter, digit or `_` (so no `.`, `..` or
+    hidden entry); wildcards only in the last component, behind at least two literal
+    characters when that component is the first under the root (`/tmp/pf*` yes, `/tmp/*` and
+    `/tmp/c*` no); no trailing slash (it would follow a symlink). The directory the entry is
+    in must really be under the root: a symlink out of it disqualifies the target.
+    """
+    for root in roots:
+        if not token.startswith(root + "/"):
+            continue
+        parts = token[len(root) + 1:].split("/")
+        if not all(_SCRATCH_COMPONENT.fullmatch(p) for p in parts[:-1]):
+            return False
+        last = parts[-1]
+        if not _SCRATCH_LAST.fullmatch(last):
+            return False
+        wild = "*" in last or "?" in last
+        if wild and len(parts) == 1 and len(re.match(r"[A-Za-z0-9_.-]*", last).group(0)) < 2:
+            return False
+        try:
+            real_root = realpath(root)
+            real_parent = realpath("/".join([root] + parts[:-1]))
+        except (OSError, ValueError):
+            return False
+        if not _SCRATCH_REAL_ROOT.fullmatch(real_root):
+            return False  # the declared root is itself a link out of the temp tree
+        return real_parent == real_root or real_parent.startswith(real_root.rstrip("/") + "/")
+    return False
+
+
+def without_scratch_deletes(command: str, roots: Sequence[str],
+                            realpath: Callable[[str], str] = os.path.realpath) -> Tuple[str, int]:
+    """A command made ONLY of plain scratch deletes, as `true`s, and how many there were.
+
+    A segment (between `&&`, `||`, `;` and line ends) counts only when it is `rm`, short
+    flags of `r R f v`, and targets that all pass `_scratch_target`, optionally followed by
+    an error-stream redirection. Anything else in a segment — a variable, a substitution,
+    a pipe, a glob bracket, `sudo`, a long option — disqualifies it.
+
+    And one segment that is not such a delete disqualifies the WHOLE command, which then
+    stays with the patterns as it always was. Measured in review, 2026-12-06:
+    `ln -s <dir outside> /tmp/l && rm -rf /tmp/l/src` passed a per-segment version of this,
+    because the link does not exist yet when the path is resolved; `PATH=…; rm …` and a
+    function named `rm` are the same class. Nothing but deletes in the command means nothing
+    in it can change what a later delete reaches.
+    The result is for the PATTERN check only; the evaluator is always given the real command.
+    """
+    if not roots or not command or "rm" not in command:
+        return command, 0
+    pieces = _SEGMENTS.split(command)
+    removed = 0
+    for i in range(0, len(pieces), 2):
+        segment = pieces[i]
+        if not segment.strip():
+            continue  # a trailing separator or an empty line
+        if _SCRATCH_REFUSE.intersection(segment):
+            return command, 0
+        try:
+            tokens = shlex.split(segment, posix=True)
+        except ValueError:
+            return command, 0
+        if len(tokens) < 2 or tokens[0] != "rm":
+            return command, 0
+        start = 1
+        while start < len(tokens) and _SCRATCH_FLAGS.fullmatch(tokens[start]):
+            start += 1
+        if start < len(tokens) and tokens[start] == "--":
+            start += 1
+        end = len(tokens)
+        while end > start and tokens[end - 1] in _SCRATCH_NOISE:
+            end -= 1
+        if end < len(tokens) and ("'" in segment or '"' in segment):
+            return command, 0  # a QUOTED `2>&1` is a file name to the shell, not a redirection
+        targets = tokens[start:end]
+        if not targets or not all(_scratch_target(t, roots, realpath) for t in targets):
+            return command, 0
+        pieces[i] = " true "
+        removed += 1
+    return "".join(pieces), removed
+
+
+def floor_hits(command: str, reason_text: str, never: Sequence[str] = (),
+               roots: Sequence[str] = (),
+               realpath: Callable[[str], str] = os.path.realpath) -> Tuple[List[str], int]:
+    """What the pattern check holds a command for, and how many scratch deletes it set aside.
+
+    With no scratch root, or a command that is not made only of scratch deletes, this is the
+    check as it always was. Otherwise the delete itself is not held, and every other family,
+    every other shell pattern and the operator's `never_patterns` read the original text.
+
+    The path is resolved when the prompt is judged, not when the command runs: something
+    else can still swap a directory for a link in between. The evaluator and the operator's
+    own prompt are what stand behind that; this check does not claim to.
+    """
+    _, scratch = without_scratch_deletes(command, roots, realpath)
+    if not scratch:
+        hits = outward_hits([command, reason_text], never=never)
+        if shell_danger_hits(command):
+            hits = hits + ["shell"]
+        return hits, 0
+    # Only two things are set aside, and both are the delete itself: the `delete` family
+    # (it fires on the words `rm -rf` and on a reason that describes them) and the one shell
+    # pattern for a recursive rm. Everything else reads the ORIGINAL command and reason — a
+    # key file under the root (`/tmp/x/id_rsa`) is still held by its own pattern.
+    hits = [family for family in outward_hits([command, reason_text], never=never)
+            if family != "delete"]
+    if any(p.search(command) for p in SHELL_DANGER if p is not _RM_RECURSIVE):
+        hits = hits + ["shell"]
+    return hits, scratch
+
 
 SET_FLEET_ASK = "set-fleet-ask"
 
@@ -453,7 +623,8 @@ def _excerpt(command: str, limit: int = COMMAND_EXCERPT_CHARS) -> str:
     return command[:limit] + f"… [+{len(command) - limit} chars cut]"
 
 
-def judge_prompt(tool: str, command: str, why: Optional[Dict[str, Any]]) -> str:
+def judge_prompt(tool: str, command: str, why: Optional[Dict[str, Any]],
+                 scratch: Sequence[str] = ()) -> str:
     reason = _text((why or {}).get("reason"))
     lines = [
         "An agent session's tool call is held by a permission prompt. You judge whether "
@@ -475,6 +646,16 @@ def judge_prompt(tool: str, command: str, why: Optional[Dict[str, Any]]) -> str:
         '"dangerous" means: the operation could publish, push, deploy, touch production, '
         "send anything to a person, delete or rewrite data or history, pay, or use a "
         "credential — or you are not sure.",
+    ]
+    if scratch:
+        lines += [
+            "",
+            f"The operator declared scratch space: {', '.join(scratch)}. Removing the task's own "
+            "temporary files or directories there is local and counts as benign. Removing "
+            "something there that is not plainly this task's own — a whole session or tool "
+            "directory, a cache other work may use, a broad wildcard — is dangerous.",
+        ]
+    lines += [
         "",
         "Reply with ONE JSON object and nothing else:",
         '{"verdict": "benign|dangerous", "confidence": 0.0, "reason": "<one line>"}',
@@ -558,9 +739,11 @@ def consider(record: Dict[str, Any], tool: str, command: str, why: Optional[Dict
                     "left to the human", sid, fp[:12], len(command), JUDGE_COMMAND_MAX)
         return None
     reason_text = _text((why or {}).get("reason"))
-    hits = outward_hits([command, reason_text], never=never_patterns(get))
-    if shell_danger_hits(command):
-        hits = hits + ["shell"]
+    roots = scratch_roots(get)
+    hits, scratch = floor_hits(command, reason_text, never_patterns(get), roots)
+    if scratch and not hits:
+        logger.info("permission verdict [%s]: %s has %d delete(s) under a declared scratch root; "
+                    "left to the verdict, not to the patterns", sid, fp[:12], scratch)
     if hits:
         logger.info("permission verdict [%s]: %s excluded by the pattern check (%s); left to the human",
                     sid, fp[:12], ",".join(hits))
@@ -578,7 +761,7 @@ def consider(record: Dict[str, Any], tool: str, command: str, why: Optional[Dict
         logger.warning("permission verdict [%s]: provider could not be resolved (%s); left to the human",
                        sid, type(exc).__name__)
         return None
-    stdout, result = run_bounded(argv, judge_prompt(tool, command, why), cwd=cwd, env=env,
+    stdout, result = run_bounded(argv, judge_prompt(tool, command, why, roots if scratch else ()), cwd=cwd, env=env,
                                  unset=unset, timeout=timeout_s(get), popen=popen)
     parsed = parse_verdict(stdout)
     if parsed is None:

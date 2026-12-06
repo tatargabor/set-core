@@ -195,3 +195,85 @@ and a fingerprint that stops recurring SHALL age out.
 #### Scenario: Different commands are different fingerprints
 - **WHEN** one project asks permission for `git status` and then for `git checkout main`
 - **THEN** the two prompts count as separate fingerprints
+
+### Requirement: A plain delete under a declared scratch root is left to the verdict
+The machine's owner MAY name scratch roots in the machine-local key
+`permission_verdict.scratch_delete_roots`; the default is none, and with none the pattern check
+SHALL hold every command it held before. A root SHALL be `/tmp`, `/var/tmp` or a directory
+under one of them, written without a trailing slash; a value that is not a list of such paths,
+in whole, SHALL count as none, and a declared root that resolves to a place outside a temp tree
+SHALL count as no root. With a root declared, the pattern check SHALL NOT hold, for its delete,
+a command whose EVERY segment (between `&&`, `||`, `;` and line ends) is `rm`, short flags made
+of `r`, `R`, `f` and `v`, and targets that are all named entries under a root, optionally
+followed by a redirection of its output to `/dev/null`. A command with any other segment SHALL
+be held as before, whatever that segment is: nothing but deletes in a command means nothing in
+it can change what a later delete reaches. A
+target is a named entry when every path component starts with a letter, a digit or `_`, only
+the last component holds `*` or `?`, a wildcard name directly under the root starts with at
+least two literal characters, the path has no trailing slash, and the directory the entry is in
+resolves to a place under the root. A segment with a variable, a substitution, a pipe, a
+bracket or brace pattern, a long option, a command before `rm`, or any target that is not such
+an entry is not such a delete, and neither is one whose redirection is written inside quotes.
+When a command passed this way, only the delete itself is not held: the delete family, in the
+command and in the ask reason, and the pattern for a recursive `rm`. Every other family, every
+other shell pattern and the operator's `never_patterns` SHALL read the original command and the
+ask reason, so a key file under a root is held by its own pattern. The evaluator SHALL always be
+given the original command, SHALL be told which roots are declared scratch space, and its
+verdict SHALL decide as for any other command.
+
+#### Scenario: No root declared
+- **WHEN** no scratch root is declared and the command is `rm -rf /tmp/pf3 /tmp/pf2`
+- **THEN** the pattern check holds it and no evaluator starts
+
+#### Scenario: The agent removes its own scratch directories
+- **WHEN** `/tmp` is declared and the command is `rm -f /tmp/repro_pf*.py && rm -rf /tmp/pf3 /tmp/pf2`
+- **THEN** the pattern check holds nothing, the evaluator is given the whole command and told that `/tmp` is scratch space, and a benign verdict allows it
+
+#### Scenario: The evaluator says dangerous
+- **WHEN** `/tmp` is declared, the command is `rm -rf /tmp/claude-1000` and the verdict is dangerous
+- **THEN** no answer is written and the prompt waits for the operator
+
+#### Scenario: The root itself or everything in it
+- **WHEN** `/tmp` is declared and the command is `rm -rf /tmp`, `rm -rf /tmp/`, `rm -rf /tmp/*` or `rm -rf /tmp/c*`
+- **THEN** the pattern check holds it
+
+#### Scenario: A target outside the root
+- **WHEN** `/tmp` is declared and the command is `rm -rf /tmp/ab ~/x` or `rm -rf /tmp/a/../../etc`
+- **THEN** the pattern check holds it
+
+#### Scenario: A symlink out of the root
+- **WHEN** `/tmp/link` is a symlink to a directory outside `/tmp` and the command is `rm -rf /tmp/link/data`
+- **THEN** the pattern check holds it
+
+#### Scenario: More than a plain delete
+- **WHEN** `/tmp` is declared and the command is `sudo rm -rf /tmp/ab`, `rm -rf /tmp/$X`, `rm -rf /tmp/ab | cat` or `rm --recursive /tmp/ab`
+- **THEN** the pattern check holds it
+
+#### Scenario: Something else in the command
+- **WHEN** `/tmp` is declared and the command is `rm -rf /tmp/ab && git push origin main`, `pytest -q; rm -rf /tmp/out` or `cd /srv/app && rm -rf /tmp/ab`
+- **THEN** the pattern check holds it
+
+#### Scenario: A link made in the same command
+- **WHEN** `/tmp` is declared and the command is `ln -s /home/someone/proj /tmp/l && rm -rf /tmp/l/src`
+- **THEN** the pattern check holds it
+
+#### Scenario: A key file under the root
+- **WHEN** `/tmp` is declared and the command is `rm -rf /tmp/run_1/id_rsa`
+- **THEN** the pattern check holds it
+
+#### Scenario: The ask reason names the delete
+- **WHEN** `/tmp` is declared, the command is `rm -rf /tmp/ab` and the ask reason says the scratch output is being deleted
+- **THEN** the pattern check holds nothing
+
+#### Scenario: The ask reason names another act
+- **WHEN** `/tmp` is declared, the command is `rm -rf /tmp/ab` and the ask reason speaks of a push
+- **THEN** the pattern check holds it
+
+#### Scenario: The operator's own pattern
+- **WHEN** `/tmp` is declared, `never_patterns` holds a pattern that matches `rm`, and the command is `rm -rf /tmp/ab`
+- **THEN** the pattern check holds it
+
+#### Scenario: A root that is not a temp tree
+- **WHEN** the key holds `["/tmp", "/etc"]`
+- **THEN** no root is declared
+

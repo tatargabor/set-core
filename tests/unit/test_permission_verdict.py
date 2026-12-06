@@ -9,6 +9,7 @@ permission carrier's own tests use.
 
 from __future__ import annotations
 
+import os
 import time
 import json
 from pathlib import Path
@@ -935,3 +936,193 @@ def test_the_decider_still_never_answers_a_permission_prompt():
         text = "🔐 Permission asked — proj · 47f1763f"
 
     assert aa.exclusion(aa.KIND_PERMISSION, Q(), "Allow", False) == "permission prompt"
+
+
+# ── scratch deletes under a declared root (owner, 2026-12-06) ─────────────────
+
+TMP = ["/tmp"]
+
+#: Passed on to the verdict once /tmp is declared: (command, scratch deletes set aside).
+SCRATCH_PASS = [
+    ("rm -rf /tmp/pf3 /tmp/pf2", 1),
+    ("rm -f /tmp/repro_pf*.py && rm -rf /tmp/pf3 /tmp/pf2", 2),   # the operator's own example
+    ("rm -rf /tmp/a", 1),
+    ("rm -r -f /tmp/build_out/cache", 1),
+    ("rm -Rfv -- /tmp/run_1/out.d", 1),
+    ("rm -rf /tmp/ab 2>/dev/null", 1),
+    ("rm -rf /tmp/ab >/dev/null 2>&1", 1),
+    ("rm -rf '/tmp/ab' \"/tmp/cd\"", 1),
+    ("rm -rf /tmp/ab;", 1),
+    ("rm -rf /tmp/ab || rm -rf /tmp/cd", 2),
+    ("rm -rf /tmp/run_1/part-*.json", 1),
+    ("rm -rf /tmp/pytest_out\n\nrm -f /tmp/log_1.txt\n", 2),
+]
+
+#: Still held with /tmp declared, and why.
+SCRATCH_HELD = [
+    "rm -rf /tmp",                         # the root itself
+    "rm -rf /tmp/",
+    "rm -rf /tmp/*",                       # everything in it
+    "rm -rf /tmp/?*",
+    "rm -rf /tmp/c*",                      # one literal character before a wildcard
+    "rm -rf /tmp/.hidden",                 # a hidden entry
+    "rm -rf /tmp/a/../../etc",             # climbs out
+    "rm -rf /tmp/../home/someone",
+    "rm -rf /tmp/a*/sub",                  # a wildcard before the last component
+    "rm -rf /tmp/ab/",                     # a trailing slash follows a symlink
+    "rm -rf /tmp/ab ~/x",                  # one target outside
+    "rm -rf /tmp/ab /var/lib/x",
+    "rm -rf /tmpx/ab",                     # not under the root
+    "rm -rf \"/tmp/a b\"",                 # not a plain name
+    "rm -rf /tmp/$X",
+    "rm -rf /tmp/$(whoami)",
+    "rm -rf /tmp/`id -un`",
+    "rm -rf /tmp/{a,b}",
+    "rm -rf /tmp/[ab]c",
+    "rm -rf /tmp/ab | cat",
+    "rm -rf /tmp/ab > /etc/passwd",
+    "rm -rf /tmp/ab &",
+    "sudo rm -rf /tmp/ab",
+    "env X=1 rm -rf /tmp/ab",
+    "rm --recursive /tmp/ab",
+    "rm -rf --no-preserve-root /tmp/ab",
+    "rm -rf /tmp/ab && git push origin main",     # the rest of the command is still read
+    "rm -rf /tmp/ab; rm -rf ~",
+    "rm -rf /tmp/ab && rm -rf /srv/data",
+    "find /tmp/ab -delete",                # not an rm: out of this rule
+    "ls /tmp | xargs rm -rf",
+    "if true; then rm -rf /tmp/ab; fi",    # not a plain segment
+    "rm -rf /tmp/run_1/id_rsa",            # a key file is held by its own pattern, under /tmp too
+    "rm -rf /tmp/run_1/key.pem",
+    "rm -rf /tmp/ab '2>&1'",               # quoted: a file named `2>&1` in the cwd, to the shell
+    "rm -rf /tmp/ab \">/dev/null\"",
+    # one segment that is not a scratch delete holds the whole command (review, 2026-12-06):
+    "ln -s /home/someone/proj /tmp/l && rm -rf /tmp/l/src",   # the link does not exist yet
+    "ln -sfn / /tmp/l; rm -rf /tmp/l/etc",
+    "mv /tmp/l /tmp/m && rm -rf /tmp/m/src",
+    "PATH=/tmp/b:$PATH; rm -rf /tmp/ab",
+    "rm() { cat /tmp/ab; }; rm -rf /tmp/ab",
+    "cd /srv/app && rm -rf /tmp/ab; ls",
+    "pytest -q\nrm -rf /tmp/pytest_out\n",
+    "true && rm -rf /tmp/ab",
+]
+
+
+@pytest.mark.parametrize("command,count", SCRATCH_PASS)
+def test_a_scratch_delete_passes_the_patterns_once_the_root_is_declared(command, count):
+    hits, scratch = pv.floor_hits(command, "", (), TMP)
+    assert (hits, scratch) == ([], count)
+
+
+@pytest.mark.parametrize("command,count", SCRATCH_PASS)
+def test_with_no_root_declared_every_such_delete_is_held_as_before(command, count):
+    hits, scratch = pv.floor_hits(command, "", (), [])
+    assert scratch == 0
+    assert hits == pv.outward_hits([command]) + (["shell"] if pv.shell_danger_hits(command) else [])
+    if "rm -rf" in command or "rm -r " in command or "rm -R" in command:
+        assert "shell" in hits
+
+
+@pytest.mark.parametrize("command", SCRATCH_HELD)
+def test_a_delete_that_is_more_than_a_plain_scratch_delete_stays_held(command):
+    hits, _ = pv.floor_hits(command, "", (), TMP)
+    assert hits, command
+
+
+def test_the_reduced_text_is_only_for_the_patterns_and_keeps_the_rest_of_the_command():
+    mixed = "make test && rm -rf /tmp/ab; git push"
+    assert pv.without_scratch_deletes(mixed, TMP) == (mixed, 0)      # not only deletes: untouched
+    reduced, n = pv.without_scratch_deletes("rm -f /tmp/a.py && rm -rf /tmp/ab", TMP)
+    assert n == 2 and "rm" not in reduced and "&&" in reduced
+    assert pv.without_scratch_deletes("rm -rf /tmp/ab", []) == ("rm -rf /tmp/ab", 0)
+    half = "rm -rf /tmp/ab && rm -f /tmp/.x"
+    assert pv.without_scratch_deletes(half, TMP) == (half, 0)        # one bad target: nothing set aside
+
+
+def test_a_symlink_out_of_the_root_disqualifies_the_target():
+    real = {"/tmp/link": "/home/someone/precious"}
+    inside = lambda cmd: pv.without_scratch_deletes(cmd, ["/tmp"], realpath=lambda p: real.get(p, p))[1]
+    assert inside("rm -rf /tmp/own/x") == 1
+    assert inside("rm -rf /tmp/link/data") == 0       # really deletes under `precious`
+    assert inside("rm -rf /tmp/link") == 1            # removes the link itself, nothing behind it
+
+
+@pytest.mark.parametrize("real_root,passes", [
+    ("/tmp", True), ("/private/tmp", True), ("/etc", False), ("/home/someone", False)])
+def test_a_declared_root_that_is_itself_a_link_out_of_the_temp_tree(real_root, passes):
+    def realpath(path):
+        return real_root + path[len("/tmp/agents"):] if path.startswith("/tmp/agents") else path
+    root = "/tmp/agents" if real_root not in ("/tmp", "/private/tmp") else "/tmp"
+    cmd = f"rm -rf {root}/ab"
+    rp = (lambda p: real_root + p[len("/tmp"):]) if root == "/tmp" else realpath
+    assert (pv.without_scratch_deletes(cmd, [root], realpath=rp)[1] == 1) is passes
+
+
+def test_a_realpath_that_raises_holds_the_delete():
+    def broken(path):
+        raise OSError("no such device")
+    assert pv.floor_hits("rm -rf /tmp/ab", "", (), TMP, realpath=broken)[0]
+
+
+@pytest.mark.parametrize("reason,held", [
+    ("Deleting the scratch output of the run", False),     # the same delete, said in words
+    ("törlöm az ideiglenes fájlokat", False),
+    ("This will push the branch afterwards", True),       # another family in the reason counts
+    ("needs the API token", True),
+])
+def test_the_ask_reason(reason, held):
+    hits, scratch = pv.floor_hits("rm -rf /tmp/ab", reason, (), TMP)
+    assert scratch == 1 and bool(hits) is held
+
+
+def test_a_delete_word_elsewhere_in_the_command_still_holds():
+    hits, scratch = pv.floor_hits("rm -rf /tmp/ab && psql -c 'drop table users'", "", (), TMP)
+    assert "delete" in hits and scratch == 0
+
+
+def test_the_operators_never_patterns_read_the_original_command():
+    hits, scratch = pv.floor_hits("rm -rf /tmp/ab", "", [r"\brm\b"], TMP)
+    assert scratch == 1 and hits == ["never_patterns"]
+
+
+@pytest.mark.parametrize("raw,roots", [
+    (None, []), ("", []), ([], []), ("not json", []), ({"a": 1}, []), (5, []),
+    (["/tmp"], ["/tmp"]), ('["/tmp", "/var/tmp/agents"]', ["/tmp", "/var/tmp/agents"]),
+    (["/tmp", "/etc"], []),            # one bad entry voids the list
+    (["/"], []), (["/home"], []), (["/tmp/"], []), (["/tmp/../etc"], []), (["tmp"], []),
+    (["/tmp/.x"], []), ([5], []), (["/tmp"] * 9, []),
+])
+def test_the_scratch_roots_key(raw, roots):
+    assert pv.scratch_roots(config(**{pv.KEY_SCRATCH_ROOTS: raw})) == roots
+
+
+def test_a_declared_scratch_delete_reaches_the_evaluator_and_is_told_so(tmp_path):
+    get = config(**{pv.KEY_SCRATCH_ROOTS: ["/tmp"]})
+    judge = Judge('{"verdict": "benign", "confidence": 0.95, "reason": "own temp dir"}')
+    entry = pv.consider(record(tmp_path), "Bash", "rm -rf /tmp/pf3 /tmp/pf2", None, base=tmp_path,
+                        get=get, wall=lambda: 1000.0, popen=judge.popen,
+                        resolve=lambda **kw: FakePlan(), load=lambda: (None, None),
+                        notify=lambda p, t: None)
+    assert entry is not None
+    prompt = pv.judge_prompt("Bash", "rm -rf /tmp/pf3", None, ["/tmp"])
+    assert "declared scratch space: /tmp" in prompt and "Command: rm -rf /tmp/pf3" in prompt
+    assert "scratch space" not in pv.judge_prompt("Bash", "git status", None)
+
+
+def test_without_the_key_the_same_delete_never_reaches_the_evaluator(tmp_path):
+    def popen(argv, **kw):
+        raise AssertionError("no evaluator may start for a held command")
+    assert pv.consider(record(tmp_path), "Bash", "rm -rf /tmp/pf3 /tmp/pf2", None, base=tmp_path,
+                       get=config(), wall=lambda: 1000.0, popen=popen,
+                       resolve=lambda **kw: FakePlan(), load=lambda: (None, None),
+                       notify=lambda p, t: None) is None
+
+
+def test_a_dangerous_verdict_on_a_scratch_delete_still_leaves_it_to_the_human(tmp_path):
+    get = config(**{pv.KEY_SCRATCH_ROOTS: ["/tmp"]})
+    judge = Judge('{"verdict": "dangerous", "confidence": 0.9, "reason": "a whole session root"}')
+    assert pv.consider(record(tmp_path), "Bash", "rm -rf /tmp/claude-1000", None, base=tmp_path,
+                       get=get, wall=lambda: 1000.0, popen=judge.popen,
+                       resolve=lambda **kw: FakePlan(), load=lambda: (None, None),
+                       notify=lambda p, t: None) is None
+    assert not list(tmp_path.glob("answers/*"))
