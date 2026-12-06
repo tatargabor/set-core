@@ -31,8 +31,9 @@ counted only when `git commit` stands at command position. No model SHALL be giv
 - **THEN** the digest lists no commit for it
 
 ### Requirement: Only settled person-driven sessions are read
-The finder SHALL read a session only when it has two or more `typed` or `queued` prompts and has
-been quiet for two hours. It SHALL keep a cursor per session and read a session again only when
+The finder SHALL read a session only when it has two or more `typed` or `queued` prompts, has
+been quiet for two hours, and its last record is younger than `threads.find.window_days`
+(default 30). It SHALL keep a cursor per session and read a session again only when
 it has grown. A session of a project matched by `threads.find.skip`, or of an archived project,
 SHALL NOT be read.
 
@@ -68,8 +69,8 @@ SHALL NOT share a call.
 The finder SHALL store a candidate only when it carries a title, a state from the fixed set
 (`never-started`, `started-not-finished`, `waiting-on-person`, `handed-to-another-agent`,
 `deferred-on-purpose`), the id of the session it came from, and a quote that, with whitespace
-normalised, is a substring of that session's digest. Any other candidate SHALL be dropped and
-counted. The count of dropped candidates SHALL be reported per run and per model.
+normalised, is a substring of that session's digest and is at least four words long. Any other
+candidate SHALL be dropped and counted. The count of dropped candidates SHALL be reported per run and per model.
 
 #### Scenario: A paraphrased quote
 - **WHEN** the model returns a candidate whose quote differs from the digest by one word
@@ -77,6 +78,10 @@ counted. The count of dropped candidates SHALL be reported per run and per model
 
 #### Scenario: A quote from another session of the same batch
 - **WHEN** a candidate names session A and its quote is found only in session B's digest
+- **THEN** the candidate is dropped
+
+#### Scenario: A quote of two words
+- **WHEN** a candidate's quote is two words that do occur in the digest
 - **THEN** the candidate is dropped
 
 #### Scenario: An unknown state word
@@ -99,7 +104,9 @@ sent to any channel. The finder SHALL NOT close, drop or reorder any thread.
 
 ### Requirement: An unread session stays unread
 When a call fails, times out, or returns no parseable candidate line and no explicit "none"
-line, every session of that call SHALL stay unread and the cursor SHALL NOT move past them. The
+line, every session of that call SHALL stay unread and the cursor SHALL NOT move past them. In a
+call that did answer, a session that no candidate line and no "none" line names SHALL stay
+unread. The
 run summary and `set-threads status` SHALL report the number of unread sessions per project and
 the reason class. A session read with an explicit "none" SHALL be marked read with zero
 candidates.
@@ -107,6 +114,10 @@ candidates.
 #### Scenario: A timeout
 - **WHEN** the model call for three sessions times out
 - **THEN** all three are read again on the next run
+
+#### Scenario: One session of a batch is not answered
+- **WHEN** the answer for a batch of three sessions names two of them and never the third
+- **THEN** the two are marked read and the third is read again on the next run
 
 #### Scenario: Nothing open
 - **WHEN** the model answers that a session leaves nothing open
@@ -128,7 +139,9 @@ SHALL call none.
 - **THEN** the planned reads per project and model are printed and no model is called
 
 ### Requirement: Nothing read is kept outside the ledger
-A digest SHALL NOT be written to a repository, a log or a cache. A temporary file that holds a
+A digest SHALL NOT be written to a repository, a log or a cache. The prompt and the digests
+SHALL reach the reader on standard input and SHALL NOT be in its argument list, and the reader
+SHALL run with session persistence off. A temporary file that holds a
 digest SHALL be under the user's local state directory, readable by the user only, and removed
 when its call ends. Log lines and the run summary SHALL carry counts, project keys, model names
 and reason classes, and SHALL NOT carry a prompt, a quote or a title.

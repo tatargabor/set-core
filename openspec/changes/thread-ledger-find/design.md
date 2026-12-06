@@ -85,6 +85,15 @@ says fixed or closed; a commit after the session's end whose subject contains th
 the bug id as a whole word. A file that exists and a commit matching a free word are recorded as
 hints and close nothing. The fail direction that matters is closing real work as done.
 
+**D9a — When readings disagree, open wins.** A trace can name several things, and one name can
+give two readings: a commit subject carries a bug id on the same day the register still calls
+that entry open (an addendum commit does exactly this). The thread closes only when at least one
+closing observation was read and no named thing reads `still-open` or `unreadable`. A named
+change with unticked tasks reads `still-open` unless the trace names one of its tasks, in which
+case that task's tick is the reading. This leaves a commit as the closing observation only where
+nothing more specific can be read (a bug id the register has no entry for, a change without a
+task list), which is the direction D9 asks for.
+
 **D10 — The bug register is read through a declared shape.** Default: a Markdown file with one
 `### <ID> —` heading per entry and a `- **state:**` line below it, at the path in
 `threads.bug_register` (per project), falling back to `openspec/bugs/README.md`. A file that
@@ -97,6 +106,28 @@ run is sequential, starts at `threads.find.hour`, and stops at `threads.find.max
 (three projects, at least two dictation-heavy) is listed for open work by an independent Sonnet
 pass over the full digest and reviewed by hand; the finder's result on the same ten is compared
 and the numbers go into this change. No threshold is set in advance; the owner reads the result.
+
+**D13 — What the finder adds to make the night run bounded and checkable.** Decided while
+writing the implementation brief, each for a stated reason:
+
+- A session is read only when its last record is younger than `threads.find.window_days`
+  (default 30). Without a window the first night would queue every transcript on the machine.
+- A whole digest is cut at `threads.find.digest_chars` (default 48 000): the header, the first
+  fifth and the last four fifths of the budget, with a line saying how many items were left
+  out. The per-item caps alone do not bound a session with hundreds of turns. The quote rule
+  checks against the text as cut, because that is what the model saw.
+- Calls are ordered round-robin across projects, so one project's backlog cannot use the whole
+  night's `max_calls`.
+- A quote needs at least four words. A one-word quote is a substring of nearly any digest and
+  would make the gate pass an invented item.
+- In a batch call that succeeded, a session the answer never names (no candidate line, no
+  "none" line) stays unread with reason `not-answered`; its batch neighbours are read.
+- The finder has its own run lock and takes the scan lock only for each ledger write, so an
+  hours-long night run does not make the hourly scan skip.
+- The prompt and the digests go to the reader on standard input, never in the argument list
+  (visible to every process); the reader runs in an empty directory under the local state
+  directory, with session persistence off, so a headless run leaves no transcript that holds a
+  digest and loads no project's instructions.
 
 ## Risks / Trade-offs
 

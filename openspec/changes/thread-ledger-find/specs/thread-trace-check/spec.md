@@ -40,6 +40,13 @@ after `first_seen` whose subject contains the change name or the bug id as a who
 existing file, or a commit that matches any other word of the trace, SHALL be stored as `hint`
 and SHALL NOT close the thread. The closing record SHALL say which observation closed it.
 
+When a trace names more than one thing, or one thing gives more than one reading, the thread
+SHALL close only when at least one closing observation was read and NO named thing reads
+`still-open` or `unreadable`. A named task that is unticked, a register entry whose state is
+open, and a named change that is not archived and has an unticked task while the trace names no
+task of it, each read `still-open`. A commit naming a change or a bug id therefore SHALL NOT
+close a thread whose change or register entry still reads open.
+
 #### Scenario: A file that exists
 - **WHEN** a candidate's trace names a file and the file exists
 - **THEN** the trace result is `hint` and the candidate stays open
@@ -48,14 +55,23 @@ and SHALL NOT close the thread. The closing record SHALL say which observation c
 - **WHEN** a commit made after the candidate was first seen has the candidate's bug id in its subject
 - **THEN** the candidate is closed `by-trace` naming that commit
 
+#### Scenario: A commit names a bug the register still calls open
+- **WHEN** a later commit subject has the candidate's bug id and the register entry's state line says open
+- **THEN** the trace result is `still-open` and the candidate stays open
+
+#### Scenario: One named thing closed, another still open
+- **WHEN** a trace names a ticked task and a register entry whose state says open
+- **THEN** the candidate stays open
+
 #### Scenario: A commit matching a common word
 - **WHEN** a candidate's trace is "relay fix" and a later commit subject contains "relay"
 - **THEN** the candidate stays open
 
 ### Requirement: A trace that cannot be read leaves the thread open
-When the register file is missing or does not match the declared shape, when a git call fails or
-times out, or when the change directory cannot be read, the result SHALL be `unreadable` with a
-reason, and the thread SHALL stay open. A trace that was `closed` on an earlier check and reads
+When the trace names a bug id and the register file is missing or does not match the declared
+shape, when a git call the reading needs fails or times out, or when the change directory cannot
+be read, the result SHALL be `unreadable` with a reason, and the thread SHALL stay open. A
+project without a register SHALL NOT make a trace that names no bug id unreadable. A trace that was `closed` on an earlier check and reads
 `still-open` now SHALL reopen the thread.
 
 #### Scenario: A register in another format
