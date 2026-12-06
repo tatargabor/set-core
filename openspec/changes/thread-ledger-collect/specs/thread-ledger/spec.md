@@ -9,7 +9,7 @@
 - Reading what a person said in a session with a model (`thread-ledger-find`)
 - Merging duplicates, starting an agent on a thread, handing a thread to another project, the now card and Discord (`thread-ledger-judge-act`)
 - A project's bug register as a source
-- Recorded meetings and other machines (`thread-ledger-meetings-shared`)
+- Recorded meetings (`thread-ledger-meetings`)
 
 ## ADDED Requirements
 

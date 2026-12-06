@@ -33,7 +33,7 @@ Constraints that shape it:
   now card or Discord (`thread-ledger-judge-act`).
 - Reading a project's bug register as a source. An open register entry is tracked work; the
   register is a trace target in `thread-ledger-find`.
-- Recorded meetings and a second machine (`thread-ledger-meetings-shared`).
+- Recorded meetings (`thread-ledger-meetings`).
 
 ## Decisions
 

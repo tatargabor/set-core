@@ -28,7 +28,7 @@ Rules that bind it:
 - A model deciding that work is finished. Closing stays with the trace check and the owner.
 - Starting agents automatically, or ranking threads by importance.
 - Acting on a thread from Discord. The post is read-only in this change.
-- Recorded meetings and other machines (`thread-ledger-meetings-shared`).
+- Recorded meetings (`thread-ledger-meetings`).
 
 ## Decisions
 

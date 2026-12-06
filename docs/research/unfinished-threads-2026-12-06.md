@@ -261,11 +261,15 @@ It is a new capability, so it goes through OpenSpec; each of the four is a chang
 
 - All four are planned now, as four OpenSpec changes, without implementation:
   `thread-ledger-collect`, `thread-ledger-find`, `thread-ledger-judge-act`,
-  `thread-ledger-meetings-shared`.
+  `thread-ledger-meetings`.
 - GLM-denied trees (a third of the sessions): **Sonnet reads them at night.**
 - The result goes to **the now card and the existing Discord board**; no new page.
 - `session-distillation` (0 of 52) **stays a separate piece of work**; this feature does not
   touch it.
+
+**Decided by the owner later the same day:** no shared view between two machines. The fourth
+change lost its remote-ledger half and was renamed from `thread-ledger-meetings-shared` to
+`thread-ledger-meetings`; each person sees the threads of their own machine.
 
 **Changed while planning:** the ledger is kept in the user's local state directory
 (`~/.local/state/set-core/threads/`), not in each project's `.set/threads/` as proposed above.

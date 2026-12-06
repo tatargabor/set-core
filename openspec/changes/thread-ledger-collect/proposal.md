@@ -10,7 +10,7 @@ that finds such threads: *„megtaláljuk, mik azok a szálak, amik nem lettek b
 vannak hagyva"*.
 
 This change is the first of four (`thread-ledger-collect`, `-find`, `-judge-act`,
-`-meetings-shared`). It needs no model: a script collects what the structured sources already
+`-meetings`). It needs no model: a script collects what the structured sources already
 say and the fleet shows the count.
 
 ## What Changes

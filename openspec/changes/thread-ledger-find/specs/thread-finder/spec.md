@@ -9,7 +9,7 @@
 ## OUT OF SCOPE
 - Deciding whether a candidate is real, merging duplicates, the one-line ask (`thread-ledger-judge-act`)
 - The fleet header count, the now card, Discord
-- Recorded meetings outside a session (`thread-ledger-meetings-shared`)
+- Recorded meetings outside a session (`thread-ledger-meetings`)
 - Reading tool output, file contents or subagent transcripts
 
 ## ADDED Requirements
