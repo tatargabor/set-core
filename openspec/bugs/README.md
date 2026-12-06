@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-335 — `set-project init` dies with exit 141 and no output in a repository with many worktrees
+- **state:** fixed 2026-12-06 (this commit) — `get_git_root` in `bin/set-common.sh` reads the whole worktree list before taking its first line. Test `test_many_worktrees_do_not_kill_the_caller` gives exit 141 and empty output against HEAD's function (run through the test's own script) and passes now; live, the dry-run that printed nothing prints its plan.
+- **reported:** 2026-12-06 by this session, running `set-project init --dry-run` in a consumer tree at the owner's request.
+- **measured:** no output, `rc=141`; `bash -x` ends inside `get_git_root`: `git worktree list --porcelain | grep '^worktree ' | head -1 | cut …` under `set -o pipefail`. `head -1` closes the pipe, `git` takes SIGPIPE once the list no longer fits the pipe buffer; the tree had 59 worktrees.
+- **fail direction:** silent — a deploy (and every other tool that sources the file) does nothing and says nothing, in exactly the trees that use worktrees most.
+- **fixed when:** the test above; the dry-run prints a plan in a tree with 59 worktrees.
+
 ### B-334 — heavy runs of one opted-in project fail on the run host twice as often as locally, 11 of them with exit 127
 - **state:** open — the project's desk was asked (batched) which command exits 127.
 - **reported:** 2026-12-06 by this session's procedure review (a Sonnet subagent over the heavy-run ledger, 24 h).

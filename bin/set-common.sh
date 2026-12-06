@@ -222,8 +222,15 @@ get_file_mtime() {
 
 # Get git root directory (main repo, not worktree)
 get_git_root() {
-    # Get the main worktree (first in the list), not the current worktree
-    git worktree list --porcelain 2>/dev/null | grep '^worktree ' | head -1 | cut -d' ' -f2-
+    # Get the main worktree (first in the list), not the current worktree.
+    # The whole list is read before its first line is taken: `| head -1` closes the pipe
+    # early, and under `set -o pipefail` a repository with many worktrees then dies with
+    # exit 141 and no output (B-335).
+    local list
+    list=$(git worktree list --porcelain 2>/dev/null) || return 0
+    [[ "$list" == worktree\ * ]] || return 0
+    list=${list#worktree }
+    printf '%s\n' "${list%%$'\n'*}"
 }
 
 # Get current directory's git root (may be a worktree)
