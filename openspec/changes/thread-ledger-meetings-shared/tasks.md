@@ -1,6 +1,6 @@
 ## 0. Agreements before any code
 
-- [ ] 0.1 Ask `set-copilot` over the bus for the read command's shape: per project, which recordings are meetings and which are dictations, whether each was reviewed, the findings of reviewed ones with their verbatim words; and whether they would rather deliver findings than be read. Record the answer in `design.md` [REQ: meeting-data-comes-through-the-recording-owners-command]
+- [ ] 0.1 Ask `set-copilot` over the bus for the read command's shape: per project, which recordings are meetings and which are dictations, whether each was reviewed, the findings of reviewed ones with their verbatim words; and whether they would rather deliver findings than be read. Record the answer in `design.md`. *(Asked 2026-12-06 as a batched question, engagement `e-d19cffde38d0`; read it with `set-fleet-ask --show e-d19cffde38d0`.)* [REQ: meeting-data-comes-through-the-recording-owners-command]
 - [ ] 0.2 Get the owner's answer on how the second person's machine is reached (an ssh alias, the bus, or no shared view) and record it in `design.md`; if it is not ssh, revise `thread-remote-ledger` before building [REQ: a-host-is-read-only-when-the-owner-lists-it]
 
 ## 1. Meeting source
