@@ -398,7 +398,10 @@ def list_waiting(base: Optional[Path] = None) -> List[Dict[str, Any]]:
         if isinstance(record, dict) and not _hook_alive(record.get("pid")):
             logger.warning("question relay: waiting record %s has no live hook (pid %s); removed",
                            path.name, record.get("pid"))
-            _clear_waiting(str(record.get("session_id", path.stem)), base or state_dir())
+            # No ended record here (W2): `_hook_alive` misjudging a live carrier must not
+            # turn a wrongly dropped record into an at-once deletion of a live post.
+            _clear_waiting(str(record.get("session_id", path.stem)), base or state_dir(),
+                           record_end=False)
             continue
         if isinstance(record, dict):
             record["release_requested"] = release_path(record.get("session_id", ""), base).exists()
@@ -450,7 +453,106 @@ def release_on_terminal_enter(agent_pid: int, base: Optional[Path] = None,
     return None
 
 
-def _clear_waiting(session_id: str, base: Path) -> None:
+#: How long an ended-call record is kept (relay-discord-forum-delete): the bridge reads it
+#: to skip the two-minute grace, so a day covers any poll gap while bounded.
+ENDED_RETENTION_S = 24 * 3600
+#: The prune pass runs at most this often (review N1): the hook's exit path calls
+#: `record_ended` on every ended wait, and it must not glob and parse the whole folder
+#: each time. A marker file's mtime decides — real time, never the injectable clock.
+ENDED_PRUNE_S = 3600.0
+_PRUNE_MARKER = ".prune"
+
+
+def ended_path(call_id: str, base: Optional[Path] = None) -> Path:
+    return (base or state_dir()) / "ended" / f"{_safe_id(call_id)}.json"
+
+
+def _prune_ended(folder: Path, now: float, real: float) -> None:
+    """Drop ended records older than a day — by the time each record carries, or, when a
+    file is unreadable or carries no time, by the file's own mtime against real time (a
+    file's mtime is a real-world fact; the caller's `now` may be an injected clock)."""
+    for old in folder.glob("*.json"):
+        try:
+            data = json.loads(old.read_text(encoding="utf-8"))
+        except Exception:  # NOTE-2: OverflowError (a 400-digit integer), RecursionError
+            logger.warning("question relay: ended record %s unreadable (%s); pruned by its mtime",
+                           old.name[:-5] if old.name.endswith(".json") else old.name, "malformed")
+            data = None
+        ended = data.get("ended") if isinstance(data, dict) else None
+        try:
+            stale = now - float(ended) > ENDED_RETENTION_S
+        except (TypeError, ValueError, OverflowError):
+            try:
+                stale = real - old.stat().st_mtime > ENDED_RETENTION_S
+            except OSError:
+                continue
+        if stale:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+
+def record_ended(call_id: str, base: Optional[Path] = None,
+                 wall: Callable[[], float] = time.time) -> None:
+    """Record that a call's wait ended — the id and the time ONLY, never any text.
+
+    The Discord bridge reads this to close a post without the two-minute grace, which
+    exists only for a post whose waiting record is not written yet; a call recorded here
+    is past that (relay-discord-forum-delete). Prunes records older than a day, at most
+    once an hour (a marker file's mtime decides, so the hook's exit path stays cheap).
+    Never raises: a hook must not fail over its bookkeeping.
+    """
+    cid = _safe_id(str(call_id or ""))
+    if not cid:
+        return
+    base = base or state_dir()
+    try:
+        folder = base / "ended"
+        folder.mkdir(parents=True, exist_ok=True)
+        now = wall()
+        _write_json(ended_path(cid, base), {"id": cid, "ended": now})
+        real = time.time()
+        marker = folder / _PRUNE_MARKER
+        try:
+            age = real - marker.stat().st_mtime
+            # NOTE-2: a marker whose mtime is in the future (a clock step, a copied tree)
+            # is stale, not fresh — otherwise pruning waits until the clock catches up.
+            due = age >= ENDED_PRUNE_S or age < 0
+        except OSError:
+            due = True                      # no marker yet: the pass is due
+        if due:
+            _prune_ended(folder, now, real)
+            try:
+                marker.touch()
+            except OSError:
+                pass
+    except Exception as exc:  # NOTE-2: never raises, whatever a file in the folder holds
+        logger.warning("question relay: could not record an ended call (%s)", type(exc).__name__)
+
+
+def forget_ended(call_id: str, base: Optional[Path] = None) -> None:
+    """Drop a call's ended record: a call whose waiting record is about to be (re)written
+    is not ended, and a stale record under a reused id would close its NEW post without
+    the grace (review C1). Best effort, never raises."""
+    try:
+        ended_path(str(call_id or ""), base).unlink(missing_ok=True)
+    except Exception as exc:  # NOTE-2: never raises
+        logger.warning("question relay: could not drop an ended record (%s)", type(exc).__name__)
+
+
+def _clear_waiting(session_id: str, base: Path, record_end: bool = True) -> None:
+    # The ended record is written BEFORE the waiting record goes, so a reader never sees a
+    # call as gone-and-not-ended: the bridge closes a post whose call is recorded as ended
+    # without the grace (relay-discord-forum-delete). `record_end=False` is for the orphan
+    # removal in `list_waiting` — a judgement that a hook died is NOT knowledge that the
+    # wait ended, and it must not shorten a live post's end (review W2).
+    try:
+        record = json.loads(waiting_path(session_id, base).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = None
+    if record_end and isinstance(record, dict) and record.get("id"):
+        record_ended(str(record["id"]), base)
     for path in (waiting_path(session_id, base), release_path(session_id, base)):
         try:
             path.unlink()
@@ -458,6 +560,21 @@ def _clear_waiting(session_id: str, base: Path) -> None:
             pass
         except OSError as exc:
             logger.warning("question relay: could not remove %s: %s", path.name, type(exc).__name__)
+
+
+def clear_waiting_for(session_id: str, cid: str, base: Path) -> None:
+    """Clear the session's waiting record before writing one for `cid` (a hand-over).
+
+    WARNING-1: when the record still on disk is for the SAME call id, it must not be
+    recorded as ended on the way. Between the waiting record's removal and its rewrite
+    the ended record is the only fact on disk, and it is never older than the post the
+    outbound is creating now — a poll in that window would delete the live post at once.
+    A record for ANOTHER call of the session is still ended (W1: that wait is over)."""
+    try:
+        current = json.loads(waiting_path(session_id, base).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        current = None
+    _clear_waiting(session_id, base, record_end=not (isinstance(current, dict) and current.get("id") == cid))
 
 
 def prune_answers(base: Path, now: float) -> int:
@@ -1049,7 +1166,7 @@ def relay(hook_input: Dict[str, Any], *, repull: Optional[Callable[[str], Any]] 
     way, the panel's hourglass vanished, and they sat in terminals nobody was looking at.
     The hook passes the backfill's pull-in, whose carrier has no hook limit.
     """
-    note: Dict[str, Any] = {}
+    note: Dict[str, Any] = {"carried_on": repull is not None}
     out = _relay(hook_input, note=note, **kwargs)
     if out is None and hook_input.get("tool_name") == TOOL:
         park(hook_input, kwargs.get("base"), kwargs.get("wall") or time.time)
@@ -1122,7 +1239,10 @@ def _relay(hook_input: Dict[str, Any], *,
         logger.warning("question relay [%s]: outbound exited %s; released", sid, code)
         return None
 
-    _clear_waiting(session_id, base)
+    clear_waiting_for(session_id, cid, base)
+    # A stale ended record under this id (an earlier hook timed out and the call is being
+    # handed over again) says nothing about the post the outbound is creating now (C1).
+    forget_ended(cid, base)
     _write_json(waiting_path(session_id, base), {
         "session_id": session_id, "id": cid, "project": project, "cwd": cwd,
         "questions": count, "target": "command", "started": wall(), "pid": os.getpid(),
@@ -1152,7 +1272,14 @@ def _relay(hook_input: Dict[str, Any], *,
                 return None
             sleep(POLL_S)
     finally:
-        _clear_waiting(session_id, base)
+        # Only our OWN record (W1): a successor carrier may have replaced it with a live
+        # call, and clearing that would write an ended record for a call still waiting —
+        # whose post the bridge would then close and delete at once.
+        # CRITICAL-1 (1): a wait that goes on through another carrier is not an end —
+        # when the hook's time ran out and the call is parked to be pulled in again
+        # (`relay()` calls `repull`), the record is cleared WITHOUT an ended record.
+        clear_own({"session_id": session_id, "id": cid, "pid": os.getpid()}, base,
+                  record_end=not (note is not None and note.get("timed_out") and note.get("carried_on")))
 
 
 # --------------------------------------------------------------------------- #
@@ -1200,25 +1327,39 @@ def hand_over_one(hook_input: Dict[str, Any], kind: str, question: str, options:
         return None
     record = {"session_id": session_id, "id": cid, "project": project, "cwd": cwd, "questions": 1,
               "target": "command", "started": wall(), "pid": os.getpid(), "kind": kind}
-    _clear_waiting(session_id, base)
+    clear_waiting_for(session_id, cid, base)
+    # The id may be reused (the same blocking point handed over again): a stale ended
+    # record under it must not close the post this hand-over is creating (C1).
+    forget_ended(cid, base)
     _write_json(waiting_path(session_id, base), record)
     logger.info("question relay %s [%s]: handed over as %s; waiting", kind, sid, cid)
     return record
 
 
 def record_is_own(record: Dict[str, Any], base: Path) -> bool:
-    """Whether the session's waiting record is still the one this carrier wrote."""
+    """Whether the session's waiting record is still the one this carrier wrote.
+
+    WARNING-2: when the record on disk carries a pid, the caller's pid must match too —
+    a second hook that overwrote the record under the SAME call id is not this one, and
+    the old hook's exit must neither clear the new record nor end the call. A record
+    without a pid keeps the id-only rule."""
     try:
         current = json.loads(waiting_path(str(record.get("session_id")), base).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(current, dict) and current.get("id") == record.get("id")
+    if not (isinstance(current, dict) and current.get("id") == record.get("id")):
+        return False
+    pid = current.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        mine = record.get("pid")
+        return isinstance(mine, int) and mine == pid
+    return True
 
 
-def clear_own(record: Dict[str, Any], base: Path) -> None:
+def clear_own(record: Dict[str, Any], base: Path, record_end: bool = True) -> None:
     """Remove the waiting record only while it is still this carrier's own."""
     if record_is_own(record, base):
-        _clear_waiting(str(record.get("session_id")), base)
+        _clear_waiting(str(record.get("session_id")), base, record_end=record_end)
 
 
 def wait_one(record: Dict[str, Any], *, get: Getter, clock: Callable[[], float],

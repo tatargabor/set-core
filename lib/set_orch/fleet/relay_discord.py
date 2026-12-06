@@ -64,7 +64,12 @@ KEY_LINGER = "relay_discord.board_linger_s"
 KEY_NOTIFY_TTL = "relay_discord.notify_ttl_s"
 KEY_NOTIFY_CHANNEL = "relay_discord.notify_channel_id"
 KEY_GUILD = "relay_discord.guild_id"
+#: relay-discord-forum-delete (B-341): `archive` keeps the old rename+archive+lock end of a
+#: forum post; unset or any other value deletes the ended post's thread.
+KEY_FORUM_ENDED = "relay_discord.forum_ended"
 MODE_BOARD, MODE_LOG, MODE_FORUM = "board", "log", "forum"
+#: The one value of `relay_discord.forum_ended` that keeps the archive-and-lock end.
+ARCHIVE_MODE = "archive"
 #: relay-discord-forum-board: Discord's limits and the channel type, read from its docs 2026-12-01.
 CHANNEL_TYPE_FORUM = 15
 THREAD_NAME_LIMIT = 100
@@ -172,6 +177,13 @@ def mode(get: Getter = local_config.get) -> str:
 def rec_mode(rec: Dict[str, Any]) -> str:
     """The mode a post was made in. A record from before board mode existed was a plain message."""
     return rec["mode"] if rec.get("mode") in (MODE_BOARD, MODE_FORUM) else MODE_LOG
+
+
+def forum_ended_archive(get: Getter = local_config.get) -> bool:
+    """True only when `relay_discord.forum_ended` is `archive` (case-insensitive, stripped):
+    keep renaming, archiving and locking ended forum posts. Unset or any other value —
+    the default — deletes them (B-341: an archived post keeps asking for attention)."""
+    return _text(get(KEY_FORUM_ENDED)).lower() == ARCHIVE_MODE
 
 
 def carded(rec: Dict[str, Any]) -> bool:
@@ -490,7 +502,7 @@ def prune(base: Optional[Path] = None, now: Optional[float] = None) -> int:
     now = time.time() if now is None else now
     removed = 0
     for rec in load_records(base):
-        age = now - float(rec.get("ended") or 0)
+        age = now - (_num(rec.get("ended")) or 0.0)
         if carded(rec) and not rec.get("deleted") and age <= 4 * RETENTION_S:
             # A card or post that has not left the board yet (the timer was off, Discord refused)
             # keeps its record, or nothing would ever remove it (forum review #3).
@@ -527,17 +539,69 @@ def waiting_ids(base: Optional[Path] = None) -> Optional[set]:
     return ids
 
 
-def released_ids(base: Optional[Path] = None) -> set:
-    """The call ids the relay has RELEASED to the terminal (B-296): every released
+def _num(value: Any) -> Optional[float]:
+    """A record's numeric field, or None when it is missing or not a number (NOTE-4: one
+    hand-edited record must never raise out of the loop that reads it)."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out
+
+
+def released_ids(base: Optional[Path] = None) -> Dict[str, Optional[float]]:
+    """The call ids the relay has RELEASED to the terminal (B-296), each mapped to when the
+    call was parked — the release's own time — or to None when the parked record carries no
+    usable time (the caller then counts from its first sight of the release). Every released
     `AskUserQuestion` call is parked with the session and tool-use ids its call id is made of.
     The grace exists only for a post whose hook has not written `waiting/` yet; a parked call
     is past that, so an answer decided on its post must not be written as if the hook still
     read it. A pulled-in call is in `waiting/` again and stays live. Never raises."""
     try:
-        return {qr.call_id(str(r["session_id"]), str(r["tool_use_id"])) for r in qr.list_parked(base)}
+        out: Dict[str, Optional[float]] = {}
+        for r in qr.list_parked(base):
+            at = r.get("parked")
+            out[qr.call_id(str(r["session_id"]), str(r["tool_use_id"]))] = (
+                float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None)
+        return out
     except Exception as exc:
         logger.warning("relay discord: the parked questions could not be read (%s)", type(exc).__name__)
-        return set()
+        return {}
+
+
+def ended_ids(base: Optional[Path] = None, now: Optional[float] = None,
+              only: Optional[set] = None) -> Dict[str, float]:
+    """The call ids the relay recorded as ended, each mapped to the epoch its wait ended
+    (relay-discord-forum-delete). Records older than a day are ignored, as are a missing
+    or unreadable folder and unreadable or malformed files — "cannot be read" is "none",
+    and the grace keeps applying rather than closing a post that may still wait. The time
+    lets the caller check the record against the post's own age (review C1: an ended
+    record predating the post says nothing about it — the id was reused). `only` names the
+    call ids the caller cares about, and nothing else is read (NOTE-1: a poll must not
+    parse every ended file on every run); without it every file is read, as before.
+    Never raises."""
+    now = time.time() if now is None else now
+    folder = (base or qr.state_dir()) / "ended"
+    out: Dict[str, float] = {}
+    try:
+        names = [n for n in os.listdir(folder) if n.endswith(".json")]
+    except OSError:
+        return out
+    if only is not None:
+        wanted = {qr._safe_id(str(c)) for c in only}
+        names = [n for n in names if n[:-5] in wanted]
+    for name in names:
+        try:
+            data = json.loads((folder / name).read_text(encoding="utf-8"))
+        except Exception as exc:  # NOTE-2: OverflowError, RecursionError — never raises
+            logger.warning("relay discord: ended record %s unreadable (%s)", name[:-5], type(exc).__name__)
+            continue
+        cid = data.get("id") if isinstance(data, dict) else None
+        ended = data.get("ended") if isinstance(data, dict) else None
+        when = _num(ended) if isinstance(ended, (int, float)) and not isinstance(ended, bool) else None
+        if isinstance(cid, str) and cid and when is not None and now - when <= qr.ENDED_RETENTION_S:
+            out[cid] = when
+    return out
 
 
 def answer_path(rec: Dict[str, Any]) -> Path:
@@ -669,6 +733,21 @@ class Discord:
                 return False
             raise
         return True
+
+    def delete_thread(self, thread_id: str) -> str:
+        """Delete a forum post's thread: "deleted", or "gone" when Discord already removed
+        it. A refusal (403, Manage Threads) raises — the caller decides whether to archive
+        the post instead (relay-discord-forum-delete). An empty id is refused outright
+        (review W4): `DELETE /channels/` must never be built from nothing."""
+        if not _text(thread_id):
+            raise ValueError("delete_thread needs a thread id")
+        try:
+            self.call("DELETE", f"/channels/{thread_id}")
+        except DiscordError as exc:
+            if exc.status == 404:
+                return "gone"
+            raise
+        return "deleted"
 
     def start_post(self, forum_id: str, name: str, embed: Optional[Dict[str, Any]] = None,
                    content: str = "", tags: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -941,7 +1020,7 @@ def notify(payload: str, w: World) -> int:
         entry = {"channel": str(msg["id"]) if as_post else channel, "message_id": str(msg["id"]),
                  "expires": w.now() + seconds(w.get, KEY_NOTIFY_TTL, DEFAULT_NOTIFY_TTL_S)}
         if as_post:
-            entry.update(thread=True, title=" ".join(agent.split()))
+            entry.update(thread=True, title=" ".join(agent.split()), forum=channel)
         _update_board(w.base, lambda b: b["notifications"].append(entry))
     logger.info("relay discord notify: posted%s", " (expires from the board)" if board and channel == main else "")
     return 0
@@ -954,12 +1033,28 @@ def _reply(d: Discord, rec: Dict[str, Any], text: str) -> None:
         logger.warning("relay discord [%s#%s]: reply not posted (%s)", rec["id"], rec["key"], exc.status)
 
 
-def _end(rec: Dict[str, Any], state: str, w: World, how: str = "") -> None:
+def _deleted_at_once(rec: Dict[str, Any], w: World, *, from_discord: bool, known_end: bool) -> bool:
+    """Whether this post's removal is due in the SAME poll it ends (N4): an acknowledgement
+    message or a card edit on it right before the delete is a wasted call. Only a forum
+    post in delete mode whose end is KNOWN (an answer file, a release, an ended record at
+    or after the post's time — W2) goes at once; one that closes merely because its record
+    is gone past the grace keeps the normal linger, and its acknowledgement with it."""
+    return (carded(rec) and rec_mode(rec) == MODE_FORUM and not from_discord
+            and known_end and not forum_ended_archive(w.get))
+
+
+def _end(rec: Dict[str, Any], state: str, w: World, how: str = "", from_discord: bool = False,
+         known_end: bool = True) -> None:
     rec.update(state=state, ended=w.now(), how=how)
     if carded(rec):
         # The final state stays readable for the linger, then the sweep deletes the card
-        # (board) or archives the post (forum).
-        rec["delete_after"] = rec["ended"] + seconds(w.get, KEY_LINGER, DEFAULT_LINGER_S)
+        # (board) or ends the post (forum). A forum post that did not end on Discord has
+        # nothing left to read on it: in delete mode it goes at once, no linger (B-341) —
+        # but only when the end is KNOWN (W2); an orphaned record is not knowledge.
+        linger = seconds(w.get, KEY_LINGER, DEFAULT_LINGER_S)
+        if _deleted_at_once(rec, w, from_discord=from_discord, known_end=known_end):
+            linger = 0.0
+        rec["delete_after"] = rec["ended"] + linger
     save_record(rec, w.base)
 
 
@@ -1124,7 +1219,7 @@ def _deliver_late(rec: Dict[str, Any], verdict, w: World, d: Discord, can_reply:
         if can_reply:
             _ack(d, rec, w, "late-delivered", f"📬 Handed to the session (late — the question's call had "
                                               f"already ended): {verdict.text}", text=verdict.text)
-        _end(rec, "answered", w, "late")
+        _end(rec, "answered", w, "late", from_discord=True)
         logger.info("relay discord [%s]: late answer handed to the session", tag)
         return "answered-late"
     if can_reply and not rec.get("late_said"):
@@ -1135,22 +1230,69 @@ def _deliver_late(rec: Dict[str, Any], verdict, w: World, d: Discord, can_reply:
     return "late-held"
 
 
+def _ended_for(rec: Dict[str, Any], ended: Optional[Dict[str, float]]) -> Optional[float]:
+    """When this post's call was recorded as ended, or None when it was not — or when the
+    record's time predates the post (the id was reused by a later hand-over, and an ended
+    record says nothing about a post created after the call ended: review C1), or when the
+    post's own time is missing or unreadable (then the grace decides, as before)."""
+    if not ended:
+        return None
+    when = ended.get(rec["id"])
+    if when is None:
+        return None
+    try:
+        posted = float(rec["posted"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return when if when >= posted else None
+
+
 def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set], allowed: List[str],
               bot_id: str, replies: Dict[str, List[Dict[str, str]]], empty_refs: set,
-              released: Optional[set] = None) -> str:
+              released: Optional[Dict[str, Any]] = None, ended: Optional[Dict[str, float]] = None) -> str:
     """One open post → its outcome name. Raises DiscordError for a failed read."""
     tag = f"{rec['id']}#{rec['key']}"
     if answer_path(rec).exists():
-        _ack(d, rec, w, "elsewhere", "✔ Answered elsewhere (the fleet, the terminal or the automatic "
-                                     "answer); nothing was taken from here.")
+        if not _deleted_at_once(rec, w, from_discord=False, known_end=True):
+            _ack(d, rec, w, "elsewhere", "✔ Answered elsewhere (the fleet, the terminal or the automatic "
+                                         "answer); nothing was taken from here.")
         _end(rec, "answered", w, "elsewhere")
         logger.info("relay discord [%s]: answered elsewhere", tag)
         return "answered-elsewhere"
     gone = waiting is not None and rec["id"] not in waiting
-    young = w.now() - float(rec.get("posted") or 0) <= GRACE_S
-    stale = gone and (not young or rec["id"] in (released or set()))
+    young = w.now() - (_num(rec.get("posted")) or 0.0) <= GRACE_S
+    ended_at = _ended_for(rec, ended)
+    if ended_at is not None and w.now() - ended_at < END_SETTLE_S:
+        # CRITICAL-1 (2): the end is seconds old — a call handed to another carrier is
+        # writing its waiting record back right now. Not knowledge yet: the post is left
+        # as it is, and a later poll decides.
+        ended_at = None
+    in_released = released is not None and rec["id"] in released
+    released_at: Optional[float] = None
+    if in_released:
+        at = released.get(rec["id"]) if isinstance(released, dict) else None
+        if at is None and isinstance(released, dict):
+            seen = rec.get("released_seen")
+            at = float(seen) if isinstance(seen, (int, float)) and not isinstance(seen, bool) else None
+        if at is None:
+            # A release with no time of its own counts from the poll that first saw it
+            # (kept in the post's record, so the NEXT poll can settle).
+            rec["released_seen"] = w.now()
+            save_record(rec, w.base)
+            at = rec["released_seen"]
+        if w.now() - float(at) < END_SETTLE_S:
+            in_released = False            # the release is seconds old: same settle rule
+        else:
+            released_at = float(at)
+    # A known end (a release or an ended record for THIS post, and SETTLED) may close a
+    # young post; a record merely gone past the grace is not knowledge (W2) — it only
+    # makes the post stale once young no longer holds.
+    stale = gone and (not young or in_released or ended_at is not None)
     if stale and young:
-        logger.info("relay discord [%s]: released to the terminal inside the grace; not live", tag)
+        if in_released:
+            logger.info("relay discord [%s]: released to the terminal inside the grace; not live", tag)
+        else:
+            logger.info("relay discord [%s]: the relay recorded this call as ended; not live", tag)
     if not stale:
         try:
             message = d.message(rec["channel_id"], rec["message_id"])
@@ -1186,7 +1328,8 @@ def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set],
                 save_record(rec, w.base)
             return verdict.state
         if not write_answer(rec, verdict.text, verdict.how):
-            _ack(d, rec, w, "elsewhere", None)
+            if not _deleted_at_once(rec, w, from_discord=False, known_end=True):
+                _ack(d, rec, w, "elsewhere", None)
             _end(rec, "answered", w, "elsewhere")
             return "answered-elsewhere"
         try:
@@ -1195,7 +1338,7 @@ def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set],
             pass
         _ack(d, rec, w, "recorded", f"{RECORDED} Recorded ({verdict.how}): {verdict.text}",
              text=verdict.text, how=verdict.how)
-        _end(rec, "answered", w, verdict.how)
+        _end(rec, "answered", w, verdict.how, from_discord=True)
         logger.info("relay discord [%s]: answer written (%s)", tag, verdict.how)
         return "answered"
     # The question no longer waits (answered at the terminal, released, timed out — or its
@@ -1213,12 +1356,16 @@ def _poll_one(rec: Dict[str, Any], w: World, d: Discord, waiting: Optional[set],
     if verdict.state == "answer":
         return _deliver_late(rec, verdict, w, d, can_reply=message is not None)
     if message is None:
-        _end(rec, "closed", w, "post deleted")
+        _end(rec, "closed", w, "post deleted", known_end=False)
         logger.info("relay discord [%s]: the post is gone; closed", tag)
         return "closed"
-    _ack(d, rec, w, "closed", "🔒 Closed — this question no longer waits (it was answered at the "
-                              "terminal, released, or timed out) and no answer was decided here.")
-    _end(rec, "closed", w, "no longer waits")
+    # The end is known only with a SETTLED release or ended record for THIS post (W2);
+    # the zero-linger skip of the acknowledgement rides the same condition (N4).
+    known_end = in_released or ended_at is not None
+    if not _deleted_at_once(rec, w, from_discord=False, known_end=known_end):
+        _ack(d, rec, w, "closed", "🔒 Closed — this question no longer waits (it was answered at the "
+                                  "terminal, released, or timed out) and no answer was decided here.")
+    _end(rec, "closed", w, "no longer waits", known_end=known_end)
     logger.info("relay discord [%s]: closed, no longer waits", tag)
     return "closed"
 
@@ -1260,6 +1407,7 @@ def poll(w: World) -> Dict[str, int]:
     bot_id = _text(w.get(KEY_BOT_ID))
     waiting = waiting_ids(w.base)
     released = released_ids(w.base)
+    ended = ended_ids(w.base, w.now(), only={r["id"] for r in open_recs})
     if waiting is None:
         logger.info("relay discord poll: the relay's waiting records are unreadable in %s; nothing is "
                     "closed this run", w.base or qr.state_dir())
@@ -1310,7 +1458,7 @@ def poll(w: World) -> Dict[str, int]:
         if rec_mode(rec) == MODE_BOARD:
             _keep_reply_ids(rec, replies, allowed, w)
         try:
-            bump(_poll_one(rec, w, d, waiting, allowed, bot_id, replies, empty_refs, released))
+            bump(_poll_one(rec, w, d, waiting, allowed, bot_id, replies, empty_refs, released, ended))
         except DiscordError as exc:
             bump("auth-failed" if exc.status in (401, 403) else "unreadable")
         except Exception as exc:  # one record must never stop the rest
@@ -1360,7 +1508,7 @@ def _update_board(base: Optional[Path], change: Callable[[Dict[str, Any]], None]
 
 
 #: The board-state flags a housekeeping run may set; merged into a fresh read, never overwritten.
-_FLAG_KEYS = ("replies_refused", "lock_refused")
+_FLAG_KEYS = ("replies_refused", "lock_refused", "delete_refused")
 
 
 def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
@@ -1376,9 +1524,16 @@ def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
     now = w.now()
     records = load_records(w.base)
     board = load_board(w.base)
+    # NOTE-3: what each refusal flag held when this run loaded the board. A flag whose
+    # value this run did not TOUCH is the on-disk state's to keep or clear — a poll must
+    # not resurrect a flag another poll cleared after this one loaded the board.
+    loaded_flags = {(section, key): {f: st.get(f) for f in _FLAG_KEYS}
+                    for section in ("channels", "forums") for key, st in board[section].items()}
+    # NOTE-4: a non-numeric `delete_after` / `expires` is treated as missing, and one bad
+    # record must not stop the others.
     due = [r for r in records if carded(r) and r.get("state") in ("answered", "closed")
-           and not r.get("deleted") and float(r.get("delete_after") or 0) <= now and r.get("message_id")]
-    expired = [n for n in board["notifications"] if float(n.get("expires") or 0) <= now]
+           and not r.get("deleted") and (_num(r.get("delete_after")) or 0.0) <= now and r.get("message_id")]
+    expired = [n for n in board["notifications"] if (_num(n.get("expires")) or 0.0) <= now]
     if not due and not expired and not _headers_due(w, records, board):
         return
     try:
@@ -1386,10 +1541,26 @@ def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
     except Exception as exc:  # no client, no housekeeping this run
         logger.warning("relay discord: board housekeeping skipped (%s)", type(exc).__name__)
         return
+    spaced = 0                       # thread deletes sent this poll, for the W3 gap
+    drops: List[tuple] = []          # refusal flags this run CLEARED: (section, key, flag, was)
+    started = w.now()                # NOTE-4: the deletes of one poll are budgeted
     for rec in due:
+        if w.now() - started > DELETE_BUDGET_S:
+            logger.info("relay discord: this poll's delete budget is spent; the rest wait for the next poll")
+            break
         tag = f"{rec['id']}#{rec['key']}"
         if rec_mode(rec) == MODE_FORUM:
-            _archive_post(d, rec, board, w, tag, bump)
+            # An unspaced burst of thread deletes is a plausible 429 trigger (W3): the
+            # same gap the reactions use, through the client's injected sleep.
+            if spaced:
+                d.sleep(REACTION_GAP_S)
+            spaced += 1
+            if forum_ended_archive(w.get):
+                _archive_post(d, rec, board, w, tag, bump)
+            else:
+                cleared = _delete_post(d, rec, board, w, tag, bump)
+                if cleared:
+                    drops.append(("forums", cleared[0], "delete_refused", cleared[1]))
             continue
         try:
             d.delete(rec["channel_id"], rec["message_id"])
@@ -1423,9 +1594,18 @@ def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
         bump("deleted")
     done = set()
     for n in expired:
+        if w.now() - started > DELETE_BUDGET_S:
+            logger.info("relay discord: this poll's delete budget is spent; the rest wait for the next poll")
+            break
         try:
             if n.get("thread"):
-                d.close_post(_text(n.get("channel")), f"🔔 {_text(n.get('title'))}")
+                if spaced:
+                    d.sleep(REACTION_GAP_S)
+                spaced += 1
+                popped = _end_notification_thread(d, n, board, w)
+                if popped is not None:
+                    drops.append(("forums", _text(n.get("forum")) or _text(w.get(KEY_CHANNEL)),
+                                  "delete_refused", popped))
             else:
                 d.delete(_text(n.get("channel")), _text(n.get("message_id")))
             bump("notification-expired")
@@ -1436,18 +1616,262 @@ def _board_housekeeping(w: World, counts: Dict[str, int]) -> None:
     def merge(fresh: Dict[str, Any]) -> None:
         for section in ("channels", "forums"):
             for key, st in board[section].items():
-                flags = {k: True for k in _FLAG_KEYS if st.get(k)}
-                if flags:
-                    fresh[section].setdefault(key, {}).update(flags)
+                before = loaded_flags.get((section, key), {})
+                for flag in _FLAG_KEYS:
+                    value = st.get(flag)
+                    if not value or before.get(flag) == value:
+                        continue      # untouched (NOTE-3): the on-disk state wins
+                    # The VALUE is kept, not flattened to True: `delete_refused` holds the
+                    # time of the refusal (N3), which `status` reports and the retry window
+                    # reads — and of two refusals, the one with the LATER time survives.
+                    fst = fresh[section].setdefault(key, {})
+                    if _flag_later(value, fst.get(flag)):
+                        fst[flag] = value
+        for section, key, flag, was in drops:
+            fst = fresh[section].get(key)
+            if fst is None:
+                continue
+            # A clear made by THIS poll wins over a loaded older refusal — unless a newer
+            # refusal landed on disk after this poll's clear (NOTE-3).
+            was_at, now_at = _num(was), _num(fst.get(flag))
+            if was_at is not None and now_at is not None and now_at > was_at:
+                continue
+            fst.pop(flag, None)
         fresh["notifications"] = [n for n in fresh["notifications"] if _text(n.get("message_id")) not in done]
 
     _update_board(w.base, merge)
     _refresh_headers(w, d)
 
 
+def _flag_later(new: Any, current: Any) -> bool:
+    """NOTE-3: whether a refusal flag this poll TOUCHED overwrites the on-disk value —
+    of two refusals, the one with the later time wins; a value with no time (a bool)
+    stands for a refusal whose time is unknown and does not lose to a number it cannot
+    be compared with."""
+    a, b = _num(new), _num(current)
+    if a is not None and b is not None:
+        return a >= b
+    return True
+
+
+#: How long a transiently failing delete (the network, 429, 5xx) is retried without
+#: counting, after the post ended (review W3).
+DELETE_RETRY_S = 24 * 3600.0
+#: CRITICAL-1 (2): an end (an ended record, a release) counts for the zero-linger delete
+#: only once it is at least this old — a call handed to another carrier has its waiting
+#: record back first, and a poll inside the window leaves the post as it is.
+END_SETTLE_S = 20.0
+#: NOTE-4: the deletes of one poll stop after this many seconds on the injected clock;
+#: the rest wait for the next poll.
+DELETE_BUDGET_S = 20.0
+#: How long a forum stays delete-refused after a 403 before ONE delete is tried again
+#: (review N3: a granted permission must not wait for a hand-edited board file).
+REFUSE_RETRY_S = 6 * 3600.0
+
+
+def _delete_guard(thread_id: Any, forum_id: Any, message_id: Any, w: World, *, is_post: bool) -> bool:
+    """Review W4: whether this id may be sent to `DELETE /channels/{id}`. It must be
+    non-empty, differ from the record's forum (deleting THAT would remove the whole
+    forum), differ from every configured channel the bridge knows (the forum/board
+    channel and the notify channel), and — for a post record — equal the record's own
+    `message_id` (a forum post's thread id IS its starter message id)."""
+    tid = _text(thread_id)
+    if not tid or tid == _text(forum_id):
+        return False
+    if is_post and tid != _text(message_id):
+        return False
+    return all(tid != _text(w.get(key)) for key in (KEY_CHANNEL, KEY_NOTIFY_CHANNEL))
+
+
+def _delete_refused(st: Dict[str, Any], now: float) -> bool:
+    """Whether forum deletes stay refused at `now` (N3): a refusal holds for six hours,
+    then one delete is tried again; a new 403 renews the time, a success clears the flag."""
+    at = st.get("delete_refused")
+    if not at:
+        return False
+    if isinstance(at, bool):
+        return True                 # a flag from before the time was kept
+    try:
+        return now - float(at) < REFUSE_RETRY_S
+    except (TypeError, ValueError):
+        return True
+
+
+def _refuse_delete(forum_id: str, st: Dict[str, Any], now: float) -> None:
+    """Discord refused the delete (403, Manage Threads): said once per forum, recorded for
+    `status` WITH THE TIME (N3), and held for six hours — ended posts are archived and
+    locked meanwhile (relay-discord-forum-delete)."""
+    if not st.get("delete_refused"):
+        logger.warning("relay discord: the bot may not delete posts in forum %s (Manage Threads); "
+                       "ended posts are archived and locked instead", forum_id)
+    st["delete_refused"] = now
+
+
+def _waits_again(rec: Dict[str, Any], w: World) -> bool:
+    """CRITICAL-1 (3): a FRESH read of the waiting records — never the snapshot the poll
+    began with. True when the post's call id waits on disk again (or the records cannot be
+    read, which is not proof that nothing waits): a call handed to another carrier must
+    not lose the post its question still uses."""
+    ids = waiting_ids(w.base)
+    return ids is None or rec["id"] in ids
+
+
+def _kept_for_a_waiting_call(d: Discord, rec: Dict[str, Any], w: World, tag: str) -> bool:
+    """The check every end-of-life act on a forum post passes first — delete AND archive: a
+    post whose call waits again on disk is neither deleted nor locked, because it is the only
+    place its question can be answered from a phone. True when the post was kept.
+
+    A `closed` post goes back to open: polled and answerable again, with the outcome an
+    earlier failed delete wrote on its card taken back. An `answered` post is left as it is
+    for the next poll — its answer was taken already, and polling it again would decide the
+    same reactions a second time."""
+    if not _waits_again(rec, w):
+        return False
+    if rec.get("state") != "closed":
+        logger.info("relay discord [%s]: the call's record is still there; the post is left "
+                    "for the next poll", tag)
+        return True
+    rec["state"] = "open"
+    rec.pop("delete_after", None)
+    rec.pop("outcome_ack", None)
+    save_record(rec, w.base)
+    logger.info("relay discord [%s]: the call waits again; the post is open again", tag)
+    if rec.get("card_state") not in (None, "open"):
+        try:
+            _ack(d, rec, w, "open", None)
+        except DiscordError as exc:
+            logger.warning("relay discord [%s]: the reopened post's card was not redrawn (%s)",
+                           tag, exc.status)
+    return True
+
+
+def _outcome_ack(d: Discord, rec: Dict[str, Any], w: World) -> None:
+    """WARNING-3: a post whose delete did not succeed must not keep looking open — the
+    acknowledgement the linger path would have shown is applied ONCE (remembered in the
+    record) so the card does not invite an answer, and the delete keeps retrying. A card
+    that already carries its outcome (it was answered here, or acked in an earlier poll)
+    keeps what it has."""
+    if rec.get("outcome_ack") or rec.get("card_state") not in (None, "open"):
+        return
+    if rec.get("state") == "answered":
+        _ack(d, rec, w, "elsewhere", "✔ Answered elsewhere (the fleet, the terminal or the automatic "
+                                     "answer); nothing was taken from here.")
+    else:
+        _ack(d, rec, w, "closed", "🔒 Closed — this question no longer waits (it was answered at the "
+                                  "terminal, released, or timed out) and no answer was decided here.")
+    rec["outcome_ack"] = True
+    save_record(rec, w.base)
+
+
+def _delete_post(d: Discord, rec: Dict[str, Any], board: Dict[str, Any], w: World, tag: str,
+                 bump: Callable[..., None]) -> Optional[Tuple[str, Any]]:
+    """Forum: delete the ended post's thread (B-341: an archived post keeps asking for
+    attention in the forum list). A 403 falls back to `_archive_post` and refuses further
+    deletes in that forum for six hours. The network, 429 and 5xx are retried on later
+    polls WITHOUT counting, for at most a day after the post ended; other failures count
+    toward `ARCHIVE_TRIES`, after which the bridge falls back to the archive path so the
+    post never stays open in the forum list (W3). A post the W4 guard refuses is archived
+    instead of left (WARNING-3), and no post whose call waits again is deleted at all
+    (CRITICAL-1). Returns (forum id, refusal value) whose flag a successful delete
+    cleared, for the board merge — else None."""
+    fid = _text(rec.get("forum_id"))
+    st = board["forums"].setdefault(fid, {})
+    if _kept_for_a_waiting_call(d, rec, w, tag):
+        return None
+    if not _delete_refused(st, w.now()):
+        if not _delete_guard(rec.get("channel_id"), rec.get("forum_id"), rec.get("message_id"),
+                             w, is_post=True):
+            # W4: the recorded target is not certainly this post's own thread — refuse,
+            # say nothing beyond the record id, and archive it so it never looks open
+            # for ever (WARNING-3); `status` counts it as refused by the guard.
+            logger.warning("relay discord [%s]: delete refused — the recorded target is not this "
+                           "post's own thread; archived and left for a person", tag)
+            bump("delete-refused")
+            _archive_post(d, rec, board, w, tag, bump)
+            rec["archive_result"] = "refused-guard"
+            save_record(rec, w.base)
+            return None
+        if _waits_again(rec, w):
+            # CRITICAL-1 (3): read again right before the call — the guard above may have
+            # taken a moment, and a pull-in under the same id can land in it.
+            _kept_for_a_waiting_call(d, rec, w, tag)
+            return None
+        try:
+            result = d.delete_thread(rec["channel_id"])
+            # A retry after the six-hour window succeeded: the refusal flag is cleared.
+            popped = st.pop("delete_refused", None)
+            rec["deleted"] = w.now()
+            rec["archive_result"] = result
+            save_record(rec, w.base)
+            logger.info("relay discord [%s]: post deleted (%s)", tag, result)
+            bump("deleted")
+            return (fid, popped) if popped is not None else None
+        except DiscordError as exc:
+            if exc.status == 403:
+                _refuse_delete(fid, st, w.now())
+            elif exc.status == 0 or exc.status == 429 or exc.status >= 500:
+                # Transient (W3): retried on later polls without counting, for at most a
+                # day after the post ended; past that, the archive path takes it over.
+                if w.now() - (_num(rec.get("ended")) or 0.0) <= DELETE_RETRY_S:
+                    _outcome_ack(d, rec, w)
+                    logger.warning("relay discord [%s]: post not deleted this run (%s); retried later",
+                                   tag, exc.status)
+                    bump("delete-failed")
+                    return None
+                logger.warning("relay discord [%s]: post not deleted for over a day (%s); archiving "
+                               "instead", tag, exc.status)
+            else:
+                rec["delete_tries"] = int(rec.get("delete_tries") or 0) + 1
+                if rec["delete_tries"] < ARCHIVE_TRIES:
+                    _outcome_ack(d, rec, w)
+                    save_record(rec, w.base)
+                    logger.warning("relay discord [%s]: post not deleted this run (%s)", tag, exc.status)
+                    bump("delete-failed")
+                    return None
+                logger.warning("relay discord [%s]: post not deleted after %d tries (%s); archiving "
+                               "instead", tag, rec["delete_tries"], exc.status)
+    _archive_post(d, rec, board, w, tag, bump)
+    return None
+
+
+def _end_notification_thread(d: Discord, n: Dict[str, Any], board: Dict[str, Any], w: World) -> Any:
+    """An expired forum notification post: deleted after its TTL, or archived when deleting
+    is kept by configuration or was refused in its forum (relay-discord-forum-delete).
+    Returns the refusal-flag value a successful delete cleared (None when there was none
+    to clear); None as well when the post was archived — by refusal or by the W4 guard,
+    which leaves a post it may not delete archived rather than looking live (WARNING-3)."""
+    thread, title = _text(n.get("channel")), f"🔔 {_text(n.get('title'))}"
+    if not forum_ended_archive(w.get):
+        fid = _text(n.get("forum")) or _text(w.get(KEY_CHANNEL))
+        st = board["forums"].setdefault(fid, {})
+        if not _delete_refused(st, w.now()):
+            if not _delete_guard(thread, fid, None, w, is_post=False):
+                # W4: refuse, say nothing beyond the id, and archive the post (WARNING-3:
+                # the notification path does the same). The board entry itself is only
+                # expiry bookkeeping and still leaves.
+                logger.warning("relay discord: notification %s delete refused — the target is not "
+                               "its own post; archived", _text(n.get("message_id")))
+                d.close_post(thread, title)
+                return None
+            try:
+                d.delete_thread(thread)
+                return st.pop("delete_refused", None)
+            except DiscordError as exc:
+                if exc.status != 403:
+                    raise
+                _refuse_delete(fid, st, w.now())
+    d.close_post(thread, title)
+    return None
+
+
 def _archive_post(d: Discord, rec: Dict[str, Any], board: Dict[str, Any], w: World, tag: str,
                   bump: Callable[..., None]) -> None:
-    """Forum: rename the ended post with its outcome, archive and lock it (forum-board D4)."""
+    """Forum: rename the ended post with its outcome, archive and lock it (forum-board D4).
+
+    Never a post whose call waits again: a locked post cannot be answered, which for the
+    person is the same loss as a deleted one. Every caller comes through this check."""
+    if _kept_for_a_waiting_call(d, rec, w, tag):
+        return
     mark = "✅" if rec.get("state") == "answered" else "🔒"
     name = f"{mark} {rec.get('title') or post_title(rec.get('question'))}"
     if len(name) > THREAD_NAME_LIMIT:
@@ -1772,15 +2196,32 @@ def status(w: World, out: Callable[[str], None] = print, systemctl: Callable[...
     forum_recs = [r for r in recs if rec_mode(r) == MODE_FORUM]
     if m == MODE_FORUM or forum_recs:
         fb = load_board(w.base)
+        given_up = sum(1 for r in forum_recs if r.get("archive_result") == "given-up")
+        guard = sum(1 for r in forum_recs if r.get("archive_result") == "refused-guard")
         out(f"forum: {sum(1 for r in forum_recs if r.get('state') == 'open')} open post(s), "
             f"{sum(1 for r in forum_recs if r.get('state') in ('answered', 'closed') and not r.get('deleted'))} "
-            "waiting for archiving")
+            f"waiting for removal{f', {given_up} given up' if given_up else ''}"
+            f"{f', {guard} refused by the guard' if guard else ''}")
         for fid, st in sorted(fb["forums"].items()):
-            refused = [what for what, flag in (("locking posts", st.get("lock_refused")),
-                                               ("adding tags", st.get("tags_refused")),
-                                               ("adding tags (forum full)", st.get("tags_full"))) if flag]
-            out(f"forum {fid}: " + (f"refused: {', '.join(refused)} — posts archived unlocked / untagged"
-                                    if refused else "no refusals"))
+            refused = []
+            for what, flag in (("deleting posts", st.get("delete_refused")),
+                               ("locking posts", st.get("lock_refused")),
+                               ("adding tags", st.get("tags_refused")),
+                               ("adding tags (forum full)", st.get("tags_full"))):
+                if not flag:
+                    continue
+                # N3: the refusal flag holds the TIME — say since when. A bool is a flag
+                # from before the time was kept, and a hand-edited string, list or number
+                # beyond the clock (NOTE-5) is shown refused with no time, never raising.
+                if isinstance(flag, bool) or not isinstance(flag, (int, float)):
+                    refused.append(what)
+                    continue
+                try:
+                    refused.append(f"{what} (since {time.strftime('%Y-%m-%d %H:%M', time.localtime(flag))})")
+                except (ValueError, OSError, OverflowError):
+                    refused.append(what)
+            out(f"forum {fid}: " + (f"refused: {', '.join(refused)} — posts archived instead of "
+                                    "deleted / unlocked / untagged" if refused else "no refusals"))
     board_recs = [r for r in recs if rec_mode(r) == MODE_BOARD]
     if m == MODE_BOARD or board_recs:
         now = w.now()
@@ -1904,14 +2345,18 @@ set-config set relay_discord.mode log keeps every post and reply in the channel 
 
 forum mode: give setup a FORUM channel's id and it switches to forum mode by itself. Each
 question is then one forum post (title = the question, tag = the project); every message you
-write in the post counts as an answer, reply or not; an ended post is renamed ✅/🔒, archived
-and locked after the linger. Bot permissions on the forum: View Channel, Send Messages, Send
-Messages in Threads, Read Message History, Add Reactions, Embed Links, Manage Threads (to lock),
-Manage Channels (to add project tags; without it posts go out untagged). A private forum: add
-the bot to the forum's own permissions too. Do not set the forum to "require tags" unless the
-bot may add them. Without Manage Threads a post is archived unlocked, and a message typed into
-it later reopens it. Discord archives a post with no activity after 7 days, even while its
-question still waits.
+write in the post counts as an answer, reply or not. An ended post is DELETED: at once when it
+ended anywhere but on Discord (answered at the terminal, released, timed out), or after
+relay_discord.board_linger_s when it was answered here, so the acknowledgement can be read; a
+notification post is deleted after relay_discord.notify_ttl_s. Keep the old behaviour — rename
+✅/🔒, archive and lock ended posts — with: set-config set relay_discord.forum_ended archive.
+Bot permissions on the forum: View Channel, Send Messages, Send Messages in Threads, Read
+Message History, Add Reactions, Embed Links, Manage Threads (to delete and to lock), Manage
+Channels (to add project tags; without it posts go out untagged). A private forum: add the bot
+to the forum's own permissions too. Do not set the forum to "require tags" unless the bot may
+add them. Without Manage Threads posts cannot be deleted and are archived unlocked, and a
+message typed into one later reopens it. Discord archives a post with no activity after 7
+days, even while its question still waits.
 """
 
 

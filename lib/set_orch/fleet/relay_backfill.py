@@ -281,7 +281,10 @@ def hand_over(q: OpenQuestion, w: World, carrier_pid: Optional[int] = None) -> O
               "questions": len(envelope["questions"]), "target": "command", "started": w.wall(),
               "pid": carrier_pid or os.getpid(), "backfill": True, "tool_use_id": q.tool_use_id,
               "label": q.label, "transcript": q.transcript}
-    qr._clear_waiting(q.session_id, base)
+    qr.clear_waiting_for(q.session_id, cid, base)
+    # The pull-in reuses the hook's own call id; an ended record left by the hook's
+    # earlier timeout must not close the post this hand-over is posting now (review C1).
+    qr.forget_ended(cid, base)
     qr._write_json(qr.waiting_path(q.session_id, base), record)
     logger.info("relay backfill [%s]: %d question(s) pulled in as %s; waiting", q.sid, record["questions"], cid)
     return record

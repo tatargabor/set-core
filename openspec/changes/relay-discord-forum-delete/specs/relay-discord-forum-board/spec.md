@@ -10,22 +10,49 @@
 When a forum post's question ends, the bridge SHALL remove the post from the forum by deleting
 its thread. A post that was answered on Discord SHALL first show its final state for
 `relay_discord.board_linger_s` and be deleted by the first poll after it. A post that ended any
-other way (answered elsewhere, released, timed out, closed) SHALL be deleted in the poll that
-notices the end, with no linger. A thread that is already gone SHALL count as done. A post
-whose late answer is still held SHALL stay open. When the delete is refused with status 403,
-the bridge SHALL rename the post with its outcome mark (✅ when answered, 🔒 when closed),
-archive and lock it as before, record the refusal for `status`, and log it once per forum. A
-delete that fails for another reason SHALL be tried again on later polls, five times at most,
-and SHALL then be given up with a warning. With `relay_discord.forum_ended` set to `archive`
+other way that the relay knows of (answered elsewhere, released, timed out, the carrier's own
+end) SHALL be deleted by the first poll that finds the end at least 20 seconds old, with no
+linger and with no acknowledgement written into it first. A post whose delete did not succeed
+in that poll SHALL NOT keep looking open: it SHALL carry its outcome mark until it is gone. A post the bridge only assumes ended, because its call
+has had no waiting record for longer than the grace, SHALL keep the linger. A thread that is
+already gone SHALL count as done. A post whose late answer is still held SHALL stay open.
+
+The bridge SHALL delete only a thread it created itself: it SHALL refuse, with a warning and
+no delete, an id that is empty, that is the forum's own id or the id of any channel named in
+its configuration, or that differs from the post's own message id; such a post SHALL be
+archived instead and counted in `status`.
+
+When the delete is refused with status 403, the bridge SHALL rename the post with its outcome
+mark (✅ when answered, 🔒 when closed), archive and lock it as before, record the refusal and
+its time for `status`, and log it once per forum; it SHALL try a delete in that forum again
+after six hours, and a delete that succeeds SHALL clear the refusal. A delete that fails
+because the service could not be reached, limits the rate or answers with a server error SHALL
+be tried again on later polls without counting, for at most 24 hours after the post ended. Any
+other failure SHALL count, and after five of them the bridge SHALL fall back to rename, archive
+and lock, so that the post does not stay open in the forum's list; only when that fails as well
+SHALL the post be given up, with a warning and a count in `status`. Deletes in one poll SHALL
+be spaced like the bridge's other calls.
+
+A reply typed into a post after it was deleted has no post to arrive in; with `archive` a
+reply into an archived post still reopens it. That is the price of removing the post. With `relay_discord.forum_ended` set to `archive`
 the bridge SHALL NOT delete: it SHALL rename, archive and lock every ended post after the
 linger; any other value of the key SHALL mean delete.
+
+Before a post is deleted, and before it is archived by any path (the configured archive, the
+fallback after a refused or failing delete, a target the guard refuses), the bridge SHALL read
+the waiting records again. A post whose call waits at that moment SHALL be neither deleted nor
+archived nor locked: it is the only place the question can be answered from a phone. A post
+that had ended without an answer SHALL then be open again, polled and answerable, and an
+outcome an earlier failed delete wrote on its card SHALL be taken back. A post that was
+answered SHALL be left as it is until its call's waiting record is gone, and SHALL NOT be
+polled as open again: its answer was taken already.
 
 #### Scenario: Answered on Discord
 - **WHEN** a post is answered by a reaction and the linger passes
 - **THEN** the next poll deletes the post's thread, and the record says deleted
 
 #### Scenario: Answered on the machine
-- **WHEN** the poll finds that a post's question was answered elsewhere
+- **WHEN** the poll finds that a post's question was answered elsewhere at least 20 seconds ago
 - **THEN** the same poll deletes the post's thread, with no linger
 
 #### Scenario: Delete refused
@@ -36,9 +63,45 @@ linger; any other value of the key SHALL mean delete.
 - **WHEN** the delete answers 404
 - **THEN** the record says deleted and nothing is retried
 
+#### Scenario: A server error
+- **WHEN** the delete answers 500 on five polls and 204 on the sixth
+- **THEN** the post is deleted on the sixth poll and was never archived
+
+#### Scenario: A delete that keeps failing
+- **WHEN** the delete answers 400 on five polls
+- **THEN** the post is renamed, archived and locked instead of staying open
+
+#### Scenario: A refused forum is asked again
+- **WHEN** a forum refused a delete with 403 more than six hours ago and another post of it ends
+- **THEN** one delete is tried, and its success clears the refusal
+
+#### Scenario: The forum's own id
+- **WHEN** a post's record names the forum's id, or a configured channel's id, as the thread to delete
+- **THEN** no delete is sent, a warning is logged, and the post is archived and counted in `status`
+
+#### Scenario: A post the bridge only assumes ended
+- **WHEN** a post's call has no waiting record, no ended record and no answer, and the grace has passed
+- **THEN** the post is closed and keeps its linger before it is deleted
+
+#### Scenario: A delete that failed for now
+- **WHEN** a post ended on the machine and its delete answers 500 in the poll that tries it
+- **THEN** the post carries its outcome mark and takes no answer, and the delete is tried again
+
 #### Scenario: Archive kept by configuration
 - **WHEN** `relay_discord.forum_ended` is `archive` and a post ends
 - **THEN** after the linger the post is named with its mark, archived and locked, and no delete is sent
+
+#### Scenario: The call waits again under the archive setting
+- **WHEN** `relay_discord.forum_ended` is `archive`, a post ended without an answer, and its call's waiting record is written again before the linger ends
+- **THEN** the post is neither archived nor locked, and it is open again
+
+#### Scenario: An answered post whose hook has not finished
+- **WHEN** a post was answered on Discord and its call's waiting record is still there when the linger ends
+- **THEN** the post is neither deleted nor archived and is not polled as open, and it leaves as configured once the record is gone
+
+#### Scenario: A reopened post after a failed delete
+- **WHEN** a failed delete wrote the closed outcome on a post's card and the call then waits again
+- **THEN** the post is open again and its card no longer says it is closed
 
 #### Scenario: A held late answer
 - **WHEN** a post's late answer is still held for a session that cannot be reached

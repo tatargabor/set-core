@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import stat
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -51,6 +53,7 @@ class FakeDiscord(rd.Discord):
         self.gone = set()
         self.calls, self.pinned, self.no_manage = [], set(), False
         self.threads, self.tags, self.no_manage_channels, self.bad_tags = {}, [], False, set()
+        self.refuse_delete, self.delete_500 = False, 0
 
     def _new(self, channel, content, ref=None, author=BOT):
         self.next_id += 1
@@ -121,6 +124,21 @@ class FakeDiscord(rd.Discord):
         t.update(name=name, archived=True, locked=locked)
         return "locked" if locked else "archived"
 
+    def delete_thread(self, thread_id):
+        self.calls.append(("delete_thread", thread_id))
+        t = self.threads.get(thread_id)
+        if t is None:
+            return "gone"
+        if self.refuse_delete:
+            raise rd.DiscordError(403, "DELETE /channels/<id>")
+        if self.delete_500:
+            self.delete_500 -= 1
+            raise rd.DiscordError(500, "DELETE /channels/<id>")
+        del self.threads[thread_id]
+        for mid in [m for m, v in list(self.messages.items()) if v.get("channel_id") == thread_id]:
+            del self.messages[mid]
+        return "deleted"
+
     def forum_tags(self, forum_id):
         return list(self.tags)
 
@@ -190,6 +208,13 @@ def world(tmp_path, d=None, get=None, now=NOW):
 def waiting(tmp_path, cid="relay-abcd1234-0000beef"):
     (tmp_path / "waiting").mkdir(exist_ok=True)
     (tmp_path / "waiting" / "abcd1234-sess.json").write_text(json.dumps({"id": cid}))
+
+
+def the_hook_ended(tmp_path):
+    """The carrier's `finally`: once the wait ended its waiting record is gone — what
+    production leaves on disk for the bridge. Tests that keep the file past the end now
+    describe a call that WAITS again, which must keep its post (CRITICAL-1)."""
+    (tmp_path / "waiting" / "abcd1234-sess.json").unlink(missing_ok=True)
 
 
 def posted(tmp_path, **kw):
@@ -1348,51 +1373,203 @@ def test_a_message_in_another_post_does_not_answer_this_one(tmp_path):
     assert not rd.answer_path(rec).exists() and rd.answer_path(other).exists()
 
 
-def test_an_answered_post_is_renamed_archived_and_locked_after_the_linger(tmp_path):
-    """AC-8"""
+def test_answered_on_discord(tmp_path):
+    """Scenario: Answered on Discord — the linger shows the final state, the next poll after
+    it deletes the post's thread, and the record says deleted."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    assert rd.poll(w) == {"answered": 1}
+    the_hook_ended(tmp_path)
+    assert rec["channel_id"] in d.threads, "the final state shows during the linger"
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 60)) == {}, "still inside the linger"
+    assert rec["channel_id"] in d.threads
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("deleted") == 1
+    assert rec["channel_id"] not in d.threads
+    r = rd.load_records(tmp_path)[0]
+    assert r["deleted"] == NOW + 121 and r["archive_result"] == "deleted"
+
+
+def test_answered_on_the_machine(tmp_path):
+    """Scenario: Answered on the machine — the SAME poll that notices the end deletes the
+    post's thread, with no linger."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    rd.answer_path(rec).parent.mkdir(parents=True, exist_ok=True)
+    rd.answer_path(rec).write_text(json.dumps({"valasz": "from the fleet"}))
+    the_hook_ended(tmp_path)
+    assert rd.poll(w) == {"answered-elsewhere": 1, "deleted": 1}
+    assert rec["channel_id"] not in d.threads
+    assert rd.load_records(tmp_path)[0]["archive_result"] == "deleted"
+
+
+def test_delete_refused(tmp_path, caplog):
+    """Scenario: Delete refused — 403 → renamed ✅, archived and locked, one warning, status
+    says deleting is refused, and no delete is tried again in that forum."""
+    d, w, rec = forum_posted(tmp_path, n=2)
+    recs = {r["key"]: r for r in rd.load_records(tmp_path)}
+    waiting(tmp_path)
+    for r in recs.values():
+        d.user_reacts(r["message_id"], "1️⃣")
+    rd.poll(w)
+    the_hook_ended(tmp_path)
+    d.refuse_delete = True
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("archived") == 2
+    for r in recs.values():
+        t = d.threads[r["channel_id"]]
+        assert t["archived"] and t["locked"] and t["name"].startswith("✅ ")
+    assert sum(1 for c in d.calls if c[0] == "delete_thread") == 1, "asked once, then refused for the forum"
+    assert sum("may not delete posts" in r.message for r in caplog.records) == 1
+    lines = []
+    rd.status(forum_world(tmp_path, d), out=lines.append,
+              systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    assert any("refused: deleting posts" in ln for ln in lines)
+    rd.poll(forum_world(tmp_path, d, now=NOW + 300))
+    assert sum(1 for c in d.calls if c[0] == "delete_thread") == 1, "not retried on the next poll"
+
+
+def test_the_thread_is_already_gone(tmp_path):
+    """Scenario: The thread is already gone — a 404 counts as deleted, nothing is retried."""
     d, w, rec = forum_posted(tmp_path)
     waiting(tmp_path)
     d.user_reacts(rec["message_id"], "1️⃣")
     rd.poll(w)
-    assert d.threads[rec["channel_id"]]["archived"] is False, "the final state shows during the linger"
+    the_hook_ended(tmp_path)
+    del d.threads[rec["channel_id"]]                  # somebody deleted it by hand
     counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("deleted") == 1
+    r = rd.load_records(tmp_path)[0]
+    assert r["deleted"] and r["archive_result"] == "gone"
+    rd.poll(forum_world(tmp_path, d, now=NOW + 300))
+    assert sum(1 for c in d.calls if c[0] == "delete_thread") == 1, "nothing is retried"
+
+
+def test_a_500_five_times_then_success_deletes_and_never_archives(tmp_path, caplog):
+    """W3: 5xx is transient — retried on later polls WITHOUT counting, however long it
+    takes; the post is never archived while a delete may still succeed."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    the_hook_ended(tmp_path)
+    d.delete_500 = rd.ARCHIVE_TRIES
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        for i in range(rd.ARCHIVE_TRIES):
+            counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121 + i))
+            assert counts.get("delete-failed") == 1 and rec["channel_id"] in d.threads
+    r = rd.load_records(tmp_path)[0]
+    assert not r.get("deleted") and not r.get("delete_tries"), "transient failures never count"
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 200)).get("deleted") == 1
+    assert rec["channel_id"] not in d.threads
+    assert not any(c[0] == "close" for c in d.calls), "never archived"
+    assert rd.load_records(tmp_path)[0]["archive_result"] == "deleted"
+
+
+def test_a_400_five_times_falls_back_to_the_archive_path(tmp_path, caplog):
+    """W3: other 4xx statuses count; after ARCHIVE_TRIES the bridge archives the post
+    instead of giving up, so it never stays open in the forum list."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    the_hook_ended(tmp_path)
+    real = d.delete_thread
+
+    def refused(tid):
+        raise rd.DiscordError(400, "DELETE /channels/<id>")
+    d.delete_thread = refused
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        for i in range(rd.ARCHIVE_TRIES - 1):
+            counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121 + i))
+            assert counts.get("delete-failed") == 1 and not rd.load_records(tmp_path)[0].get("deleted")
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 130))
+    assert counts.get("archived") == 1
+    t = d.threads[rec["channel_id"]]
+    assert t["archived"] and t["locked"] and t["name"].startswith("✅ ")
+    r = rd.load_records(tmp_path)[0]
+    assert r["deleted"] and r["archive_result"] == "locked"
+    assert rd.load_records(tmp_path)[0]["delete_tries"] == rd.ARCHIVE_TRIES
+
+
+def test_a_429_is_retried_next_poll_without_counting(tmp_path):
+    """W3: a rate-limited delete is tried again on the next poll, and it never counts."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    the_hook_ended(tmp_path)
+    real, seen = d.delete_thread, []
+
+    def flaky(tid):
+        seen.append(tid)
+        if len(seen) == 1:
+            raise rd.DiscordError(429, "DELETE /channels/<id>")
+        return real(tid)
+    d.delete_thread = flaky
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 121)).get("delete-failed") == 1
+    assert "delete_tries" not in rd.load_records(tmp_path)[0], "a 429 never counts"
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 180)).get("deleted") == 1
+    assert rec["channel_id"] not in d.threads
+
+
+def test_archive_kept_by_configuration(tmp_path):
+    """Scenario: Archive kept by configuration — `relay_discord.forum_ended` = `archive`:
+    after the linger the post is named with its mark, archived and locked, no delete sent."""
+    get = forum_config(**{rd.KEY_FORUM_ENDED: "archive"})
+    d, w, rec = forum_posted(tmp_path, get=get)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    the_hook_ended(tmp_path)
+    assert d.threads[rec["channel_id"]]["archived"] is False, "the final state shows during the linger"
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121, get=get))
     assert counts.get("archived") == 1
     t = d.threads[rec["channel_id"]]
     assert t["archived"] and t["locked"] and t["name"] == f"✅ {QUESTION}"
     r = rd.load_records(tmp_path)[0]
     assert r["archived"] == NOW + 121 and r["deleted"]
     assert rec["message_id"] in d.messages, "a forum post is archived, never deleted"
-    rd.poll(forum_world(tmp_path, d, now=NOW + 300))
+    rd.poll(forum_world(tmp_path, d, now=NOW + 300, get=get))
     assert sum(1 for c in d.calls if c[0] == "close") == 1
+    assert not any(c[0] == "delete_thread" for c in d.calls), "no delete is sent in archive mode"
 
 
 def test_a_closed_post_is_marked_with_a_lock(tmp_path):
-    d, w, rec = forum_posted(tmp_path)
+    """Under `forum_ended archive` a post closed because it no longer waits is marked 🔒."""
+    get = forum_config(**{rd.KEY_FORUM_ENDED: "archive"})
+    d, w, rec = forum_posted(tmp_path, get=get)
     (tmp_path / "waiting").mkdir()
     t = NOW + rd.GRACE_S + 1
-    rd.poll(forum_world(tmp_path, d, now=t))
-    rd.poll(forum_world(tmp_path, d, now=t + 121))
+    rd.poll(forum_world(tmp_path, d, now=t, get=get))
+    rd.poll(forum_world(tmp_path, d, now=t + 121, get=get))
     assert d.threads[rec["channel_id"]]["name"].startswith("🔒 ")
 
 
 def test_a_refused_lock_archives_unlocked(tmp_path, caplog):
-    """AC-9"""
-    d, w, rec = forum_posted(tmp_path)
+    """AC-9 — under `forum_ended archive`."""
+    get = forum_config(**{rd.KEY_FORUM_ENDED: "archive"})
+    d, w, rec = forum_posted(tmp_path, get=get)
     d.no_manage = True
     waiting(tmp_path)
     d.user_reacts(rec["message_id"], "1️⃣")
     rd.poll(w)
+    the_hook_ended(tmp_path)
     with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
-        rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+        rd.poll(forum_world(tmp_path, d, now=NOW + 121, get=get))
     t = d.threads[rec["channel_id"]]
     assert t["archived"] and not t["locked"]
     assert sum("may not lock posts" in r.message for r in caplog.records) == 1
     lines = []
-    rd.status(w, out=lines.append, systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    rd.status(forum_world(tmp_path, d, get=get), out=lines.append,
+              systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
     assert any("refused: locking posts" in ln for ln in lines)
 
 
-def test_a_held_late_answer_keeps_its_post_open(tmp_path):
+def test_a_held_late_answer(tmp_path):
+    """Scenario: A held late answer — the post is neither deleted nor archived."""
     d, w, rec = forum_posted(tmp_path)
     (tmp_path / "waiting").mkdir()
     d.user_posts_in(rec["channel_id"], "ship it")
@@ -1400,28 +1577,59 @@ def test_a_held_late_answer_keeps_its_post_open(tmp_path):
     records.mkdir()
     lw = forum_world(tmp_path, d, now=NOW + 3600, fleet=lambda: [], records=records, type_line=lambda *a: None)
     assert rd.poll(lw) == {"late-held": 1}
-    assert d.threads[rec["channel_id"]]["archived"] is False
+    assert d.threads[rec["channel_id"]]["archived"] is False and rec["channel_id"] in d.threads
+    # the review's weak spot: poll again AFTER any linger — a held answer keeps its post
+    later = forum_world(tmp_path, d, now=NOW + 3600 + 121, fleet=lambda: [], records=records,
+                        type_line=lambda *a: None)
+    assert rd.poll(later) == {"late-held": 1}
+    assert rec["channel_id"] in d.threads and not d.threads[rec["channel_id"]]["archived"]
 
 
-def test_a_forum_notification_is_a_post_archived_after_the_ttl(tmp_path):
-    """AC-10"""
+def test_no_notification_channel(tmp_path):
+    """Scenario: No notification channel — a "🔔" post is created, and the first poll after
+    the TTL deletes it."""
     d = FakeDiscord()
     assert rd.notify(json.dumps({"agent": "demo", "message": "stuck"}), forum_world(tmp_path, d)) == 0
     tid, t = next(iter(d.threads.items()))
     assert t["name"] == "🔔 demo" and "stuck" in d.messages[tid]["content"]
     rd.poll(forum_world(tmp_path, d, now=NOW + 3599))
-    assert not t["archived"]
+    assert tid in d.threads
     assert rd.poll(forum_world(tmp_path, d, now=NOW + 3601)).get("notification-expired") == 1
+    assert tid not in d.threads and rd.load_board(tmp_path)["notifications"] == []
+
+
+def test_a_forum_notification_is_a_post_archived_after_the_ttl(tmp_path):
+    """The archive switch keeps the old end for notifications too."""
+    get = forum_config(**{rd.KEY_FORUM_ENDED: "archive"})
+    d = FakeDiscord()
+    assert rd.notify(json.dumps({"agent": "demo", "message": "stuck"}), forum_world(tmp_path, d, get=get)) == 0
+    tid, t = next(iter(d.threads.items()))
+    assert t["name"] == "🔔 demo" and "stuck" in d.messages[tid]["content"]
+    rd.poll(forum_world(tmp_path, d, now=NOW + 3599, get=get))
+    assert not t["archived"]
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 3601, get=get)).get("notification-expired") == 1
     assert t["archived"] and rd.load_board(tmp_path)["notifications"] == []
 
 
-def test_status_names_the_forum_without_question_text(tmp_path):
-    """AC-11"""
+def test_a_refused_delete_archives_the_notification_post(tmp_path):
+    """The notification post takes the same 403 fallback and the same refusal flag — which
+    holds the TIME of the refusal (N3), so the retry window and `status` can read it."""
+    d = FakeDiscord()
+    d.refuse_delete = True
+    assert rd.notify(json.dumps({"agent": "demo", "message": "stuck"}), forum_world(tmp_path, d)) == 0
+    tid, t = next(iter(d.threads.items()))
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 3601)).get("notification-expired") == 1
+    assert tid in d.threads and t["archived"]
+    assert rd.load_board(tmp_path)["forums"][FORUM]["delete_refused"] == NOW + 3601
+
+
+def test_one_open_post(tmp_path):
+    """Scenario: One open post — forum mode, 1 open post, 0 waiting for removal, no text."""
     d, w, rec = forum_posted(tmp_path)
     lines = []
     rd.status(w, out=lines.append, systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
     text = "\n".join(lines)
-    assert "mode: forum" in text and "forum: 1 open post(s), 0 waiting for archiving" in text
+    assert "mode: forum" in text and "forum: 1 open post(s), 0 waiting for removal" in text
     assert "board:" not in text and QUESTION not in text
     assert "stays in the channel" not in text, "forum review #6: the log-mode sentence is not said of a forum"
 
@@ -1453,7 +1661,8 @@ def test_setup_keeps_log_mode_on_a_text_channel(tmp_path):
 def test_the_forum_rest_calls_hit_the_right_routes_with_the_right_bodies():
     """1.2: the fake replaces these methods, so the real routes and payloads are held here."""
     rec = Recorder((201, b'{"id": "90", "name": "q"}'), (200, b"{}"), (403, b"{}"), (200, b"{}"), (404, b"{}"),
-                   (200, b'{"available_tags": [{"id": "1", "name": "a"}, {"id": "2", "name": "b"}]}'))
+                   (200, b'{"available_tags": [{"id": "1", "name": "a"}, {"id": "2", "name": "b"}]}'),
+                   (204, b""), (404, b"{}"))
     d = rd.Discord("t", opener=rec, sleep=lambda s: None)
     assert d.start_post(FORUM, "q", {"title": "x"}, tags=["7"])["id"] == "90"
     assert d.close_post("90", "✅ q") == "locked"
@@ -1461,6 +1670,8 @@ def test_the_forum_rest_calls_hit_the_right_routes_with_the_right_bodies():
     assert d.close_post("92", "🔒 q") == "gone"
     tags = d.add_forum_tag(FORUM, "b", [{"id": "1", "name": "a", "moderated": False}])
     assert [t["name"] for t in tags] == ["a", "b"]
+    assert d.delete_thread("90") == "deleted"
+    assert d.delete_thread("91") == "gone", "404 on a thread delete is the goal, not an error"
     assert rec.reqs[0] == ("POST", f"/channels/{FORUM}/threads",
                            {"name": "q", "auto_archive_duration": 10080, "applied_tags": ["7"],
                             "message": {"content": "", "allowed_mentions": {"parse": []}, "embeds": [{"title": "x"}]}})
@@ -1470,6 +1681,8 @@ def test_the_forum_rest_calls_hit_the_right_routes_with_the_right_bodies():
     assert rec.reqs[4] == ("PATCH", "/channels/92", {"name": "🔒 q", "archived": True, "locked": True})
     assert rec.reqs[5] == ("PATCH", f"/channels/{FORUM}",
                            {"available_tags": [{"id": "1", "name": "a", "moderated": False}, {"name": "b"}]})
+    assert rec.reqs[6] == ("DELETE", "/channels/90", None)
+    assert rec.reqs[7] == ("DELETE", "/channels/91", None)
 
 
 
@@ -1534,14 +1747,16 @@ def test_an_unarchived_record_is_not_pruned_at_seven_days(tmp_path):
 
 
 def test_once_the_lock_is_refused_archiving_does_not_ask_for_it_again(tmp_path):
-    """Forum review #8"""
-    d, w, rec = forum_posted(tmp_path, n=2)
+    """Forum review #8 — under `forum_ended archive`."""
+    get = forum_config(**{rd.KEY_FORUM_ENDED: "archive"})
+    d, w, rec = forum_posted(tmp_path, n=2, get=get)
     d.no_manage = True
     waiting(tmp_path)
     for r in rd.load_records(tmp_path):
         d.user_reacts(r["message_id"], "1️⃣")
     rd.poll(w)
-    rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    the_hook_ended(tmp_path)
+    rd.poll(forum_world(tmp_path, d, now=NOW + 121, get=get))
     closes = [c for c in d.calls if c[0] == "close"]
     assert len(closes) == 2 and [c[2] for c in closes] == [True, False]
 
@@ -1611,17 +1826,19 @@ def test_a_full_forum_gets_no_new_tag_and_says_so_once(tmp_path, caplog):
 
 
 def test_a_post_deleted_by_hand_counts_as_done(tmp_path):
-    """Verify W3: a gone post at archive time is done, counted apart."""
-    d, w, rec = forum_posted(tmp_path)
+    """Verify W3: a gone post at archive time is done, counted apart — under `forum_ended archive`."""
+    get = forum_config(**{rd.KEY_FORUM_ENDED: "archive"})
+    d, w, rec = forum_posted(tmp_path, get=get)
     waiting(tmp_path)
     d.user_reacts(rec["message_id"], "1️⃣")
     rd.poll(w)
+    the_hook_ended(tmp_path)
     del d.threads[rec["channel_id"]]
-    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121, get=get))
     assert counts.get("archive-gone") == 1 and "archived" not in counts
     r = rd.load_records(tmp_path)[0]
     assert r["deleted"] and r["archive_result"] == "gone"
-    rd.poll(forum_world(tmp_path, d, now=NOW + 300))
+    rd.poll(forum_world(tmp_path, d, now=NOW + 300, get=get))
     assert sum(1 for c in d.calls if c[0] == "close") == 1
 
 
@@ -1677,4 +1894,678 @@ def test_a_pulled_in_call_is_live_even_while_still_parked(tmp_path):
 def test_unreadable_parked_records_change_nothing(tmp_path):
     (tmp_path / "parked").mkdir()
     (tmp_path / "parked" / "x.json").write_text("{not json")
-    assert rd.released_ids(tmp_path) == set()
+    assert rd.released_ids(tmp_path) == {}
+
+
+# --------------------------------------------- the ended record closes past the grace (B-341)
+
+def ended_record(tmp_path, cid="relay-abcd1234-0000beef"):
+    rd.qr.record_ended(cid, tmp_path, wall=lambda: NOW)
+    assert rd.ended_ids(tmp_path, now=NOW) == {cid: NOW}
+
+
+def test_ended_ids_never_raises(tmp_path):
+    """A missing folder is none; an unreadable one is none too, never an error."""
+    assert rd.ended_ids(tmp_path, now=NOW) == {}
+    (tmp_path / "ended").write_text("a file where the folder belongs")
+    assert rd.ended_ids(tmp_path, now=NOW) == {}
+
+
+def test_answered_on_the_machine_inside_the_grace(tmp_path):
+    """Scenario: 20 seconds old, no waiting record, the relay recorded the call as ended —
+    the poll closes the post at once, and (delete mode) removes it in the same poll."""
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    ended_record(tmp_path)
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 20))
+    assert counts == {"closed": 1, "deleted": 1}
+    assert rec["channel_id"] not in d.threads
+
+
+def test_a_post_whose_record_is_not_written_yet(tmp_path):
+    """Scenario: 20 seconds old, neither a waiting record nor an ended one — left open."""
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 20)) == {"wait": 1}
+    assert rec["channel_id"] in d.threads and not d.threads[rec["channel_id"]]["archived"]
+
+
+def test_the_ended_records_cannot_be_read(tmp_path):
+    """Scenario: unreadable ended records behave as if there were none — the post stays
+    open. Paired with the readable case in the same test: a post whose call IS recorded
+    as ended closes, so an implementation that ignores ended records entirely fails too."""
+    d, w, rec = forum_posted(tmp_path)
+    env = json.loads(envelope(tmp_path, cid="relay-abcd1234-otherid"))
+    env["questions"][0]["key"] = "Q9"
+    assert rd.post(json.dumps(env), "ask", forum_world(tmp_path, d)) == 0
+    recs = {r["key"]: r for r in rd.load_records(tmp_path)}
+    (tmp_path / "waiting").mkdir()
+    (tmp_path / "ended").mkdir()
+    (tmp_path / "ended" / "x.json").write_text("{not json")
+    assert rd.ended_ids(tmp_path, now=NOW) == {}
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 20)) == {"wait": 2}
+    assert all(recs[k]["channel_id"] in d.threads for k in recs)
+    # the readable record for the OTHER post closes it without the grace
+    rd.qr.record_ended(recs["Q9"]["id"], tmp_path, wall=lambda: NOW + 5)
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 25))
+    assert counts == {"wait": 1, "closed": 1, "deleted": 1}
+    assert recs["Q1"]["channel_id"] in d.threads and recs["Q9"]["channel_id"] not in d.threads
+
+
+# --------------------------------------------------- review fixes (relay-discord-forum-delete)
+
+def test_a_post_created_after_the_call_ended_is_left_open(tmp_path):
+    """C1: an ended record predating the post says nothing about it — the id was reused
+    (a backfill re-hand-over) and the post still waits. Exact sequence: ended at t=0,
+    post created at t=100, poll at t=120 → open, nothing deleted."""
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    rd.qr.record_ended(rec["id"], tmp_path, wall=lambda: NOW - 100)
+    assert rd.ended_ids(tmp_path, now=NOW) == {rec["id"]: NOW - 100}
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 20))
+    assert counts == {"wait": 1}
+    assert rec["channel_id"] in d.threads and not d.threads[rec["channel_id"]]["archived"]
+    assert not any(c[0] == "delete_thread" for c in d.calls), "nothing is deleted"
+
+
+def test_a_post_closed_past_the_grace_keeps_its_linger(tmp_path):
+    """W2: a post closed merely because its record is gone past the grace — no answer
+    file, no release, no ended record — keeps the normal linger before it is deleted."""
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    t = NOW + rd.GRACE_S + 1
+    assert rd.poll(forum_world(tmp_path, d, now=t)) == {"closed": 1}
+    assert rec["channel_id"] in d.threads, "the linger applies"
+    rd.poll(forum_world(tmp_path, d, now=t + 119))
+    assert rec["channel_id"] in d.threads
+    counts = rd.poll(forum_world(tmp_path, d, now=t + 121))
+    assert counts.get("deleted") == 1 and rec["channel_id"] not in d.threads
+
+
+def test_a_post_deleted_in_the_same_poll_gets_no_acknowledgement(tmp_path):
+    """N4: a post that goes in the same poll (zero linger) gets no card edit or reply
+    first — those calls are wasted on a thread that is about to disappear."""
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    ended_record(tmp_path)
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 20))
+    assert counts == {"closed": 1, "deleted": 1}
+    assert not any(c == ("edit", rec["message_id"]) for c in d.calls), "no ack edit before the delete"
+    assert not any(c[0] == "close" for c in d.calls)
+
+
+def test_a_record_whose_channel_is_the_forum_is_never_deleted(tmp_path, caplog):
+    """W4 + WARNING-3: a hand-edited or old record whose channel_id equals its forum_id
+    would send DELETE at the whole forum — the guard refuses, and the post is archived
+    (renamed, archived, locked) so it never keeps looking open; `status` counts it as
+    refused by the guard and it is warned about once, not on every poll."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    the_hook_ended(tmp_path)
+    path = rd.record_path(rec["id"], rec["key"], tmp_path)
+    data = json.loads(path.read_text())
+    data["channel_id"] = FORUM                     # the forum channel itself
+    path.write_text(json.dumps(data))
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+        for _ in range(2):
+            rd.poll(forum_world(tmp_path, d, now=NOW + 300))
+    assert counts.get("delete-refused") == 1
+    assert not any(c[0] == "delete_thread" for c in d.calls), "never passed to DELETE"
+    # the fake knows no thread under the forum's own id — the archive was SENT there,
+    # which is what the guard-refused post gets instead of being left (WARNING-3)
+    assert ("close", FORUM, True) in d.calls
+    assert sum(1 for c in d.calls if c[0] == "close") == 1, "archived once, not re-tried"
+    assert sum("left for a person" in m for m in caplog.messages) == 1
+    r = rd.load_records(tmp_path)[0]
+    assert r.get("deleted") and r.get("archive_result") == "refused-guard"
+    lines = []
+    rd.status(forum_world(tmp_path, d), out=lines.append,
+              systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    assert any("1 refused by the guard" in ln for ln in lines)
+
+
+def test_a_record_whose_channel_is_a_configured_channel_is_never_deleted(tmp_path, caplog):
+    """W4: the same guard covers every configured channel id, the notify channel included."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    the_hook_ended(tmp_path)
+    path = rd.record_path(rec["id"], rec["key"], tmp_path)
+    data = json.loads(path.read_text())
+    data["channel_id"] = data["message_id"] = "7777777777"   # the notify channel's id
+    path.write_text(json.dumps(data))
+    get = forum_config(**{rd.KEY_NOTIFY_CHANNEL: "7777777777"})
+    with caplog.at_level(logging.WARNING, logger="set_orch.fleet.relay_discord"):
+        counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121, get=get))
+    assert counts.get("delete-refused") == 1
+    assert not any(c[0] == "delete_thread" for c in d.calls)
+    assert ("close", "7777777777", True) in d.calls, "archived, never left looking open"
+    assert rd.load_records(tmp_path)[0].get("archive_result") == "refused-guard"
+
+
+def test_delete_thread_refuses_an_empty_id():
+    """W4: `DELETE /channels/` must never be built from nothing."""
+    with pytest.raises(ValueError):
+        rd.Discord("t", opener=lambda req, timeout: (204, b"", {}), sleep=lambda s: None).delete_thread("")
+
+
+def test_a_refusal_in_one_forum_does_not_stop_deletes_in_another(tmp_path):
+    """N3: the refusal latch is per forum — a notification post in a second, unrefused
+    forum is still deleted; the refused forum's post is archived."""
+    d = FakeDiscord()
+    a = d.start_post("1000000001", "🔔 a", content="x")["id"]
+    b = d.start_post("1000000002", "🔔 b", content="x")["id"]
+
+    def seed(board):
+        board["notifications"].extend([
+            {"channel": a, "message_id": a, "expires": NOW + 1, "thread": True, "title": "a",
+             "forum": "1000000001"},
+            {"channel": b, "message_id": b, "expires": NOW + 1, "thread": True, "title": "b",
+             "forum": "1000000002"},
+        ])
+        board["forums"]["1000000001"] = {"delete_refused": NOW}
+    rd._update_board(tmp_path, seed)
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 3601))
+    assert counts.get("notification-expired") == 2
+    assert b not in d.threads, "the unrefused forum's post is deleted"
+    assert d.threads[a]["archived"] and ("close", a, True) in d.calls
+    assert rd.load_board(tmp_path)["forums"]["1000000001"]["delete_refused"] == NOW
+
+
+def test_a_refused_forum_is_asked_again_after_six_hours(tmp_path):
+    """N3: the refusal flag holds the time — six hours later ONE delete is tried again,
+    and a success clears the flag."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    the_hook_ended(tmp_path)
+    rd._update_board(tmp_path, lambda b: b["forums"].setdefault(FORUM, {}).
+                     __setitem__("delete_refused", NOW - 7 * 3600))
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("deleted") == 1 and rec["channel_id"] not in d.threads
+    assert not rd.load_board(tmp_path)["forums"][FORUM].get("delete_refused"), "success clears the flag"
+
+
+def test_a_new_refusal_renews_the_time(tmp_path):
+    """N3: the retry after the window meets a 403 again — one attempt, the time renewed."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    the_hook_ended(tmp_path)
+    rd._update_board(tmp_path, lambda b: b["forums"].setdefault(FORUM, {}).
+                     __setitem__("delete_refused", NOW - 7 * 3600))
+    d.refuse_delete = True
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("archived") == 1
+    assert sum(1 for c in d.calls if c[0] == "delete_thread") == 1, "one attempt only"
+    assert rd.load_board(tmp_path)["forums"][FORUM]["delete_refused"] == NOW + 121, "renewed"
+
+
+def test_status_says_since_when_deleting_is_refused(tmp_path):
+    d, w, rec = forum_posted(tmp_path)
+    rd._update_board(tmp_path, lambda b: b["forums"].setdefault(FORUM, {}).
+                     __setitem__("delete_refused", NOW))
+    lines = []
+    rd.status(forum_world(tmp_path, d), out=lines.append,
+              systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    assert any("refused: deleting posts (since" in ln for ln in lines)
+
+
+def test_status_counts_given_up_posts(tmp_path):
+    d, w, rec = forum_posted(tmp_path)
+    path = rd.record_path(rec["id"], rec["key"], tmp_path)
+    data = json.loads(path.read_text())
+    data.update(state="closed", ended=NOW, delete_after=NOW, deleted=NOW, archive_result="given-up")
+    path.write_text(json.dumps(data))
+    lines = []
+    rd.status(forum_world(tmp_path, d), out=lines.append,
+              systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    assert any("1 given up" in ln and "waiting for removal" in ln for ln in lines)
+
+
+def test_deletes_in_one_poll_are_spaced(tmp_path):
+    """W3: an unspaced burst of thread deletes is a plausible 429 trigger — the same gap
+    the reactions use, through the injected sleep."""
+    d, w, rec = forum_posted(tmp_path, n=2)
+    waiting(tmp_path)
+    for r in rd.load_records(tmp_path):
+        d.user_reacts(r["message_id"], "1️⃣")
+    rd.poll(w)
+    the_hook_ended(tmp_path)
+    slept = []
+    d.sleep = slept.append
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("deleted") == 2
+    assert slept == [rd.REACTION_GAP_S], "two deletes, one gap between them"
+
+
+def test_a_reply_during_the_linger_of_an_answered_post(tmp_path):
+    """W6: a reply that lands inside the linger of a post answered on Discord is handled
+    as today — the post is deleted only after the linger, and the reply leaves with its
+    thread (forum mode collects no reply ids; the thread delete takes everything)."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    assert rd.poll(w) == {"answered": 1}
+    the_hook_ended(tmp_path)
+    d.user_posts_in(rec["channel_id"], "thanks")
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 60)) == {}, "still inside the linger"
+    assert rec["channel_id"] in d.threads
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 121))
+    assert counts.get("deleted") == 1 and rec["channel_id"] not in d.threads
+
+
+def test_an_ended_record_under_a_day_old_is_still_honoured(tmp_path):
+    """The bridge spec's retention: a record is kept at least an hour and at most a day —
+    one 59 minutes old still closes its post; one a day old no longer does."""
+    assert rd.ended_ids(tmp_path, now=NOW) == {}
+    rd.qr.record_ended("relay-retained0-0000000d", tmp_path, wall=lambda: NOW)
+    assert rd.ended_ids(tmp_path, now=NOW + 59 * 60) == {"relay-retained0-0000000d": NOW}
+    assert rd.ended_ids(tmp_path, now=NOW + 25 * 3600) == {}
+
+
+# ------------------------------------- round-2 review fixes (relay-discord-forum-delete)
+
+def test_the_call_waits_again_when_the_poll_reaches_its_post(tmp_path, monkeypatch):
+    """CRITICAL-1 (3), the exact sequence of the finding: the poll's snapshot sees no
+    waiting record and a settled ended record; the waiting record is written back before
+    the post's delete is evaluated — delete_thread is never called, nothing is written
+    into the post, and the record is open again (polled, answerable)."""
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    ended_record(tmp_path)                      # ended at NOW: not earlier than posted
+    real, calls = rd.waiting_ids, []
+
+    def snapshot(base=None):
+        calls.append(base)
+        if len(calls) == 2:                     # the fresh check inside the delete
+            waiting(tmp_path)
+        return real(base)
+
+    monkeypatch.setattr(rd, "waiting_ids", snapshot)
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 25))
+    assert counts.get("closed") == 1
+    assert not any(c[0] == "delete_thread" for c in d.calls), "never deleted"
+    assert rec["channel_id"] in d.threads and not d.threads[rec["channel_id"]]["archived"]
+    assert not any(c == ("edit", rec["message_id"]) for c in d.calls), "nothing written into the post"
+    assert not any(c[0] == "close" for c in d.calls)
+    r = rd.load_records(tmp_path)[0]
+    assert r["state"] == "open" and "delete_after" not in r
+
+
+def test_the_call_waits_again_when_the_poll_reaches_a_released_post(tmp_path, monkeypatch):
+    """CRITICAL-1 (3) on the `released` path: a parked release with no waiting record in
+    the snapshot, the waiting record back before the delete — same protection."""
+    d, w, rec = forum_posted(tmp_path, cid=RELEASED_CID)
+    (tmp_path / "waiting").mkdir()
+    (tmp_path / "parked").mkdir()
+    (tmp_path / "parked" / "abcd1234.json").write_text(json.dumps(
+        {"session_id": SESSION, "tool_use_id": "toolu_released", "parked": NOW}))
+    real, calls = rd.waiting_ids, []
+
+    def snapshot(base=None):
+        calls.append(base)
+        if len(calls) == 2:
+            waiting(tmp_path, cid=RELEASED_CID)
+        return real(base)
+
+    monkeypatch.setattr(rd, "waiting_ids", snapshot)
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 25))
+    assert counts.get("closed") == 1
+    assert not any(c[0] == "delete_thread" for c in d.calls)
+    assert rec["channel_id"] in d.threads
+    assert rd.load_records(tmp_path)[0]["state"] == "open"
+
+
+def test_an_end_five_seconds_old_leaves_the_post_as_it_is(tmp_path):
+    """CRITICAL-1 (2): an ended record 5 s old is not knowledge yet — that poll neither
+    closes nor deletes the post; the next poll, 60 s later, does both."""
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    rd.qr.record_ended(rec["id"], tmp_path, wall=lambda: NOW + 15)
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 20))
+    assert counts == {"wait": 1}
+    assert rec["channel_id"] in d.threads and not d.threads[rec["channel_id"]]["archived"]
+    assert not any(c[0] == "delete_thread" for c in d.calls)
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 80))
+    assert counts == {"closed": 1, "deleted": 1}
+    assert rec["channel_id"] not in d.threads
+
+
+def test_an_end_at_the_very_instant_of_the_post_counts_as_ended(tmp_path):
+    """The `ended == posted` boundary: an end exactly at the post's creation is NOT
+    earlier than the post, so it counts — the post closes and is deleted at once."""
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    ended_record(tmp_path)                      # ended exactly when the post was created
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 25))
+    assert counts == {"closed": 1, "deleted": 1}
+    assert rec["channel_id"] not in d.threads
+
+
+def test_the_write_answer_failure_branch_with_an_at_once_delete(tmp_path):
+    """The fleet's answer lands between the poll's exists-check and its own write: the
+    decided answer is dropped for the fleet's, the post ends answered-elsewhere, and the
+    same poll deletes it (no acknowledgement on a thread about to disappear)."""
+    d, w, rec = forum_posted(tmp_path)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    real_reactors = d.reactors
+
+    def reactors(ch, mid, emoji):
+        # the fleet answers mid-poll; its hook consumes at once (record cleared)
+        rd.answer_path(rec).parent.mkdir(parents=True, exist_ok=True)
+        rd.answer_path(rec).write_text(json.dumps({"valasz": "from the fleet"}))
+        the_hook_ended(tmp_path)
+        return real_reactors(ch, mid, emoji)
+
+    d.reactors = reactors
+    assert rd.poll(w) == {"answered-elsewhere": 1, "deleted": 1}
+    assert json.loads(rd.answer_path(rec).read_text())["valasz"] == "from the fleet"
+    assert rec["channel_id"] not in d.threads
+    assert not any(c == ("edit", rec["message_id"]) for c in d.calls), "no ack before the delete"
+
+
+def test_a_failed_at_once_delete_marks_the_outcome_once_and_keeps_retrying(tmp_path):
+    """WARNING-3: a 500 on the at-once delete — the card carries its outcome mark once
+    (remembered in the record), never looks open, and the delete is retried every poll."""
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    ended_record(tmp_path)
+    d.delete_500 = 2
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 25))
+    assert counts.get("closed") == 1 and counts.get("delete-failed") == 1
+    assert rec["channel_id"] in d.threads
+    assert sum(1 for c in d.calls if c == ("edit", rec["message_id"])) == 1, "the outcome mark, once"
+    assert "Closed" in d.messages[rec["message_id"]]["embeds"][0]["description"]
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 85))
+    assert counts.get("delete-failed") == 1
+    assert sum(1 for c in d.calls if c == ("edit", rec["message_id"])) == 1, "not repeated"
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 145))
+    assert counts.get("deleted") == 1 and rec["channel_id"] not in d.threads
+    assert sum(1 for c in d.calls if c[0] == "delete_thread") == 3, "retried on every poll"
+
+
+def test_a_closed_post_whose_call_waits_again_is_not_archived(tmp_path):
+    """Review round 3 (3a): the archive path locks a post, and a locked post cannot be
+    answered — under `forum_ended archive` a post whose call waits again when its linger
+    ends is neither archived nor locked, and it is open again."""
+    get = forum_config(**{rd.KEY_FORUM_ENDED: "archive"})
+    d, w, rec = forum_posted(tmp_path, get=get)
+    (tmp_path / "waiting").mkdir()
+    ended_record(tmp_path)
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 25, get=get))
+    assert counts.get("closed") == 1
+    waiting(tmp_path)                           # the same call id is pulled in again
+    rd.poll(forum_world(tmp_path, d, now=NOW + 400, get=get))
+    assert not any(c[0] == "close" for c in d.calls), "never archived or locked"
+    t = d.threads[rec["channel_id"]]
+    assert not t["archived"] and not t.get("locked")
+    r = rd.load_records(tmp_path)[0]
+    assert r["state"] == "open" and "delete_after" not in r and "archived" not in r
+
+
+@pytest.mark.parametrize("ended_mode", ["delete", "archive"])
+def test_an_answered_post_is_left_while_its_hooks_record_is_still_there(tmp_path, ended_mode):
+    """Review round 3 (3a, 3d): answered on Discord, and the hook has not removed its
+    waiting record when the linger ends. The post is neither deleted nor archived, and it
+    is NOT polled as open again — its reactions would be decided a second time. Once the
+    record is gone the post leaves as configured."""
+    get = forum_config(**{rd.KEY_FORUM_ENDED: ended_mode})
+    d, w, rec = forum_posted(tmp_path, get=get)
+    waiting(tmp_path)
+    d.user_reacts(rec["message_id"], "1️⃣")
+    rd.poll(w)
+    answers = sorted(p.name for p in (tmp_path / "answers").iterdir())
+    stamp = [(p.name, p.stat().st_mtime_ns) for p in (tmp_path / "answers").iterdir()]
+    rd.poll(forum_world(tmp_path, d, now=NOW + 121, get=get))
+    rd.poll(forum_world(tmp_path, d, now=NOW + 400, get=get))
+    assert not any(c[0] in ("delete_thread", "close") for c in d.calls)
+    assert rec["channel_id"] in d.threads and not d.threads[rec["channel_id"]]["archived"]
+    r = rd.load_records(tmp_path)[0]
+    assert r["state"] == "answered", "not open again: the answer was taken already"
+    assert sorted(p.name for p in (tmp_path / "answers").iterdir()) == answers
+    assert [(p.name, p.stat().st_mtime_ns) for p in (tmp_path / "answers").iterdir()] == stamp, \
+        "the answer is not written a second time"
+    the_hook_ended(tmp_path)
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 460, get=get))
+    if ended_mode == "delete":
+        assert counts.get("deleted") == 1 and rec["channel_id"] not in d.threads
+    else:
+        assert counts.get("archived") == 1 and d.threads[rec["channel_id"]]["archived"]
+
+
+def test_a_reopened_post_takes_back_the_outcome_a_failed_delete_wrote(tmp_path):
+    """Review round 3 (section 2): a failed delete wrote "Closed" on the card and
+    remembered it. When the call then waits again the post is open again — its card says
+    so, and the remembered mark is gone, so a later failed delete marks it afresh."""
+    d, w, rec = forum_posted(tmp_path)
+    (tmp_path / "waiting").mkdir()
+    ended_record(tmp_path)
+    d.delete_500 = 1
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 25))
+    assert counts.get("delete-failed") == 1
+    assert "Closed" in d.messages[rec["message_id"]]["embeds"][0]["description"]
+    assert rd.load_records(tmp_path)[0].get("outcome_ack")
+    waiting(tmp_path)
+    rd.poll(forum_world(tmp_path, d, now=NOW + 85))
+    assert sum(1 for c in d.calls if c[0] == "delete_thread") == 1, "no second delete while it waits"
+    r = rd.load_records(tmp_path)[0]
+    assert r["state"] == "open" and not r.get("outcome_ack") and r.get("card_state") == "open"
+    assert "Closed" not in d.messages[rec["message_id"]]["embeds"][0]["description"]
+
+
+def test_a_guard_refused_notification_post_is_archived(tmp_path):
+    """WARNING-3 (the notification path does the same): a board entry whose target is not
+    its own post is never passed to DELETE — the post is archived instead of left."""
+    d = FakeDiscord()
+    assert rd.notify(json.dumps({"agent": "demo", "message": "stuck"}), forum_world(tmp_path, d)) == 0
+    tid = next(iter(d.threads))
+    rd._update_board(tmp_path, lambda b: b["notifications"][0].update(channel=FORUM, forum=FORUM))
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 3601))
+    assert counts.get("notification-expired") == 1
+    assert not any(c[0] == "delete_thread" for c in d.calls)
+    assert ("close", FORUM, True) in d.calls, "archived, not left looking live"
+    assert tid in d.threads and rd.load_board(tmp_path)["notifications"] == []
+
+
+def test_ended_ids_reads_only_the_ids_the_poll_cares_about(tmp_path, monkeypatch):
+    """NOTE-1: with `only`, a thousand other ended records on disk are not even read."""
+    (tmp_path / "ended").mkdir(parents=True)
+    for i in range(1000):
+        (tmp_path / "ended" / f"relay-pad{i:06d}-0000000p.json").write_text(
+            json.dumps({"id": f"relay-pad{i:06d}-0000000p", "ended": NOW}))
+    rd.qr.record_ended("relay-want00000-0000000w", tmp_path, wall=lambda: NOW)
+    reads, real = [], Path.read_text
+
+    def counting(self, *a, **k):
+        if self.parent.name == "ended":
+            reads.append(self.name)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    found = rd.ended_ids(tmp_path, now=NOW, only={"relay-want00000-0000000w"})
+    monkeypatch.undo()
+    assert found == {"relay-want00000-0000000w": NOW}
+    assert reads == ["relay-want00000-0000000w.json"], "nothing else was read"
+    assert rd.ended_ids(tmp_path, now=NOW).get("relay-pad000000-0000000p") == NOW, "all are read without `only`"
+
+
+def test_ended_records_never_raise_on_monstrous_files(tmp_path):
+    """NOTE-2: a 400-digit integer and 100 000 nested brackets in ended/ break nothing —
+    not the read, not the write whose prune walks the folder."""
+    (tmp_path / "ended").mkdir(parents=True)
+    (tmp_path / "ended" / "relay-huge00000-00000001.json").write_text(
+        '{"id": "relay-huge00000-00000001", "ended": ' + "9" * 400 + "}")
+    (tmp_path / "ended" / "relay-deep00000-00000002.json").write_text("[" * 100_000)
+    assert rd.ended_ids(tmp_path, now=NOW) == {}
+    rd.qr.record_ended("relay-fresh000-00000003", tmp_path, wall=lambda: NOW)
+    assert (tmp_path / "ended" / "relay-fresh000-00000003.json").exists()
+    rd.qr.forget_ended("relay-huge00000-00000001", tmp_path)
+
+
+def test_a_prune_marker_in_the_future_is_still_stale(tmp_path):
+    """NOTE-2: a marker whose mtime is in the future must not hold the prune back."""
+    rd.qr.record_ended("relay-old0000-0000000a", tmp_path, wall=lambda: NOW)   # creates the marker
+    stale = tmp_path / "ended" / "relay-stale000-0000000s.json"
+    stale.write_text(json.dumps({"id": "relay-stale000-0000000s", "ended": NOW - 25 * 3600}))
+    marker = tmp_path / "ended" / rd.qr._PRUNE_MARKER
+    at = time.time() + 3600
+    os.utime(marker, (at, at))
+    rd.qr.record_ended("relay-new0000-0000000b", tmp_path, wall=lambda: NOW)
+    assert not stale.exists(), "the prune ran although the marker claims the future"
+
+
+def test_an_overlapping_poll_does_not_resurrect_a_cleared_refusal(tmp_path):
+    """NOTE-3: a poll must not write back a refusal flag another poll cleared on disk
+    after this poll loaded the board."""
+    d = FakeDiscord()
+    b = d.start_post("1000000002", "🔔 b", content="x")["id"]
+
+    def seed(board):
+        board["notifications"].append({"channel": b, "message_id": b, "expires": NOW + 1,
+                                       "thread": True, "title": "b", "forum": "1000000002"})
+        board["forums"]["1000000001"] = {"delete_refused": NOW}
+
+    rd._update_board(tmp_path, seed)
+    real = d.delete_thread
+
+    def interleaved(tid):
+        # poll B runs here: it cleared forum 1's refusal after this poll loaded the board
+        rd._update_board(tmp_path, lambda f: f["forums"].pop("1000000001", None))
+        return real(tid)
+
+    d.delete_thread = interleaved
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 3601))
+    assert counts.get("notification-expired") == 1
+    assert not rd.load_board(tmp_path)["forums"].get("1000000001"), "the clear survived the merge"
+
+
+def test_the_merge_keeps_the_refusal_with_the_later_time(tmp_path):
+    """NOTE-3: this poll's own refusal loses to a NEWER one already on disk."""
+    d = FakeDiscord()
+    b = d.start_post("1000000002", "🔔 b", content="x")["id"]
+
+    def seed(board):
+        board["notifications"].append({"channel": b, "message_id": b, "expires": NOW + 1,
+                                       "thread": True, "title": "b", "forum": "1000000002"})
+        board["forums"]["1000000002"] = {"delete_refused": NOW - 7 * 3600}   # past the retry window
+
+    rd._update_board(tmp_path, seed)
+
+    def interleaved(tid):
+        # another poll refused AGAIN, two hours later than this poll's clock
+        rd._update_board(tmp_path, lambda f: f["forums"].setdefault("1000000002", {}).
+                         __setitem__("delete_refused", NOW + 7200))
+        raise rd.DiscordError(403, "DELETE /channels/<id>")
+
+    d.delete_thread = interleaved
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 3601))
+    assert counts.get("notification-expired") == 1
+    assert rd.load_board(tmp_path)["forums"]["1000000002"]["delete_refused"] == NOW + 7200, \
+        "the later refusal on disk wins"
+
+
+def test_a_bad_record_does_not_stop_the_housekeeping_deletes(tmp_path):
+    """NOTE-4: a non-numeric `ended` / `delete_after` is treated as missing; the bad
+    record is first in `due`, and the good one after it still goes."""
+    d, w, rec = forum_posted(tmp_path, n=2)
+    (tmp_path / "waiting").mkdir()
+    ended_record(tmp_path)
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 25)).get("deleted") == 2
+    for r in rd.load_records(tmp_path):
+        path = rd.record_path(r["id"], r["key"], tmp_path)
+        data = json.loads(path.read_text())
+        data.pop("deleted", None)
+        if r["key"] == "Q1":                    # sorts before Q2: the bad one comes first
+            data["delete_after"] = "soon"
+            data["ended"] = "soon"
+            data["posted"] = "soon"
+        path.write_text(json.dumps(data))
+    counts: dict = {}
+    rd._board_housekeeping(forum_world(tmp_path, d, now=NOW + 300), counts)
+    assert counts.get("deleted") == 2, "the bad record did not stop the good one"
+    assert not d.threads
+
+
+def test_the_deletes_of_one_poll_stop_after_the_budget(tmp_path):
+    """NOTE-4: deletes stop after DELETE_BUDGET_S on the injected clock; with each delete
+    costing six seconds, four happen and the fifth waits for the next poll."""
+    d = FakeDiscord()
+    clock = {"t": NOW}
+    w = rd.World(get=forum_config(), client=d, base=tmp_path, now=lambda: clock["t"])
+    assert rd.post(envelope(tmp_path, n=5), "ask", w) == 0
+    (tmp_path / "waiting").mkdir()
+    rd.qr.record_ended("relay-abcd1234-0000beef", tmp_path, wall=lambda: NOW)
+    real = d.delete_thread
+
+    def slow(tid):
+        clock["t"] += 6.0                       # each delete costs six seconds
+        return real(tid)
+
+    d.delete_thread = slow
+    clock["t"] = NOW + 25                       # the end is settled
+    counts = rd.poll(w)
+    assert counts.get("closed") == 5
+    assert counts.get("deleted") == 4, "four deletes fit the budget"
+    assert len(d.threads) == 1, "the fifth waits"
+    clock["t"] = NOW + 200
+    assert rd.poll(w).get("deleted") == 1 and not d.threads
+
+
+def test_status_never_raises_on_a_hand_edited_refusal_flag(tmp_path):
+    """NOTE-5: a refusal flag that is a string or a list is shown refused with no time."""
+    d, w, rec = forum_posted(tmp_path)
+    lines = []
+    rd.status(forum_world(tmp_path, d), out=lines.append,
+              systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    rd._update_board(tmp_path, lambda b: b["forums"].setdefault(FORUM, {}).__setitem__(
+        "delete_refused", "yes"))
+    rd._update_board(tmp_path, lambda b: b["forums"][FORUM].__setitem__("lock_refused", ["x"]))
+    lines = []
+    rd.status(forum_world(tmp_path, d), out=lines.append,
+              systemctl=lambda *a, **k: argparse.Namespace(stdout="active\n"))
+    assert any("refused: deleting posts, locking posts" in ln for ln in lines)
+    assert not any("(since" in ln for ln in lines), "no time is read from a hand-edited flag"
+
+
+def test_archive_mode_with_an_ended_record_skips_the_grace_and_keeps_the_linger(tmp_path):
+    """`forum_ended = archive` with an ended record: the grace is skipped, the post is
+    archived after the linger, and no delete is ever sent."""
+    get = forum_config(**{rd.KEY_FORUM_ENDED: "archive"})
+    d, w, rec = forum_posted(tmp_path, get=get)
+    (tmp_path / "waiting").mkdir()
+    ended_record(tmp_path)
+    assert rd.poll(forum_world(tmp_path, d, now=NOW + 20, get=get)) == {"closed": 1}
+    assert rec["channel_id"] in d.threads and not d.threads[rec["channel_id"]]["archived"]
+    rd.poll(forum_world(tmp_path, d, now=NOW + 100, get=get))
+    assert rec["channel_id"] in d.threads, "the linger still applies"
+    counts = rd.poll(forum_world(tmp_path, d, now=NOW + 141, get=get))
+    assert counts.get("archived") == 1
+    assert d.threads[rec["channel_id"]]["name"].startswith("🔒 ")
+    assert not any(c[0] == "delete_thread" for c in d.calls)
+
+
+def test_a_hook_killed_without_cleanup_closes_after_the_grace_and_keeps_its_linger(tmp_path):
+    """A SIGKILL leaves the waiting record; `list_waiting` later removes it as orphaned
+    with no ended record — the post closes only after the grace and keeps its linger."""
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    d, w, rec = forum_posted(tmp_path)
+    rd.qr._write_json(rd.qr.waiting_path(SESSION, tmp_path),
+                      {"session_id": SESSION, "id": rec["id"], "pid": dead.pid,
+                       "questions": 1, "started": 0})
+    assert rd.qr.list_waiting(tmp_path) == []
+    assert not any((tmp_path / "ended").glob("*.json")), "no ended record for an orphan"
+    t = NOW + rd.GRACE_S + 1
+    assert rd.poll(forum_world(tmp_path, d, now=t)) == {"closed": 1}
+    assert rec["channel_id"] in d.threads, "the linger applies"
+    rd.poll(forum_world(tmp_path, d, now=t + 119))
+    assert rec["channel_id"] in d.threads
+    assert rd.poll(forum_world(tmp_path, d, now=t + 121)).get("deleted") == 1
