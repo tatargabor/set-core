@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-330 — auto-clear clears a session whose background agent is still running; the owner wants a /compact there, never a /clear
+- **state:** open — requested from set-claude-handoff (owner of `templates/clear-gate.mjs` and `watch-auto-clear.sh`; set-core deploys copies under `.claude/hooks/`) via `set-fleet-ask`, 2026-12-06.
+- **reported:** 2026-12-06 by the owner: „handoff auto-clear ha van hater agent akkor viszont clear nem jó csak compact”.
+- **measured:** `clear-gate.mjs` gate 4 (`background`) is OFF by default since 2026-11-23 (`DEFAULT_BACKGROUND_WORK_BLOCKS`), and when on it reads only the handoff's prose against `BACKGROUND_NONE_PATTERN` — "the gate never looks at processes — only at that declaration" (its own header, lines 38–45). Every running watcher on this machine is started without `--background-work-blocks` or `--compact-on-background` (`/proc/<pid>/cmdline` of all `watch-auto-clear.sh`, 2026-12-06 ~11:30), so a session with a live background subagent is cleared like any other. The 2026-11-23 rerun showed the agent itself SURVIVES the clear; what is lost is the context that launched it — the result lands in a fresh session that does not know why it asked.
+- **fail direction:** silent loss of purpose — the agent's result arrives, nothing errors, and the cleared session either ignores it or redoes the work.
+- **fixed when:** the gate MEASURES a running background agent from the transcript (an Agent/fork/Workflow launched in the background with no completion notification yet) and, by default, answers `compact` (or waits) instead of `clear`; a test holds a transcript with one such open agent → action ≠ clear; set-core's deployed copies are refreshed.
+
 ### B-329 — after a clear, the new session cannot find a meeting capture the old session started, so the capture runs unattended and its poll is never re-armed
 - **state:** OPEN — routed 2026-12-06: the discovery half to the set-copilot desk, the reload half to the set-claude-handoff desk (set-core's own part is the auto-clear re-prompt wording, tracked here until both answer).
 - **reported:** 2026-12-06 by the owner in a live meeting, relayed by the Studio session (verbatim: *„kompakt és clear után detachelt neki az eredeti copilotos pid és így elvesztette a fonalat … ezt az autó clearesbe kell majd meg a copilotba”*, *„kell ezt megoldani”*).
