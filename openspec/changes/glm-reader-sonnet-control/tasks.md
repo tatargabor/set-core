@@ -19,8 +19,8 @@
 - [x] 3.1 `templates/core/rules/model-routing.md` and `.claude/rules/model-routing.md`: bulk-reading row → `set-glm-read`; steering row → Sonnet controls, Opus subagent for hard code, Sonnet review per commit [REQ: the-model-routing-rule-names-the-glm-reader]
 - [x] 3.2 `capability-guide` row for `set-glm-read` / `set-glm-night` [REQ: the-model-routing-rule-names-the-glm-reader]
 - [x] 3.3 Link the two commands into `~/.local/bin` (install.sh list) and check `command -v` [REQ: a-glm-read-answers-a-question-about-the-project-with-a-bounded-cited-digest]
-- [ ] 3.4 Machine-local: `providers.json` per-project `anthropic/sonnet` for set-* projects (mode 600 kept); `glm_read.deny = ["aiplus-*"]`; first `glm_night.jobs` [REQ: the-night-queue-runs-every-configured-job-once-one-at-a-time]
-- [ ] 3.5 Work host: pull set-core, install a systemd user timer at 01:30 for `set-glm-night`, run once by hand [REQ: the-night-queue-runs-every-configured-job-once-one-at-a-time]
+- [x] 3.4 Machine-local: `providers.json` per-project `anthropic/sonnet` for set-* projects (mode 600 kept); `glm_read.deny = ["aiplus-*"]`; first `glm_night.jobs` [REQ: the-night-queue-runs-every-configured-job-once-one-at-a-time]
+- [x] 3.5 Work host: pull set-core, install a systemd user timer at 01:30 for `set-glm-night`, run once by hand [REQ: the-night-queue-runs-every-configured-job-once-one-at-a-time]
 - [x] 3.6 Live check: one real `set-glm-read` question in set-core answered with `file:line` citations; a denied project refused with exit 3 [REQ: a-glm-read-answers-a-question-about-the-project-with-a-bounded-cited-digest]
 
 ## Acceptance Criteria (from spec scenarios)
