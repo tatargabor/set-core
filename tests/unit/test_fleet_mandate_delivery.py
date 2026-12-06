@@ -224,6 +224,10 @@ def _daemon(monkeypatch, tmp_path):
     owner = _FakeOwner()
     daemon = ownerd_mod.OwnerDaemon(str(tmp_path / "owner.sock"), owner=owner)
     monkeypatch.setattr(daemon, "_attach_drain", lambda agent: None)
+    # B-349: the lean-start list is this machine's own setting. Unpinned, a machine that has
+    # one adds `--settings` to every start, and the no-mandate tests below assert an argv
+    # that depends on where they run.
+    monkeypatch.setattr(ownerd_mod.lean_start, "plan", lambda project: ([], 0, 0))
     return daemon, owner
 
 
