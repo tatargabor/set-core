@@ -481,6 +481,11 @@ def sh(args, cwd=None):
 #: `generated:*` would switch the env-marker category off for hand-written files too.
 # No `.map`: a source map carries the original source text (`sourcesContent`).
 GENERATED_SUFFIXES = (".js", ".mjs", ".css")
+#: In declared build output only machine tokens up to this length are exempt: a minifier
+#: hands out one- to three-letter names, so only those can equal a login name or a short
+#: host label by chance. A longer token (a surname, a host name, an email address) in a
+#: bundle is not a naming accident — something baked it in — and it still blocks.
+GENERATED_TOKEN_MAX = 3
 
 
 def generated_globs(allow):
@@ -1348,12 +1353,18 @@ def main():
     # spot nobody knows about.
     gen_globs, gen_refused = generated_globs(allow)
     gen_skipped = {}               # path -> the declared glob it fell under
+    # The exemption covers the SHORT tokens only (GENERATED_TOKEN_MAX). The first version
+    # dropped the whole env-marker category for a declared file, so a bundle that carried
+    # the owner's surname or the host name would have committed (review, 2026-12-06).
+    env_long = [t for t in env_tokens if len(t) > GENERATED_TOKEN_MAX]
+    env_check_long = _EnvMarkerCheck(env_long) if env_long else None
+    generated_checks = checks + ([("env-marker", env_check_long)] if env_check_long else [])
 
     def checks_for(path):
         glob = generated_by(path, gen_globs) if (env_check and gen_globs) else None
         if glob is not None:
             gen_skipped[path] = glob
-            return checks
+            return generated_checks
         return commit_checks
 
     # --- which content -------------------------------------------------------
@@ -1427,8 +1438,11 @@ def main():
             for path, pairs in added.items():
                 if path in self_paths:
                     continue
-                if checks_for(path) is checks:
-                    continue       # declared build output: no env-marker content check
+                if checks_for(path) is generated_checks:
+                    # declared build output: the short tokens are not matched, the long are
+                    if env_check_long:
+                        _scan_pairs(pairs, path, [("env-marker", env_check_long)], findings)
+                    continue
                 _scan_pairs(pairs, path, [("env-marker", env_check)], findings)
 
     if gen_refused:
@@ -1437,9 +1451,10 @@ def main():
             f"build output inside a directory and end in one of {', '.join(GENERATED_SUFFIXES)}")
     if gen_skipped:
         gate_notes.append(
-            f"env-marker content check not applied to {len(gen_skipped)} declared build "
+            f"env-marker tokens of up to {GENERATED_TOKEN_MAX} characters not applied to "
+            f"{len(gen_skipped)} declared build "
             f"file(s) under {', '.join(sorted(set(gen_skipped.values())))} "
-            f"(`generated:` in the allow file); every other check read them")
+            f"(`generated:` in the allow file); longer tokens and every other check read them")
 
     # --- file NAMES ----------------------------------------------------------
     name_checks = [(c if c == "consumer-name" else f"{c}:filename", rx)

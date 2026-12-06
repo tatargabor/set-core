@@ -103,8 +103,10 @@ line — deliberate and line-local — silences a deny finding.
 **Declared build output** (B-206, 2026-12-06): a minifier hands out two-letter names, and one of
 them is sooner or later a machine name token, so a rebuilt bundle blocked at commit by chance.
 A line `generated:<glob>` in the allow file (for this repository: `generated:web/dist/assets/*.js`)
-declares build output: the env-marker CONTENT category skips those files in the staged and the
-range scan, and every other category and the file-name check still read them. Nothing is exempt
+declares build output: in those files the staged and the range scan do not match machine
+tokens of three characters or fewer (the length a minifier hands out); a longer token (a
+surname, a host name) still blocks there, and every other category and the file-name check
+still read them. Nothing is exempt
 without the line, and only the machine-local allow file can hold it. The glob names a directory,
 a `*` never crosses a `/`, and it ends in `.js`, `.mjs` or `.css` (no `.map`: a source map carries
 source text); a wider line is ignored and the scan says so. Every use is announced on the output.

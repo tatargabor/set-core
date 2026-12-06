@@ -373,9 +373,10 @@ def stage(repo, name, body):
     git("add", name, cwd=repo)
 
 
-def run_scan(repo, *args, allow=None):
+def run_scan(repo, *args, allow=None, login=None):
     """Run the scanner with a redirected HOME and an EMPTY registry, so the
-    env-marker assertions answer only for the env-marker machinery."""
+    env-marker assertions answer only for the env-marker machinery. `login` sets the
+    login name the scanner resolves (a short machine token)."""
     home = repo.parent / "home"
     cfg = home / ".config" / "set-core"
     cfg.mkdir(parents=True, exist_ok=True)
@@ -384,7 +385,8 @@ def run_scan(repo, *args, allow=None):
         (cfg / "leakscan-allow.txt").write_text(allow)
     return subprocess.run([sys.executable, str(SCANNER), *args],
                           cwd=repo, capture_output=True, text=True,
-                          env=dict(os.environ, HOME=str(home)))
+                          env=dict(os.environ, HOME=str(home),
+                                   **({"LOGNAME": login, "USER": login} if login else {})))
 
 
 class TestDeclaredBuildOutput:
@@ -395,8 +397,35 @@ class TestDeclaredBuildOutput:
     """
 
     BUNDLE = "web/dist/assets/index-B5J0vsfq.js"
-    MINIFIED = "var a=1;function lovelace(e){return e+a}export{lovelace as x};\n"
+    #: The machine's login name in these tests: two letters, the length a minifier hands out.
+    LOGIN = "zq"
+    MINIFIED = "var a=1;function zq(e){return e+a}export{zq as x};\n"
+    #: A bundle that carries a LONG machine token (the surname of the fixture identity).
+    BAKED_IN = "var a=1;function f(e){return e+a}var who=\"built by lovelace\";export{f as x};\n"
     DECLARED = "generated:web/dist/assets/*.js\n"
+
+    def _scan(self, repo, *args, allow=None):
+        return run_scan(repo, *args, allow=allow, login=self.LOGIN)
+
+    def test_a_long_machine_token_in_a_declared_bundle_still_blocks(self, identity_repo):
+        """Wrong pattern (the first version, found by a review on 2026-12-06): a declared
+        file skipped the WHOLE env-marker category, so a bundle with the owner's surname
+        baked in committed. Only the short tokens a minifier can produce are exempt."""
+        self._bundle(identity_repo, body=self.BAKED_IN)
+        r = self._scan(identity_repo, "--staged", allow=self.DECLARED)
+        assert r.returncode == 1, r.stderr
+        assert "env-marker (1)" in r.stderr
+
+    def test_a_long_machine_token_in_a_declared_bundle_blocks_in_the_range_scan(self, identity_repo):
+        stage(identity_repo, "a.md", "start\n")
+        git("commit", "-q", "-m", "start", cwd=identity_repo)
+        self._bundle(identity_repo, body="var a=1;\n")
+        git("commit", "-q", "-m", "bundle", cwd=identity_repo)
+        self._bundle(identity_repo, body=self.BAKED_IN)
+        git("commit", "-q", "-m", "bundle again", cwd=identity_repo)
+        r = self._scan(identity_repo, "--range", "HEAD~1..HEAD", allow=self.DECLARED)
+        assert r.returncode == 1, r.stderr
+        assert "env-marker (1)" in r.stderr
 
     def _bundle(self, repo, body=None, name=None):
         path = repo / (name or self.BUNDLE)
@@ -406,46 +435,46 @@ class TestDeclaredBuildOutput:
 
     def test_without_a_declaration_the_bundle_still_blocks(self, identity_repo):
         self._bundle(identity_repo)
-        r = run_scan(identity_repo, "--staged")
+        r = self._scan(identity_repo, "--staged")
         assert r.returncode == 1, r.stderr
         assert "env-marker" in r.stderr
 
     def test_a_declared_bundle_commits_and_the_exemption_is_announced(self, identity_repo):
         self._bundle(identity_repo)
-        r = run_scan(identity_repo, "--staged", "--quiet", allow=self.DECLARED)
+        r = self._scan(identity_repo, "--staged", "--quiet", allow=self.DECLARED)
         assert r.returncode == 0, r.stderr
         assert "not applied to 1 declared build file" in r.stderr
 
     def test_the_same_token_in_a_hand_written_file_still_blocks(self, identity_repo):
         self._bundle(identity_repo)
         stage(identity_repo, "helper.js", self.MINIFIED)
-        r = run_scan(identity_repo, "--staged", allow=self.DECLARED)
+        r = self._scan(identity_repo, "--staged", allow=self.DECLARED)
         assert r.returncode == 1, r.stderr
         assert "env-marker" in r.stderr and "helper.js" in r.stderr
 
     def test_a_star_does_not_cross_a_directory(self, identity_repo):
         """`web/*.js` declares the files directly in web/, not the source tree under it."""
         self._bundle(identity_repo, name="web/src/lib/helper.js")
-        r = run_scan(identity_repo, "--staged", allow="generated:web/*.js\n")
+        r = self._scan(identity_repo, "--staged", allow="generated:web/*.js\n")
         assert r.returncode == 1, r.stderr
         assert "env-marker" in r.stderr
-        deeper = run_scan(identity_repo, "--staged", allow="generated:web/dist/assets/*.js\n")
+        deeper = self._scan(identity_repo, "--staged", allow="generated:web/dist/assets/*.js\n")
         assert deeper.returncode == 1, deeper.stderr
 
     def test_a_changed_line_of_a_tracked_bundle_is_exempt_too(self, identity_repo):
         self._bundle(identity_repo, body="var a=1;\n")
         git("commit", "-q", "-m", "bundle", cwd=identity_repo)
         self._bundle(identity_repo)
-        blocked = run_scan(identity_repo, "--staged")
+        blocked = self._scan(identity_repo, "--staged")
         assert blocked.returncode == 1 and "env-marker" in blocked.stderr
-        r = run_scan(identity_repo, "--staged", allow=self.DECLARED)
+        r = self._scan(identity_repo, "--staged", allow=self.DECLARED)
         assert r.returncode == 0, r.stderr
 
     def test_every_other_category_still_reads_a_declared_bundle(self, identity_repo):
         # Built by concatenation: this file must not carry a key shape of its own.
         key = "AK" + "IA" + "ABCDEFGHIJKLMNOP"
-        self._bundle(identity_repo, body=f'var k="{key}";function lovelace(){{}}\n')
-        r = run_scan(identity_repo, "--staged", allow=self.DECLARED)
+        self._bundle(identity_repo, body=f'var k="{key}";function zq(){{}}\n')
+        r = self._scan(identity_repo, "--staged", allow=self.DECLARED)
         assert r.returncode == 1, r.stderr
         assert "secret" in r.stderr and "env-marker (" not in r.stderr
 
@@ -454,9 +483,9 @@ class TestDeclaredBuildOutput:
         git("commit", "-q", "-m", "start", cwd=identity_repo)
         self._bundle(identity_repo)
         git("commit", "-q", "-m", "bundle", cwd=identity_repo)
-        blocked = run_scan(identity_repo, "--range", "HEAD~1..HEAD")
+        blocked = self._scan(identity_repo, "--range", "HEAD~1..HEAD")
         assert blocked.returncode == 1 and "env-marker (1)" in blocked.stderr, blocked.stderr
-        r = run_scan(identity_repo, "--range", "HEAD~1..HEAD", allow=self.DECLARED)
+        r = self._scan(identity_repo, "--range", "HEAD~1..HEAD", allow=self.DECLARED)
         assert r.returncode == 0, r.stderr
         assert "env-marker (" not in r.stderr
         assert "under web/dist/assets/*.js" in r.stderr
@@ -467,7 +496,7 @@ class TestDeclaredBuildOutput:
         "generated:"])
     def test_a_declaration_wider_than_build_output_is_ignored_and_said(self, identity_repo, line):
         self._bundle(identity_repo)
-        r = run_scan(identity_repo, "--staged", allow=line + "\n")
+        r = self._scan(identity_repo, "--staged", allow=line + "\n")
         assert r.returncode == 1, r.stderr
         assert "env-marker" in r.stderr
         assert "allow line(s) ignored" in r.stderr
@@ -475,7 +504,7 @@ class TestDeclaredBuildOutput:
     def test_the_file_name_check_still_reads_a_declared_path(self, identity_repo):
         name = "web/dist/assets/lovelace-B5J0vsfq.js"
         self._bundle(identity_repo, body="var a=1;\n", name=name)
-        r = run_scan(identity_repo, "--staged", allow=self.DECLARED)
+        r = self._scan(identity_repo, "--staged", allow=self.DECLARED)
         assert r.returncode == 1, r.stderr
         assert "env-marker:filename" in r.stderr
 
