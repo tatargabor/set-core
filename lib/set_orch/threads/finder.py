@@ -1,0 +1,1070 @@
+"""The finder: which sessions are read, by which model, and what may be stored.
+
+OpenSpec change: thread-ledger-find (tasks 1.3, 2.1-2.7, 4.1, 4.2, 4.4). A settled,
+person-driven session of a watched project is reduced to a digest (``digest.py``) and
+read once by a model — GLM where the project allows it, Sonnet through the
+Anthropic-only headless runner where ``glm_read.deny`` matches. There is NO path from
+a denied project to GLM: not on failure, not on timeout, not on budget. A session
+unread for three runs falls back to Sonnet (allowed wherever GLM is), never the
+other way.
+
+Every candidate must pass the admissibility gate before it is stored: a title, a
+state from the fixed set, and a quote that — whitespace normalised — is a substring
+of the digest of the session the candidate NAMES. What fails is counted and dropped,
+never stored; the finder never closes, drops, removes or reorders any record, and
+never touches a record whose source is not ``found``.
+
+The cursor moves only past a session that was read. A call that fails, times out or
+never names a session leaves it unread, to be tried again next run; GLM out of
+credit ends the GLM part of the run while the Sonnet part still runs.
+
+The LOGGING RULE: log lines, the run summary and ``last_run`` carry counts, project
+keys, reader kinds, model names and reason classes only — never a prompt, a quote, a
+title, a trace text, a session's words or a path inside a project. A digest is piped
+to the reader on STDIN and is never written to a file.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import fnmatch
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+from .. import glm_read
+from . import digest as tdigest
+from . import ledger as th
+from . import transcripts
+from . import view as tview
+
+logger = logging.getLogger(__name__)
+
+CURSOR_NAME = "find-cursor.json"
+WORK_DIR = "find-work"
+LOCK_NAME = "find.lock"
+CURSOR_VERSION = 1
+
+KEY_SKIP = "threads.find.skip"
+KEY_MARKERS = "threads.find.dictation_markers"
+
+DEFAULT_SETTLE_HOURS = 2.0
+DEFAULT_WINDOW_DAYS = 30.0
+DEFAULT_BATCH_TOKENS = 24000
+DEFAULT_MAX_CALLS = 40
+DEFAULT_TIMEOUT_S = 900.0
+DEFAULT_GLM_MODEL = "glm-5.3"
+DEFAULT_SONNET_MODEL = "sonnet"
+DEFAULT_HOUR = 2
+DEFAULT_DIGEST_CHARS = tdigest.DEFAULT_DIGEST_CHARS
+
+#: The fixed state set of a candidate (spec: a-candidate-without-an-exact-quote-is-dropped).
+STATE_WORDS = ("never-started", "started-not-finished", "waiting-on-person",
+               "handed-to-another-agent", "deferred-on-purpose")
+
+#: The upper bound of a stored quote, on the normalised text.
+MAX_QUOTE_CHARS = 600
+
+READER_GLM = "glm"
+READER_SONNET = "sonnet"
+
+#: The reader flags shared by both models: headless, no tools, no persistence.
+_READER_FLAGS = ["--restricted", "--strict-mcp-config", "--tools", "",
+                 "--no-session-persistence", "--disable-slash-commands",
+                 "--permission-mode", "dontAsk", "--permission-prompts", "none"]
+
+PROMPT_FILE = Path(__file__).with_name("finder_prompt.txt")
+
+Getter = Callable[..., Any]
+
+
+def _int(value: Any) -> int:
+    """A cursor or facts field read as a count: a malformed entry counts as 0, never
+    a traceback — one bad entry must not sink a status line or a run."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):   # json accepts Infinity and 1e999
+        return 0
+
+
+class CursorUnreadable(Exception):
+    """The cursor file exists but cannot be read or parsed. Reading it as fresh would
+    re-read every session of every project in one run; the run refuses instead."""
+
+
+# --------------------------------------------------------------------------- #
+# settings
+# --------------------------------------------------------------------------- #
+
+def _num(get: Getter, key: str, default: float) -> float:
+    raw = get(key)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        if raw not in (None, ""):
+            logger.warning("threads find: %s is not a number; using %s", key, default)
+        return default
+    return value if value > 0 else default
+
+
+def _str(get: Getter, key: str, default: str) -> str:
+    value = get(key)
+    return str(value) if value not in (None, "") else default
+
+
+def _markers(get: Getter) -> Tuple[str, ...]:
+    raw = get(KEY_MARKERS)
+    if raw is None:
+        return tuple(tdigest.DEFAULT_MARKERS)
+    items = [str(x).strip() for x in raw] if isinstance(raw, (list, tuple)) \
+        else [x.strip() for x in str(raw).split(",") if x.strip()]
+    return tuple(items) or tuple(tdigest.DEFAULT_MARKERS)
+
+
+def find_skipped(name: str, get: Getter) -> bool:
+    """``threads.find.skip``: fnmatch patterns on the registry name."""
+    return any(fnmatch.fnmatchcase(name, pattern)
+               for pattern in tview._patterns(get, KEY_SKIP))
+
+
+@dataclass(frozen=True)
+class Settings:
+    settle_s: float
+    window_s: float
+    batch_tokens: float
+    max_calls: int
+    timeout_s: float
+    glm_model: str
+    sonnet_model: str
+    digest_chars: int
+    markers: Tuple[str, ...]
+
+
+def settings(get: Getter) -> Settings:
+    return Settings(
+        settle_s=_num(get, "threads.find.settle_hours", DEFAULT_SETTLE_HOURS) * 3600.0,
+        window_s=_num(get, "threads.find.window_days", DEFAULT_WINDOW_DAYS) * 86400.0,
+        batch_tokens=_num(get, "threads.find.batch_tokens", DEFAULT_BATCH_TOKENS),
+        max_calls=max(1, int(_num(get, "threads.find.max_calls", DEFAULT_MAX_CALLS))),
+        timeout_s=_num(get, "threads.find.timeout_s", DEFAULT_TIMEOUT_S),
+        glm_model=_str(get, "threads.find.glm_model", DEFAULT_GLM_MODEL),
+        sonnet_model=_str(get, "threads.find.sonnet_model", DEFAULT_SONNET_MODEL),
+        digest_chars=int(_num(get, "threads.find.digest_chars", DEFAULT_DIGEST_CHARS)),
+        markers=_markers(get),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# the reader outcome and the default reader
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class ReadOutcome:
+    """What a reader call came back with: ``ok`` or one of the unread reasons
+    ``failed`` / ``timeout`` / ``no-credit``. ``text`` is the model's stdout."""
+    status: str
+    text: str = ""
+
+
+def _resolve_anthropic(model: str) -> Any:
+    from ..providers import resolve
+    from ..providers.config import load_or_legacy
+    cfg, _notice = load_or_legacy()
+    return resolve(provider="anthropic", model=model, config=cfg)
+
+
+def _has_json_line(text: str) -> bool:
+    """Whether stdout holds an ANSWER line: one that parses to a JSON object naming a
+    ``session``. Any line starting with ``{`` used to count, so a provider's JSON
+    error body with exit 0 and a 1113/1302 code inside read as ``ok``. A session id
+    is a UUID: the four-digit groups ``1113``/``1302`` sit between its hyphens, so a
+    NUMBER in a legitimate answer must not be read as the credit-error code either."""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and "session" in obj:
+            return True
+    return False
+
+
+def default_reader(get: Getter, directory: Path,
+                   run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+                   resolve: Callable[[str], Any] = _resolve_anthropic
+                   ) -> Callable[[str, str], ReadOutcome]:
+    """The production reader behind the ``World.find_reader`` seam. The prompt goes
+    on STDIN (``input=``), never in argv — argv is visible to every process on the
+    machine. ``run`` and ``resolve`` are injectable so the branches are tested
+    without a model. The Sonnet child environment is built exactly as
+    bin/set-verdict's ``build`` builds it: resolve provider ``anthropic``, pop
+    ``plan.unset``, update ``plan.env``, append ``plan.launch_args``,
+    ``merge_settings_args``."""
+    conf = settings(get)
+    work = directory / WORK_DIR
+
+    def call(kind: str, prompt: str) -> ReadOutcome:
+        try:
+            work.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(work, 0o700)
+        except OSError as exc:
+            logger.warning("threads find: the work directory cannot be created (%s)",
+                           type(exc).__name__)
+            return ReadOutcome("failed", "")
+        env: Optional[Dict[str, str]] = None
+        if kind == READER_GLM:
+            model = conf.glm_model
+            argv = ["set-glm", "-p", "--model", model, *_READER_FLAGS]
+        else:
+            model = conf.sonnet_model
+            try:
+                plan = resolve(model)
+            except Exception as exc:                    # noqa: BLE001 — provider refused
+                logger.warning("threads find: the sonnet plan could not be built (%s)",
+                               type(exc).__name__)
+                return ReadOutcome("failed", "")
+            env = dict(os.environ)
+            for key in plan.unset:
+                env.pop(key, None)
+            env.update(plan.env)
+            # The check bin/set-verdict's `build` makes: every key of plan.env must
+            # have SURVIVED in the child environment with its value. If a later step
+            # of the build overwrote one, the call would go to the wrong endpoint —
+            # fail it before anything is run.
+            lost = [k for k, v in plan.env.items() if env.get(k) != v]
+            if lost:
+                logger.warning("threads find: the sonnet child environment lost %d "
+                               "resolved key(s); call failed", len(lost))
+                return ReadOutcome("failed", "")
+            from ..providers.resolver import merge_settings_args
+            argv = ["claude", "-p", "--model", model, *_READER_FLAGS]
+            argv += list(plan.launch_args(argv[1:]))
+            argv = merge_settings_args(argv)
+        try:
+            proc = run(argv, cwd=str(work), env=env, capture_output=True, text=True,
+                       timeout=conf.timeout_s, input=prompt)
+        except subprocess.TimeoutExpired:
+            return ReadOutcome("timeout", "")
+        except (FileNotFoundError, PermissionError):
+            # The binary is not on PATH or not runnable — the usual case under a
+            # systemd user timer. Counted per reader kind, never as a per-session
+            # miss: three nights of this must not move every session to Sonnet,
+            # which would fail the same way.
+            return ReadOutcome("reader-missing", "")
+        except OSError:
+            return ReadOutcome("failed", "")
+        text = proc.stdout or ""
+        # Out of credit is a GLM-only verdict, and only when the run FAILED or the
+        # stdout holds no JSON line: a session id is a UUID and carries four-digit
+        # groups between its hyphens. Sonnet never yields no-credit.
+        if kind == READER_GLM \
+                and glm_read.NO_CREDIT.search(text + "\n" + (proc.stderr or "")) \
+                and (proc.returncode != 0 or not _has_json_line(text)):
+            return ReadOutcome("no-credit", "")
+        if proc.returncode != 0:
+            return ReadOutcome("failed", "")
+        return ReadOutcome("ok", text)
+
+    return call
+
+
+def _as_outcome(result: Any) -> ReadOutcome:
+    if isinstance(result, ReadOutcome):
+        return result
+    return ReadOutcome(status=str(getattr(result, "status", "failed")),
+                       text=str(getattr(result, "text", "") or ""))
+
+
+# --------------------------------------------------------------------------- #
+# the cursor
+# --------------------------------------------------------------------------- #
+
+def cursor_path(directory: Path) -> Path:
+    return directory / CURSOR_NAME
+
+
+def load_cursor(directory: Path) -> Dict[str, Any]:
+    """The run cursor. A MISSING file reads as fresh; a file that exists but cannot
+    be read, parsed or shaped raises :class:`CursorUnreadable` — the run then refuses
+    and writes nothing. Creates nothing."""
+    path = cursor_path(directory)
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+            raise ValueError("not a cursor shape")
+    except FileNotFoundError:
+        return {"version": CURSOR_VERSION, "sessions": {}, "last_run": None}
+    except (OSError, ValueError) as exc:
+        logger.warning("threads find: the cursor file cannot be read (%s)",
+                       type(exc).__name__)
+        raise CursorUnreadable(path.name) from exc
+    data.setdefault("version", CURSOR_VERSION)
+    data.setdefault("sessions", {})
+    data.setdefault("last_run", None)
+    return data
+
+
+def save_cursor(directory: Path, cursor: Dict[str, Any]) -> None:
+    """Atomic, owner-only — the same write discipline as the ledger."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = directory / f".{CURSOR_NAME}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(cursor, indent=1, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, cursor_path(directory))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.chmod(cursor_path(directory), 0o600)
+
+
+# --------------------------------------------------------------------------- #
+# selection and batching
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class SessionRead:
+    """One session selected for this run, with its digest built."""
+    pkey: str
+    name: str
+    session: str
+    size: int
+    reader: str
+    digest: Optional[tdigest.Digest]
+
+    @property
+    def key(self) -> str:
+        return f"{self.pkey}/{self.session}"
+
+
+def _reader_for(names: Sequence[str], entry: Dict[str, Any], get: Getter) -> str:
+    """GLM unless the project denies it, and Sonnet for a session with three or more
+    misses. There is no path the other way: Sonnet is allowed wherever GLM is.
+
+    ``names`` is EVERY registry name of the project's resolved path — also names of
+    archived or skipped entries. A path registered as ``acme-app`` and as
+    ``aiplus-acme`` is denied when ANY of its names matches: the deny decision must
+    not depend on which entry the registry walk happened to keep."""
+    if _int(entry.get("misses")) >= 3:
+        return READER_SONNET
+    for name in names:
+        if name == DENY_UNKNOWN or glm_read.denied_by(name, get) is not None:
+            return READER_SONNET
+    return READER_GLM
+
+
+#: A name that always denies GLM: a worktree whose main checkout could not be named.
+DENY_UNKNOWN = "\0unnamed-worktree"
+
+
+def _path_names(resolved: Path, registry_names: Dict[Path, List[str]]) -> List[str]:
+    """Names a project goes by BESIDES its own registry names, for the deny decision.
+
+    The registry name is a label somebody typed; ``glm_read.deny`` is a pattern on
+    names. A denied project registered under a label the pattern does not match would
+    go to GLM, so the decision also consults the DIRECTORY name, and for a git
+    worktree the main checkout's directory name and every registry name of the main
+    checkout. A worktree whose ``.git`` file cannot be read or parsed is denied: an
+    unnamed tree is not a tree GLM may read. KNOWN BLINDNESS: a separate clone under a
+    plain directory name and a plain registry name is not recognised as its origin."""
+    out = [resolved.name]
+    marker = resolved / ".git"
+    try:
+        if not marker.is_file():
+            return out                              # a main checkout, or not a repository
+        text = marker.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out + [DENY_UNKNOWN]
+    main: Optional[Path] = None
+    for line in text.splitlines():
+        if line.startswith("gitdir:"):
+            gitdir = line[len("gitdir:"):].strip()
+            head, sep, _tail = gitdir.partition("/.git/worktrees/")
+            if sep and head:
+                try:
+                    main = Path(head).resolve()
+                except OSError:
+                    main = None
+            break
+    if main is None:
+        return out + [DENY_UNKNOWN]
+    return out + [main.name] + list(registry_names.get(main, []))
+
+
+def _transcript_path(root: Path, resolved: Path, session: str) -> Path:
+    return root / transcripts.session_slug(resolved) / f"{session}.jsonl"
+
+
+def _select_project(w: Any, conf: Settings, directory: Path, resolved: Path, name: str,
+                    names: Sequence[str], pkey: str, cursor: Dict[str, Any], now: float
+                    ) -> Tuple[List[SessionRead], List[Tuple[str, int]], int]:
+    """The eligible sessions of one project, oldest first, the sessions that read as
+    finished by script alone (a digest that builds to None — an ``sdk``-only
+    transcript), and how many transcripts could not be READ (an OSError from the
+    digest builder skips that ONE session — never the whole project). Raises
+    :class:`transcripts.FactsUnreadable`; the facts cache is read without persisting
+    (the hourly scan owns it under its lock)."""
+    root = Path(w.sessions_root) if w.sessions_root is not None else transcripts.default_root()
+    # skip_unreadable: a transcript that cannot be OPENED is skipped and counted here,
+    # so one bad new file costs one session, never the project's whole night. The
+    # hourly scan keeps the strict behaviour (the default): it refuses on it.
+    facts, store_unreadable = transcripts.read_facts(
+        directory, resolved, w.sessions_root, now, persist=False, skip_unreadable=True)
+    out: List[SessionRead] = []
+    auto: List[Tuple[str, int]] = []
+    unreadable = store_unreadable
+    for fact in facts:
+        if fact.get("gone"):
+            continue
+        if not isinstance(fact, dict) or _int(fact.get("typed_prompts")) < 2:
+            continue                        # not a person-driven session
+        last_ts = fact.get("last_ts")
+        mtime = fact.get("mtime")
+        if not isinstance(last_ts, (int, float)) or not isinstance(mtime, (int, float)):
+            continue
+        age = now - float(last_ts)
+        if age < conf.settle_s or now - float(mtime) < conf.settle_s:
+            continue                        # not settled: the session may still be live
+        if age > conf.window_s:
+            continue                        # older than the reading window
+        session = str(fact.get("session") or "")
+        if not session:
+            continue
+        path = _transcript_path(root, resolved, session)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        raw_entry = cursor["sessions"].get(f"{pkey}/{session}")
+        # a malformed (non-dict) cursor entry counts as no entry, never a traceback
+        entry = raw_entry if isinstance(raw_entry, dict) else {}
+        if entry.get("read_at") is not None and size <= _int(entry.get("size")):
+            continue                        # read before and has not grown
+        try:
+            digest = tdigest.build_digest(path, conf.markers, conf.digest_chars)
+        except OSError as exc:
+            # One unreadable transcript must not hide the project's other sessions.
+            # No miss, cursor untouched: the session is counted under `unreadable`.
+            logger.warning("threads find: a transcript could not be read (%s); "
+                           "session skipped", type(exc).__name__)
+            unreadable += 1
+            continue
+        if digest is None:
+            auto.append((f"{pkey}/{session}", size))
+            continue
+        out.append(SessionRead(pkey=pkey, name=name, session=session, size=size,
+                               reader=_reader_for(names, entry, w.get), digest=digest))
+    out.sort(key=lambda s: (s.digest.first_ts or "", s.session))
+    return out, auto, unreadable
+
+
+def _batch(plan: List[SessionRead], batch_tokens: float) -> List[List[SessionRead]]:
+    """Digests of one project and one reader packed oldest first while the estimated
+    tokens (characters / 3, rounded up) stay within the budget; a digest that alone
+    exceeds it goes alone."""
+    batches: List[List[SessionRead]] = []
+    current: List[SessionRead] = []
+    tokens = 0
+    for session in plan:
+        cost = -(-len(session.digest.text) // 3)
+        if current and tokens + cost > batch_tokens:
+            batches.append(current)
+            current, tokens = [], 0
+        current.append(session)
+        tokens += cost
+    if current:
+        batches.append(current)
+    return batches
+
+
+# --------------------------------------------------------------------------- #
+# the prompt, the answer and the admissibility gate
+# --------------------------------------------------------------------------- #
+
+def build_prompt(batch: Sequence[SessionRead], header: Optional[str] = None) -> str:
+    """The batch prompt. ``header`` is the prompt file's text, read ONCE per run by
+    the caller (``_find_body``) — reading it per call would re-open the file forty
+    times a night and lose the cannot-be-read refusal to the first call."""
+    if header is None:
+        header = PROMPT_FILE.read_text(encoding="utf-8")
+    parts = [header.rstrip("\n")]
+    for session in batch:
+        parts.append(f"<<<SESSION {session.session}>>>")
+        parts.append(session.digest.text)
+        parts.append(f"<<<END SESSION {session.session}>>>")
+    return "\n\n".join(parts) + "\n"
+
+
+def parse_answer(text: str, batch_ids: Set[str]) -> Tuple[Dict[str, List[dict]],
+                                                          Set[str], Dict[str, int]]:
+    """(candidates by session, none-line sessions, dropped counts). Blank and
+    code-fence lines are ignored; a non-JSON line or a non-object JSON value is
+    ``not-an-object``; an object naming no session of THIS batch (or no session at
+    all) is ``unknown-session``."""
+    candidates: Dict[str, List[dict]] = {}
+    nones: Set[str] = set()
+    dropped: Dict[str, int] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("```"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            dropped["not-an-object"] = dropped.get("not-an-object", 0) + 1
+            continue
+        if not isinstance(obj, dict):
+            dropped["not-an-object"] = dropped.get("not-an-object", 0) + 1
+            continue
+        session = obj.get("session")
+        if not isinstance(session, str) or session not in batch_ids:
+            dropped["unknown-session"] = dropped.get("unknown-session", 0) + 1
+            continue
+        if obj.get("none") is True:
+            nones.add(session)
+        else:
+            candidates.setdefault(session, []).append(obj)
+    return candidates, nones, dropped
+
+
+def _norm(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def _clean(text: str) -> str:
+    """Control characters (everything below 0x20 and 0x7f) removed AFTER
+    normalisation: a stored escape sequence — ``\\x1b[31m`` — must never reach a
+    terminal that prints the ledger."""
+    # A control character becomes a SPACE and the result is whitespace-normalised: a
+    # newline deleted outright glued two words together. Covered: C0, DEL, C1 (which
+    # holds the one-byte CSI) and the bidi overrides — none may reach a terminal or a
+    # panel from text a model wrote.
+    return " ".join("".join(
+        " " if (ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f
+                or 0x202a <= ord(ch) <= 0x202e or 0x2066 <= ord(ch) <= 0x2069) else ch
+        for ch in str(text)).split())
+
+
+def admit(cand: dict, digests: Dict[str, tdigest.Digest]) -> Optional[str]:
+    """None when the candidate may be stored, else the drop reason. The quote rule is
+    checked against the digest of the session the candidate NAMES — a quote found
+    only in another session's digest of the same batch is dropped. Case is not folded
+    and nothing else is normalised."""
+    title = cand.get("title")
+    if not isinstance(title, str) or not _clean(title):
+        return "no-title"                  # judged on what would be stored
+    if cand.get("state") not in STATE_WORDS:
+        return "bad-state"
+    quote = cand.get("quote")
+    if not isinstance(quote, str) or len(_norm(quote).split()) < 4:
+        return "quote-too-short"
+    if len(_norm(quote)) > MAX_QUOTE_CHARS:
+        # A quote that is a true substring is otherwise stored WHOLE — a 40 000
+        # character quote would land in the ledger verbatim.
+        return "quote-too-long"
+    digest = digests.get(str(cand.get("session")))
+    if digest is None or _norm(quote) not in _norm(digest.text):
+        return "quote-not-in-digest"
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# storing — per call, under the ledger's scan lock
+# --------------------------------------------------------------------------- #
+
+def _source_key(session: str, quote: str) -> str:
+    return f"{session}:{hashlib.sha1(_norm(quote).encode('utf-8')).hexdigest()[:12]}"
+
+
+def _store(directory: Path, pkey: str, name: str, model: str, now: float,
+           candidates: List[dict], sleep: Callable[[float], None] = time.sleep,
+           tries: int = 30) -> Tuple[str, int, int]:
+    """Merge admissible candidates into the project's ledger under the existing
+    ScanLock (tried up to ``tries`` times, one second apart). Returns
+    (outcome, new, seen-again) with outcome ``ok`` | ``ledger-busy`` |
+    ``ledger-unreadable``. The finder never closes, drops or reorders a record and
+    never touches a record whose source is not ``found``."""
+    for _ in range(tries):
+        try:
+            lock = th.ScanLock(directory)
+        except OSError as exc:
+            logger.warning("threads find: the scan lock cannot be opened (%s)",
+                           type(exc).__name__)
+            return ("ledger-busy", 0, 0)
+        with lock as mine:
+            if not mine:
+                sleep(1.0)
+                continue
+            try:
+                ledger = th.load_ledger(directory, pkey)
+            except th.LedgerUnreadable:
+                logger.warning("threads find: a ledger file could not be read "
+                               "(LedgerUnreadable); batch left unread")
+                return ("ledger-unreadable", 0, 0)
+            threads = ledger.setdefault("threads", {})
+            new = again = 0
+            for cand in candidates:
+                session = str(cand.get("session"))
+                # The stored quote is the NORMALISED one — the 600-character bound is
+                # checked on the normalised text, and a quote padded with whitespace
+                # runs must not be stored whole — and every stored field is stripped
+                # of control characters after normalisation.
+                quote = _clean(_norm(str(cand.get("quote"))))
+                key = _source_key(session, quote)
+                tid = th.thread_id("found", pkey, key)
+                record = threads.get(tid)
+                if record is None:
+                    threads[tid] = {
+                        "id": tid,
+                        "project": name,
+                        "title": _clean(str(cand.get("title")))[:120],
+                        "source": "found",
+                        "origin": "found",
+                        "state": "candidate",
+                        "source_key": key,
+                        "pointer": session,
+                        "pointer_kind": "session",
+                        "session": session,
+                        "quote": quote,
+                        "state_word": str(cand.get("state")),
+                        "trace": _clean(str(cand.get("trace") or ""))[:300],
+                        "model": model,
+                        "first_seen": now,
+                        "last_seen": now,
+                        "later_until": None,
+                        "closed": None,
+                    }
+                    new += 1
+                elif record.get("source") == "found":
+                    # The same session and quote is the SAME record: only last_seen
+                    # (and the model) move; its state is left exactly as it is.
+                    record["last_seen"] = now
+                    record["model"] = model
+                    record["project"] = name
+                    again += 1
+            ledger["project"] = name
+            try:
+                th.save_ledger(directory, pkey, ledger)
+            except OSError as exc:
+                # A ledger that cannot be WRITTEN (full disk, unwritable directory)
+                # is a per-batch unread with its own reason, never a crash and never
+                # a silent half-write.
+                logger.warning("threads find: the ledger could not be saved (%s)",
+                               type(exc).__name__)
+                return ("ledger-write-failed", 0, 0)
+            return ("ok", new, again)
+    return ("ledger-busy", 0, 0)
+
+
+# --------------------------------------------------------------------------- #
+# the run
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class _Project:
+    pkey: str
+    name: str
+    names: Tuple[str, ...] = ()
+    plan: List[SessionRead] = field(default_factory=list)
+    auto: List[Tuple[str, int]] = field(default_factory=list)
+    unreadable: int = 0
+    batches: List[List[SessionRead]] = field(default_factory=list)
+
+
+def _registry_projects(w: Any, get: Getter
+                       ) -> Tuple[List[Tuple[str, Path, Tuple[str, ...]]], int]:
+    """(name, resolved path, every registry name of that path) per watched project —
+    the scan's own walk: a path is read when at least one non-archived, non-skipped
+    entry names it, and read once. EVERY name of the path is collected — also names
+    of archived or skipped entries — because a name is a name: the deny decision
+    (`glm_read.denied_by`) consults them all, so a path registered under a plain name
+    and a denied alias never reaches GLM through the entry the walk kept."""
+    names: Dict[Path, List[str]] = {}
+    primary: Dict[Path, str] = {}
+    readable: Set[Path] = set()
+    order: List[Path] = []
+    skipped = 0
+    for entry in w.projects() or []:
+        name = tview._text(entry.get("name"))
+        path_text = tview._text(entry.get("path"))
+        if not name or not path_text:
+            skipped += 1
+            continue
+        try:
+            resolved = Path(path_text).resolve()
+        except OSError:
+            skipped += 1
+            continue
+        if resolved not in names:
+            names[resolved] = []
+            order.append(resolved)
+        if name not in names[resolved]:
+            names[resolved].append(name)
+        if entry.get("archived") or tview.skipped(name, get) or find_skipped(name, get):
+            skipped += 1
+            continue
+        readable.add(resolved)
+        primary.setdefault(resolved, name)
+    out: List[Tuple[str, Path, Tuple[str, ...]]] = []
+    for resolved in order:
+        if resolved not in readable:
+            continue
+        every = list(names[resolved])
+        for extra in _path_names(resolved, names):
+            if extra not in every:
+                every.append(extra)
+        out.append((primary.get(resolved) or names[resolved][0], resolved, tuple(every)))
+    return out, skipped
+
+
+def _reasons_line(reasons: Dict[str, int]) -> str:
+    return " · ".join(f"{reason}: {count}" for reason, count in sorted(reasons.items()))
+
+
+def find(args: Any, w: Any) -> int:
+    conf = settings(w.get)
+    directory = w.state_dir or th.state_dir()
+    dry = bool(getattr(args, "dry_run", False))
+    # The cursor and the prompt file are read BEFORE anything is created: a refused
+    # run leaves the directory listing exactly as it was — no find-work/, no
+    # find.lock, and no state directory that was not there before.
+    try:
+        cursor = load_cursor(directory)
+    except CursorUnreadable:
+        w.out("✗ the find cursor cannot be read; nothing was changed")
+        return 1
+    try:
+        prompt_header = PROMPT_FILE.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.error("threads find: the finder prompt cannot be read (%s)",
+                     type(exc).__name__)
+        w.out("✗ the finder prompt cannot be read")
+        return 1
+    if not dry:
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(directory, 0o700)
+            (directory / WORK_DIR).mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(directory / WORK_DIR, 0o700)
+        except OSError as exc:
+            logger.error("threads find: the state directory cannot be created (%s)",
+                         type(exc).__name__)
+            w.out("✗ the state directory cannot be created")
+            return 1
+        try:
+            lock_fd = os.open(directory / LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            logger.error("threads find: the run lock cannot be opened (%s)",
+                         type(exc).__name__)
+            w.out("✗ the run lock cannot be opened")
+            return 1
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                w.out("find already running")
+                return 0
+            # Read AGAIN under the lock: the copy above was only for the refusal check,
+            # and a run that finished between that read and this lock moved the cursor.
+            # Working from the stale copy would pay for its sessions a second time and
+            # overwrite its entries.
+            try:
+                cursor = load_cursor(directory)
+            except CursorUnreadable:
+                w.out("✗ the find cursor cannot be read; nothing was changed")
+                return 1
+            return _find_body(w, args, conf, directory, dry=False, cursor=cursor,
+                              prompt_header=prompt_header)
+        finally:
+            os.close(lock_fd)
+    return _find_body(w, args, conf, directory, dry=True, cursor=cursor,
+                      prompt_header=prompt_header)
+
+
+def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
+               cursor: Dict[str, Any], prompt_header: str) -> int:
+    only = getattr(args, "project", None)
+    try:
+        registry, skipped_count = _registry_projects(w, w.get)
+    except Exception as exc:                            # noqa: BLE001
+        logger.warning("threads find: the project registry cannot be read (%s)",
+                       type(exc).__name__)
+        w.out("✗ the project registry cannot be read")
+        return 1
+    if only:
+        registry = [(n, p, names) for n, p, names in registry if n == only]
+    now = w.now()
+    sessions = cursor["sessions"]
+    projects: List[_Project] = []
+    # Projects whose SESSION STORE could not be read are not "nothing changed": the
+    # count is printed, stored in last_run, and fails the run — a night that skipped
+    # a project is not a green night.
+    store_skipped = 0
+    for name, resolved, all_names in registry:
+        pkey = th.project_key(resolved)
+        project = _Project(pkey=pkey, name=name, names=all_names)
+        try:
+            project.plan, project.auto, project.unreadable = _select_project(
+                w, conf, directory, resolved, name, all_names, pkey, cursor, now)
+        except transcripts.FactsUnreadable:
+            logger.warning("threads find: the session store could not be read; "
+                           "project skipped")
+            skipped_count += 1
+            store_skipped += 1
+            continue
+        except OSError as exc:
+            logger.warning("threads find: a transcript could not be read (%s); "
+                           "project skipped", type(exc).__name__)
+            skipped_count += 1
+            store_skipped += 1
+            continue
+        by_reader: Dict[str, List[SessionRead]] = {}
+        for session in project.plan:
+            by_reader.setdefault(session.reader, []).append(session)
+        for reader in (READER_GLM, READER_SONNET):
+            project.batches.extend(_batch(by_reader.get(reader, []), conf.batch_tokens))
+        projects.append(project)
+
+    if dry:
+        total_sessions = total_calls = 0
+        for project in projects:
+            readers = sorted({s.reader for s in project.plan}) or ["none"]
+            total_sessions += len(project.plan) + len(project.auto)
+            total_calls += len(project.batches)
+            w.out(f"{project.name} ({project.pkey}): {len(project.plan)} session(s) "
+                  f"to read · reader(s) {', '.join(readers)} · {len(project.batches)} "
+                  f"call(s)")
+        w.out(f"find --dry-run: {total_sessions} session(s), {total_calls} call(s)")
+        return 0
+
+    # The prompt file was read ONCE, before anything was created (see find): an
+    # unreadable prompt refuses the run up front instead of failing on the first
+    # batch after the state was touched.
+    reader = w.find_reader if getattr(w, "find_reader", None) is not None \
+        else default_reader(w.get, directory)
+    sleep = w.sleep if getattr(w, "sleep", None) is not None else time.sleep
+    # An explicit --max-calls of 0 or a negative number is floored at 1 — it must
+    # mean "at least one call", never "every batch left by budget" (a silent no-op
+    # night after night).
+    raw_calls = getattr(args, "max_calls", None)
+    max_calls = conf.max_calls if raw_calls is None else max(1, int(raw_calls))
+
+    calls_made = 0
+    glm_dead = False
+    dead_readers: Set[str] = set()
+    # per project key: counts only (the logging rule)
+    stats: Dict[str, Dict[str, Any]] = {}
+    dropped_total: Dict[str, Dict[str, int]] = {READER_GLM: {}, READER_SONNET: {}}
+    unread_total: Dict[str, int] = {}
+    read_total = new_total = again_total = left_total = unreadable_total = 0
+
+    def bucket(pkey: str) -> Dict[str, Any]:
+        return stats.setdefault(pkey, {"read": 0, "unread": {}, "new": 0, "again": 0,
+                                       "left": 0, "calls": 0})
+
+    def checkpoint() -> None:
+        # The cursor is saved after EVERY call: an exception ten paid calls in must
+        # not cost ten calls' worth of cursor. ``last_run`` moves only at the end.
+        try:
+            save_cursor(directory, cursor)
+        except OSError as exc:
+            logger.warning("threads find: a mid-run cursor save failed (%s)",
+                           type(exc).__name__)
+
+    def miss(session: SessionRead, reason: str) -> None:
+        # a malformed (non-dict) cursor entry is replaced, never trusted
+        entry = sessions.get(session.key)
+        if not isinstance(entry, dict):
+            entry = {}
+            sessions[session.key] = entry
+        entry["misses"] = _int(entry.get("misses")) + 1
+        entry["last_reason"] = reason
+        b = bucket(session.pkey)
+        b["unread"][reason] = b["unread"].get(reason, 0) + 1
+        unread_total[reason] = unread_total.get(reason, 0) + 1
+
+    def note_unread(session: SessionRead, reason: str) -> None:
+        # Counted in the summary only: a reader that cannot be started is not the
+        # session's miss — three nights of it must not move the session to Sonnet.
+        b = bucket(session.pkey)
+        b["unread"][reason] = b["unread"].get(reason, 0) + 1
+        unread_total[reason] = unread_total.get(reason, 0) + 1
+
+    def mark_read(session: SessionRead, model: str, candidates: int,
+                  dropped: int = 0) -> None:
+        sessions[session.key] = {"size": session.size, "read_at": now, "model": model,
+                                 "candidates": candidates, "misses": 0,
+                                 "dropped": dropped}
+        bucket(session.pkey)["read"] += 1
+        nonlocal read_total
+        read_total += 1
+
+    for project in projects:
+        unreadable_total += project.unreadable
+        if project.unreadable:
+            bucket(project.pkey)["unread"]["unreadable-transcript"] = project.unreadable
+            unread_total["unreadable-transcript"] = \
+                unread_total.get("unreadable-transcript", 0) + project.unreadable
+
+    # round-robin across projects: first batch of every project, then the second…
+    order: List[Tuple[_Project, List[SessionRead]]] = []
+    depth = max((len(p.batches) for p in projects), default=0)
+    for i in range(depth):
+        for project in projects:
+            if i < len(project.batches):
+                order.append((project, project.batches[i]))
+
+    for project, batch in order:
+        kind = batch[0].reader
+        model = conf.glm_model if kind == READER_GLM else conf.sonnet_model
+        if calls_made >= max_calls:
+            left_total += len(batch)
+            bucket(project.pkey)["left"] += len(batch)
+            continue                        # cursor untouched: no miss for the unattempted
+        if kind == READER_GLM and glm_dead:
+            for session in batch:
+                miss(session, "no-credit")  # unread without a call
+            continue
+        if kind in dead_readers:
+            for session in batch:
+                note_unread(session, "reader-missing")
+            continue
+        prompt = build_prompt(batch, prompt_header)
+        try:
+            outcome = _as_outcome(reader(kind, prompt))
+        except Exception as exc:                        # noqa: BLE001 — a reader crash is a failed read
+            logger.warning("threads find: the reader raised (%s)", type(exc).__name__)
+            outcome = ReadOutcome("failed", "")
+        calls_made += 1
+        bucket(project.pkey)["calls"] += 1
+        if outcome.status == "reader-missing":
+            # That reader kind is dead for the rest of the run: the sessions of this
+            # batch and of the remaining batches of the kind get no miss and their
+            # cursor entries stay untouched.
+            logger.error("threads find: the %s reader could not be started", kind)
+            dead_readers.add(kind)
+            for session in batch:
+                note_unread(session, "reader-missing")
+            continue
+        if outcome.status == "no-credit" and kind == READER_GLM:
+            glm_dead = True
+        if outcome.status != "ok":
+            for session in batch:
+                miss(session, outcome.status)
+            checkpoint()
+            continue
+        batch_ids = {s.session for s in batch}
+        digests = {s.session: s.digest for s in batch}
+        candidates_by_session, nones, dropped = parse_answer(outcome.text, batch_ids)
+        for reason, count in dropped.items():
+            dropped_total[kind][reason] = dropped_total[kind].get(reason, 0) + count
+        admissible: List[dict] = []
+        dropped_per_session: Dict[str, int] = {}
+        for sid, cands in candidates_by_session.items():
+            for cand in cands:
+                reason = admit(cand, digests)
+                if reason is None:
+                    admissible.append(cand)
+                else:
+                    dropped_per_session[sid] = dropped_per_session.get(sid, 0) + 1
+                    dropped_total[kind][reason] = dropped_total[kind].get(reason, 0) + 1
+        if admissible:
+            outcome_store, new, again = _store(directory, project.pkey, project.name,
+                                               model, now, admissible, sleep=sleep)
+            if outcome_store != "ok":
+                for session in batch:
+                    miss(session, outcome_store)
+                checkpoint()
+                continue
+            new_total += new
+            again_total += again
+            bucket(project.pkey)["new"] += new
+            bucket(project.pkey)["again"] += again
+        stored_per_session: Dict[str, int] = {}
+        for cand in admissible:
+            stored_per_session[str(cand.get("session"))] = \
+                stored_per_session.get(str(cand.get("session")), 0) + 1
+        for session in batch:
+            if session.session in nones or session.session in candidates_by_session:
+                mark_read(session, model, stored_per_session.get(session.session, 0),
+                          dropped_per_session.get(session.session, 0))
+            else:
+                miss(session, "not-answered")
+        checkpoint()
+
+    # sessions whose digest built to None: read by script, zero candidates, no call
+    for project in projects:
+        for key, _size in project.auto:
+            sessions[key] = {"size": _size, "read_at": now, "model": "none",
+                             "candidates": 0, "misses": 0, "dropped": 0}
+            bucket(project.pkey)["read"] += 1
+            read_total += 1
+    checkpoint()
+
+    last_run = {
+        "at": now,
+        "calls": calls_made,
+        "total": {
+            "read": read_total,
+            "unread": unread_total,
+            "new": new_total,
+            "again": again_total,
+            "dropped": {k: v for k, v in dropped_total.items() if v},
+            "left_by_budget": left_total,
+            "unreadable": unreadable_total,
+            "skipped_projects": store_skipped,
+        },
+        "projects": {pkey: data for pkey, data in sorted(stats.items())},
+    }
+    cursor["last_run"] = last_run
+    try:
+        save_cursor(directory, cursor)
+    except OSError as exc:
+        logger.error("threads find: the cursor cannot be saved (%s)", type(exc).__name__)
+        w.out("✗ the cursor could not be saved")
+        return 1
+    dropped_count = sum(sum(v.values()) for v in dropped_total.values())
+    w.out(f"find: calls {calls_made} · read {read_total} · unread {sum(unread_total.values())}"
+          + (f" ({_reasons_line(unread_total)})" if unread_total else "")
+          + f" · left by budget {left_total}"
+          + f" · stored {new_total + again_total} ({new_total} new · {again_total} seen again)"
+          + f" · dropped {dropped_count}"
+          + (f" · unreadable transcripts {unreadable_total}" if unreadable_total else ""))
+    for pkey in sorted(stats):
+        data = stats[pkey]
+        w.out(f"  {pkey}: calls {data['calls']} · read {data['read']}"
+              + (f" · unread {_reasons_line(data['unread'])}" if data["unread"] else "")
+              + f" · left {data['left']}")
+    for kind in (READER_GLM, READER_SONNET):
+        if dropped_total[kind]:
+            w.out(f"  dropped by {kind}: {_reasons_line(dropped_total[kind])}")
+    if store_skipped:
+        w.out(f"skipped projects {store_skipped} (session store unreadable)")
+    for kind in sorted(dead_readers):
+        w.out(f"✗ the {kind} reader could not be started")
+    logger.info("threads find: calls=%d read=%d unread=%d left=%d new=%d again=%d "
+                "dropped=%d unreadable=%d skipped_projects=%d readers_missing=%d",
+                calls_made, read_total, sum(unread_total.values()), left_total,
+                new_total, again_total, dropped_count, unreadable_total,
+                store_skipped, len(dead_readers))
+    # A project whose session store cannot be read is NAMED (the line above, last_run,
+    # status) but does not fail the run: a registry entry whose folder is gone reads
+    # that way every night, and a unit that is always red hides the night a reader
+    # could not be started.
+    return 1 if dead_readers else 0

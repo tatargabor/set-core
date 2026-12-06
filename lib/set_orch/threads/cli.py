@@ -32,6 +32,7 @@ from ..fleet.engagement import EngagementStore, EngagementStoreUnreadable
 from ..fleet.mandate import MandateStore, MandateStoreUnreadable
 from ..fleet.relay_discord import unit_dir
 from ..project_registry import load_projects
+from . import finder as tfinder
 from . import ledger as th
 from . import transcripts
 from . import view as tview
@@ -76,6 +77,7 @@ GitRunner = Callable[[List[str], Path], Tuple[int, str, Optional[str]]]
 Getter = Callable[..., Any]
 
 UNIT_NAME = "set-threads"
+FIND_UNIT_NAME = "set-threads-find"
 CARRIED_ENV = ("SET_CONFIG_DIR", "SET_THREADS_DIR", "XDG_STATE_HOME")
 
 
@@ -135,6 +137,10 @@ class World:
     units: Optional[Path] = None
     systemctl: Callable[..., Any] = subprocess.run
     out: Callable[[str], None] = print
+    # the finder's seams (change thread-ledger-find): the model reader and the
+    # ledger-busy retry sleep — injectable so no test starts a model or waits.
+    find_reader: Optional[Callable[[str, str], Any]] = None
+    sleep: Callable[[float], None] = time.sleep
 
 
 def _load_close_data(w: World) -> Any:
@@ -321,10 +327,95 @@ def _scan_body(w: World, directory: Path) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# find — the night reader of session digests (change thread-ledger-find)
+# --------------------------------------------------------------------------- #
+
+def find(args: argparse.Namespace, w: World) -> int:
+    """Everything lives in finder.py; this is the CLI face. The logging rule holds
+    for the finder's own summary: counts, project keys, readers, models, reasons."""
+    return tfinder.find(args, w)
+
+
+# --------------------------------------------------------------------------- #
 # list, status
 # --------------------------------------------------------------------------- #
 
+def _list_candidates(args: argparse.Namespace, w: World) -> int:
+    """The candidates (state ``candidate``) grouped by project, oldest first — apart
+    from the collected threads until judged. The default `list` prints none of them.
+    Same registry and unreadable treatment as the default list: archived,
+    skip-matched and unregistered projects are hidden, an unreadable ledger is
+    COUNTED and fails the command — an incomplete answer is never a complete one."""
+    directory = w.state_dir or th.state_dir()
+    now = w.now()
+    index = tview._registry_index(w)
+    try:
+        files = tview._ledger_files(directory)
+        unreadable = tview._quarantined_ledger_count(directory, index)
+    except OSError as exc:
+        logger.error("threads: the state directory cannot be listed (%s)", type(exc).__name__)
+        w.out("✗ the state directory cannot be read")
+        return 1
+    rows: List[Dict[str, Any]] = []
+    for file in files:
+        if index is not None and file.stem not in index:
+            continue        # archived, skip-matched or no longer registered: hidden
+        ledger = tview._load_for_display(file)
+        if ledger is None:
+            unreadable += 1
+            continue
+        for record in (ledger.get("threads") or {}).values():
+            if record.get("state") != "candidate":
+                continue
+            if args.project and record.get("project") != args.project:
+                continue
+            rows.append(record)
+    rows.sort(key=lambda r: (str(r.get("project")), float(r.get("first_seen") or 0)))
+    if args.json:
+        payload = [{
+            "id": str(r.get("id")),
+            "project": str(r.get("project")),
+            "age_days": max(0, int((now - float(r.get("first_seen") or now)) // 86400)),
+            "title": str(r.get("title") or ""),
+            "state_word": str(r.get("state_word") or ""),
+            "quote": str(r.get("quote") or ""),
+            "trace": str(r.get("trace") or ""),
+            "trace_result": r["trace_result"] if isinstance(r.get("trace_result"), str)
+            else "not checked",
+            "model": str(r.get("model") or ""),
+            "session": str(r.get("session") or ""),
+        } for r in rows]
+        w.out(json.dumps(payload, indent=1, sort_keys=True))
+        if unreadable:
+            # stdout stays a valid JSON document: the note goes to the logger, the
+            # exit code still says the answer was incomplete.
+            logger.warning("threads: %d ledger file(s) unreadable", unreadable)
+            return 1
+        return 0
+    current: Optional[str] = None
+    for record in rows:
+        project = str(record.get("project"))
+        if project != current:
+            w.out(project)
+            current = project
+        age_days = max(0, int((now - float(record.get("first_seen") or now)) // 86400))
+        w.out(f"  {record.get('id')}  {age_days}d  {record.get('title')} "
+              f"[{record.get('state_word')}]")
+        w.out(f"    quote: {record.get('quote')}")
+        trace = str(record.get("trace") or "")
+        trace_result = record.get("trace_result") if isinstance(
+            record.get("trace_result"), str) else "not checked"
+        w.out(f"    trace: {trace or '(none)'} · {trace_result}")
+    w.out(f"{len(rows)} candidate(s)")
+    if unreadable:
+        w.out(f"{unreadable} ledger file(s) unreadable")
+        return 1
+    return 0
+
+
 def list_threads(args: argparse.Namespace, w: World) -> int:
+    if getattr(args, "candidates", False):
+        return _list_candidates(args, w)
     directory = w.state_dir or th.state_dir()
     now = w.now()
     index = tview._registry_index(w)
@@ -376,8 +467,12 @@ def list_threads(args: argparse.Namespace, w: World) -> int:
         w.out(f"{len(rows)} thread(s)")
     if unreadable:
         # A skipped file must shrink neither the count nor the exit code silently:
-        # the listing is incomplete, and the reader has to be told.
-        w.out(f"{unreadable} ledger file(s) unreadable")
+        # the listing is incomplete, and the reader has to be told. With --json the
+        # line goes to the log, so stdout stays one JSON value; the exit code says it.
+        if getattr(args, "json", False):
+            logger.warning("threads: %d ledger file(s) unreadable", unreadable)
+        else:
+            w.out(f"{unreadable} ledger file(s) unreadable")
         return 1
     return 0
 
@@ -393,9 +488,37 @@ def status(w: World) -> int:
         logger.error("threads: the state directory cannot be listed (%s)", type(exc).__name__)
         w.out("✗ the state directory cannot be read")
         return 1
-    if not files and not unreadable:
+    try:
+        cursor = tfinder.load_cursor(directory)
+    except tfinder.CursorUnreadable:
+        w.out("✗ the find cursor cannot be read")
+        cursor = None
+    find_reasons: Dict[str, Dict[str, int]] = {}
+    dropped_only: Dict[str, int] = {}
+    if cursor is not None:
+        # the finder's unread sessions by project key and reason class — entries
+        # with misses > 0. A session that was READ, grew and then failed keeps its
+        # read_at; counting unread only where read_at is missing undercounted exactly
+        # those, so the miss count is what decides, not the read_at.
+        for key, entry in (cursor.get("sessions") or {}).items():
+            if "/" not in key or not isinstance(entry, dict):
+                continue
+            pkey, _sep, _sid = key.partition("/")
+            if tfinder._int(entry.get("misses")) > 0:
+                reason = str(entry.get("last_reason") or "unknown")
+                bucket = find_reasons.setdefault(pkey, {})
+                bucket[reason] = bucket.get(reason, 0) + 1
+            elif entry.get("read_at") is not None \
+                    and tfinder._int(entry.get("dropped")) > 0 \
+                    and tfinder._int(entry.get("candidates")) == 0:
+                # a read session whose every candidate line was dropped: invisible
+                # in the ledger, so the count says it happened
+                dropped_only[pkey] = dropped_only.get(pkey, 0) + 1
+    if not files and not unreadable and not find_reasons and not dropped_only \
+            and not (cursor is not None and cursor.get("last_run")):
         w.out("no scan has run yet")
         return 0
+    find_shown: set = set()
     for file in files:
         if index is not None and file.stem not in index:
             continue        # archived, skip-matched or no longer registered
@@ -424,6 +547,41 @@ def status(w: World) -> int:
                 w.out(f"  {source}: {open_counts.get(source, 0)} open · {state}")
             else:
                 w.out(f"  {source}: never read")
+        if file.stem in find_reasons:
+            find_shown.add(file.stem)
+            w.out("  find: " + tfinder._reasons_line(find_reasons[file.stem]) + " unread")
+        if file.stem in dropped_only:
+            find_shown.add(file.stem)
+            w.out(f"  find: {dropped_only[file.stem]} read session(s) whose candidate "
+                  f"lines were all dropped")
+    # projects whose sessions the finder could not read but that hold no ledger yet —
+    # filtered through the registry index like every other path: a project the scan
+    # would not read (archived, skip-matched, unregistered) shows no find lines here
+    for pkey in sorted((set(find_reasons) | set(dropped_only)) - find_shown):
+        if index is not None and pkey not in index:
+            continue
+        name = index.get(pkey, (pkey, None))[0] if index is not None else pkey
+        if pkey in find_reasons:
+            w.out(f"{name} · find: " + tfinder._reasons_line(find_reasons[pkey]) + " unread")
+        if pkey in dropped_only:
+            w.out(f"{name} · find: {dropped_only[pkey]} read session(s) whose candidate "
+                  f"lines were all dropped")
+    if cursor is not None:
+        # Tolerant on every read: a malformed `last_run` (not a dict, or totals that
+        # are not numbers) prints zeros, never a traceback — one bad field must not
+        # hide the whole status behind a crash.
+        run = cursor.get("last_run")
+        if isinstance(run, dict) and run:
+            at = run.get("at")
+            try:
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(at))) \
+                    if isinstance(at, (int, float)) else "unknown"
+            except (OverflowError, OSError, ValueError):
+                when = "unknown"
+            total = run.get("total") if isinstance(run.get("total"), dict) else {}
+            w.out(f"last find: {when} · calls {tfinder._int(run.get('calls'))} · "
+                  f"read {tfinder._int(total.get('read'))} · stored "
+                  f"{tfinder._int(total.get('new')) + tfinder._int(total.get('again'))}")
     if unreadable:
         w.out(f"{unreadable} ledger file(s) unreadable")
         return 1
@@ -546,6 +704,9 @@ def later(args: argparse.Namespace, w: World) -> int:
     if reason == "closed":
         w.out(f"✗ thread {args.id} is closed; later does not reopen it")
         return 1
+    if reason == "candidate":
+        w.out(f"✗ thread {args.id} is a candidate; a candidate can only be dropped")
+        return 2
     said = _say_refusal(w, reason)
     return 1 if said is None else said
 
@@ -604,6 +765,72 @@ def remove_timer(systemctl: Callable[..., Any] = subprocess.run,
     systemctl(["systemctl", "--user", "daemon-reload"], check=False)
 
 
+def find_unit_texts(command: str, env: Optional[Dict[str, str]] = None,
+                    hour: int = 2) -> Dict[str, str]:
+    """The night timer's unit texts — the same helpers and shape as the hourly one,
+    with ``OnCalendar`` at ``threads.find.hour`` (default 2) instead of the interval.
+    The unit also carries ``PATH`` from the process that runs setup: a systemd user
+    timer starts with a minimal PATH where ``set-glm`` and ``claude`` do not resolve,
+    and a reader that cannot be started is a failed night."""
+    hour = 2 if not (0 <= hour <= 23) else hour
+    source = os.environ if env is None else env
+    env = {k: v for k, v in source.items() if k in CARRIED_ENV and v}
+    lines = "".join(f'Environment="{k}={_env_escape(v)}"\n' for k, v in sorted(env.items()))
+    path_value = str(source.get("PATH") or os.environ.get("PATH") or "")
+    if path_value:
+        lines += f'Environment="PATH={_env_escape(path_value)}"\n'
+    service = ("[Unit]\nDescription=Find thread candidates in session digests\n\n"
+               "[Service]\nType=oneshot\n"
+               f"{lines}ExecStart={command}\n")
+    timer = ("[Unit]\nDescription=Find thread candidates once a night\n\n"
+             f"[Timer]\nOnCalendar=*-*-* {hour:02d}:00:00\nAccuracySec=300\n"
+             "Persistent=true\n\n[Install]\nWantedBy=timers.target\n")
+    return {f"{FIND_UNIT_NAME}.service": service, f"{FIND_UNIT_NAME}.timer": timer}
+
+
+def find_hour(get: Getter) -> int:
+    try:
+        return int(float(get("threads.find.hour", default=2)))
+    except (TypeError, ValueError):
+        return 2
+
+
+def install_find_timer(systemctl: Callable[..., Any] = subprocess.run,
+                       folder: Optional[Path] = None, hour: int = 2) -> Path:
+    folder = folder or unit_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, text in find_unit_texts(threads_command("find"), hour=hour).items():
+        (folder / name).write_text(text, encoding="utf-8")
+    systemctl(["systemctl", "--user", "daemon-reload"], check=True)
+    systemctl(["systemctl", "--user", "enable", "--now", f"{FIND_UNIT_NAME}.timer"],
+              check=True)
+    logger.info("threads: find timer installed in %s", folder)
+    return folder
+
+
+def remove_find_timer(systemctl: Callable[..., Any] = subprocess.run,
+                      folder: Optional[Path] = None) -> None:
+    folder = folder or unit_dir()
+    systemctl(["systemctl", "--user", "disable", "--now", f"{FIND_UNIT_NAME}.timer"],
+              check=False)
+    for name in find_unit_texts("x"):
+        try:
+            (folder / name).unlink()
+        except FileNotFoundError:
+            pass
+    systemctl(["systemctl", "--user", "daemon-reload"], check=False)
+
+
+def _last_find_time(w: World) -> Optional[float]:
+    try:
+        cursor = tfinder.load_cursor(w.state_dir or th.state_dir())
+    except (tfinder.CursorUnreadable, OSError):
+        return None
+    run = cursor.get("last_run")
+    at = run.get("at") if isinstance(run, dict) else None
+    return float(at) if isinstance(at, (int, float)) else None
+
+
 def _last_scan_time(w: World) -> Optional[float]:
     directory = w.state_dir or th.state_dir()
     best: Optional[float] = None
@@ -624,13 +851,14 @@ def _last_scan_time(w: World) -> Optional[float]:
 def setup(args: argparse.Namespace, w: World) -> int:
     units = w.units
     if args.status:
-        try:
-            res = w.systemctl(["systemctl", "--user", "is-active", f"{UNIT_NAME}.timer"],
-                              capture_output=True, text=True, check=False)
-            timer = (_text(res.stdout) or "unknown")
-        except (OSError, TypeError):
-            timer = "unknown"
-        w.out(f"timer: {timer}")
+        for name, label in ((UNIT_NAME, "timer"), (FIND_UNIT_NAME, "find timer")):
+            try:
+                res = w.systemctl(["systemctl", "--user", "is-active", f"{name}.timer"],
+                                  capture_output=True, text=True, check=False)
+                timer = (_text(res.stdout) or "unknown")
+            except (OSError, TypeError):
+                timer = "unknown"
+            w.out(f"{label}: {timer}")
         last = _last_scan_time(w)
         if last is None:
             w.out("last scan: none yet")
@@ -639,6 +867,35 @@ def setup(args: argparse.Namespace, w: World) -> int:
                 w.out(f"last scan: {time.strftime('%Y-%m-%d %H:%M', time.localtime(last))}")
             except (OverflowError, OSError, ValueError):
                 w.out("last scan: unknown")
+        last_find = _last_find_time(w)
+        if last_find is None:
+            w.out("last find: none yet")
+        else:
+            try:
+                w.out(f"last find: {time.strftime('%Y-%m-%d %H:%M', time.localtime(last_find))}")
+            except (OverflowError, OSError, ValueError):
+                w.out("last find: unknown")
+        return 0
+    if getattr(args, "find", False):
+        if args.remove:
+            try:
+                remove_find_timer(w.systemctl, units)
+            except (subprocess.CalledProcessError, FileNotFoundError, OSError) as exc:
+                logger.warning("threads: the find timer could not be removed (%s)",
+                               type(exc).__name__)
+                w.out(f"✗ the find timer could not be removed ({type(exc).__name__})")
+                return 1
+            w.out(f"timer {FIND_UNIT_NAME}.timer removed")
+            return 0
+        try:
+            install_find_timer(w.systemctl, units, hour=find_hour(w.get))
+        except (subprocess.CalledProcessError, FileNotFoundError, OSError) as exc:
+            logger.warning("threads: the find timer install failed (%s)",
+                           type(exc).__name__)
+            w.out(f"✗ the find timer could not be installed ({type(exc).__name__})")
+            return 1
+        w.out(f"✓ timer {FIND_UNIT_NAME}.timer installed — find once a night "
+              f"at {find_hour(w.get):02d}:00")
         return 0
     if args.remove:
         try:
@@ -666,8 +923,13 @@ def setup(args: argparse.Namespace, w: World) -> int:
 USAGE = """\
 the flow:
   set-threads scan                  what the timer runs: read every source, merge the ledger
+  set-threads find [--dry-run] [--project P] [--max-calls N]
+                                    the night reader: session digests to GLM/Sonnet, candidates
+                                    into the ledger (state candidate, never on the header)
   set-threads list [--project P] [--source S] [--all] [--json]
                                     the open threads, grouped by project and source, oldest first
+  set-threads list --candidates [--project P] [--json]
+                                    the found candidates apart, with their quotes
   set-threads status                per project: counts per source, unreadable sources, last scan
   set-threads drop <id> --reason <text>
                                     close a thread with the owner's reason (never deleted)
@@ -677,10 +939,15 @@ the flow:
                                     hide a thread from the open list until that date
   set-threads setup [--remove] [--status]
                                     the hourly user timer
+  set-threads setup --find [--remove]
+                                    the night find timer, at threads.find.hour (default 2)
 
 filters: set-config keys threads.skip (registry name patterns), threads.sources
 (change,handoff,close,mandate,request,session), threads.stale_days (14),
-threads.handoff_days (3), threads.request_days (30), threads.mandate_hours (1).
+threads.handoff_days (3), threads.request_days (30), threads.mandate_hours (1);
+threads.find.skip, threads.find.settle_hours (2), threads.find.window_days (30),
+threads.find.batch_tokens (24000), threads.find.max_calls (40),
+threads.find.dictation_markers, glm_read.deny (reader choice per project).
 State: ~/.local/state/set-core/threads/ only; the scan
 never writes into a project's tree.
 """
@@ -692,10 +959,17 @@ def main(argv: Optional[List[str]] = None, w: Optional[World] = None) -> int:
                                      epilog=USAGE)
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("scan", help="read every source of every watched project (the timer runs this)")
+    finding = sub.add_parser("find", help="read session digests and store candidates (the night timer runs this)")
+    finding.add_argument("--dry-run", action="store_true",
+                         help="print the planned reads per project and model; call no model, write nothing")
+    finding.add_argument("--project", help="only this registry name")
+    finding.add_argument("--max-calls", type=int, help="override threads.find.max_calls for this run")
     listing = sub.add_parser("list", help="the open threads, oldest first")
     listing.add_argument("--project", help="only this registry name")
     listing.add_argument("--source", help="only this source")
     listing.add_argument("--all", action="store_true", help="closed and later threads included")
+    listing.add_argument("--candidates", action="store_true",
+                         help="the found candidates apart from the collected threads")
     listing.add_argument("--json", action="store_true", help="one JSON array")
     sub.add_parser("status", help="counts per source, unreadable sources, last scan")
     dropping = sub.add_parser("drop", help="close a thread with a reason")
@@ -706,7 +980,9 @@ def main(argv: Optional[List[str]] = None, w: Optional[World] = None) -> int:
     lat = sub.add_parser("later", help="postpone a thread until a date")
     lat.add_argument("id", help="the thread id")
     lat.add_argument("--until", required=True, help="YYYY-MM-DD")
-    setting = sub.add_parser("setup", help="install, remove or inspect the hourly timer")
+    setting = sub.add_parser("setup", help="install, remove or inspect the timers")
+    setting.add_argument("--find", action="store_true",
+                         help="the night find timer instead of the hourly scan timer")
     group = setting.add_mutually_exclusive_group()
     group.add_argument("--remove", action="store_true", help="stop and remove the timer")
     group.add_argument("--status", action="store_true", help="is it installed; when did it last run")
@@ -714,6 +990,8 @@ def main(argv: Optional[List[str]] = None, w: Optional[World] = None) -> int:
     w = w or World()
     if args.cmd == "scan":
         return scan(args, w)
+    if args.cmd == "find":
+        return find(args, w)
     if args.cmd == "list":
         return list_threads(args, w)
     if args.cmd == "status":

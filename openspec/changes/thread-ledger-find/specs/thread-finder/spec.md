@@ -52,13 +52,35 @@ SHALL NOT be read.
 ### Requirement: The reader is chosen by the project's rules
 For a project that `glm_read.deny` does not match, the finder SHALL read with GLM-5.3. For a
 project it matches, the finder SHALL read with Sonnet through the Anthropic-only headless
-runner. It SHALL NOT send a digest of a denied project to GLM under any fallback. Sessions of
+runner. It SHALL NOT send a digest of a denied project to GLM under any fallback. A project
+SHALL count as matched when ANY of these matches: one of the registry names of its path
+(archived and skipped entries included), its directory name, and for a git worktree the main
+checkout's directory name or one of the main checkout's registry names. A worktree whose main
+checkout cannot be named SHALL be read by Sonnet. Only the GLM reader's result SHALL be tested
+for the provider's out-of-credit codes, and only when the call failed or returned no answer
+line; a number inside a legitimate answer SHALL NOT be read as that code. Sessions of
 one project MAY share a call up to `threads.find.batch_tokens`; sessions of different projects
 SHALL NOT share a call.
 
 #### Scenario: A GLM-denied project
 - **WHEN** a project's name matches `glm_read.deny`
 - **THEN** its digests are read by Sonnet on Anthropic and no GLM call names them
+
+#### Scenario: A denied project under a second registry name
+- **WHEN** one path is registered under a plain name and under a name `glm_read.deny` matches
+- **THEN** its digests are read by Sonnet and no GLM call names them
+
+#### Scenario: A denied directory under a plain label
+- **WHEN** a project's directory name matches `glm_read.deny` and its registry name does not
+- **THEN** its digests are read by Sonnet
+
+#### Scenario: A worktree of a denied project
+- **WHEN** a registered path is a git worktree whose main checkout matches `glm_read.deny`
+- **THEN** its digests are read by Sonnet
+
+#### Scenario: A session id that contains the out-of-credit number
+- **WHEN** a GLM call succeeds and its only answer line names a session id holding the digits of an out-of-credit code
+- **THEN** the call counts as answered and GLM is used for the next call
 
 #### Scenario: GLM is out of credit
 - **WHEN** a GLM call fails with a credit error during a run
@@ -109,7 +131,9 @@ call that did answer, a session that no candidate line and no "none" line names 
 unread. The
 run summary and `set-threads status` SHALL report the number of unread sessions per project and
 the reason class. A session read with an explicit "none" SHALL be marked read with zero
-candidates.
+candidates. When a reader cannot be started at all, no session SHALL be counted as missed for
+it, that reader SHALL NOT be tried again in the run, and the run SHALL end with a failure exit
+code. The cursor SHALL be saved after every call.
 
 #### Scenario: A timeout
 - **WHEN** the model call for three sessions times out
@@ -118,6 +142,10 @@ candidates.
 #### Scenario: One session of a batch is not answered
 - **WHEN** the answer for a batch of three sessions names two of them and never the third
 - **THEN** the two are marked read and the third is read again on the next run
+
+#### Scenario: The reader's program is not found
+- **WHEN** the first GLM call cannot be started because the program is not on the path
+- **THEN** no session gets a miss, no further GLM call is tried, and the run exits with a failure code
 
 #### Scenario: Nothing open
 - **WHEN** the model answers that a session leaves nothing open

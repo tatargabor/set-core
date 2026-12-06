@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import fnmatch
+import json
 import logging
 import math
 import os
@@ -46,7 +47,25 @@ def _patterns(get: Callable[..., Any], key: str) -> List[str]:
     raw = get(key)
     if raw is None:
         return []
-    items = [str(x) for x in raw] if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    if isinstance(raw, (list, tuple)):
+        items = [str(x) for x in raw]
+    else:
+        text = str(raw).strip()
+        if text.startswith("["):
+            # `set-config` stores what was typed: a list arrives as the TEXT of a JSON
+            # list. Split on commas it became one bracketed entry that matches nothing,
+            # so a skip list silently skipped no project.
+            try:
+                parsed = json.loads(text)
+                if not isinstance(parsed, list):
+                    raise ValueError("not a list")
+                items = [str(x) for x in parsed]
+            except ValueError:
+                logger.warning("threads: %s is not a readable list; every project is "
+                               "treated as matched until it is", key)
+                return ["*"]
+        else:
+            items = text.split(",")
     return [x.strip() for x in items if x.strip()]
 
 
@@ -69,7 +88,11 @@ def _ledger_files(directory: Path) -> List[Path]:
     except FileNotFoundError:
         return []
     return sorted(directory / entry.name for entry in entries
-                  if entry.name.endswith(".json") and entry.name != transcripts.FACTS_NAME)
+                  if entry.name.endswith(".json")
+                  and entry.name != transcripts.FACTS_NAME
+                  # the finder's cursor is JSON but no ledger (finder.CURSOR_NAME,
+                  # spelled here to keep view free of an import cycle)
+                  and entry.name != "find-cursor.json")
 
 
 def _quarantined_ledger_count(directory: Path,
@@ -332,6 +355,10 @@ def _later_by_id(w: Any, thread_id: str, until: str, now: float) -> Dict[str, An
             continue
         if record.get("state") == "closed":
             return {"ok": False, "reason": "closed"}
+        if record.get("state") == "candidate":
+            # A candidate is not judged yet: `later` would put an unjudged finding on
+            # the open list's header side; only `drop` (or a trace check) settles one.
+            return {"ok": False, "reason": "candidate"}
         record["state"] = "later"
         record["later_until"] = until
         record.pop("closed", None)
@@ -359,7 +386,7 @@ def later(thread_id: str, until: str, w: Any, now: Optional[float] = None) -> Di
     ``YYYY-MM-DD`` on the wire, normalised on storage — the raw text is what the
     string date compare in ``open_for_display`` reads later, so a compact or week
     form must not reach the ledger. Same failure reasons as :func:`drop`, plus
-    ``bad-date`` and ``closed``."""
+    ``bad-date``, ``closed`` and ``candidate`` (a candidate can only be dropped)."""
     try:
         until_iso = _dt.datetime.strptime(_text(until), "%Y-%m-%d").date().isoformat()
     except (TypeError, ValueError):

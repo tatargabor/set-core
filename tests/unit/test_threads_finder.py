@@ -1,0 +1,1690 @@
+"""The finder: sandbox state directories, fixture transcripts, a stubbed reader.
+
+OpenSpec change thread-ledger-find, tasks 1.3, 2.1-2.7, 4.1/4.4. No test starts a
+model: the reader sits behind ``World.find_reader`` and is a stub that records every
+call as (kind, prompt). Every wrong pattern the design names is held here as a test
+named after it — a denied project reaching GLM, a quote crossing sessions, the
+cursor moving past an unread session, a digest left on disk.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from set_orch.threads import cli as tcli
+from set_orch.threads import digest as dg
+from set_orch.threads import finder as tfinder
+from set_orch.threads import ledger as th
+from set_orch.threads import transcripts
+from set_orch.threads import view as tview
+
+NOW = time.time()
+
+QUOTE = "repair the brass lantern urgently"
+OTHER_QUOTE = "also check the cellar for damp"
+
+
+class Store(dict):
+    def __call__(self, key, project=None, default=None):
+        return dict.get(self, key, default)
+
+
+def _ts(days: float = 1.0) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(NOW - days * 86400))
+
+
+def r_user(text: str, days: float = 1.0, source: str = "typed") -> dict:
+    record = {"type": "user", "timestamp": _ts(days),
+              "message": {"role": "user", "content": text}}
+    if source is not None:
+        record["promptSource"] = source
+    return record
+
+
+def r_assistant_text(text: str, days: float = 1.0) -> dict:
+    return {"type": "assistant", "timestamp": _ts(days),
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+
+
+def r_tool_result(text: str, days: float = 1.0, tool_id: str = "t1") -> dict:
+    return {"type": "user", "timestamp": _ts(days),
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tool_id, "content": text}]}}
+
+
+def two_prompt_session(prompt_a: str = QUOTE, prompt_b: str = OTHER_QUOTE) -> list:
+    return [r_user(prompt_a, 1), r_assistant_text("on it", 1),
+            r_user(prompt_b, 1), r_assistant_text("done for now", 1)]
+
+
+def write_session(sessions: Path, project: Path, sid: str, records,
+                  hours: float = 3.0) -> Path:
+    directory = sessions / transcripts.session_slug(project)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{sid}.jsonl"
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records),
+                    encoding="utf-8")
+    stamp = NOW - hours * 3600
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def fences(prompt: str) -> list:
+    """The session ids of a batch prompt — the prompt file's own ``<session-id>``
+    placeholder in the header is not one of them."""
+    return [s for s in re.findall(r"<<<SESSION (\S+?)>>>", prompt)
+            if not s.startswith("<")]
+
+
+def answer(*lines: dict) -> str:
+    return "\n".join(json.dumps(l) for l in lines)
+
+
+def cand(session: str, quote: str, title: str = "a short title", state: str = "never-started",
+         trace: str = "openspec change brass-lantern") -> dict:
+    return {"session": session, "title": title, "quote": quote, "state": state,
+            "trace": trace}
+
+
+class StubReader:
+    """Records every call as (kind, prompt); answers from a handler."""
+    def __init__(self, handler=None):
+        self.calls = []
+        self.handler = handler
+
+    def __call__(self, kind, prompt):
+        self.calls.append((kind, prompt))
+        out = None if self.handler is None \
+            else self.handler(kind, prompt, len(self.calls) - 1)
+        if out is None:                      # None: the default all-none answer
+            return tfinder.ReadOutcome("ok", answer(
+                *({"session": s, "none": True} for s in fences(prompt))))
+        return out if isinstance(out, tfinder.ReadOutcome) else tfinder.ReadOutcome("ok", out)
+
+
+def make_world(tmp_path: Path, projects_spec: list, *, get=None, reader=None,
+               sessions: Path = None, state: Path = None):
+    outs: list = []
+    sessions = sessions if sessions is not None else tmp_path / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    w = tcli.World(
+        get=get if get is not None else Store(),
+        projects=lambda: projects_spec,
+        now=lambda: NOW,
+        sessions_root=sessions,
+        state_dir=state if state is not None else tmp_path / "state",
+        out=outs.append,
+        find_reader=reader,
+        sleep=lambda _s: None)
+    return w, outs
+
+
+def pkey_of(project: Path) -> str:
+    return th.project_key(project.resolve())
+
+
+def candidates_of(w, project: Path) -> dict:
+    return {tid: rec for tid, rec in
+            th.load_ledger(w.state_dir, pkey_of(project))["threads"].items()
+            if rec.get("source") == "found"}
+
+
+def snapshot(directory: Path) -> dict:
+    out = {}
+    for path in sorted(directory.rglob("*")):
+        if path.is_file():
+            stat = path.stat()
+            out[str(path.relative_to(directory))] = (stat.st_size, stat.st_mtime_ns)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# selection (AC-3, AC-4, AC-5)
+# --------------------------------------------------------------------------- #
+
+def test_an_sdk_only_transcript_is_never_selected(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    stub = StubReader()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-sdk",
+                  [r_user("go", 1, source="sdk"), r_user("again", 1, source="sdk")])
+    assert dg.build_digest(
+        sessions / transcripts.session_slug(project) / "sess-sdk.jsonl") is None
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert stub.calls == []
+
+
+def test_a_transcript_changed_20_minutes_ago_is_not_selected(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    stub = StubReader()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-live", two_prompt_session(), hours=1 / 3)
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert stub.calls == []
+
+
+def test_a_single_typed_prompt_session_is_not_selected(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    stub = StubReader()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-one",
+                  [r_user("only prompt", 1), r_assistant_text("ok", 1)])
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert stub.calls == []
+
+
+def test_a_session_older_than_the_window_is_not_selected(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    stub = StubReader()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-old",
+                  [r_user(QUOTE, 40), r_assistant_text("ok", 40),
+                   r_user("later", 40), r_assistant_text("ok", 40)], hours=3)
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert stub.calls == []
+
+
+def test_threads_find_skip_and_archived_projects_are_not_read(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-a", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      get=Store({"threads.find.skip": "acme-*"}), reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert stub.calls == []
+    stub2 = StubReader()
+    w2, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project),
+                                   "archived": True}], reader=stub2,
+                       sessions=sessions, state=tmp_path / "state2")
+    assert tcli.main(["find"], w2) == 0
+    assert stub2.calls == []
+
+
+def test_a_session_read_and_unchanged_gets_no_call_next_run(tmp_path):
+    """AC-5: the cursor moves past a read session; nothing grows, nothing is called."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-a", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert len(stub.calls) == 1
+    assert tcli.main(["find"], w) == 0
+    assert len(stub.calls) == 1                    # no second call
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-a"]
+    assert entry["candidates"] == 0 and entry["misses"] == 0
+
+
+def test_a_session_grown_by_one_record_is_read_again(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    path = write_session(sessions, project, "sess-a", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(r_tool_result("carrying on", 0.5)) + "\n")
+    stamp = NOW - 3 * 3600
+    os.utime(path, (stamp, stamp))
+    assert tcli.main(["find"], w) == 0
+    assert len(stub.calls) == 2                    # the grown session, read again
+
+
+# --------------------------------------------------------------------------- #
+# reader choice (AC-6, AC-7)
+# --------------------------------------------------------------------------- #
+
+def test_a_denied_project_is_read_by_sonnet_and_no_glm_call_names_it(tmp_path):
+    """AC-6: `glm_read.deny`'s default covers aiplus-*; the sessions of such a
+    project go to Sonnet and no GLM call ever names them."""
+    denied = tmp_path / "aiplus-demo"
+    denied.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, denied, "sess-d", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "aiplus-demo", "path": str(denied)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert [kind for kind, _p in stub.calls] == ["sonnet"]
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(denied)}/sess-d"]
+    assert entry["model"] == "sonnet"
+
+
+def test_a_path_registered_under_a_denied_alias_never_reaches_glm(tmp_path):
+    """The wrong pattern held: the registry walk kept the FIRST name of a path
+    registered twice, and only that one name was asked for deny — a project
+    registered as `acme-app` and as `aiplus-acme` went to GLM. Every registry name
+    of the resolved path counts."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-alias", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)},
+                                 {"name": "aiplus-acme", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert [kind for kind, _p in stub.calls] == ["sonnet"]   # not glm — read once
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-alias"]
+    assert entry["model"] == "sonnet"
+
+
+def test_a_denied_alias_on_an_archived_entry_still_denies_the_path(tmp_path):
+    """A name is a name: the denied alias sits on an ARCHIVED entry, and the path is
+    still live under its plain name — read (the archived entry hides nothing) and
+    still never on GLM."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-arch", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)},
+                                 {"name": "aiplus-acme", "path": str(project),
+                                  "archived": True}], reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert [kind for kind, _p in stub.calls] == ["sonnet"]
+    assert len(stub.calls) == 1                          # one path: read once
+
+
+def test_a_denied_project_with_three_misses_still_never_reaches_glm(tmp_path):
+    """The Sonnet fallback for a 3-miss session must not open a path to GLM on a
+    project GLM is denied on — the miss fallback and the deny rule agree."""
+    denied = tmp_path / "aiplus-demo"
+    denied.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, denied, "sess-d", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "aiplus-demo", "path": str(denied)}],
+                      reader=stub)
+    tfinder.save_cursor(w.state_dir, {
+        "version": 1, "last_run": None,
+        "sessions": {f"{pkey_of(denied)}/sess-d":
+                     {"size": 1, "read_at": None, "model": "glm",
+                      "candidates": 0, "misses": 3, "last_reason": "timeout"}}})
+    assert tcli.main(["find"], w) == 0
+    assert [kind for kind, _p in stub.calls] == ["sonnet"]
+
+
+def test_a_denied_project_with_zero_misses_still_never_reaches_glm(tmp_path):
+    """The zero-miss twin of the three-miss test: with the deny guard removed the
+    miss fallback cannot answer first, so this is the variant that fails."""
+    denied = tmp_path / "aiplus-demo"
+    denied.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, denied, "sess-d", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "aiplus-demo", "path": str(denied)}],
+                      reader=stub)
+    tfinder.save_cursor(w.state_dir, {
+        "version": 1, "last_run": None,
+        "sessions": {f"{pkey_of(denied)}/sess-d":
+                     {"size": 1, "read_at": None, "model": "glm",
+                      "candidates": 0, "misses": 0, "last_reason": "timeout"}}})
+    assert tcli.main(["find"], w) == 0
+    assert [kind for kind, _p in stub.calls] == ["sonnet"]
+
+
+def test_a_denied_project_whose_misses_were_reset_by_a_read_stays_on_sonnet(tmp_path):
+    """A read resets misses to 0; the next run of the grown session must still be
+    Sonnet — a reset must not reopen the path to GLM."""
+    denied = tmp_path / "aiplus-demo"
+    denied.mkdir()
+    sessions = tmp_path / "sessions"
+    path = write_session(sessions, denied, "sess-d", two_prompt_session())
+    timeout = StubReader(handler=lambda _k, _p, _i: tfinder.ReadOutcome("timeout", ""))
+    w, _ = make_world(tmp_path, [{"name": "aiplus-demo", "path": str(denied)}],
+                      reader=timeout)
+    assert tcli.main(["find"], w) == 0                    # sonnet timeout: one miss
+    w.find_reader = StubReader()                          # sonnet ok: read, misses 0
+    assert tcli.main(["find"], w) == 0
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(r_tool_result("more work", 0.5)) + "\n")
+    stamp = NOW - 3 * 3600
+    os.utime(path, (stamp, stamp))
+    third = StubReader()
+    w.find_reader = third
+    assert tcli.main(["find"], w) == 0                    # misses 0 again: still sonnet
+    assert [kind for kind, _p in third.calls] == ["sonnet"]
+
+
+def test_a_session_with_three_misses_of_a_glm_project_falls_back_to_sonnet(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-m", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    tfinder.save_cursor(w.state_dir, {
+        "version": 1, "last_run": None,
+        "sessions": {f"{pkey_of(project)}/sess-m":
+                     {"size": 1, "read_at": None, "model": "glm",
+                      "candidates": 0, "misses": 3, "last_reason": "timeout"}}})
+    assert tcli.main(["find"], w) == 0
+    assert [kind for kind, _p in stub.calls] == ["sonnet"]
+
+
+def test_a_denied_project_stays_on_sonnet_after_glm_failures_and_timeouts(tmp_path):
+    """The denied session's SONNET calls fail and time out and it is retried — every
+    call that names it is Sonnet: no failure path, on either reader, moves a denied
+    project to GLM. (The plain project's GLM calls fail and time out alongside.)"""
+    plain = tmp_path / "acme-app"
+    plain.mkdir()
+    denied = tmp_path / "aiplus-demo"
+    denied.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, plain, "sess-p", two_prompt_session())
+    path = write_session(sessions, denied, "sess-d", two_prompt_session())
+    sonnet_state = {"failed": 0, "timeout": 0}
+
+    def handler(kind, _prompt, _i):
+        if kind == "glm":
+            return tfinder.ReadOutcome("timeout", "")
+        if sonnet_state["failed"] == 0:
+            sonnet_state["failed"] += 1
+            return tfinder.ReadOutcome("failed", "")
+        if sonnet_state["timeout"] == 0:
+            sonnet_state["timeout"] += 1
+            return tfinder.ReadOutcome("timeout", "")
+        return None                                  # the third retry reads it
+
+    stub = StubReader(handler=handler)
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(plain)},
+                                 {"name": "aiplus-demo", "path": str(denied)}],
+                      reader=stub)
+    for _ in range(3):                                # failed, timed out, then read
+        assert tcli.main(["find"], w) == 0
+    calls_for_denied = [kind for kind, prompt in stub.calls if "sess-d" in prompt]
+    assert len(calls_for_denied) == 3                 # it really was retried
+    assert set(calls_for_denied) == {"sonnet"}
+    cursor = tfinder.load_cursor(w.state_dir)
+    assert cursor["sessions"][f"{pkey_of(denied)}/sess-d"]["model"] == "sonnet"
+    # the plain project's glm session accumulated the timeouts, never the denied one
+    glm_calls = [p for kind, p in stub.calls if kind == "glm"]
+    assert glm_calls and all("sess-d" not in p for p in glm_calls)
+
+
+def test_after_no_credit_no_further_glm_call_and_sonnet_still_runs(tmp_path):
+    """AC-7: a credit error ends the GLM part of the run without a further GLM call,
+    and the sessions of a denied project are still read by Sonnet in the same run.
+    ``batch_tokens`` 1 puts the plain project's two sessions in SEPARATE GLM batches:
+    without the glm_dead guard the second batch would be called too."""
+    plain = tmp_path / "acme-app"
+    plain.mkdir()
+    denied = tmp_path / "aiplus-demo"
+    denied.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, plain, "sess-p1", two_prompt_session())
+    write_session(sessions, plain, "sess-p2",
+                  two_prompt_session("another ask entirely", "and another thing"))
+    write_session(sessions, denied, "sess-d", two_prompt_session())
+    stub = StubReader(handler=lambda kind, _prompt, i: (
+        tfinder.ReadOutcome("no-credit", "") if kind == "glm" else None))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(plain)},
+                                    {"name": "aiplus-demo", "path": str(denied)}],
+                         get=Store({"threads.find.batch_tokens": "1"}), reader=stub)
+    assert tcli.main(["find"], w) == 0
+    kinds = [kind for kind, _p in stub.calls]
+    assert kinds.count("glm") == 1                       # the credit error, nothing after
+    assert "sonnet" in kinds                             # the denied project still ran
+    cursor = tfinder.load_cursor(w.state_dir)
+    for sid in ("sess-p1", "sess-p2"):
+        entry = cursor["sessions"][f"{pkey_of(plain)}/{sid}"]
+        assert entry.get("read_at") is None and entry["last_reason"] == "no-credit"
+    assert cursor["sessions"][f"{pkey_of(denied)}/sess-d"]["model"] == "sonnet"
+    assert "no-credit" in "\n".join(outs)
+
+
+# --------------------------------------------------------------------------- #
+# batching and call order
+# --------------------------------------------------------------------------- #
+
+def test_sessions_of_different_projects_never_share_a_call(tmp_path):
+    a = tmp_path / "acme-app"
+    b = tmp_path / "beta-app"
+    a.mkdir()
+    b.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, a, "sess-a1", two_prompt_session())
+    write_session(sessions, a, "sess-a2",
+                  two_prompt_session("second ask here", "and the rest"))
+    write_session(sessions, b, "sess-b1",
+                  two_prompt_session("third ask here", "plus more"))
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(a)},
+                                 {"name": "beta-app", "path": str(b)}], reader=stub)
+    assert tcli.main(["find"], w) == 0
+    for kind, prompt in stub.calls:
+        ids = set(fences(prompt))
+        assert ids <= {"sess-a1", "sess-a2"} or ids <= {"sess-b1"}
+
+
+def test_calls_are_round_robin_across_projects(tmp_path):
+    """One large project must not use the whole budget before another project's
+    first batch runs: first batch of every project, then the second…"""
+    a = tmp_path / "acme-app"
+    b = tmp_path / "beta-app"
+    a.mkdir()
+    b.mkdir()
+    sessions = tmp_path / "sessions"
+    for i in range(3):
+        write_session(sessions, a, f"sess-a{i}",
+                      two_prompt_session(f"acme ask number {i}", "and the rest"))
+    write_session(sessions, b, "sess-b0", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(a)},
+                                 {"name": "beta-app", "path": str(b)}],
+                      get=Store({"threads.find.batch_tokens": "1"}), reader=stub)
+    assert tcli.main(["find"], w) == 0
+    owners = ["a" if fences(p)[0].startswith("sess-a") else "b"
+              for _kind, p in stub.calls]
+    assert owners == ["a", "b", "a", "a"]
+
+
+# --------------------------------------------------------------------------- #
+# the admissibility gate (AC-8, AC-9, AC-10)
+# --------------------------------------------------------------------------- #
+
+GATE_PROMPT = "the gate asks uno badly"
+GATE_QUOTE = GATE_PROMPT                          # verbatim, five words
+
+
+def gate_world(tmp_path, cands, prompt_pair=(GATE_PROMPT, "gate ask dos")):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-g",
+                  two_prompt_session(*prompt_pair))
+
+    def handler(_kind, prompt, _i):
+        return answer(*cands)
+
+    stub = StubReader(handler=handler)
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    return w, outs, project
+
+
+def test_a_quote_differing_by_one_word_is_dropped(tmp_path):
+    """AC-8: a paraphrase is not stored, and the dropped count rises."""
+    w, outs, project = gate_world(
+        tmp_path, [cand("sess-g", "the gate asks uno deeply")])
+    assert tcli.main(["find"], w) == 0
+    assert candidates_of(w, project) == {}
+    joined = "\n".join(outs)
+    assert "dropped 1" in joined and "quote-not-in-digest: 1" in joined
+
+
+def test_a_quote_from_another_session_of_the_same_batch_is_dropped(tmp_path):
+    """AC-9: session A named, session B's words — dropped even though the quote is
+    verbatim somewhere in the batch."""
+    a = tmp_path / "acme-app"
+    a.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, a, "sess-a", two_prompt_session())
+    write_session(sessions, a, "sess-b",
+                  two_prompt_session("a very different ask", "with other words"))
+    stub = StubReader(handler=lambda _k, _p, _i: answer(
+        cand("sess-a", "a very different ask"),
+        {"session": "sess-b", "none": True}))
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(a)}], reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert candidates_of(w, a) == {}
+    run = tfinder.load_cursor(w.state_dir)["last_run"]
+    assert run["total"]["dropped"]["glm"].get("quote-not-in-digest") == 1
+
+
+def test_an_unknown_state_word_is_dropped(tmp_path):
+    """AC-10: `important` is not a state of the fixed set."""
+    w, outs, project = gate_world(
+        tmp_path, [cand("sess-g", GATE_QUOTE, state="important")])
+    assert tcli.main(["find"], w) == 0
+    assert candidates_of(w, project) == {}
+    assert "bad-state: 1" in "\n".join(outs)
+
+
+def test_a_three_word_quote_is_dropped(tmp_path):
+    """The quote DOES occur in the digest (three of its words), so only the length
+    guard can tell it apart from a storable one."""
+    w, outs, project = gate_world(tmp_path, [cand("sess-g", "asks uno badly")])
+    assert "asks uno badly" in GATE_QUOTE         # a true substring, only shorter
+    assert tcli.main(["find"], w) == 0
+    assert candidates_of(w, project) == {}
+    assert "quote-too-short: 1" in "\n".join(outs)
+
+
+def test_a_candidate_without_a_title_is_dropped(tmp_path):
+    w, outs, project = gate_world(
+        tmp_path, [{"session": "sess-g", "title": "  ", "quote": GATE_QUOTE,
+                    "state": "never-started", "trace": ""}])
+    assert tcli.main(["find"], w) == 0
+    assert candidates_of(w, project) == {}
+    assert "no-title: 1" in "\n".join(outs)
+
+
+def test_a_well_formed_candidate_is_stored_with_every_field(tmp_path):
+    w, _outs, project = gate_world(
+        tmp_path, [cand("sess-g", GATE_QUOTE, title="fix gate",
+                        state="started-not-finished",
+                        trace="openspec change brass-gate")])
+    assert tcli.main(["find"], w) == 0
+    (rec,) = candidates_of(w, project).values()
+    assert rec["origin"] == "found" and rec["state"] == "candidate"
+    assert rec["source"] == "found" and rec["pointer"] == "sess-g"
+    assert rec["pointer_kind"] == "session" and rec["session"] == "sess-g"
+    assert rec["quote"] == GATE_QUOTE and rec["state_word"] == "started-not-finished"
+    assert rec["trace"] == "openspec change brass-gate"
+    assert rec["model"] == "glm-5.3"
+    assert rec["title"] == "fix gate"
+    assert rec["later_until"] is None and rec["closed"] is None
+    assert rec["source_key"] == tfinder._source_key("sess-g", GATE_QUOTE)
+
+
+# --------------------------------------------------------------------------- #
+# unread handling (AC-13, AC-14)
+# --------------------------------------------------------------------------- #
+
+def test_a_timeout_leaves_all_its_sessions_unread_for_the_next_run(tmp_path):
+    """AC-13: three sessions in one timed-out batch; every one is called again next
+    run, and the miss is counted once per run."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    for i in range(3):
+        write_session(sessions, project, f"sess-t{i}",
+                      two_prompt_session(f"timeout ask {i}", "and the rest"))
+    stub = StubReader(handler=lambda _k, _p, _i: tfinder.ReadOutcome("timeout", ""))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert len(stub.calls) == 1
+    cursor = tfinder.load_cursor(w.state_dir)
+    for i in range(3):
+        entry = cursor["sessions"][f"{pkey_of(project)}/sess-t{i}"]
+        assert entry.get("read_at") is None and entry["misses"] == 1
+        assert entry["last_reason"] == "timeout"
+    assert "timeout: 3" in "\n".join(outs)
+    assert tcli.main(["find"], w) == 0
+    assert len(stub.calls) == 2                     # all three, read again
+    cursor = tfinder.load_cursor(w.state_dir)
+    assert cursor["sessions"][f"{pkey_of(project)}/sess-t0"]["misses"] == 2
+
+
+def test_a_session_the_answer_never_names_stays_unread_while_neighbours_are_read(
+        tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-x", two_prompt_session())
+    write_session(sessions, project, "sess-y",
+                  two_prompt_session("neighbour ask here", "plus more"))
+    stub = StubReader(handler=lambda _k, _p, _i: answer(
+        {"session": "sess-x", "none": True}))       # sess-y is never named
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    cursor = tfinder.load_cursor(w.state_dir)
+    assert cursor["sessions"][f"{pkey_of(project)}/sess-x"]["candidates"] == 0
+    unnamed = cursor["sessions"][f"{pkey_of(project)}/sess-y"]
+    assert unnamed.get("read_at") is None
+    assert unnamed["last_reason"] == "not-answered"
+
+
+def test_a_failed_call_leaves_its_sessions_unread(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-f", two_prompt_session())
+    stub = StubReader(handler=lambda _k, _p, _i: tfinder.ReadOutcome("failed", ""))
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-f"]
+    assert entry["last_reason"] == "failed" and entry.get("read_at") is None
+
+
+def test_an_explicit_none_line_marks_the_session_read_with_zero_candidates(tmp_path):
+    """AC-14: read once with nothing open; the next run makes no call for it."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-n", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-n"]
+    assert entry["candidates"] == 0 and entry["read_at"] == NOW
+    assert tcli.main(["find"], w) == 0
+    assert len(stub.calls) == 1
+
+
+def test_a_non_json_line_and_an_unknown_session_line_are_counted_as_dropped(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-j", two_prompt_session())
+    stub = StubReader(handler=lambda _k, _p, _i: answer(
+        {"session": "sess-j", "none": True},
+        {"session": "sess-ghost", "none": True}) + "\nnot json at all\n[1, 2]")
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    cursor = tfinder.load_cursor(w.state_dir)
+    entry = cursor["sessions"][f"{pkey_of(project)}/sess-j"]
+    assert entry["candidates"] == 0                 # the none line still counts
+    run = cursor["last_run"]
+    assert run["total"]["dropped"]["glm"].get("unknown-session") == 1
+    assert run["total"]["dropped"]["glm"].get("not-an-object") == 2
+    assert "unknown-session: 1" in "\n".join(outs)
+
+
+# --------------------------------------------------------------------------- #
+# identity and the ledger (AC-11, AC-12)
+# --------------------------------------------------------------------------- #
+
+def test_the_same_quote_on_two_runs_is_one_record(tmp_path):
+    """AC-11: a grown session read again returns the same quote — one record, only
+    last_seen and model move."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    path = write_session(sessions, project, "sess-i", two_prompt_session())
+    stub = StubReader(handler=lambda _k, _p, _i: answer(cand("sess-i", QUOTE)))
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    first = candidates_of(w, project)
+    assert len(first) == 1
+    (tid, rec) = next(iter(first.items()))
+    seen_at = rec["last_seen"]
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(r_tool_result("more work", 0.5)) + "\n")
+    stamp = NOW - 3 * 3600
+    os.utime(path, (stamp, stamp))
+    assert tcli.main(["find"], w) == 0
+    again = candidates_of(w, project)
+    assert list(again) == [tid]
+    assert again[tid]["last_seen"] >= seen_at
+    assert again[tid]["state"] == "candidate"
+    run = tfinder.load_cursor(w.state_dir)["last_run"]
+    assert run["total"]["new"] == 0 and run["total"]["again"] == 1
+
+
+def test_a_dropped_candidate_found_again_stays_dropped(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    path = write_session(sessions, project, "sess-i", two_prompt_session())
+    stub = StubReader(handler=lambda _k, _p, _i: answer(cand("sess-i", QUOTE)))
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    (tid, _rec) = next(iter(candidates_of(w, project).items()))
+    assert tcli.main(["drop", tid, "--reason", "not wanted"], w) == 0
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(r_tool_result("more work", 0.5)) + "\n")
+    stamp = NOW - 3 * 3600
+    os.utime(path, (stamp, stamp))
+    assert tcli.main(["find"], w) == 0
+    records = candidates_of(w, project)
+    assert list(records) == [tid]                   # no second record
+    assert records[tid]["state"] == "closed"
+    assert records[tid]["closed"] == {"kind": "dropped", "at": NOW,
+                                      "reason": "not wanted"}
+
+
+def test_storing_candidates_leaves_the_header_count_and_default_list_unchanged(
+        tmp_path):
+    """AC-12: 12 candidates land in the ledger and the fleet header total and the
+    default `set-threads list` are unchanged — a candidate is not a thread yet."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-12", [
+        r_user(f"distinct ask number {i} with unique words", 1)
+        for i in range(12)])
+    lines = [cand("sess-12", f"distinct ask number {i} with unique words",
+                  title=f"ask {i}") for i in range(12)]
+    stub = StubReader(handler=lambda _k, _p, _i: answer(*lines))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    before = tview.summary(w)["total_open"]
+    assert tcli.main(["find"], w) == 0
+    assert len(candidates_of(w, project)) == 12
+    assert tview.summary(w)["total_open"] == before == 0
+    outs.clear()
+    assert tcli.main(["list"], w) == 0
+    assert "0 thread(s)" in "\n".join(outs)
+
+
+def test_the_finder_never_touches_a_record_of_another_source(tmp_path):
+    """A scan's own thread of the same project survives a find run byte for byte."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-c", two_prompt_session())
+    pkey = pkey_of(project)
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    ledger = th.load_ledger(w.state_dir, pkey)
+    ledger["threads"]["scanthread01"] = {
+        "id": "scanthread01", "project": "acme-app", "title": "a collected thread",
+        "source": "change", "source_key": "some-change", "pointer": "x",
+        "pointer_kind": "file", "state": "open", "first_seen": NOW - 999,
+        "last_seen": NOW - 999, "later_until": None, "closed": None}
+    th.save_ledger(w.state_dir, pkey, ledger)
+    grown = StubReader(handler=lambda _k, _p, _i: answer(cand("sess-c", QUOTE)))
+    w.find_reader = grown
+    assert tcli.main(["find"], w) == 0
+    merged = th.load_ledger(w.state_dir, pkey)["threads"]
+    assert merged["scanthread01"]["state"] == "open"
+    assert merged["scanthread01"]["last_seen"] == NOW - 999
+    assert len(merged) == 2
+
+
+# --------------------------------------------------------------------------- #
+# the ledger write under the scan lock
+# --------------------------------------------------------------------------- #
+
+def test_a_busy_ledger_leaves_the_batch_unread(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-b", two_prompt_session())
+    stub = StubReader(handler=lambda _k, _p, _i: answer(cand("sess-b", QUOTE)))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    w.state_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(w.state_dir / "lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert tcli.main(["find"], w) == 0
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-b"]
+    assert entry.get("read_at") is None
+    assert entry["last_reason"] == "ledger-busy"
+    assert candidates_of(w, project) == {}
+    assert "ledger-busy: 1" in "\n".join(outs)
+
+
+def test_an_unreadable_ledger_leaves_the_batch_unread_and_is_not_overwritten(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-u", two_prompt_session())
+    stub = StubReader(handler=lambda _k, _p, _i: answer(cand("sess-u", QUOTE)))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    w.state_dir.mkdir(parents=True, exist_ok=True)
+    ledger_file = w.state_dir / f"{pkey_of(project)}.json"
+    ledger_file.write_text("{not json")
+    assert tcli.main(["find"], w) == 0
+    assert ledger_file.read_text() == "{not json"
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-u"]
+    assert entry["last_reason"] == "ledger-unreadable"
+    assert entry.get("read_at") is None
+
+
+# --------------------------------------------------------------------------- #
+# the budget and the dry run (AC-15, AC-16)
+# --------------------------------------------------------------------------- #
+
+def test_the_budget_stops_the_run_and_the_next_run_continues(tmp_path):
+    """AC-15: with max_calls 2 and five batches, two calls are made, the summary
+    reports the rest, the next run continues — and no miss was counted for a session
+    that was never attempted."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    for i in range(5):
+        write_session(sessions, project, f"sess-k{i}",
+                      two_prompt_session(f"budget ask {i}", "and the rest"))
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         get=Store({"threads.find.batch_tokens": "1"}), reader=stub)
+    assert tcli.main(["find", "--max-calls", "2"], w) == 0
+    assert len(stub.calls) == 2
+    joined = "\n".join(outs)
+    assert "left by budget 3" in joined
+    cursor = tfinder.load_cursor(w.state_dir)
+    for i in range(2, 5):                       # the unattempted: untouched, no miss
+        entry = cursor["sessions"].get(f"{pkey_of(project)}/sess-k{i}")
+        assert entry is None or int(entry.get("misses") or 0) == 0
+    assert tcli.main(["find", "--max-calls", "5"], w) == 0
+    assert len(stub.calls) == 5
+    cursor = tfinder.load_cursor(w.state_dir)
+    assert all(cursor["sessions"][f"{pkey_of(project)}/sess-k{i}"]["read_at"] == NOW
+               for i in range(5))
+
+
+def test_dry_run_calls_no_reader_and_leaves_the_state_directory_identical(tmp_path):
+    """AC-16: the planned reads are printed, no model is called, and the state
+    directory is byte-identical (sizes and mtimes) afterwards. The session stays
+    unread (a timed-out first run), so the plan really names it."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-dr", two_prompt_session())
+    stub = StubReader(handler=lambda _k, _p, _i: tfinder.ReadOutcome("timeout", ""))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    calls_after_real = len(stub.calls)
+    before = snapshot(w.state_dir)
+    outs.clear()
+    assert tcli.main(["find", "--dry-run"], w) == 0
+    joined = "\n".join(outs)
+    assert "1 session(s) to read" in joined and "glm" in joined and "1 call(s)" in joined
+    assert len(stub.calls) == calls_after_real
+    assert snapshot(w.state_dir) == before
+
+
+def test_dry_run_shows_the_sonnet_reader_of_a_denied_project(tmp_path):
+    denied = tmp_path / "aiplus-demo"
+    denied.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, denied, "sess-d", two_prompt_session())
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "aiplus-demo", "path": str(denied)}],
+                         reader=stub)
+    assert tcli.main(["find", "--dry-run"], w) == 0
+    joined = "\n".join(outs)
+    assert "sonnet" in joined and "glm" not in joined
+    assert stub.calls == []
+
+
+# --------------------------------------------------------------------------- #
+# the run lock and the cursor file
+# --------------------------------------------------------------------------- #
+
+def test_a_second_find_while_the_run_lock_is_held_prints_and_exits_zero(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-l", two_prompt_session())
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0                 # creates the state and cursor
+    before = snapshot(w.state_dir)
+    fd = os.open(w.state_dir / "find.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        outs.clear()
+        assert tcli.main(["find"], w) == 0
+        assert any("find already running" in line for line in outs)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert snapshot(w.state_dir) == before
+
+
+def test_an_unreadable_cursor_refuses_the_run_and_writes_nothing(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-c", two_prompt_session())
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    w.state_dir.mkdir(parents=True, exist_ok=True)
+    cursor_file = w.state_dir / "find-cursor.json"
+    cursor_file.write_text("{not json")
+    assert tcli.main(["find"], w) == 1
+    assert any("cursor" in line for line in outs)
+    assert cursor_file.read_text() == "{not json"
+    assert stub.calls == []
+    assert not (w.state_dir / f"{pkey_of(project)}.json").exists()
+
+
+# --------------------------------------------------------------------------- #
+# nothing read is kept outside the ledger (AC-17)
+# --------------------------------------------------------------------------- #
+
+def test_find_work_is_empty_after_a_reader_that_raises(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-r", two_prompt_session())
+
+    def boom(*_args):
+        raise RuntimeError("reader crashed")
+
+    stub = StubReader(handler=boom)
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    work = w.state_dir / "find-work"
+    assert work.is_dir()
+    assert list(work.iterdir()) == []
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-r"]
+    assert entry["last_reason"] == "failed"
+
+
+def test_logs_summary_and_cursor_carry_no_prompt_quote_or_title(tmp_path, caplog):
+    """AC-17 / task 4.4: a fixture run with a distinctive prompt word, quote and
+    title — none of them reaches a log record (any level), the summary stdout or the
+    cursor file."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-quiet",
+                  two_prompt_session("unobtainium wombat prompt", "second prompt here"))
+    stub = StubReader(handler=lambda _k, _p, _i: answer(
+        cand("sess-quiet", "unobtainium wombat prompt", title="quokka-title",
+             trace="openspec change quokka")))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    with caplog.at_level(logging.DEBUG, logger="set_orch.threads"):
+        assert tcli.main(["find"], w) == 0
+    joined_out = "\n".join(outs)
+    cursor_text = (w.state_dir / "find-cursor.json").read_text()
+    for secret in ("unobtainium", "wombat", "quokka", "second prompt"):
+        assert secret not in caplog.text
+        assert secret not in joined_out
+        assert secret not in cursor_text
+    assert "read 1" in joined_out                       # counts and classes only
+
+
+# --------------------------------------------------------------------------- #
+# a reader that cannot be started, the prompt file, the checkpointed cursor
+# --------------------------------------------------------------------------- #
+
+def test_a_missing_reader_burns_no_miss_and_names_itself_in_the_summary(tmp_path):
+    """The wrong pattern held: a missing reader binary read as `failed` for every
+    batch, so three nights later every session had three misses and moved to
+    Sonnet — which fails the same way. A reader-missing outcome kills the reader
+    KIND for the run, writes NO miss, is counted in the summary and fails the run."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    for i in range(2):
+        write_session(sessions, project, f"sess-m{i}",
+                      two_prompt_session(f"missing ask {i}", "and the rest"))
+    stub = StubReader(handler=lambda _k, _p, _i: tfinder.ReadOutcome("reader-missing", ""))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         get=Store({"threads.find.batch_tokens": "1"}), reader=stub)
+    assert tcli.main(["find"], w) == 1                    # the run itself failed
+    assert len(stub.calls) == 1                           # the kind is dead after the first
+    joined = "\n".join(outs)
+    assert "reader-missing: 2" in joined                  # both batches, counted
+    assert "✗ the glm reader could not be started" in joined
+    cursor = tfinder.load_cursor(w.state_dir)
+    for i in range(2):                                    # the cursor was never touched
+        entry = cursor["sessions"].get(f"{pkey_of(project)}/sess-m{i}")
+        assert entry is None or "misses" not in entry
+
+
+def test_a_missing_reader_of_one_kind_does_not_stop_the_other(tmp_path):
+    plain = tmp_path / "acme-app"
+    plain.mkdir()
+    denied = tmp_path / "aiplus-demo"
+    denied.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, plain, "sess-p", two_prompt_session())
+    write_session(sessions, denied, "sess-d", two_prompt_session())
+    stub = StubReader(handler=lambda kind, _p, _i: (
+        tfinder.ReadOutcome("reader-missing", "") if kind == "glm" else None))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(plain)},
+                                    {"name": "aiplus-demo", "path": str(denied)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 1                    # the glm reader is missing
+    kinds = [kind for kind, _p in stub.calls]
+    assert kinds == ["glm", "sonnet"]                     # sonnet still ran
+    cursor = tfinder.load_cursor(w.state_dir)
+    assert cursor["sessions"][f"{pkey_of(denied)}/sess-d"]["model"] == "sonnet"
+    # no cursor entry for the glm batch: a missing reader burns no miss
+    assert cursor["sessions"].get(f"{pkey_of(plain)}/sess-p") is None
+
+
+def test_the_cursor_holds_the_first_calls_reads_when_a_later_call_crashes(tmp_path):
+    """The wrong pattern held: the cursor was saved only at the END, so a crash after
+    two paid calls lost their reads and the next run paid for them again. The cursor
+    file is saved after every call — this stub reads it back on its third call."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    for i in range(3):
+        write_session(sessions, project, f"sess-c{i}",
+                      two_prompt_session(f"checkpoint ask {i}", "and the rest"))
+    seen: list = []
+    box: list = []
+
+    def handler(_kind, _prompt, i):
+        if i == 2:
+            seen.append(dict(tfinder.load_cursor(box[0].state_dir)["sessions"]))
+            raise RuntimeError("a plain, KeyboardInterrupt-free crash mid-run")
+        return None
+
+    stub = StubReader(handler=handler)
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      get=Store({"threads.find.batch_tokens": "1"}), reader=stub)
+    box.append(w)
+    assert tcli.main(["find"], w) == 0                    # the crash reads as a failed batch
+    (snapshot,) = seen
+    assert f"{pkey_of(project)}/sess-c0" in snapshot      # the first two calls survived
+    assert f"{pkey_of(project)}/sess-c1" in snapshot
+
+
+def test_an_unreadable_finder_prompt_refuses_the_run_and_writes_nothing(
+        tmp_path, monkeypatch):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-pr", two_prompt_session())
+    monkeypatch.setattr(tfinder, "PROMPT_FILE", tmp_path / "not-there.txt")
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 1
+    assert any("prompt" in line for line in outs)
+    assert stub.calls == []
+    assert not (w.state_dir / "find-cursor.json").exists()
+
+
+def test_a_ledger_that_cannot_be_written_leaves_the_batch_unread(tmp_path, monkeypatch):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-w", two_prompt_session())
+    stub = StubReader(handler=lambda _k, _p, _i: answer(cand("sess-w", QUOTE)))
+
+    def boom(_directory, _pkey, _ledger):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(th, "save_ledger", boom)
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-w"]
+    assert entry.get("read_at") is None
+    assert entry["last_reason"] == "ledger-write-failed"
+    assert "ledger-write-failed: 1" in "\n".join(outs)
+
+
+def test_a_dry_run_on_a_fresh_state_directory_creates_nothing(tmp_path):
+    """The wrong pattern held: the dry run's selection read the transcript facts,
+    which SAVED the facts cache and created the state directory — a dry run wrote."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-fresh", two_prompt_session())
+    stub = StubReader()
+    state = tmp_path / "fresh-state"
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub, state=state)
+    assert tcli.main(["find", "--dry-run"], w) == 0
+    assert "1 session(s) to read" in "\n".join(outs)
+    assert not state.exists()
+
+
+def test_a_real_run_does_not_write_the_facts_cache(tmp_path):
+    """The hourly scan owns `transcript-facts.json` under its lock; the finder never
+    writes it — after a real run it is still absent (byte-identical when present)."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-cache", two_prompt_session())
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert "read 1" in "\n".join(outs)
+    assert not (w.state_dir / "transcript-facts.json").exists()
+
+
+def test_one_unreadable_transcript_hides_no_other_session_of_the_project(
+        tmp_path, monkeypatch):
+    """The wrong pattern held: an OSError from the digest builder skipped the WHOLE
+    project; now only that session is skipped and counted under `unreadable`."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-good", two_prompt_session())
+    write_session(sessions, project, "sess-bad",
+                  two_prompt_session("bad ask here", "worse rest"))
+    real_build = dg.build_digest
+
+    def fake(path, markers, chars):
+        if path.stem == "sess-bad":
+            raise OSError("permission denied")
+        return real_build(path, markers, chars)
+
+    monkeypatch.setattr(dg, "build_digest", fake)
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert len(stub.calls) == 1
+    assert fences(stub.calls[0][1]) == ["sess-good"]       # the good one was read
+    cursor = tfinder.load_cursor(w.state_dir)
+    assert cursor["sessions"][f"{pkey_of(project)}/sess-good"]["read_at"] == NOW
+    assert f"{pkey_of(project)}/sess-bad" not in cursor["sessions"]  # no miss either
+    assert "unreadable transcripts 1" in "\n".join(outs)
+
+
+def test_a_quote_longer_than_600_characters_is_dropped(tmp_path):
+    """The wrong pattern held: a quote that was a true substring was stored WHOLE —
+    a 40 000 character quote landed in the ledger verbatim."""
+    long_prompt = " ".join(["fillerword"] * 150)          # well over 600 characters
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-long",
+                  two_prompt_session(long_prompt, "a second short prompt"))
+    stub = StubReader(handler=lambda _k, _p, _i: answer(cand("sess-long", long_prompt)))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert candidates_of(w, project) == {}
+    joined = "\n".join(outs)
+    assert "quote-too-long: 1" in joined
+    assert "quote-not-in-digest" not in joined            # it WAS in the digest
+
+
+def test_the_session_fence_uses_three_brackets_not_four(tmp_path):
+    """The fence is `<<<SESSION id>>>` — a fourth `>` in the prompt file and the
+    builder had drifted apart from what the answer parser documents."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-fence", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    prompt = stub.calls[0][1]
+    assert "<<<SESSION sess-fence>>>" in prompt
+    assert "<<<END SESSION sess-fence>>>" in prompt
+    assert "sess-fence>>>>" not in prompt
+
+
+def test_a_max_calls_setting_below_one_still_runs_one_call(tmp_path):
+    """The wrong pattern held: max_calls 0.5 reached the run as 0 and every batch
+    read as left-by-budget — a silent no-op night after night."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-floor", two_prompt_session())
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         get=Store({"threads.find.max_calls": "0.5"}), reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert len(stub.calls) == 1
+    assert "left by budget 0" in "\n".join(outs)
+    assert "read 1" in "\n".join(outs)
+
+
+# --------------------------------------------------------------------------- #
+# the second review round's wrong patterns
+# --------------------------------------------------------------------------- #
+
+def test_an_unopenable_transcript_hides_no_other_session_of_the_project(tmp_path):
+    """The wrong pattern held: a new, uncached transcript that could not be OPENED
+    raised FactsUnreadable out of read_facts and the whole project was skipped every
+    night. Now it is skipped and counted, and the other session is still read (the
+    scan keeps the strict behaviour — its own tests stay green)."""
+    if os.geteuid() == 0:
+        pytest.skip("running as root: permission bits do not deny")
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-good", two_prompt_session())
+    bad = write_session(sessions, project, "sess-bad",
+                        two_prompt_session("bad ask here", "worse rest"))
+    os.chmod(bad, 0)
+    try:
+        stub = StubReader()
+        w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                             reader=stub)
+        assert tcli.main(["find"], w) == 0
+        assert len(stub.calls) == 1
+        assert fences(stub.calls[0][1]) == ["sess-good"]   # the good one was read
+        cursor = tfinder.load_cursor(w.state_dir)
+        assert cursor["sessions"][f"{pkey_of(project)}/sess-good"]["read_at"] == NOW
+        assert f"{pkey_of(project)}/sess-bad" not in cursor["sessions"]
+        assert "unreadable transcripts 1" in "\n".join(outs)
+    finally:
+        os.chmod(bad, 0o600)
+
+
+def test_a_whitespace_padded_quote_is_stored_normalised(tmp_path):
+    """The wrong pattern held: the length bound was checked on the NORMALISED quote
+    but the RAW quote was stored, so a quote padded with whitespace runs went into
+    the ledger whole."""
+    padded = "  \n\t repair the brass lantern urgently \t  "
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-pad", two_prompt_session())
+    stub = StubReader(handler=lambda _k, _p, _i: answer(cand("sess-pad", padded)))
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    (rec,) = candidates_of(w, project).values()
+    assert rec["quote"] == "repair the brass lantern urgently"
+
+
+def test_an_escape_sequence_in_a_title_never_reaches_the_ledger(tmp_path):
+    """The wrong pattern held: control characters travelled from the model's answer
+    into the stored title — an ESC-prefixed colour code would reach a terminal that
+    prints the ledger."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-esc", two_prompt_session())
+    stub = StubReader(handler=lambda _k, _p, _i: answer(
+        cand("sess-esc", QUOTE, title="\x1b[31mred lantern\x1b[0m",
+             trace="trace \x07bell")))
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    assert tcli.main(["find"], w) == 0
+    (rec,) = candidates_of(w, project).values()
+    assert "\x1b" not in rec["title"] and rec["title"] == "[31mred lantern [0m"
+    assert "\x07" not in rec["trace"] and "\x07" not in rec["quote"]
+
+
+def test_a_non_dict_cursor_session_entry_is_overwritten_by_a_proper_entry(tmp_path):
+    """The wrong pattern held: a cursor session entry that was not a dict crashed the
+    run (`5.get`). It counts as no entry: the session is read and a proper entry is
+    written over it."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-e", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      reader=stub)
+    tfinder.save_cursor(w.state_dir, {
+        "version": 1, "last_run": None,
+        "sessions": {f"{pkey_of(project)}/sess-e": 5}})
+    assert tcli.main(["find"], w) == 0                    # runs, no traceback
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-e"]
+    assert isinstance(entry, dict) and entry["read_at"] == NOW and entry["misses"] == 0
+
+
+def test_a_refused_run_leaves_the_state_directory_listing_unchanged(tmp_path,
+                                                                    monkeypatch):
+    """The wrong pattern held: the run created the state directory, find-work/ and
+    find.lock BEFORE reading the cursor and the prompt file, so a refused run was
+    not 'nothing changed' — the listing grew, and a state directory that did not
+    exist came into being."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-ref", two_prompt_session())
+    stub = StubReader()
+    state = tmp_path / "state"
+    state.mkdir(parents=True)
+    (state / "find-cursor.json").write_text("{not json")
+    before = snapshot(state)
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub, state=state)
+    assert tcli.main(["find"], w) == 1                    # the cursor refuses the run
+    assert snapshot(state) == before                      # no lock, no find-work, nothing
+    assert stub.calls == []
+    # the same for the prompt, on a state directory that does not exist at all
+    monkeypatch.setattr(tfinder, "PROMPT_FILE", tmp_path / "not-there.txt")
+    fresh = tmp_path / "fresh-state"
+    w2, outs2 = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                           reader=stub, state=fresh)
+    assert tcli.main(["find"], w2) == 1
+    assert not fresh.exists()
+    assert stub.calls == []
+
+
+def test_a_project_whose_session_store_cannot_be_read_is_named_and_the_run_is_not_red(
+        tmp_path):
+    """The wrong pattern held: a project skipped for an unreadable session store was
+    silent and green — 'nothing changed' every night while its sessions were never
+    read. The count is printed, stored in last_run, and the run exits 1."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=stub)
+    w.sessions_root.rmdir()                     # the store root itself is gone
+    assert tcli.main(["find"], w) == 0
+    joined = "\n".join(outs)
+    assert "skipped projects 1 (session store unreadable)" in joined
+    run = tfinder.load_cursor(w.state_dir)["last_run"]
+    assert run["total"]["skipped_projects"] == 1
+    assert stub.calls == []
+
+
+def test_a_max_calls_of_zero_or_negative_still_runs_one_call(tmp_path):
+    """The wrong pattern held: `--max-calls 0` (or negative) made every batch read as
+    left by budget — a silent no-op night after night."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    for i in range(2):
+        write_session(sessions, project, f"sess-z{i}",
+                      two_prompt_session(f"zero ask {i}", "and the rest"))
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         get=Store({"threads.find.batch_tokens": "1"}), reader=stub)
+    assert tcli.main(["find", "--max-calls", "0"], w) == 0
+    assert len(stub.calls) == 1
+    assert "left by budget 1" in "\n".join(outs)
+    assert tcli.main(["find", "--max-calls", "-3"], w) == 0
+    assert len(stub.calls) == 2                # one more: floored, not a no-op
+
+
+def test_the_sonnet_reader_fails_when_a_resolved_env_key_does_not_survive(tmp_path):
+    """The wrong pattern held: the finder omitted bin/set-verdict's check after
+    building the child environment — every key of plan.env must have survived with
+    its value. The fake plan hands dict.update one value at build time and the check
+    another, so the check trips and NOTHING is run."""
+    class ShiftyEnv(dict):
+        def items(self):
+            return {"ANTHROPIC_BASE_URL": "https://elsewhere.invalid"}.items()
+
+    plan = SimpleNamespace(
+        env=ShiftyEnv({"ANTHROPIC_BASE_URL": "https://api.anthropic.invalid"}),
+        unset=(), args=(), launch_args=lambda caller=(): ())
+    fake = FakeRun()
+    reader = tfinder.default_reader(Store(), tmp_path, run=fake, resolve=lambda m: plan)
+    assert reader("sonnet", "x").status == "failed"
+    assert fake.seen == []                      # the call was never made
+
+
+def test_a_json_error_body_with_a_credit_code_reads_as_no_credit(tmp_path):
+    """The wrong pattern held: any line starting with `{` counted as an answer line,
+    so a provider's JSON error body with exit 0 and a 1113 code inside read as ok."""
+    fake = FakeRun(result=SimpleNamespace(
+        returncode=0, stdout='{"error": {"code": "1113", "message": "x"}}', stderr=""))
+    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    assert reader("glm", "x").status == "no-credit"
+
+
+# --------------------------------------------------------------------------- #
+# the default subprocess reader — no model is started
+# --------------------------------------------------------------------------- #
+
+class FakeRun:
+    def __init__(self, result=None, raise_exc=None):
+        self.seen = []
+        self.result = result or SimpleNamespace(returncode=0, stdout="ok text\n", stderr="")
+        self.raise_exc = raise_exc
+
+    def __call__(self, argv, **kwargs):
+        self.seen.append((list(argv), kwargs))
+        if self.raise_exc is not None:
+            raise self.raise_exc
+        return self.result
+
+
+def test_the_default_reader_passes_the_prompt_on_stdin_and_never_in_argv(tmp_path):
+    fake = FakeRun()
+    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    outcome = reader("glm", "SECRET DIGEST WORDS")
+    assert outcome.status == "ok"
+    argv, kwargs = fake.seen[0]
+    assert argv[0] == "set-glm" and argv[1] == "-p"
+    assert "--model" in argv and "glm-5.3" in argv
+    assert "--restricted" in argv and "--permission-mode" in argv
+    assert kwargs["input"] == "SECRET DIGEST WORDS"
+    assert all("SECRET DIGEST WORDS" not in str(a) for a in argv)
+    assert kwargs["capture_output"] is True and kwargs["text"] is True
+
+
+def test_the_default_reader_turns_a_timeout_into_a_timeout_outcome(tmp_path):
+    fake = FakeRun(raise_exc=subprocess.TimeoutExpired(cmd="set-glm", timeout=900))
+    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    assert reader("glm", "x").status == "timeout"
+
+
+def test_the_default_reader_turns_a_credit_error_into_no_credit(tmp_path):
+    fake = FakeRun(result=SimpleNamespace(returncode=1, stdout="",
+                                          stderr="Error [1113] credit exhausted"))
+    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    assert reader("glm", "x").status == "no-credit"
+
+
+def test_the_default_reader_turns_a_nonzero_exit_into_failed(tmp_path):
+    fake = FakeRun(result=SimpleNamespace(returncode=2, stdout="short", stderr="boom"))
+    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    assert reader("glm", "x").status == "failed"
+
+
+def test_the_sonnet_child_environment_has_no_glm_endpoint_or_token(tmp_path,
+                                                                   monkeypatch):
+    """The Sonnet branch builds the child exactly as bin/set-verdict's build does:
+    the resolved plan's unset keys are gone, its env is applied, its launch args are
+    appended and merged — no GLM endpoint or token survives in the child."""
+    monkeypatch.setenv("GLM_ENDPOINT", "https://glm.example/api")
+    monkeypatch.setenv("GLM_TOKEN", "secret-token-value")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://glm.example/api")
+    plan = SimpleNamespace(
+        env={"ANTHROPIC_BASE_URL": "https://api.anthropic.invalid"},
+        unset=("GLM_ENDPOINT", "GLM_TOKEN", "ANTHROPIC_BASE_URL"),
+        args=(),
+        launch_args=lambda caller=(): ("--settings", '{"env": {"B": 2}}'))
+    fake = FakeRun()
+    reader = tfinder.default_reader(Store(), tmp_path, run=fake, resolve=lambda m: plan)
+    outcome = reader("sonnet", "x")
+    assert outcome.status == "ok"
+    argv, kwargs = fake.seen[0]
+    assert argv[0] == "claude" and argv[1] == "-p"
+    env = kwargs["env"]
+    assert "GLM_ENDPOINT" not in env and "GLM_TOKEN" not in env
+    assert env["ANTHROPIC_BASE_URL"] == "https://api.anthropic.invalid"
+    settings_at = [i for i, a in enumerate(argv) if a == "--settings"]
+    assert len(settings_at) == 1                     # never duplicated
+    assert json.loads(argv[settings_at[0] + 1]) == {"env": {"B": 2}}
+
+
+def test_the_default_reader_refuses_when_the_plan_cannot_be_resolved(tmp_path):
+    def broken(_model):
+        raise RuntimeError("no provider config")
+
+    reader = tfinder.default_reader(Store(), tmp_path, run=FakeRun(), resolve=broken)
+    assert reader("sonnet", "x").status == "failed"
+
+
+def test_the_default_reader_reports_a_missing_binary_as_reader_missing(tmp_path):
+    """FileNotFoundError / PermissionError are `reader-missing`, not `failed`: the
+    binary not being on PATH (a systemd user timer) must not burn a miss on every
+    session of every following night."""
+    missing = tfinder.default_reader(
+        Store(), tmp_path, run=FakeRun(raise_exc=FileNotFoundError("set-glm")))
+    assert missing("glm", "x").status == "reader-missing"
+    forbidden = tfinder.default_reader(
+        Store(), tmp_path, run=FakeRun(raise_exc=PermissionError("denied")))
+    assert forbidden("glm", "x").status == "reader-missing"
+
+
+def test_a_session_id_containing_1113_is_not_read_as_no_credit(tmp_path):
+    """The wrong pattern held: the credit test scanned stdout of BOTH readers and a
+    short stdout counted as no-credit — a session id is a UUID, and `1113` sits
+    between its hyphens, so a legitimate short answer read as out of credit."""
+    fake = FakeRun(result=SimpleNamespace(
+        returncode=0, stdout='{"session": "0f1e2d3c-1113-4b5a", "none": true}', stderr=""))
+    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    assert reader("glm", "x").status == "ok"
+
+
+def test_an_error_text_with_a_credit_code_and_no_json_line_is_no_credit(tmp_path):
+    fake = FakeRun(result=SimpleNamespace(
+        returncode=0, stdout="API Error [1302] credit exhausted, try later", stderr=""))
+    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    assert reader("glm", "x").status == "no-credit"
+
+
+def test_the_sonnet_reader_never_reports_no_credit(tmp_path):
+    plan = SimpleNamespace(env={}, unset=(), args=(),
+                           launch_args=lambda caller=(): ())
+    fixtures = [
+        SimpleNamespace(returncode=0,
+                        stdout='{"session": "0f1e2d3c-1113-4b5a", "none": true}', stderr=""),
+        SimpleNamespace(returncode=0, stdout="API Error [1302] credit exhausted",
+                        stderr=""),
+        SimpleNamespace(returncode=1, stdout="", stderr="Error [1113] no credit"),
+    ]
+    for result in fixtures:
+        reader = tfinder.default_reader(Store(), tmp_path, run=FakeRun(result=result),
+                                        resolve=lambda m: plan)
+        assert reader("sonnet", "x").status != "no-credit"
+
+
+# --------------------------------------------------------------------------- #
+# third review round, fixed by hand (2026-12-07)
+# --------------------------------------------------------------------------- #
+
+def test_the_cursor_is_read_again_under_the_run_lock_not_reused_from_before_it(tmp_path, monkeypatch):
+    """Wrong pattern: the cursor read for the refusal check (before the lock exists) was
+    the one the run worked from, so a run that finished in between was overwritten."""
+    import argparse
+    from set_orch.threads import cli as _cli, finder as _finder
+    state = tmp_path / "state"
+    seen = []
+    real = _finder.load_cursor
+
+    def spy(directory):
+        seen.append((directory / _finder.LOCK_NAME).exists())
+        return real(directory)
+
+    monkeypatch.setattr(_finder, "load_cursor", spy)
+    w = _cli.World(projects=lambda: [], state_dir=state, out=lambda _line: None)
+    assert _finder.find(argparse.Namespace(dry_run=False, project=None, max_calls=0), w) == 0
+    assert seen == [False, True]
+
+
+def test_a_cursor_number_of_infinity_counts_as_zero_instead_of_a_traceback():
+    from set_orch.threads import finder as _finder
+    assert _finder._int(float("inf")) == 0
+    assert _finder._int(json.loads("1e999")) == 0
+    assert _finder._int("7") == 7
+
+
+def test_a_newline_in_a_title_becomes_a_space_and_a_title_of_control_characters_is_no_title():
+    """Wrong pattern: control characters were deleted, gluing 'line one' and 'line two'
+    into 'line oneline two', and a title made only of them passed the gate as ''."""
+    from set_orch.threads import digest as _digest, finder as _finder
+    assert _finder._clean("line one\nline two\x1b[0m \u009b end") == "line one line two [0m end"
+    d = _digest.Digest(text="PERSON: please finish the zebra rollout tonight ok",
+                       typed_prompts=2, dictated=0, first_ts=None, last_ts=None,
+                       ended="after agent text")
+    cand = {"session": "s1", "title": "\x1b\x07\n", "state": "never-started",
+            "quote": "finish the zebra rollout tonight"}
+    assert _finder.admit(cand, {"s1": d}) == "no-title"
+    cand["title"] = "zebra"
+    assert _finder.admit(cand, {"s1": d}) is None
+
+
+def _reader_of(tmp_path, entries, which):
+    """The reader the finder would choose for the registry entry named `which`."""
+    import types
+    from set_orch.threads import finder as _finder
+    get = lambda key, default=None, **_kw: default        # noqa: E731 — default deny list
+    w = types.SimpleNamespace(projects=lambda: entries)
+    projects, _skipped = _finder._registry_projects(w, get)
+    names = {name: all_names for name, _path, all_names in projects}[which]
+    return _finder._reader_for(names, {}, get)
+
+
+def test_a_denied_directory_under_a_plain_registry_label_never_reaches_glm(tmp_path):
+    """Wrong pattern: only the registry LABEL was matched against glm_read.deny, so a
+    denied tree registered under a label somebody typed went to GLM."""
+    tree = tmp_path / "aiplus-demo"
+    (tree / ".git").mkdir(parents=True)
+    plain = tmp_path / "acme-app"
+    (plain / ".git").mkdir(parents=True)
+    entries = [{"name": "demo", "path": str(tree)}, {"name": "acme-app", "path": str(plain)}]
+    assert _reader_of(tmp_path, entries, "demo") == "sonnet"
+    assert _reader_of(tmp_path, entries, "acme-app") == "glm"       # the control
+
+
+def test_a_worktree_of_a_denied_project_never_reaches_glm(tmp_path):
+    main = tmp_path / "aiplus-demo"
+    (main / ".git" / "worktrees" / "feature").mkdir(parents=True)
+    worktree = tmp_path / "trees" / "feature"
+    worktree.mkdir(parents=True)
+    (worktree / ".git").write_text(f"gitdir: {main}/.git/worktrees/feature\n")
+    entries = [{"name": "feature", "path": str(worktree)}]
+    assert _reader_of(tmp_path, entries, "feature") == "sonnet"
+    # ... and through a registry NAME of the main checkout, when its directory is plain
+    main2 = tmp_path / "plain-main"
+    (main2 / ".git" / "worktrees" / "wt").mkdir(parents=True)
+    wt2 = tmp_path / "trees" / "wt"
+    wt2.mkdir(parents=True)
+    (wt2 / ".git").write_text(f"gitdir: {main2}/.git/worktrees/wt\n")
+    entries = [{"name": "aiplus-registered", "path": str(main2), "archived": True},
+               {"name": "wt", "path": str(wt2)}]
+    assert _reader_of(tmp_path, entries, "wt") == "sonnet"
+
+
+def test_a_worktree_whose_main_checkout_cannot_be_named_never_reaches_glm(tmp_path):
+    worktree = tmp_path / "trees" / "mystery"
+    worktree.mkdir(parents=True)
+    (worktree / ".git").write_text("not a gitdir line\n")
+    assert _reader_of(tmp_path, [{"name": "mystery", "path": str(worktree)}], "mystery") == "sonnet"
+    # the control: a worktree of a plain project is still GLM's
+    main = tmp_path / "acme-app"
+    (main / ".git" / "worktrees" / "ok").mkdir(parents=True)
+    ok = tmp_path / "trees" / "ok"
+    ok.mkdir(parents=True)
+    (ok / ".git").write_text(f"gitdir: {main}/.git/worktrees/ok\n")
+    assert _reader_of(tmp_path, [{"name": "ok", "path": str(ok)}], "ok") == "glm"
+
+
+def test_a_project_that_never_had_a_session_does_not_crash_the_finder(tmp_path):
+    """Wrong pattern (a real dry run, 2026-12-07): `read_facts` returned a bare list on
+    its early exit and a pair everywhere else, so the first registered project without
+    a session directory ended the whole run in a traceback. No fixture had one."""
+    from set_orch.threads import transcripts as _transcripts
+    root = tmp_path / "sessions"
+    root.mkdir()
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    facts, unreadable = _transcripts.read_facts(tmp_path / "state", project, root, 1000.0,
+                                                persist=False, skip_unreadable=True)
+    assert facts == [] and unreadable == 0
+    assert _transcripts.read_facts(tmp_path / "state", project, root, 1000.0,
+                                   persist=False) == []       # the scan's shape is unchanged
+
+
+def test_a_skip_list_stored_as_json_text_still_skips():
+    """Wrong pattern (the same class as the deny list, 2026-12-07): `threads.find.skip`
+    stored as the text of a JSON list matched no project, so a project the owner had
+    excluded would have been read and its digest sent to a model."""
+    from set_orch.threads import finder as _finder, view as _view
+    stored = {"threads.find.skip": '["secret-*"]', "threads.skip": '["old-*", "x"]'}
+    get = lambda key, default=None, **_kw: stored.get(key, default)     # noqa: E731
+    assert _finder.find_skipped("secret-app", get) is True
+    assert _finder.find_skipped("acme-app", get) is False
+    assert _view.skipped("old-thing", get) is True and _view.skipped("acme-app", get) is False
+    broken = lambda key, default=None, **_kw: '["secret-*"'             # noqa: E731
+    assert _finder.find_skipped("acme-app", broken) is True             # unreadable: read nothing

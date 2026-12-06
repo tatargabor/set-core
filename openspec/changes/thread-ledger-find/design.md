@@ -129,6 +129,36 @@ writing the implementation brief, each for a stated reason:
   directory, with session persistence off, so a headless run leaves no transcript that holds a
   digest and loads no project's instructions.
 
+**D14 — What three review rounds and one own read changed (2026-12-06/07).** GLM-5.3 wrote the
+finder from a brief; Sonnet reviewed each round (12, 13 and 16 findings, one critical in the
+first), and the owner asked for a strong-model read before anything was committed. What that
+changed in the design, each because of a measured or read defect:
+
+- The deny decision consults every name a tree goes by, not the one registry label the walk
+  kept: all registry names of the path, the directory name, and for a worktree the main
+  checkout's names. The first draft sent a denied project to GLM when it was also registered
+  under a plain name. Known blindness: a separate clone under plain names.
+- Out-of-credit is recognised only on the GLM reader, and only when the call failed or gave no
+  answer line. The provider's codes are four-digit numbers, a session id is a UUID with
+  four-digit groups, and a short correct answer read as "out of credit" — for Sonnet too.
+- A reader whose program cannot be started is its own outcome. Counted as an ordinary failure
+  it gave every session a miss a night, and after three nights moved the whole backlog to
+  Sonnet, which failed the same way. The find timer's unit also carries the installing
+  shell's `PATH`.
+- A project whose session store cannot be read is named in the summary and in `status` and
+  does not fail the run: a registry entry whose folder is gone reads that way every night, and
+  a unit that is always red hides the night that matters.
+- The cursor is saved after every call and read again under the run lock; the finder never
+  writes the transcript-facts cache (the hourly scan owns it under its own lock).
+- A stored title, quote and trace have control characters replaced by a space; a quote is
+  stored whitespace-normalised and is refused above 600 characters.
+- Commit detection: quoted spans and shell comments are blanked before the command-position
+  test; only git options known to take an argument consume one; the subject is searched inside
+  the commit's own command; a heredoc message gives its first line. Known blindness:
+  `bash -c 'git commit …'`, and a heredoc opener inside a comment.
+- A candidate cannot be postponed with `later` (it would reach the header after its date); it
+  can only be dropped.
+
 ## Risks / Trade-offs
 
 - [GLM invents an item] → the quote rule; the item is dropped and counted.

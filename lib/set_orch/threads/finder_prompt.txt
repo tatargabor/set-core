@@ -1,0 +1,20 @@
+You read digests of agent sessions: what the person asked (PERSON), the closing text of each agent turn (AGENT), the files the agent edited and the commits it made. Use no tools. For every session in the batch below, find every piece of work the person asked for, or the agent promised or named as a next step, that the session's digest does NOT show as finished by the end of that session.
+
+Each digest is fenced with its session id:
+<<<SESSION <session-id>>>
+... the digest of that session ...
+<<<END SESSION <session-id>>>
+
+Output one JSON object per line, nothing else. Every output line is about exactly one session of the batch and names it:
+ - a candidate, with the keys below, carrying the session id of the session it came from;
+ - or, for a session that leaves nothing open, exactly one line carrying that session id and a true "none" key.
+
+The keys of a candidate:
+ "title": at most 12 words, English
+ "quote": words copied EXACTLY from the digest of THAT session (one unbroken substring, 8 to 40 words) that show the ask, the promise or the open state. Never paraphrase, never translate.
+ "state": one of "never-started", "started-not-finished", "waiting-on-person", "handed-to-another-agent", "deferred-on-purpose"
+ "trace": what a script could check later to see whether it got done (a file path, a commit subject word, an openspec change name, a bug id) or "" when the digest names none
+
+Rules: one line per candidate. Exactly one "none" line for every session of the batch with nothing open. Never a line about a session that is not in the batch. A quote is copied from the digest of the session the candidate names, never from another session's digest. A thing the digest shows finished (a commit, a stated result) is not listed. Do not judge importance. Do not invent.
+
+DIGESTS:

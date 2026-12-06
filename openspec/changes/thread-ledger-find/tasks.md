@@ -1,18 +1,18 @@
 ## 1. Digest
 
-- [ ] 1.1 `lib/set_orch/threads/digest.py` from `docs/research/scripts/thread_session_digest.py`: person prompts by `promptSource`, dictation hand-over, last text of each agent turn, edited paths, commits at command position, end state, per-item caps [REQ: a-session-is-reduced-to-a-digest-before-any-model-reads-it]
-- [ ] 1.2 Tests with fixture transcripts: a dictated prompt, a heredoc containing `git commit`, a subagent record, a pasted long document [REQ: a-session-is-reduced-to-a-digest-before-any-model-reads-it]
-- [ ] 1.3 Session selection and cursor: two typed prompts, two hours quiet, grown-since-read, `threads.find.skip`, archived projects [REQ: only-settled-person-driven-sessions-are-read]
+- [x] 1.1 `lib/set_orch/threads/digest.py` from `docs/research/scripts/thread_session_digest.py`: person prompts by `promptSource`, dictation hand-over, last text of each agent turn, edited paths, commits at command position, end state, per-item caps [REQ: a-session-is-reduced-to-a-digest-before-any-model-reads-it]
+- [x] 1.2 Tests with fixture transcripts: a dictated prompt, a heredoc containing `git commit`, a subagent record, a pasted long document [REQ: a-session-is-reduced-to-a-digest-before-any-model-reads-it]
+- [x] 1.3 Session selection and cursor: two typed prompts, two hours quiet, grown-since-read, `threads.find.skip`, archived projects [REQ: only-settled-person-driven-sessions-are-read]
 
 ## 2. Finder
 
-- [ ] 2.1 The finder prompt as a framework-owned file, from `docs/research/scripts/thread_finder_prompt.txt`, extended for a batch: fenced digests with session ids, a session id on every candidate, an explicit "none" line per session [REQ: a-candidate-without-an-exact-quote-is-dropped]
-- [ ] 2.2 Reader choice per project: GLM-5.3 through the `glm_read` runner, Sonnet through the Anthropic-only headless runner for `glm_read.deny` matches; batches per project up to `threads.find.batch_tokens` [REQ: the-reader-is-chosen-by-the-projects-rules]
-- [ ] 2.3 The admissibility gate: title, fixed state set, session id, whitespace-normalised substring against that session's digest; dropped counts per run and model [REQ: a-candidate-without-an-exact-quote-is-dropped]
-- [ ] 2.4 Store candidates in the ledger with origin `found`, state `candidate`, model, quote, state word, trace text; identity by session and quote [REQ: the-finder-returns-candidates-and-never-a-verdict]
-- [ ] 2.5 Unread handling: failure, timeout, unparseable answer, credit error ending the GLM part; cursor moves only past read sessions [REQ: an-unread-session-stays-unread]
-- [ ] 2.6 Tests for 2.2 to 2.5 with a stubbed runner, including "a denied project never reaches the GLM runner" asserted on the runner's call log [REQ: the-reader-is-chosen-by-the-projects-rules]
-- [ ] 2.7 Digest handling: piped to the runner; any temporary file under local state, mode 600, removed in a `finally`; a test lists the directory after a failing call [REQ: nothing-read-is-kept-outside-the-ledger]
+- [x] 2.1 The finder prompt as a framework-owned file, from `docs/research/scripts/thread_finder_prompt.txt`, extended for a batch: fenced digests with session ids, a session id on every candidate, an explicit "none" line per session [REQ: a-candidate-without-an-exact-quote-is-dropped]
+- [x] 2.2 Reader choice per project: GLM-5.3 through the `glm_read` runner, Sonnet through the Anthropic-only headless runner for `glm_read.deny` matches; batches per project up to `threads.find.batch_tokens` [REQ: the-reader-is-chosen-by-the-projects-rules]
+- [x] 2.3 The admissibility gate: title, fixed state set, session id, whitespace-normalised substring against that session's digest; dropped counts per run and model [REQ: a-candidate-without-an-exact-quote-is-dropped]
+- [x] 2.4 Store candidates in the ledger with origin `found`, state `candidate`, model, quote, state word, trace text; identity by session and quote [REQ: the-finder-returns-candidates-and-never-a-verdict]
+- [x] 2.5 Unread handling: failure, timeout, unparseable answer, credit error ending the GLM part; cursor moves only past read sessions [REQ: an-unread-session-stays-unread]
+- [x] 2.6 Tests for 2.2 to 2.5 with a stubbed runner, including "a denied project never reaches the GLM runner" asserted on the runner's call log [REQ: the-reader-is-chosen-by-the-projects-rules]
+- [x] 2.7 Digest handling: piped to the runner; any temporary file under local state, mode 600, removed in a `finally`; a test lists the directory after a failing call [REQ: nothing-read-is-kept-outside-the-ledger]
 
 ## 3. Trace check
 
@@ -25,10 +25,11 @@
 
 ## 4. Command and screen
 
-- [ ] 4.1 `set-threads find`, `find --dry-run`, sequential calls, `threads.find.max_calls`; `setup --find` installs the nightly timer at `threads.find.hour` [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time]
-- [ ] 4.2 `set-threads list --candidates` and the unread counts in `set-threads status` [REQ: candidates-are-shown-apart-until-judged]
+- [x] 4.1 `set-threads find`, `find --dry-run`, sequential calls, `threads.find.max_calls`; `setup --find` installs the nightly timer at `threads.find.hour` [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time]
+- [x] 4.2 `set-threads list --candidates` and the unread counts in `set-threads status` [REQ: candidates-are-shown-apart-until-judged]
+  - Before the commit (2026-12-07): three GLM-5.3 rounds from briefs, a Sonnet review after each (12, 13 and 16 findings; one critical, in the first), the remaining warnings fixed by hand, and the owner's requested strong-model read. One real call per reader with a synthetic digest: both start, each returned one admissible candidate, the work directory stayed empty and no session transcript was left behind. A real `find --dry-run` on the developing machine then found two defects no review and no test had: a traceback on the first registered project without a session directory (`read_facts` returned a bare list on one early exit), and every project planned on GLM because the machine's deny list was stored as JSON text and matched nothing (register entry B-350, fixed separately). After both fixes the same dry run plans 574 sessions in 83 calls, 411 sessions on GLM and 163 on Sonnet, no project the deny pattern matches on GLM, in 47 s, with the state directory's listing unchanged. 301 tests of this package pass.
 - [ ] 4.3 The candidates group on the fleet threads panel with quote, state word, trace result and Drop; web unit test; `pnpm build` in `web/` [REQ: candidates-are-shown-apart-until-judged]
-- [ ] 4.4 Log lines and the run summary carry counts, project keys, models and reason classes only; a test greps a fixture run's log for a fixture quote [REQ: nothing-read-is-kept-outside-the-ledger]
+- [x] 4.4 Log lines and the run summary carry counts, project keys, models and reason classes only; a test greps a fixture run's log for a fixture quote [REQ: nothing-read-is-kept-outside-the-ledger]
 
 ## 5. Measurement
 

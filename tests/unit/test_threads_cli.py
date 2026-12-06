@@ -905,3 +905,418 @@ def test_a_scan_lists_a_mandate_thread_and_keeps_the_logging_rule(tmp_path, capl
     assert tcli.main(["list"], w) == 0                   # the owner's own screen
     joined = "\n".join(outs)
     assert "zebra-moon-unicorn" in joined and "1 thread(s)" in joined
+
+
+# --------------------------------------------------------------------------- #
+# find — candidates, status, the night timer (change thread-ledger-find)
+# --------------------------------------------------------------------------- #
+
+from set_orch.threads import finder as tfinder  # noqa: E402
+from set_orch.threads import transcripts as _trx  # noqa: E402
+
+FIND_QUOTE = "polish the copper kettle tonight"
+
+
+class StubReader:
+    """Records every call; answers `none` for every session unless given lines."""
+
+    def __init__(self, lines=None, status="ok"):
+        self.calls = []
+        self.lines = lines
+        self.status = status
+
+    def __call__(self, kind, prompt):
+        import re as _re
+        self.calls.append((kind, prompt))
+        if self.status != "ok":
+            return tfinder.ReadOutcome(self.status, "")
+        ids = [s for s in _re.findall(r"<<<SESSION (\S+?)>>>", prompt)
+               if not s.startswith("<")]     # the header's placeholder is no session
+        body = self.lines if self.lines is not None else [
+            {"session": i, "none": True} for i in ids]
+        return tfinder.ReadOutcome(
+            "ok", "\n".join(json.dumps(l) for l in body))
+
+
+def _find_records() -> list:
+    def r_user(text, days):
+        return {"type": "user", "timestamp": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(NOW - days * 86400)),
+                "promptSource": "typed", "message": {"role": "user", "content": text}}
+
+    def r_agent(text, days):
+        return {"type": "assistant", "timestamp": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(NOW - days * 86400)),
+                "message": {"role": "assistant",
+                            "content": [{"type": "text", "text": text}]}}
+
+    return [r_user(FIND_QUOTE, 1), r_agent("on it", 1),
+            r_user("and check the cellar", 1), r_agent("done for now", 1)]
+
+
+def _write_find_session(tmp_path: Path, repo: Path, sid: str = "sess-f") -> None:
+    directory = tmp_path / "sessions" / _trx.session_slug(repo.resolve())
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{sid}.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in _find_records()),
+                    encoding="utf-8")
+    stamp = NOW - 3 * 3600
+    os.utime(path, (stamp, stamp))
+
+
+def _find_world(tmp_path: Path, repo: Path, reader: StubReader, **kw):
+    w, outs, _clock = world(tmp_path, repo=repo, **kw)
+    w.find_reader = reader
+    return w, outs
+
+
+def _candidate(session: str = "sess-f") -> dict:
+    return {"session": session, "title": "copper kettle",
+            "quote": FIND_QUOTE, "state": "started-not-finished",
+            "trace": "openspec change copper-kettle"}
+
+
+def test_ac18_the_default_list_prints_no_candidate(tmp_path):
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]))
+    assert tcli.main(["find"], w) == 0
+    pkey = th.project_key(repo.resolve())
+    assert len(th.load_ledger_file(w.state_dir / f"{pkey}.json")["threads"]) == 1
+    outs.clear()
+    assert tcli.main(["list"], w) == 0
+    assert "0 thread(s)" in "\n".join(outs)
+
+
+def test_list_candidates_shows_quote_state_word_and_trace(tmp_path):
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]))
+    assert tcli.main(["find"], w) == 0
+    outs.clear()
+    assert tcli.main(["list", "--candidates"], w) == 0
+    joined = "\n".join(outs)
+    assert "acme-app" in joined and FIND_QUOTE in joined
+    assert "[started-not-finished]" in joined and "copper kettle" in joined
+    assert "openspec change copper-kettle" in joined
+    assert "not checked" in joined                       # no trace check yet
+    assert "1 candidate(s)" in joined
+    outs.clear()
+    assert tcli.main(["list", "--candidates", "--json"], w) == 0
+    payload = json.loads("\n".join(outs))
+    assert len(payload) == 1 and payload[0]["quote"] == FIND_QUOTE
+    assert payload[0]["trace_result"] == "not checked"
+
+
+def test_drop_works_on_a_candidate(tmp_path):
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]))
+    assert tcli.main(["find"], w) == 0
+    pkey = th.project_key(repo.resolve())
+    (tid, rec) = next(iter(th.load_ledger_file(
+        w.state_dir / f"{pkey}.json")["threads"].items()))
+    assert rec["state"] == "candidate"
+    assert tcli.main(["drop", tid, "--reason", "not wanted"], w) == 0
+    rec = th.load_ledger_file(w.state_dir / f"{pkey}.json")["threads"][tid]
+    assert rec["state"] == "closed"
+    assert rec["closed"] == {"kind": "dropped", "at": NOW, "reason": "not wanted"}
+    outs.clear()
+    assert tcli.main(["list", "--candidates"], w) == 0
+    assert "0 candidate(s)" in "\n".join(outs)
+
+
+def test_status_reports_unread_sessions_by_reason_and_the_last_find_run(tmp_path):
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, _outs = _find_world(tmp_path, repo, StubReader(status="timeout"))
+    assert tcli.main(["find"], w) == 0
+    status_outs: list = []
+    w.out = status_outs.append
+    assert tcli.main(["status"], w) == 0
+    joined = "\n".join(status_outs)
+    assert "find: timeout: 1 unread" in joined
+    assert "last find:" in joined and "calls 1" in joined
+
+
+def test_setup_find_installs_and_removes_the_night_timer(tmp_path):
+    repo = make_repo(tmp_path, "acme-app")
+    w, outs = _find_world(tmp_path, repo, StubReader())
+    sysctl = Sysctl()
+    w.systemctl = sysctl
+    assert tcli.main(["setup", "--find"], w) == 0
+    assert (w.units / "set-threads-find.timer").exists()
+    assert (w.units / "set-threads-find.service").exists()
+    service = (w.units / "set-threads-find.service").read_text()
+    exec_line = next(l for l in service.split("\n") if l.startswith("ExecStart="))
+    assert exec_line.endswith(" find") and "Type=oneshot" in service
+    timer = (w.units / "set-threads-find.timer").read_text()
+    assert "OnCalendar=*-*-* 02:00:00" in timer
+    assert any("enable" in c and "set-threads-find.timer" in c for c in sysctl.calls)
+    assert not (w.units / "set-threads.timer").exists()      # the hourly one untouched
+    assert tcli.main(["setup"], w) == 0                      # plain setup keeps meaning
+    assert (w.units / "set-threads.timer").exists()
+    assert (w.units / "set-threads-find.timer").exists()
+    outs.clear()
+    assert tcli.main(["setup", "--status"], w) == 0
+    joined = "\n".join(outs)
+    assert "timer: active" in joined and "find timer: active" in joined
+    assert "last find: none yet" in joined
+    assert tcli.main(["setup", "--find", "--remove"], w) == 0
+    assert not (w.units / "set-threads-find.timer").exists()
+    assert not (w.units / "set-threads-find.service").exists()
+    assert (w.units / "set-threads.timer").exists()          # the hourly one stays
+    assert any("disable" in c and "set-threads-find.timer" in c for c in sysctl.calls)
+
+
+def test_setup_find_reads_the_hour_setting(tmp_path):
+    texts = tcli.find_unit_texts("x", hour=3)
+    assert "OnCalendar=*-*-* 03:00:00" in texts["set-threads-find.timer"]
+    assert tcli.find_hour(Store({"threads.find.hour": "4"})) == 4
+    assert tcli.find_hour(Store()) == 2
+
+
+def test_a_find_run_does_not_write_into_the_project(tmp_path):
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    before = g(repo, "status", "--porcelain")
+    w, _outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]))
+    assert tcli.main(["find"], w) == 0
+    assert g(repo, "status", "--porcelain") == before == ""
+
+
+# --------------------------------------------------------------------------- #
+# review fixes — later on a candidate, the candidates list, status, the timer PATH
+# --------------------------------------------------------------------------- #
+
+def _candidate_tid(tmp_path: Path, repo: Path, w) -> str:
+    pkey = th.project_key(repo.resolve())
+    (tid, _rec) = next(iter(th.load_ledger_file(
+        w.state_dir / f"{pkey}.json")["threads"].items()))
+    return tid
+
+
+def test_later_refuses_a_candidate_and_it_can_only_be_dropped(tmp_path):
+    """The wrong pattern held: `later` on a candidate set state=later, which put an
+    unjudged finding on the postponed side of the open list."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]))
+    assert tcli.main(["find"], w) == 0
+    tid = _candidate_tid(tmp_path, repo, w)
+    outs.clear()
+    assert tcli.main(["later", tid, "--until", "2035-01-01"], w) == 2
+    joined = "\n".join(outs)
+    assert "candidate" in joined and "drop" in joined
+    pkey = th.project_key(repo.resolve())
+    rec = th.load_ledger_file(w.state_dir / f"{pkey}.json")["threads"][tid]
+    assert rec["state"] == "candidate" and rec.get("later_until") is None
+    outs.clear()
+    assert tcli.main(["list", "--candidates"], w) == 0   # still a candidate
+    assert "1 candidate(s)" in "\n".join(outs)
+    assert tcli.main(["later", tid, "--until", "2035-01-01"], w) == 2  # the API's path too
+    from set_orch.threads import view as tview
+    assert tview.later(tid, "2035-01-01", w) == {"ok": False, "reason": "candidate"}
+
+
+def test_list_candidates_hides_archived_and_skipped_projects(tmp_path):
+    """The wrong pattern held: `list --candidates` read every ledger file, so an
+    archived or skip-matched project's candidates stayed on the list the scan-side
+    list had already hidden."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    state = tmp_path / "threads-state"
+    w, _outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]), state=state)
+    assert tcli.main(["find"], w) == 0
+    cases = [
+        (lambda: [], None),                                        # out of the registry
+        (lambda: [{"name": "acme-app", "path": str(repo), "archived": True}], None),
+        (lambda: [{"name": "acme-app", "path": str(repo)}], Store({"threads.skip": "acme-*"})),
+    ]
+    for projects, get in cases:
+        hw, houts, _ = world(tmp_path, repo=repo, projects=projects, get=get, state=state)
+        houts.clear()
+        assert tcli.main(["list", "--candidates"], hw) == 0
+        assert "0 candidate(s)" in "\n".join(houts)
+    # hiding changed no record
+    pkey = th.project_key(repo.resolve())
+    (rec,) = th.load_ledger_file(state / f"{pkey}.json")["threads"].values()
+    assert rec["state"] == "candidate"
+
+
+def test_list_candidates_counts_an_unreadable_ledger_and_exits_one(tmp_path):
+    """The wrong pattern held: a corrupt ledger was skipped with a log line and the
+    candidates list printed a lower count with exit 0 — an incomplete answer dressed
+    as a complete one."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]))
+    assert tcli.main(["find"], w) == 0
+    ledger = [p for p in w.state_dir.glob("*.json")
+              if p.name not in ("transcript-facts.json", "find-cursor.json")][0]
+    ledger.write_text("{not json")
+    outs.clear()
+    assert tcli.main(["list", "--candidates"], w) == 1
+    joined = "\n".join(outs)
+    assert "1 ledger file(s) unreadable" in joined
+    assert "0 candidate(s)" in joined
+
+
+def test_status_counts_a_read_session_that_grew_and_failed_as_unread(tmp_path):
+    """The wrong pattern held: status counted unread only where read_at was MISSING,
+    so a session that was read, grew and then failed kept its read_at and was
+    reported as read — the miss count is what decides, not the read_at."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, _outs = _find_world(tmp_path, repo, StubReader())   # read, nothing open
+    assert tcli.main(["find"], w) == 0
+    pkey = th.project_key(repo.resolve())
+    directory = tmp_path / "sessions" / _trx.session_slug(repo.resolve())
+    path = directory / "sess-f.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "user", "timestamp": time.strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(NOW - 0.5 * 86400)),
+            "promptSource": "typed", "message": {"role": "user",
+                                                 "content": "a third ask"}}) + "\n")
+    stamp = NOW - 3 * 3600
+    os.utime(path, (stamp, stamp))
+    w.find_reader = StubReader(status="timeout")           # grown: read again, fails
+    assert tcli.main(["find"], w) == 0
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey}/sess-f"]
+    assert entry.get("read_at") is not None and entry["misses"] == 1
+    status_outs: list = []
+    w.out = status_outs.append
+    assert tcli.main(["status"], w) == 0
+    assert "find: timeout: 1 unread" in "\n".join(status_outs)
+
+
+def test_status_survives_a_malformed_cursor_entry(tmp_path):
+    """A malformed cursor entry counts as 0 (or is skipped) — never a traceback that
+    hides the whole status line behind one bad field."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, _outs = _find_world(tmp_path, repo, StubReader())
+    assert tcli.main(["find"], w) == 0
+    pkey = th.project_key(repo.resolve())
+    cursor = tfinder.load_cursor(w.state_dir)
+    cursor["sessions"][f"{pkey}/sess-f"] = {"misses": "garbage", "read_at": "later",
+                                            "dropped": {"many": 1}, "candidates": None}
+    cursor["sessions"]["not-a-key"] = 5
+    tfinder.save_cursor(w.state_dir, cursor)
+    status_outs: list = []
+    w.out = status_outs.append
+    assert tcli.main(["status"], w) in (0, 1)              # no traceback, an answer
+    assert any("last scan" in line or "find:" in line for line in status_outs)
+
+
+def test_a_session_whose_candidates_were_all_dropped_is_counted_in_status(tmp_path):
+    """The wrong pattern held: a session whose every candidate line was dropped was
+    marked read with 0 candidates and nothing anywhere said it happened."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    dropped = dict(_candidate(), state="important")        # fails the state gate
+    w, _outs = _find_world(tmp_path, repo, StubReader(lines=[dropped]))
+    assert tcli.main(["find"], w) == 0
+    pkey = th.project_key(repo.resolve())
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey}/sess-f"]
+    assert entry["candidates"] == 0 and entry["dropped"] == 1
+    status_outs: list = []
+    w.out = status_outs.append
+    assert tcli.main(["status"], w) == 0
+    joined = "\n".join(status_outs)
+    assert "1 read session(s) whose candidate lines were all dropped" in joined
+
+
+def test_the_find_timer_unit_carries_the_path_of_the_setup_process(tmp_path,
+                                                                   monkeypatch):
+    """The wrong pattern held: the unit carried no PATH, and a systemd user timer
+    starts with a minimal one — `set-glm` and `claude` did not resolve, so every
+    night's reader was `reader-missing` for a reason the unit itself could fix."""
+    monkeypatch.setenv("PATH", "/opt/tools:/usr/bin")
+    texts = tcli.find_unit_texts("x")
+    assert 'Environment="PATH=/opt/tools:/usr/bin"' in texts["set-threads-find.service"]
+    escaped = tcli.find_unit_texts("x", env={"PATH": '/x/"y%z'})
+    assert 'Environment="PATH=/x/\\\"y%%z"' in escaped["set-threads-find.service"]
+
+
+# --------------------------------------------------------------------------- #
+# the second review round — a malformed last_run, valid JSON, hidden projects
+# --------------------------------------------------------------------------- #
+
+def test_status_survives_a_malformed_last_run(tmp_path):
+    """The wrong pattern held: `status` crashed on a `last_run` that was not a dict
+    or whose totals were not numbers — one bad field hid the whole status behind a
+    traceback. It prints zeros and exits 0."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, _outs = _find_world(tmp_path, repo, StubReader())
+    assert tcli.main(["find"], w) == 0
+    cursor = tfinder.load_cursor(w.state_dir)
+    cursor["last_run"] = 5                       # not a dict at all
+    tfinder.save_cursor(w.state_dir, cursor)
+    status_outs: list = []
+    w.out = status_outs.append
+    assert tcli.main(["status"], w) == 0         # an answer, not a traceback
+    assert not any("last find:" in line for line in status_outs)
+    cursor["last_run"] = {"at": NOW, "calls": "many",
+                          "total": {"read": None, "new": "x", "again": "2"}}
+    tfinder.save_cursor(w.state_dir, cursor)
+    status_outs.clear()
+    assert tcli.main(["status"], w) == 0
+    assert any("last find:" in line and "calls 0 · read 0 · stored 2" in line
+               for line in status_outs)          # tolerant ints, no crash
+
+
+def test_list_candidates_json_keeps_stdout_valid_json_with_an_unreadable_ledger(
+        tmp_path):
+    """The wrong pattern held: `list --candidates --json` printed the
+    unreadable-ledger line AFTER the JSON array on stdout, so the output stopped
+    parsing as JSON. The note goes to the logger at WARNING; stdout stays one valid
+    document and the exit code stays 1."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]))
+    assert tcli.main(["find"], w) == 0
+    ledger = [p for p in w.state_dir.glob("*.json")
+              if p.name not in ("transcript-facts.json", "find-cursor.json")][0]
+    ledger.write_text("{not json")
+    outs.clear()
+    assert tcli.main(["list", "--candidates", "--json"], w) == 1
+    payload = json.loads("\n".join(outs))        # nothing after the array
+    assert payload == []
+
+
+def test_status_prints_no_find_lines_for_hidden_projects(tmp_path):
+    """The wrong pattern held: `status` printed find-unread lines for archived and
+    `threads.skip` projects — every other path filters them through the registry,
+    this one did not."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, _outs = _find_world(tmp_path, repo, StubReader(status="timeout"))
+    assert tcli.main(["find"], w) == 0           # a miss: the cursor holds the pkey
+    cases = [
+        (lambda: [{"name": "acme-app", "path": str(repo), "archived": True}], None),
+        (lambda: [{"name": "acme-app", "path": str(repo)}], Store({"threads.skip": "acme-*"})),
+    ]
+    for projects, get in cases:
+        hw, houts, _ = world(tmp_path, repo=repo, projects=projects, get=get,
+                             state=w.state_dir)
+        houts.clear()
+        assert tcli.main(["status"], hw) == 0
+        joined = "\n".join(houts)
+        assert "find: timeout" not in joined     # the project is hidden: no find lines
+        assert "unread" not in joined.replace("unreadable_ledgers", "")
+
+
+def test_list_json_keeps_stdout_one_json_value_when_a_ledger_is_unreadable(tmp_path):
+    """Wrong pattern: the unreadable-ledger line was printed after the JSON array."""
+    import json as _json
+    repo = make_repo(tmp_path, "acme-app")
+    add_stale_change(repo, "fast-login")
+    w, outs, _ = world(tmp_path, repo=repo)
+    assert tcli.main(["scan"], w) == 0
+    ledger = [p for p in w.state_dir.glob("*.json") if p.name != "transcript-facts.json"][0]
+    ledger.write_text("{not json")
+    outs.clear()
+    assert tcli.main(["list", "--json"], w) == 1
+    assert isinstance(_json.loads("\n".join(outs)), list)

@@ -196,15 +196,25 @@ def _list_transcripts(session_dir: Path) -> List[Path]:
 
 
 def read_facts(threads_dir: Path, project_path: Path, root: Optional[Path],
-               now: float) -> List[Dict[str, Any]]:
+               now: float, persist: bool = True,
+               skip_unreadable: bool = False) -> Any:
     """The facts of every transcript of one project, cached. ``root`` is the session
     store root (None → the real one); ``threads_dir`` is where the cache lives.
+    ``persist=False`` reads the cache and parses whatever is new but writes NOTHING
+    and creates NOTHING — for a reader that does not hold the cache's lock (the
+    finder): the hourly scan owns ``transcript-facts.json`` under its lock.
+
+    ``skip_unreadable=True`` (the finder's mode) makes a transcript that cannot be
+    opened or read SKIPPED instead of raising — one bad new file must not sink the
+    project's other sessions every night — and the return value becomes the pair
+    ``(facts, unreadable_count)``. The default stays strict: the scan refuses on an
+    unreadable transcript, and nothing is marked ``gone`` or cached from it either
+    way.
 
     Raises :class:`FactsUnreadable` when the store was not readable: a missing root,
     an unlistable project directory, a directory the cache still holds facts for that
-    the store no longer shows, or a transcript that cannot be opened or read. An
-    unreadable read is not a zero reading — nothing is marked ``gone`` and nothing is
-    cached from it."""
+    the store no longer shows, or (without ``skip_unreadable``) a transcript that
+    cannot be opened or read. An unreadable read is not a zero reading."""
     store_root = Path(root) if root is not None else default_root()
     session_dir = store_root / session_slug(project_path)
     cache_path = threads_dir / FACTS_NAME
@@ -227,7 +237,10 @@ def read_facts(threads_dir: Path, project_path: Path, root: Optional[Path],
             # The cache still holds facts for a directory the store no longer shows:
             # the store vanished (or moved), it did not become empty.
             raise FactsUnreadable("the project's session directory is missing")
-        return []                                  # the project never had a session
+        # the project never had a session — the SAME shape as the full return below:
+        # the bare list here made the finder's pair-unpacking raise on the first real
+        # project without a session directory (found by a real dry run, 2026-12-07)
+        return ([], 0) if skip_unreadable else []
     try:
         entries = _list_transcripts(session_dir)
     except OSError as exc:
@@ -235,6 +248,7 @@ def read_facts(threads_dir: Path, project_path: Path, root: Optional[Path],
             f"the project's session directory cannot be listed ({type(exc).__name__})") \
             from exc
     facts_list: List[Dict[str, Any]] = []
+    unreadable = 0
     changed = False
     for entry in entries:
         try:
@@ -256,6 +270,14 @@ def read_facts(threads_dir: Path, project_path: Path, root: Optional[Path],
         try:
             facts = parse_transcript(entry)
         except OSError as exc:
+            if skip_unreadable:
+                # One transcript that cannot be opened is skipped and counted — the
+                # project's other sessions are still returned. It is not cached, so
+                # the next run measures it again.
+                logger.warning("threads: a transcript could not be read (%s); skipped",
+                               type(exc).__name__)
+                unreadable += 1
+                continue
             raise FactsUnreadable(
                 f"a transcript cannot be read ({type(exc).__name__})") from exc
         facts["mtime"] = stat.st_mtime
@@ -273,10 +295,12 @@ def read_facts(threads_dir: Path, project_path: Path, root: Optional[Path],
             gone = dict(cached.get("facts") or {})
             gone["gone"] = True
             facts_list.append(gone)
-    if changed:
+    if changed and persist:
         try:
             _save_cache(cache_path, cache)
         except OSError as exc:
             logger.warning("threads: the transcript facts cache cannot be saved (%s)",
                            type(exc).__name__)
+    if skip_unreadable:
+        return facts_list, unreadable
     return facts_list
