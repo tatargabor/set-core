@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-337 — `test_exactly_one_module_writes_and_it_is_the_migration_one` is red at HEAD: the provider package has had a second writer since the id-table refresh landed
+- **state:** open.
+- **reported:** 2026-12-06 by this session, running the provider tests for an unrelated one-line change.
+- **measured:** `set-run-heavy -- .venv/bin/python -m pytest tests/unit/test_providers_config.py -k exactly_one_module` → `AssertionError: expected only migrate.py to write; found ['migrate.py', 'upstream.py']`. `lib/set_orch/providers/upstream.py` came with `91555c7d` (B-191) and writes the machine's provider file by design.
+- **fail direction:** an always-red guard — the test exists so that no further module starts writing a file that holds a credential, and while it is red a third writer would change nothing in its result (same class as B-150).
+- **fixed when:** the test names its allowed writers as `{migrate.py, upstream.py}` (or the refresh writes through the migration module), passes at HEAD, and fails again when a write is added to a third module of the package.
+
 ### B-336 — `set-project init --dry-run` leaves the hook deploy out of its plan, so a run that adds hook commands reads as "nothing to add"
 - **state:** open.
 - **reported:** 2026-12-06 by this session, seen twice the same day: the dry-run in two consumer trees listed no hook change, and the real run then added 3 hook commands to each tree's `.claude/settings.json` (diff-checked after the run; nothing was removed).
