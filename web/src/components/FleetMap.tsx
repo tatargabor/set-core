@@ -4,7 +4,7 @@ import {
   type Edge as RFEdge, type EdgeProps, type Node as RFNode, type NodeProps,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { Maximize2, PanelBottom, PanelRight, Waypoints, X } from 'lucide-react'
+import { Maximize2, PanelBottom, PanelRight, Waypoints, X, Clock, FileQuestion, TriangleAlert } from 'lucide-react'
 
 import {
   layoutMap, openerSummary, routePath,
@@ -516,14 +516,30 @@ export default function FleetMap() {
         {summary.kind === 'unread' && <span className="text-amber-400" data-fleet-map-count="unread">map ?</span>}
         {summary.kind === 'read' && (
           <>
+            {/* Glyph and number, the words on the title — the owner asked for this
+                chip to be compacted on the built screen (2026-12-06). Three causes
+                keep three marks: a count of "problems" would fold a missing mandate
+                into a failed request. */}
             {summary.noMandate > 0 && (
-              <span className="text-amber-400" data-fleet-map-count="no-mandate">{summary.noMandate} no mandate</span>
+              <span className="inline-flex items-center gap-0.5 text-amber-400" data-fleet-map-count="no-mandate"
+                    title={`${summary.noMandate} agent(s) with no mandate`}
+                    aria-label={`${summary.noMandate} agent(s) with no mandate`}>
+                <FileQuestion size={12} strokeWidth={1.75} aria-hidden />{summary.noMandate}
+              </span>
             )}
             {summary.waiting > 0 && (
-              <span className="text-amber-400" data-fleet-map-count="waiting">{summary.waiting} waiting</span>
+              <span className="inline-flex items-center gap-0.5 text-amber-400" data-fleet-map-count="waiting"
+                    title={`${summary.waiting} request(s) waiting for an answer`}
+                    aria-label={`${summary.waiting} request(s) waiting for an answer`}>
+                <Clock size={12} strokeWidth={1.75} aria-hidden />{summary.waiting}
+              </span>
             )}
             {summary.failed > 0 && (
-              <span className="text-red-400" data-fleet-map-count="failed">{summary.failed} failed</span>
+              <span className="inline-flex items-center gap-0.5 text-red-400" data-fleet-map-count="failed"
+                    title={`${summary.failed} request(s) failed`}
+                    aria-label={`${summary.failed} request(s) failed`}>
+                <TriangleAlert size={12} strokeWidth={1.75} aria-hidden />{summary.failed}
+              </span>
             )}
             {summary.unmeasured && <span className="text-amber-400" data-fleet-map-count="unmeasured">?</span>}
           </>

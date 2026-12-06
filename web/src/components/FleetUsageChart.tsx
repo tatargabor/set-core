@@ -10,8 +10,7 @@
  * ## Two sizes of one chart
  *
  * At rest it is a 150 × 20 px stack per period on the header's own line, with
- * the share of the largest families beside it, the range chips and the scale
- * toggle. A click opens the same chart larger, floating under the header, with
+ * the range chips and the scale toggle beside it and no legend. A click opens the same chart larger, floating under the header, with
  * axes, the figures per bar on hover, and a table of the families. The detail
  * never pushes: it is absolutely positioned, closable by its button and by
  * Escape.
@@ -37,7 +36,7 @@ import { BarChart3, LoaderCircle, TriangleAlert, X } from 'lucide-react'
 import {
   FAMILY_ORDER, USAGE_RANGES, amountOf, bucketLabel, bucketTotal, chartState, familyColor,
   formatTokens, labelledBuckets, layoutStacks, percentText, rangeShares, remember, remembered,
-  type FamilyShare, type UsageHistory, type UsageRange, type UsageScale, type UsageUnit,
+  type UsageHistory, type UsageRange, type UsageScale, type UsageUnit,
 } from '../lib/fleetUsageHistory'
 
 /** Every 30 s, the same beat as the account bars. The server scans once a minute. */
@@ -53,13 +52,12 @@ const READ_TIMEOUT_MS = 20_000
  * to 859 px against 745 px free on the header's line, wrapped, and the header
  * grew from 47 px to 73 px. Every unit test was green. Naming three families
  * brought it to 636 px, which still wrapped once the window was 70 px
- * narrower, where the 558 px of account bars did not. So the line names the
- * TWO largest families and counts the rest, the scale is one toggle instead
- * of two chips, and the view is no wider than the bars it replaces. The
- * detail names everybody.
+ * narrower, where the 558 px of account bars did not. Two named families
+ * fitted — and then the owner looked and asked for no legend on the line at
+ * all. So the line is the chart, the range chips and one scale toggle; the
+ * colours are named where the reader asks for them, in the detail.
  */
 const COMPACT = { width: 150, height: 20 }
-const LEGEND_MAX = 2
 const DETAIL = { width: 640, height: 200, left: 44, top: 10, bottom: 18 }
 const DETAIL_W = DETAIL.left + DETAIL.width + 4
 const DETAIL_H = DETAIL.top + DETAIL.height + DETAIL.bottom
@@ -120,19 +118,6 @@ function gaps(history: UsageHistory): string | null {
   if (history.failed_lines > 0) parts.push(`${history.failed_lines} line(s) could not be parsed since the server started`)
   if (history.unkeyed > 0) parts.push(`${history.unkeyed} record(s) had no request key and are not counted`)
   return parts.length ? parts.join('; ') : null
-}
-
-/** A swatch and a name in text ink — the mark carries the colour, the words do not. */
-function LegendEntry({ share }: { share: FamilyShare }) {
-  return (
-    <span className="inline-flex items-center gap-1 shrink-0"
-          data-fleet-usage-chart-legend={share.family} data-percent={share.percent}>
-      <span className="inline-block w-2 h-2 rounded-[1px]" aria-hidden
-            style={{ background: familyColor(share.family) }} />
-      <span className="text-xs text-fg-strong">{share.family}</span>
-      <span className="text-xs text-fg-muted tabular-nums">{percentText(share.percent)}</span>
-    </span>
-  )
 }
 
 /** One of several mutually exclusive choices, as small text buttons with the chosen one marked. */
@@ -449,7 +434,9 @@ export default function FleetUsageChart() {
     return () => { cancelled = true; clearInterval(t) }
   }, [range])
 
-  const chooseRange = (r: UsageRange) => { setRange(r); remember(STORE.range, r) }
+  // A new range is a new question: the previous read's failure is not its answer.
+  // Without the reset, choosing a range after a failed read said "still 24h" at once.
+  const chooseRange = (r: UsageRange) => { if (r !== range) setFailed(false); setRange(r); remember(STORE.range, r) }
   const chooseScale = (s: UsageScale) => { setScale(s); remember(STORE.scale, s) }
   const chooseUnit = (u: UsageUnit) => { setUnit(u); remember(STORE.unit, u) }
   const close = useCallback(() => {
@@ -517,16 +504,17 @@ export default function FleetUsageChart() {
   // that is said in words — a spinner here would call a failure progress.
   const stuck = mismatch && failed
   const shares = rangeShares(shown, unit)
-  // The largest ones, in the stacking order; the rest counted, and named on the count's title.
-  const largest = [...shares].sort((a, b) => b.amount - a.amount).slice(0, LEGEND_MAX)
-  const named = shares.filter(s => largest.includes(s))
-  const folded = shares.filter(s => !largest.includes(s))
-  const foldedText = folded.map(s => `${s.family} ${percentText(s.percent)}`).join(', ')
+  // No legend on the line — the owner, on the built screen (2026-12-06): "nem kell a
+  // színes magyarázat, csak ha rákattint". The colours are named in the detail's
+  // table; the shares also ride the chart's title, so hovering answers "who took
+  // how much" without a click. Withheld while they would not be the period's.
+  const sharesText = scanning || pending ? ''
+    : shares.map(s => `${s.family} ${percentText(s.percent)}`).join(', ')
   const missing = gaps(shown)
   const title = state.kind === 'quiet'
     ? `Nothing recorded in the last ${shown.range}. Click for the detail.`
     : `Token usage by model — last ${shown.range}, ${bucketLabel(shown.bucket_seconds)} per bar, `
-      + `${unit} tokens. Click for the figures.`
+      + `${unit} tokens${sharesText ? `: ${sharesText}` : ''}. Click for the colours and the figures.`
 
   return (
     <span className="inline-flex items-center gap-2 shrink-0"
@@ -536,6 +524,7 @@ export default function FleetUsageChart() {
       <button type="button" ref={opener} title={title} aria-label={title}
               onClick={() => { focusOnOpen.current = !open; setOpen(o => !o) }}
               aria-expanded={open} data-fleet-usage-chart-open={open ? 'open' : 'closed'}
+              data-fleet-usage-chart-shares={sharesText}
               className="inline-flex items-center shrink-0 border border-surface-line hover:border-surface-edge-soft">
         {state.kind === 'quiet' ? (
           <span className="inline-flex items-center justify-center text-xs text-fg-muted"
@@ -565,19 +554,6 @@ export default function FleetUsageChart() {
               data-fleet-usage-chart-stuck={shown.range}
               title={`The last ${range} could not be read — this is still the last ${shown.range}.`}>
           still {shown.range}
-        </span>
-      )}
-
-      {!scanning && !pending && shares.length > 0 && (
-        <span className="inline-flex items-center gap-2 shrink-0">
-          {named.map(s => <LegendEntry key={s.family} share={s} />)}
-          {folded.length > 0 && (
-            <span className="text-xs text-fg-muted tabular-nums shrink-0" role="note"
-                  data-fleet-usage-chart-legend-more={folded.length}
-                  title={foldedText} aria-label={`and ${foldedText}`}>
-              +{folded.length}
-            </span>
-          )}
         </span>
       )}
 

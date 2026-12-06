@@ -106,6 +106,8 @@ const historyReads = (stub: ReturnType<typeof installFetch>) =>
   stub.mock.calls.map(c => String(c[0])).filter(u => u.includes('/api/usage/history'))
 
 const q = (c: HTMLElement, sel: string) => c.querySelector(sel)
+/** The shares the chart's own control carries; '' while they are withheld. */
+const shares = (c: HTMLElement) => q(c, '[data-fleet-usage-chart-open]')?.getAttribute('data-fleet-usage-chart-shares') ?? ''
 
 beforeEach(() => { vi.useRealTimers(); localStorage.clear() })
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers() })
@@ -191,41 +193,19 @@ describe('the range and the scale are chosen on the strip', () => {
     expect(q(container, '[data-fleet-usage-chart-range-chip="24h"]')!.getAttribute('aria-pressed')).toBe('false')
   })
 
-  it('names each family present with its share, and no other', async () => {
-    installFetch({ hist: history([{ opus: 300, sonnet: 100 }]) })
-    const { container } = render(<FleetUsageStrip />)
-    await inChartView(container)
-
-    await waitFor(() => expect(q(container, '[data-fleet-usage-chart-legend]')).toBeTruthy())
-    const legend = Array.from(container.querySelectorAll('[data-fleet-usage-chart-legend]'))
-      .map(el => [el.getAttribute('data-fleet-usage-chart-legend'), el.getAttribute('data-percent')])
-    expect(legend).toEqual([['opus', '75'], ['sonnet', '25']])
-  })
-
-  it('names the two largest on the line and counts the rest, by name on the count', async () => {
+  it('draws no legend on the line, and carries every family\'s share on the chart\'s title', async () => {
     installFetch({ hist: history([{ opus: 500, sonnet: 300, fable: 150, haiku: 40, glm: 10 }]) })
     const { container } = render(<FleetUsageStrip />)
     await inChartView(container)
 
-    await waitFor(() => expect(q(container, '[data-fleet-usage-chart-legend]')).toBeTruthy())
-    const named = Array.from(container.querySelectorAll('[data-fleet-usage-chart-legend]'))
-      .map(el => el.getAttribute('data-fleet-usage-chart-legend'))
-    expect(named).toEqual(['opus', 'sonnet'])
-    const more = q(container, '[data-fleet-usage-chart-legend-more]')!
-    expect(more.getAttribute('data-fleet-usage-chart-legend-more')).toBe('3')
-    expect(more.getAttribute('title')).toBe('fable 15%, haiku 4%, glm 1%')
-  })
-
-  it('names the LARGEST two, not the first two of the stacking order', async () => {
-    installFetch({ hist: history([{ opus: 5, sonnet: 300, fable: 150, glm: 400 }]) })
-    const { container } = render(<FleetUsageStrip />)
-    await inChartView(container)
-
-    await waitFor(() => expect(q(container, '[data-fleet-usage-chart-legend]')).toBeTruthy())
-    const named = Array.from(container.querySelectorAll('[data-fleet-usage-chart-legend]'))
-      .map(el => el.getAttribute('data-fleet-usage-chart-legend'))
-    expect(named).toEqual(['sonnet', 'glm'])
-    expect(q(container, '[data-fleet-usage-chart-legend-more]')!.getAttribute('title')).toBe('opus 1%, fable 18%')
+    await waitFor(() => expect(shares(container)).not.toBe(''))
+    expect(shares(container)).toBe('opus 50%, sonnet 30%, fable 15%, haiku 4%, glm 1%')
+    expect(q(container, '[data-fleet-usage-chart-open]')!.getAttribute('title')).toContain('opus 50%, sonnet 30%')
+    // The line itself names no family: the colours are explained in the detail.
+    expect(q(container, '[data-fleet-usage-chart-legend]')).toBeNull()
+    expect(q(container, '[data-fleet-usage-chart]')!.textContent).not.toContain('opus')
+    fireEvent.click(q(container, '[data-fleet-usage-chart-open]')!)
+    expect(container.querySelectorAll('[data-fleet-usage-chart-row]').length).toBe(5)
   })
 
   it('switches the scale without another read', async () => {
@@ -273,19 +253,47 @@ describe('the range and the scale are chosen on the strip', () => {
     vi.stubGlobal('fetch', stub)
     const { container } = render(<FleetUsageStrip />)
     await inChartView(container)
-    await waitFor(() => expect(q(container, '[data-fleet-usage-chart-legend]')).toBeTruthy())
+    await waitFor(() => expect(shares(container)).not.toBe(''))
 
     fireEvent.click(q(container, '[data-fleet-usage-chart-range-chip="7d"]')!)
 
     // The 7d answer is still out: the 24h picture may stay, but dimmed and without its percentages.
     await waitFor(() => expect(q(container, '[data-fleet-usage-chart-pending="7d"]')).toBeTruthy())
-    expect(q(container, '[data-fleet-usage-chart-legend]')).toBeNull()
+    expect(shares(container)).toBe('')
 
     await act(async () => { release7d(history([{ glm: 50 }], { range: '7d', bucket_seconds: 10800 })) })
 
     await waitFor(() => expect(q(container, '[data-fleet-usage-chart-shown-range="7d"]')).toBeTruthy())
     expect(q(container, '[data-fleet-usage-chart-pending]')).toBeNull()
-    expect(q(container, '[data-fleet-usage-chart-legend="glm"]')).toBeTruthy()
+    expect(shares(container)).toContain('glm')
+  })
+
+  it('starts a newly chosen range as reading, even right after a failed read', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('fleet.usage.view', 'chart')
+    let reads = 0
+    const stub = vi.fn((url: string) => {
+      const u = String(url)
+      if (u.includes('range=7d')) return new Promise(() => {}) as Promise<Response>
+      if (u.includes('/api/usage/history')) {
+        return reads++ === 0
+          ? Promise.resolve({ ok: true, json: () => Promise.resolve(history([{ opus: 300 }])) } as Response)
+          : Promise.reject(new Error('network down'))
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve(accounts()) } as Response)
+    })
+    vi.stubGlobal('fetch', stub)
+    const { container } = render(<FleetUsageStrip />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })       // the 24h re-read fails
+    expect(q(container, '[data-fleet-usage-chart-stale]')).toBeTruthy()
+
+    fireEvent.click(q(container, '[data-fleet-usage-chart-range-chip="7d"]')!)
+    await act(async () => { await vi.advanceTimersByTimeAsync(10) })
+
+    // The 7d read has not reported: it is being read, not "still 24h".
+    expect(q(container, '[data-fleet-usage-chart-pending="7d"]')).toBeTruthy()
+    expect(q(container, '[data-fleet-usage-chart-stuck]')).toBeNull()
   })
 
   it('says a range that could not be read is still the previous one, not "reading"', async () => {
@@ -300,7 +308,7 @@ describe('the range and the scale are chosen on the strip', () => {
     vi.stubGlobal('fetch', stub)
     const { container } = render(<FleetUsageStrip />)
     await inChartView(container)
-    await waitFor(() => expect(q(container, '[data-fleet-usage-chart-legend]')).toBeTruthy())
+    await waitFor(() => expect(shares(container)).not.toBe(''))
 
     fireEvent.click(q(container, '[data-fleet-usage-chart-range-chip="7d"]')!)
 
@@ -308,7 +316,7 @@ describe('the range and the scale are chosen on the strip', () => {
     expect(q(container, '[data-fleet-usage-chart-pending]')).toBeNull()
     expect(q(container, '[data-fleet-usage-chart-stuck]')!.getAttribute('title')).toContain('7d could not be read')
     // The 24h shares are true of the chart that is drawn, and it is named as 24h.
-    expect(q(container, '[data-fleet-usage-chart-legend="opus"]')).toBeTruthy()
+    expect(shares(container)).toContain('opus')
     fireEvent.click(q(container, '[data-fleet-usage-chart-open]')!)
     expect(q(container, '[data-fleet-usage-chart-stuck="detail"]')!.textContent).toContain('still the last 24h')
     expect(q(container, '[data-fleet-usage-chart-pending="detail"]')).toBeNull()
@@ -342,7 +350,7 @@ describe('the range and the scale are chosen on the strip', () => {
 
     // And the later read's answer still replaces it; an even older one would not.
     await act(async () => { releases[1](history([{ glm: 50 }])); await vi.advanceTimersByTimeAsync(1) })
-    expect(q(container, '[data-fleet-usage-chart-legend="glm"]')).toBeTruthy()
+    expect(shares(container)).toContain('glm')
   })
 
   it('counts a read that never answers as failed', async () => {
@@ -396,7 +404,7 @@ describe('the range and the scale are chosen on the strip', () => {
     await act(async () => { release24h(history([{ opus: 300 }])) })
 
     expect(q(container, '[data-fleet-usage-chart-shown-range]')!.getAttribute('data-fleet-usage-chart-shown-range')).toBe('7d')
-    expect(q(container, '[data-fleet-usage-chart-legend="opus"]')).toBeNull()
+    expect(shares(container)).not.toContain('opus')
   })
 })
 
@@ -563,6 +571,9 @@ describe('the detail floats, and gives the figures', () => {
     expect(families).toEqual(['opus', 'sonnet'])
     expect(tip.textContent).toContain('300')
     expect(tip.textContent).toContain('75%')
+    // The bar's start time, in the reader's own clock.
+    const start = new Date('2026-12-06T08:00:00Z')
+    expect(tip.textContent).toContain(start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
   })
 
   it('says an empty bar is empty rather than showing nothing', async () => {
@@ -581,7 +592,7 @@ describe('the chart says when it is not a measurement', () => {
     await waitFor(() => expect(q(container, '[data-fleet-usage-chart="scanning"]')).toBeTruthy())
     expect(q(container, '[data-fleet-usage-chart-scanning="compact"]')).toBeTruthy()
     // Shares of a partial read are not shares of the period.
-    expect(q(container, '[data-fleet-usage-chart-legend]')).toBeNull()
+    expect(shares(container)).toBe('')
   })
 
   it('shows a first read on its way as reading, not as a failure', async () => {
@@ -701,8 +712,8 @@ describe('the chart says when it is not a measurement', () => {
     installFetch({ hist: history([{ opus: 1000, glm: 1 }]) })
     const { container } = render(<FleetUsageStrip />)
 
-    await waitFor(() => expect(q(container, '[data-fleet-usage-chart-legend="glm"]')).toBeTruthy())
-    expect(q(container, '[data-fleet-usage-chart-legend="glm"]')!.textContent).toContain('<1%')
+    await waitFor(() => expect(shares(container)).toContain('glm'))
+    expect(shares(container)).toContain('glm <1%')
   })
 
   it('keeps a small family visible under a large one in the same bar', async () => {

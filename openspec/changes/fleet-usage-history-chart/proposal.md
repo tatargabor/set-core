@@ -32,8 +32,13 @@ felhasználásom, nem csak egy adott időpont … hanem úgy egyébként interva
 
 ### Modified Capabilities
 
-None. `fleet-usage-bars` keeps every requirement; the bars are still the default view, and the
-rule that the compact state never hides a failure is restated for the chart view in
+- `fleet-repo-sync`: the header chip is an icon and a count; the age of the measurement and the
+  words "not measured" move to its title. Asked for by the owner on the built screen, together
+  with compacting the relation-map chip (which no spec words) and dropping the chart's legend
+  from the header's line.
+
+`fleet-usage-bars` keeps every requirement; the bars are still the default view, and the rule
+that the compact state never hides a failure is restated for the chart view in
 `fleet-usage-chart`.
 
 ## Impact

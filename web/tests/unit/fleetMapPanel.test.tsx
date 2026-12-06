@@ -96,8 +96,10 @@ describe('the closed control', () => {
   it('carries both counts without the map being open', async () => {
     stub(PAYLOAD)
     render(<FleetMap />)
-    expect((await found('[data-fleet-map-count="no-mandate"]')).textContent).toBe('1 no mandate')
-    expect((await found('[data-fleet-map-count="waiting"]')).textContent).toBe('1 waiting')
+    expect((await found('[data-fleet-map-count="no-mandate"]')).textContent).toBe('1')
+    expect((await found('[data-fleet-map-count="no-mandate"]')).getAttribute('title')).toContain('no mandate')
+    expect((await found('[data-fleet-map-count="waiting"]')).textContent).toBe('1')
+    expect((await found('[data-fleet-map-count="waiting"]')).getAttribute('title')).toContain('waiting')
     expect(document.querySelector('[data-fleet-map-count="failed"]')).toBeNull()
     expect(document.querySelector('[data-fleet-map-panel]')).toBeNull()
   })

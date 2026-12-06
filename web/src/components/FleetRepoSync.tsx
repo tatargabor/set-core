@@ -249,10 +249,13 @@ export default function FleetRepoSync() {
                 open ? 'border-sky-400/60 bg-sky-400/10 text-sky-300' : 'border-transparent text-fg-muted hover:text-fg-strong'}`}
               data-fleet-repo-sync-toggle={open ? 'open' : 'closed'}>
         <FolderGit2 size={13} strokeWidth={1.75} aria-hidden />
+        {/* An icon and a count, like every other chip on this line — asked for by
+            the owner on the built screen (2026-12-06: "össze kell nyomni bal oldalon
+            a repos és a mandate-s részt"). The words "repos" and the age moved to the
+            title. Not measured yet is a "?", never a zero and never nothing. */}
         {chip.count === null
-          ? <span className="text-fg-muted">repos</span>
+          ? <span className="text-fg-muted" data-fleet-repo-sync-unmeasured>?</span>
           : <span className={data && data.problem_count > 0 ? 'text-amber-400' : 'text-emerald-400'}>{chip.count}</span>}
-        <span className="hidden lg:inline text-fg-muted">· {chip.age}</span>
       </button>
 
       {open && (

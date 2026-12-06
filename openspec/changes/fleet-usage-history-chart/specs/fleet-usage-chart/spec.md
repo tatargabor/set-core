@@ -16,8 +16,8 @@
 The usage strip SHALL carry one control that switches its content between the account bars and
 the usage chart. The chart SHALL take the place of the account bars on the header's own line; it
 SHALL NOT add a row of its own, and where the strip fits on the header's first line the header's
-height SHALL be the same in both views. With two families named, a `+n` mark, two account marks
-and no warning mark, the strip in the chart view SHALL be no wider than 580 px.
+height SHALL be the same in both views. With two account marks and no warning mark, the strip in
+the chart view SHALL be no wider than 400 px.
 
 Measured on the built screen, 2026-12-06: 554–576 px in the chart view against 558 px of account
 bars, and a 47 px header in both views at 1850 and 1920 px. Where the header already wraps
@@ -50,11 +50,11 @@ failures and warnings. In the share scale every bucket that holds any usage SHAL
 full height, divided by each family's share of that bucket; a bucket with no usage SHALL be drawn
 empty, never as a full bar. In the amount scale each bar's height SHALL be the bucket's total
 against the largest bucket total of the range. A slice that holds usage SHALL be drawn at least
-one pixel high. Beside the chart the strip SHALL name the two families with the largest share
-of the range, in the stacking order, each with its share of the range's total in whole percent;
-further families SHALL be counted in one `+n` mark whose title names each with its share, and
-the detail SHALL name every family. A family that is present SHALL be written as `<1%`, never as
-`0%`.
+one pixel high. The header's line SHALL carry no legend: the owner asked on the built screen
+(2026-12-06) for the coloured explanation only on a click. The chart's own control SHALL carry
+every present family's share of the range in its title, in whole percent, and the detail SHALL
+name every family beside its colour. A family that is present SHALL be written as `<1%`, never
+as `0%`.
 
 #### Scenario: The share scale
 - **WHEN** a bucket holds 300 for opus and 100 for sonnet and the scale is share
@@ -74,19 +74,15 @@ the detail SHALL name every family. A family that is present SHALL be written as
 
 #### Scenario: A family with a very small share
 - **WHEN** the range is 1 000 opus and 1 glm
-- **THEN** glm is named with `<1%`
+- **THEN** glm is written with `<1%` in the chart's title
 
-#### Scenario: More than two families
+#### Scenario: Five families
 - **WHEN** the range holds opus 500, sonnet 300, fable 150, haiku 40 and glm 10
-- **THEN** the strip names opus and sonnet, and a `+3` mark whose title names fable, haiku and glm with their shares
+- **THEN** the header's line names no family, the chart's title lists all five with their shares, and the detail lists five rows
 
-#### Scenario: The largest two are not the first two
-- **WHEN** the range holds opus 5, sonnet 300, fable 150 and glm 400
-- **THEN** the strip names sonnet and glm, and the `+2` mark's title names opus and fable
-
-#### Scenario: The legend
+#### Scenario: The shares on the title
 - **WHEN** the range's total is 75 % opus and 25 % sonnet
-- **THEN** the strip names opus with 75 % and sonnet with 25 %, and names no other family
+- **THEN** the chart's title carries opus 75 % and sonnet 25 %, and names no other family
 
 ### Requirement: The range and the scale are chosen on the strip
 In the chart view the strip SHALL offer the ranges 1h, 6h, 24h and 7d as controls on the header's
@@ -115,7 +111,7 @@ time and a value axis in the chosen scale, and SHALL show a bucket's figures per
 reader points at it. It SHALL list each family present with its exact model names, its total in
 the range, its share and its request count. It SHALL offer the unit switch between price-weighted
 and raw tokens, and SHALL state under the chart that the weighted unit is an assumption (the
-weights, and that it is not the quota's own count). Token amounts SHALL be written with k and M
+weights, and that it is not the quota's own count). Token amounts SHALL be written with k, M and G
 suffixes.
 
 #### Scenario: Opening the detail
