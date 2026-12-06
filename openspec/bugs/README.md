@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-336 — `set-project init --dry-run` leaves the hook deploy out of its plan, so a run that adds hook commands reads as "nothing to add"
+- **state:** open.
+- **reported:** 2026-12-06 by this session, seen twice the same day: the dry-run in two consumer trees listed no hook change, and the real run then added 3 hook commands to each tree's `.claude/settings.json` (diff-checked after the run; nothing was removed).
+- **measured:** `bin/set-project:214-232` — the `DRY_RUN` branch reports commands, skills, retired files, the knowledge base and the memory-reference cleanup, then `return 0`; `_deploy_hooks` is called only after it (`bin/set-project:241`). `bin/set-deploy-hooks:89` refuses the flag for the general deploy: "--dry-run is only implemented for --auto-clear". So the plan cannot show a hook change at all.
+- **fail direction:** reassuring — the file the plan is silent about is the consumer's hook config, which the deploy rule says to diff-check because gate chains hang off it. The rule's "read the plan — it is honest about its own blast radius" does not hold for hooks.
+- **fixed when:** in a tree that lacks a framework hook command, `set-project init --dry-run` names each command it would add to `.claude/settings.json` and the file's checksum is unchanged after the dry-run; in a tree that has them all, it says the hook config is up to date. A test holds both.
+
 ### B-335 — `set-project init` dies with exit 141 and no output in a repository with many worktrees
 - **state:** fixed 2026-12-06 (this commit) — `get_git_root` in `bin/set-common.sh` reads the whole worktree list before taking its first line. Test `test_many_worktrees_do_not_kill_the_caller` gives exit 141 and empty output against HEAD's function (run through the test's own script) and passes now; live, the dry-run that printed nothing prints its plan.
 - **reported:** 2026-12-06 by this session, running `set-project init --dry-run` in a consumer tree at the owner's request.
