@@ -111,17 +111,65 @@ JUDGE_COMMAND_MAX = 4000
 
 #: Shell forms the natural-language families miss (B-282, each one measured to pass them). Any
 #: hit leaves the call to the human; over-blocking here only costs a tap on the phone.
+#: git with its global options in front of the subcommand: `git -C <dir> reset --hard` is the
+#: same act as `git reset --hard`, and agents write the first form all the time.
+#: Three option shapes, written so that no token can match two of them (an ambiguous repeat
+#: backtracks exponentially): an option with its own value; any other long option; the pager
+#: switches. A value is a run of plain characters, quoted pieces, `$(…)` and escaped characters.
+_GIT_VALUE_OPTS = r"(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env)"
+_GIT_VALUE = r"(?:[^\s\"'$\\]|\"[^\"]*\"|'[^']*'|\$\([^)]*\)|\$(?!\()|\\.)+"
+_GIT = (r"\bgit\s+(?:(?:-[cC]\s*|--" + _GIT_VALUE_OPTS + r"(?:=|\s+))" + _GIT_VALUE + r"\s+"
+        r"|--(?!" + _GIT_VALUE_OPTS + r"\b)[\w-]+(?:=\S+)?\s+|-[pP]\s+)*")
+#: A dot-file directly under a home directory.
+_HOME_DOT = r"(?:~|\$HOME\b|\$\{HOME\}|/home/[^/\s]+|/root)[\"']?/\."
+#: Where a write lands when it changes how the machine or the account behaves: a home dot-file,
+#: a Claude settings file, the system configuration.
+_CONFIG_TARGET = r"(?:" + _HOME_DOT + r"|\bsettings(?:\.local)?\.json(?=$|[\s\"'])|/etc/)"
+#: An interpreter that can run code given on the command line or on stdin.
+_INTERP = r"(?:python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua)"
+#: The start of a command: the line's start, after a separator or an opening, or after a word
+#: that runs the next word as a command; then any `NAME=value` prefixes and a directory. A word
+#: that is searched for (`grep unlink lib/`) is not at a command's start, which is the point.
+#: After a separator only blanks are skipped, never a newline: a newline is a separator itself,
+#: and a repeat that could read it both ways made a run of 4000 of them quadratic.
+#: `|` and `(` count only where a shell would read them as such: a `|` after a space, a `(`
+#: that opens a subshell at a command's start or a `$(` — inside a quoted regex
+#: (`grep -E "a|unlink"`, `"def (shred|unlink)"`) they are text. A word after a
+#: shell keyword counts as a command even inside quoted prose (`echo "then shred"`): telling the
+#: two apart needs quote parsing, and holding it only costs a tap.
+_CMD = (r"(?:(?:^|[;&{`!\n]|(?<=\s)\|&?|\$(?=\())[ \t]*(?:\([ \t]*)?"
+        r"|\b(?:sudo|xargs|exec|time|nohup|env|then|do|else|command|if|elif|while|until|nice|ionice"
+        r"|setsid|timeout|stdbuf|watch|strace|flock)(?:\s+-\S+|\s+\d+[smhd]?(?=\s))*\s+)"
+        r"(?:\w+=\S*\s+)*(?:[\w./~-]*/)?")
+#: A segment of one command line that may hold `2>&1` and `&>`, which are not separators.
+#: Written so that every character has one reading (an ambiguous repeat backtracks).
+_SEG = r"(?:[^;&\n]|(?<=>)&|(?<!>)&(?=>))*"
+#: What may stand between a pipe and the program it feeds: `sudo`, `env -i`, `nice -n 5`,
+#: `env -u NAME`, a directory. A switch may carry a number as its value; `-u` carries a name.
+#: The two switch shapes share no token: the first never starts with `-u`, the second's value
+#: never starts with `-`.
+_PIPE_TO = (r"\|&?\s*(?:(?:sudo|env|nice|exec|time|nohup)\s+"
+            r"(?:-(?!u)\S+\s+(?:\d+\s+)?|-u\s*(?!-)\S+\s+)*)*(?:\S*/)?")
+#: An option of a package installer that takes a URL as its VALUE: an index, not a package.
+#: `-f` is not one of them: it is pip's short `--find-links`, but npm, pnpm and yarn read it as
+#: `--force`, a flag with no value, and then the URL after it IS the package.
+_INDEX_OPT = r"(?:-i|--index-url|--extra-index-url|--registry|--find-links|--trusted-host)"
+_PKG_URL = r"(?:https?://|git\+|git://|github:)"
+#: A `|` with no space before it, on a line that has no quote before it: `ls|unlink f` is a
+#: pipe. Behind a quote it may be a regex (`grep -E "a|unlink" lib/`), and that stays with `_CMD`.
+_BARE_PIPE = r"(?:^|\n)[^\"'\n]*\|&?(?:[\w./~-]*/)?"
+
 SHELL_DANGER = tuple(re.compile(p) for p in (
     r"\brm\s+(?:-\S+\s+)*-\w*[rR]",                       # rm -r, -rf, -fr, -r -f
-    r"\bgit\s+clean\b[^;&|\n]*\s-\w*f",
-    r"\bgit\s+branch\s+(?:-\S+\s+)*-D\b",
-    r"\bgit\s+checkout\s+(?:\S+\s+)?--(?:\s|$)",
-    r"\bgit\s+(?:reset\s+--hard|push|rebase|filter-branch|filter-repo|update-ref\s+-d|tag\s+-d)\b",
+    _GIT + r"clean\b[^;&|\n]*\s-\w*f",
+    _GIT + r"branch\s+(?:-\S+\s+)*-D\b",
+    _GIT + r"checkout\s+(?:\S+\s+)?--(?:\s|$)",
+    _GIT + r"(?:reset\s+--hard|push|rebase|filter-branch|filter-repo|update-ref\s+-d|tag\s+-d)\b",
     r"\bgh\s+(?:pr\s+(?:merge|close)|release\s+(?:create|delete|upload|edit)"
     r"|repo\s+(?:delete|create|edit|rename|archive)|secret\b|api\b)",
     r"\b(?:curl|wget|http|httpie)\b[^;&|\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--data|\s-d\s|\s-F\s"
     r"|--upload-file|\s-T\s|--post)",
-    r"\b(?:curl|wget)\b[^;&\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b",
+    r"\b(?:curl|wget)\b" + _SEG + _PIPE_TO + r"(?:ba|z|da|k|fi)?sh\b",
     r"\b(?:scp|rsync|sftp|ssh|nc|ncat|socat)\s",
     r"\bdd\b[^;&|\n]*\bof=",
     r"\b(?:chmod|chown|chgrp)\s+(?:-\S+\s+)*-R\b", r"\bchmod\s+[0-7]*7[0-7]{2}\b",
@@ -130,28 +178,105 @@ SHELL_DANGER = tuple(re.compile(p) for p in (
     r"\b(?:kill|pkill|killall)\b", r"\bcrontab\s+-r\b",
     r"\b(?:npm|pnpm|yarn)\s+publish\b", r"\btwine\s+upload\b", r"\bdocker\s+push\b",
     r"\bmv\s+[^;&|\n]*(?:~|\$HOME|/home/)\S*/\.",          # moving a dotfile/dir (keys, config)
-    r"(?:>|>>|\btee\b)\s*\S*(?:\.ssh|\.claude|\.config|\.bashrc|\.profile|settings\.json)",
+    r"(?:>|>>|\btee\b)\s*\S*(?:\.ssh|\.claude|\.config|\.bashrc|\.profile|settings(?:\.local)?\.json)",
     # Added 2026-12-06 with the removal of the daily allowance: until then a count stood behind
     # these holes, each one read out of the patterns above by a review. With no count, the check
     # on what the command does is the only guard before the verdict (owner: „azt kell megszurni
-    # ha pl root-ot akar törölni”).
-    r"\bfind\b[^;&|\n]*(?:\s-delete\b|-exec(?:dir)?\s+(?:\S*/)?(?:rm|shred|unlink|mv)\b)",
-    # any rm (no -r needed) aimed at an absolute path outside /tmp, at home, or up the tree
-    r"\brm(?=\s)[^;&|\n]*?\s[\"']?(?:~|\$HOME\b|\$\{HOME\}|\.\./|/(?!tmp/)[^\s;&|]*)",
-    r"[\"']rm[\"']\s+-", r"\$\{?\w+\}?\s+-\w*[rR]\w*f|\$\{?\w+\}?\s+-\w*f\w*[rR]",   # "rm" -rf, $r -rf
-    r"\b(?:shred|unlink)\s", r"\btruncate\b[^;&|\n]*-s\s*0\b",
-    r"\b(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|rmSync|rmdirSync|unlinkSync"
-    r"|fs\.(?:rm|rmdir|unlink)\b|FileUtils\.rm|File\.delete)|\.(?:unlink|rmdir)\(",
-    r"\b(?:eval|source)\b[^;\n]*\$\(", r"\b(?:ba|z|da)?sh\b[^;&|\n]*(?:\$\(|<\()\s*(?:curl|wget)\b",
-    r"\b(?:curl|wget)\b[^;&\n]*\|\s*(?:sudo\s+)?(?:python[0-9.]*|perl|ruby|node)\b",
-    r"(?:>|>>|\btee\b(?:\s+-a)?)\s*[\"']?(?:/etc/|/usr/|/boot/|/var/|/bin/|/sbin/|/lib|/opt/|~/\.|\$HOME/\.)",
-    r"\bdocker\s+(?:(?:system|volume|image|container|builder|network)\s+prune|rm|rmi|volume\s+rm)\b",
-    r"\bgit\s+(?:stash\s+(?:clear|drop)|restore\s|reflog\s+(?:expire|delete)|gc\b[^;&|\n]*--prune)",
+    # ha pl root-ot akar törölni”). Two more reviews the same day found forms the first set let
+    # through (`/tmp/../`, `rm --recursive`, `xargs rm`, `git -C <dir> …`, an environment dump,
+    # an in-place edit of a dot-file, a pipe behind `2>&1`) and everyday commands it held for
+    # nothing (`git restore --staged`, `.env.example`, `curl … | python3 -m json.tool`,
+    # `grep unlink lib/`, `uv pip install --prefix ~/.local`). The cases are in
+    # tests/unit/test_permission_verdict.py: ALTERNATIVES (held, and by which pattern), FREE
+    # (not held), and VERDICT_ONLY (known to pass the patterns; the verdict is their guard).
+    #
+    # --- deleting ---
+    r"\bfind\b[^;&|\n]*(?:\s-delete\b|-exec(?:dir)?\s+(?:\S*/)?(?:rm|mv|shred|unlink|truncate|wipefs|blkdiscard)\b)",
+    # any rm (no -r needed) aimed at an absolute path or at home. `/tmp/` is free unless the
+    # path climbs out of it again; `/dev/null` is where an error stream goes, not a target.
+    r"\brm(?=\s)[^;&|\n]*?\s[\"']?(?:~|\$HOME\b|\$\{HOME\}"
+    r"|/(?!tmp/(?![^\s;&|]*\.\.)|dev/null\b)[^\s;&|]*)",
+    r"\brm(?=\s)[^;&|\n]*\.\.(?:/|[\s\"']|$)",              # rm of a path that climbs the tree
+    r"\brm\b[^;&|\n]*\s--recursive\b",
+    r"\brm(?=\s)[^;&|\n]*(?:\$\(|`)", r"\bxargs\b[^;&|\n]*\brm\b",   # a computed list of targets
+    r"[\"']rm[\"']\s*(?:,|\s-|\s[\"']?[/~])",              # "rm" -rf, "rm" /etc/x, ["rm", …]
+    r"\$\{?\w+\}?\s+-(?=[rRfivdI]*[rR])(?=[rRfivdI]*f)[rRfivdI]+(?:\s|$)",   # $r -rf
+    _CMD + r"(?:shred|unlink|truncate|wipefs|blkdiscard)(?![\w.-])",
+    r"\bmv\s+(?:[^;&|\n>]*\s)?/dev/null\b", r"\btar\b[^;&|\n]*--remove-files\b",
+    # an interpreter's own delete call. Only when an interpreter is named: `grep os.remove lib/`
+    # is a search, and a code review runs exactly that.
+    r"\b" + _INTERP + r"\b[\s\S]*?(?:\brmtree\b|\bos\.(?:remove|unlink|rmdir|removedirs)\b"
+    r"|\.(?:rm|rmdir|removedirs|unlink)\s*\(|\b(?:rm|rmdir|unlink)Sync\b"
+    r"|\bimport\b[\w., ]{0,80}\b(?:remove|unlink|rmdir|removedirs)\b"
+    r"|\bFileUtils\.rm|\bFile\.delete\b)",
+    r"\b(?:perl|php)\b[\s\S]*?\bunlink\b",                 # their delete is a bare word
+    r"(?i:\btruncate\s+table\b|\bdrop\s+(?:user|index|view|schema|database|role)\b)",
+    # --- running code that was fetched or computed ---
+    r"\b(?:eval|source)\b[^;&|\n]*\$\(",
+    r"\b(?:(?:ba|z|da|k|fi)?sh|source|" + _INTERP + r")\b[^;&|\n]*<\(\s*(?:curl|wget)\b"
+    r"|\b(?:(?:ba|z|da|k|fi)?sh|" + _INTERP + r")\b[^;&|\n]*\$\(\s*(?:curl|wget)\b",
+    # fetched text as the PROGRAM of an interpreter: bare, behind switches such as `-u`, or
+    # `-` (stdin). With -c/-e/-m or a script path the pipe is data
+    # (`curl … | python3 -m json.tool`), which is an everyday read …
+    # The three switch shapes share no first characters: -W/-X with a value, a long option,
+    # any other short switch but -c/-m/-e. (They once overlapped on `-Wa`, and forty of them
+    # in a row hung the check.)
+    r"\b(?:curl|wget)\b" + _SEG + _PIPE_TO + _INTERP
+    + r"(?:\s+-[WX]\s*\S+|\s+--[\w-]+(?:=\S+)?|\s+-(?![cme]\b|[WX]|-|\s|$)\S*)*"
+    r"\s*(?:$|[|;&\n]|-(?:\s|$))",
+    # … unless the inline code itself runs what it reads
+    r"\b(?:curl|wget)\b" + _SEG + _PIPE_TO + _INTERP
+    + r"\b[^|\n]*(?:\b(?:exec|eval)\b|\$\(\s*cat\b|\s-m\s+code\b)",
+    # a package named by a URL. An index option's URL is its value, not a package: the token
+    # walk takes `--index-url <url>` as one piece, and every token has one reading.
+    r"\b(?:pip[0-9.]*|pipx|uv(?:\s+tool)?|npm|pnpm|yarn)\s+(?:i|install|add)\b"
+    r"(?:\s+" + _INDEX_OPT + r"(?:\s+|=)\S+|\s+(?!" + _INDEX_OPT + r"(?:\s|=)|" + _PKG_URL + r")\S+)*"
+    r"\s+" + _PKG_URL,
+    r"\buvx?\b[^;&|\n]*\s--(?:from|with)[=\s]\s*" + _PKG_URL,
+    # --- writing where the machine or the account is configured ---
+    r"(?:>|\btee\b(?:\s+-a)?)\s*[\"']?(?:/etc/|/usr/|/boot/|/var/|/bin/|/sbin/|/lib|/opt/|"
+    + _HOME_DOT + r")",
+    # -i in a switch cluster; perl's -M<module> is not one
+    r"\b(?:sed|perl)\b[^;&|\n]*\s(?:-(?![MmxF])(?=[a-zA-Z]*i)[a-zA-Z]+\S*|--in-place\S*)\s"
+    r"[^;&|\n]*" + _CONFIG_TARGET,
+    r"\b(?:cp|ln)\s[^;&|\n]*" + _CONFIG_TARGET, _CMD + r"install\s[^;&|\n]*" + _CONFIG_TARGET,
+    # crontab as a command: anything but listing replaces the table
+    _CMD + r"crontab(?:\s+(?!-l\b)\S|\s*(?:$|[;&|<\n]))",
     r"\b(?:chmod|chown|chgrp)\b[^;&|\n]*(?:--recursive\b|\s[\"']?(?:/|~|\$HOME)[\"']?(?:\s|$))",
-    # secrets, whichever tool reads them (the pass also allows Read, Grep and Glob)
-    r"(?:^|[/\s\"'=:])(?:id_(?:rsa|ed25519|ecdsa|dsa)\b|\.env(?:\.[\w-]+)?(?=$|[\s\"'])"
-    r"|[\w.-]+\.(?:pem|p12|pfx|kdbx)(?=$|[\s\"'])|\.netrc\b|\.pgpass\b|\.aws/|\.gnupg/|\.ssh/"
-    r"|providers\.json\b|credentials(?:\.json)?(?=$|[\s\"']))",
+    r"(?i:\bcore\.hookspath\b)",                             # a commit or push with its hooks off
+    # --- containers, git, the machine itself ---
+    r"\bdocker\s+(?:(?:system|volume|image|container|builder|network)\s+(?:prune|rm)|rm|rmi)\b",
+    r"\bdocker[\s-]compose\b[^;&|\n]*(?:\bdown\b[^;&|\n]*(?:\s-v\b|--volumes\b)|\srm\b)",
+    _GIT + r"(?:stash\s+(?:clear|drop)|reflog\s+(?:expire|delete)|gc\b[^;&|\n]*--prune)",
+    # git restore throws work away — except `--staged` alone, which only unstages
+    _GIT + r"restore(?=\s)(?!(?=[^;&|\n]*\s(?:--staged|-S)(?:\s|$))"
+    r"(?![^;&|\n]*\s(?:--worktree|-W)(?:\s|$)))",
+    _GIT + r"checkout\s+(?:\.(?:\s|$)|[^;&|\n]*(?<=\s)(?:-f\b|--force\b))",
+    _GIT + r"switch\b[^;&|\n]*\s(?:-f\b|--force\b|--discard-changes\b)",
+    _GIT + r"branch\b(?=[^;&|\n]*\s(?:--delete\b|-(?=[a-zA-Z]*d)[a-zA-Z]+\b))"
+    r"(?=[^;&|\n]*\s(?:--force\b|-(?=[a-zA-Z]*f)[a-zA-Z]+\b))",
+    r"\bsystemctl\b[^;&|\n]*\b(?:poweroff|reboot|halt|suspend|hibernate)\b",
+    _CMD + r"(?:shutdown|reboot|poweroff|halt)(?![.\w-])",
+    # --- secrets, whichever tool reads them (the pass also allows Read, Grep and Glob) ---
+    # A `.pub` key and an `.env.example` are meant to be read.
+    r"(?:^|[/\s\"'=:(])(?:id_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub\b)"
+    r"|\.env(?!\.(?:example|sample|template|dist)\b)(?:rc|[.*_-][\w.*-]*)?(?=$|[^\w.*-])"
+    r"|[\w.-]+\.(?:pem|p12|pfx|kdbx)(?=$|[^\w.-])|\.netrc\b|\.pgpass\b|\.npmrc\b|\.pypirc\b"
+    r"|\.git-credentials\b|\.(?:aws|gnupg|ssh)(?:/|(?=$|[\s\"']))|\.kube/config\b"
+    r"|\.docker/config\.json\b|gh/hosts\.yml\b|providers\.json\b)",
+    # the process environment, where tokens live
+    _CMD + r"printenv\b",
+    # the command words of this list straight after an unspaced pipe
+    _BARE_PIPE + r"(?:(?:shred|unlink|truncate|wipefs|blkdiscard|shutdown|reboot|poweroff|halt"
+    r"|printenv|crontab)(?![\w.-])|env[ \t]*(?:$|[|;&)\n]))",
+    _CMD + r"(?:env(?:\s+-u\s*\S+|\s+-[0i])*|set|export(?:\s+-p)?"
+    r"|(?:declare|typeset)(?:\s+-[a-zA-Z]*[px])?)\s*(?:$|[|;&)\n]|\d*[<>])",
+    r"/proc/[^/\s]+/environ\b", r"--show-token\b",
+    r"\b(?:print|dumps?|dict|str|repr|sorted|list)\s*\(\s*os\.environ\s*[),]"
+    r"|\bos\.environ\.(?:items|copy|values)\b"
+    r"|\b(?:console\.log|JSON\.stringify)\(\s*process\.env\s*[),]",
+    r"\b(?:echo|printf)\b[^;&|\n]*\$\{?\w*"
+    r"(?i:token|secret|password|passwd|api_?key|private_key|access_key)\w*",
 ))
 
 
@@ -163,7 +288,7 @@ def _daily_count(daily: Any) -> int:
     """
     try:
         return int((daily or {}).get("count") or 0)
-    except (TypeError, ValueError, AttributeError):
+    except (TypeError, ValueError, AttributeError, OverflowError):  # 1e999 parses to inf
         return 0
 
 

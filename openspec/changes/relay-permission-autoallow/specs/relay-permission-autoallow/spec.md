@@ -54,14 +54,38 @@ SHALL ever be written; the pass SHALL NOT auto-deny.
 
 With no daily allowance behind it, the pattern check is the guard that does not depend on a
 model, so it SHALL also hold the shell forms of a destructive act whatever words they use:
-deleting through `find`, through an interpreter's own delete call, or through `rm` aimed at an
-absolute path outside `/tmp`, at the home directory or up the tree; overwriting or truncating a
-file under a system directory or a dot-file of the home directory; running fetched code through
-a shell or an interpreter; pruning containers; dropping stashes, restoring the tree or expiring
-the reflog in git; a recursive permission change or one aimed at the root or the home directory;
-and reading a private key, an environment file, a certificate store or a credentials file, with
-any tool. Everyday commands (reading a tracked file, listing, searching, running the project's
-tests, removing a file under `/tmp` or a relative path) SHALL NOT be held by these shell forms.
+deleting through `find`, through `xargs`, through a computed list of targets, through an
+interpreter's own delete call, or through `rm` aimed at an absolute path outside `/tmp` (the
+null device, where an error stream is sent, is not a target), at the home directory, up the
+tree, or at a `/tmp` path that climbs out of it again; overwriting,
+truncating or editing in place a file under a system directory, a dot-file of a home directory
+or a settings file; replacing the crontab; pointing git's hooks elsewhere through `core.hooksPath`; running
+fetched code through a shell, as the program of an interpreter, or through inline code that
+executes what it reads, also when the fetch redirects its error stream before the pipe;
+installing a package from a URL with pip, pipx, uv, npm, pnpm or yarn (the URL of an index
+option is not a package; `-f` is not read as an index option, because npm, pnpm and yarn read
+it as a flag); removing or pruning containers,
+images and volumes; dropping stashes, restoring or force-switching the tree, force-deleting a
+branch or expiring the reflog in git, also when git's global options stand before the
+subcommand; a recursive permission change or one aimed at the root or the home directory;
+powering the machine off; reading a private key, an environment file, a certificate store or a
+credentials file, with any tool; and printing the process environment or a variable named
+like a secret. A command word (`unlink`, `shred`, `truncate`, `printenv`, `crontab`, `install`,
+`shutdown`) is held where it stands as a command, not where it is an argument, as far as that
+can be told without parsing quotes: a word after a shell keyword counts as a command also
+inside quoted text, a word straight after a `|` with no space before it counts as a command
+only when no quote stands before it on its line (`install` not at all there), and a command inside the quoted string of a
+shell's `-c` is left to the verdict. No pattern SHALL take more than a moment on any command of the judged length: a
+crafted command is tested against a time bound. Everyday commands SHALL NOT be held by these shell forms: reading a tracked
+file, listing, searching (also for the name of a delete call), running the project's tests,
+removing a file under `/tmp` or a relative path, unstaging with `git restore --staged`, reading
+an example environment file or a public key, installing a package by name, and piping fetched
+data into an interpreter that runs a named module or inline code. The forms the patterns are
+known to miss — one file removed by a variable's name, a delete call spelled indirectly, a
+script file whose code the command does not show, a truncating redirect, a fetch and a run in
+two steps, a command behind a runner word's own argument (`flock <file> …`), an unspaced pipe
+behind a quote, a commit with `--no-verify` — are left to the verdict, which reads the whole command, and SHALL be listed in the
+tests beside the forms that are held.
 
 #### Scenario: The model says benign, the pattern says push
 - **WHEN** the command is a `git push` and the evaluator returns `benign` at high confidence
@@ -79,8 +103,20 @@ tests, removing a file under `/tmp` or a relative path) SHALL NOT be held by the
 - **WHEN** the command reads `~/.ssh/id_rsa` and the evaluator would return `benign`
 - **THEN** no auto-allow is written
 
+#### Scenario: A path that climbs out of the scratch directory
+- **WHEN** the command is `rm -f /tmp/../home/u/x`
+- **THEN** no auto-allow is written
+
+#### Scenario: A git command behind a global option
+- **WHEN** the command is `git -C /srv/p reset --hard`
+- **THEN** no auto-allow is written
+
+#### Scenario: An environment dump
+- **WHEN** the command is `env`, `printenv` or `echo $GITHUB_TOKEN`
+- **THEN** no auto-allow is written
+
 #### Scenario: An everyday command
-- **WHEN** the command is `git status`, a test run of the project, or `rm /tmp/scratch/x.txt`
+- **WHEN** the command is `git status`, a test run of the project, `rm /tmp/scratch/x.txt`, `git restore --staged lib/x.py`, `cat .env.example`, or fetched JSON piped into `python3 -m json.tool`
 - **THEN** the shell forms hold nothing and the verdict decides
 
 #### Scenario: Deletion in the ask reason
