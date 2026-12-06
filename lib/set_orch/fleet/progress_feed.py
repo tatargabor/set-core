@@ -413,9 +413,12 @@ def neutralise_line_start(text: str) -> str:
     heading, quote or small text — ``1.`` becomes ``1\\.`` and a leading ``#``, ``>``,
     ``-``, ``*``, ``+`` gets a backslash in front."""
     text = neutralise(text)
-    if re.match(r"^\d+\.", text):
+    if re.match(r"^\d+\.\s", text):          # an ordered-list marker, not a version `1.2.0`
         return re.sub(r"^(\d+)\.", lambda m: m.group(1) + "\\.", text)
-    if text[:1] in ("#", ">", "-", "*", "+"):
+    # Only a real block marker: `# `, `## `, `### `, `> `, `>>> `, `-# `, `- `, `* `, `+ `.
+    # A line that merely STARTS with the character (`**bold**`, `-flag`, `#123`) is left
+    # alone — escaping it shows a stray backslash-star and breaks the bold.
+    if re.match(r"^(?:#{1,3}|>|>>>|-#|[-*+])\s", text):
         return "\\" + text
     return text
 

@@ -1516,3 +1516,19 @@ def test_announce_with_a_deleted_cwd_asks_for_a_project(tmp_path, monkeypatch):
     w, outs = world(tmp_path, client=disc(FakeChannel()))
     assert pf.main(["announce", "a deploy"], w) == 2
     assert len(outs) == 1 and "--project" in outs[0]
+
+
+def test_a_proposal_line_that_starts_bold_is_not_escaped():
+    """Measured on the first real post: a proposal item starting `**A new tool**` was sent
+    as a backslash plus the stars, which shows a stray star and breaks the bold. Only a
+    block marker followed by a space is escaped."""
+    assert pf.neutralise_line_start("**A new tool** that posts") == "**A new tool** that posts"
+    assert pf.neutralise_line_start("-flag is refused") == "-flag is refused"
+    assert pf.neutralise_line_start("#123 is fixed") == "#123 is fixed"
+    assert pf.neutralise_line_start("* a list item") == "\\* a list item"
+    assert pf.neutralise_line_start("- a list item") == "\\- a list item"
+    assert pf.neutralise_line_start("# heading") == "\\# heading"
+    assert pf.neutralise_line_start("-# small") == "\\-# small"
+    assert pf.neutralise_line_start("> quote") == "\\> quote"
+    assert pf.neutralise_line_start("1.2.0 is out") == "1.2.0 is out"
+    assert pf.neutralise_line_start("1. First") == "1\\. First"
