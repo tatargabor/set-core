@@ -12,7 +12,8 @@
 ## ADDED Requirements
 
 ### Requirement: A trace is read by a script
-For every open candidate or thread that carries trace text, the check SHALL look for: an
+For every open candidate that carries trace text (a record the finder stored; a thread a source
+collects is closed and reopened by its source alone), the check SHALL look for: an
 OpenSpec change name of the project; a task number of such a change; a bug id matching the
 project's register; a file path inside the project. It SHALL then read, without a model: whether
 the change is archived; whether its tasks, or the named task, are ticked; the register entry's
@@ -36,9 +37,14 @@ observation.
 ### Requirement: Only a specific trace closes a thread
 A thread SHALL be closed `by-trace` only on: the named change archived; every task of the named
 change ticked; the named task ticked; the named register entry's state fixed or closed; a commit
-after `first_seen` whose subject contains the change name or the bug id as a whole word. An
-existing file, or a commit that matches any other word of the trace, SHALL be stored as `hint`
-and SHALL NOT close the thread. The closing record SHALL say which observation closed it.
+after `first_seen` whose subject contains, as a whole word, a bug id the readable register has
+no entry for. An existing file, a commit that names a change, or a commit that matches any
+other word of the trace, SHALL be stored as `hint` and SHALL NOT close the thread. "Every task
+ticked" SHALL count every checkbox line of the task list, numbered or not. A number in the
+trace SHALL be read as a task number only when the word `task` or `tasks` stands before it. A
+change name without a hyphen SHALL be recognised only inside backticks, so an ordinary word of
+the trace is not read as a change. A thread without a usable `first_seen` SHALL get no commit
+reading. The closing record SHALL say which observation closed it.
 
 When a trace names more than one thing, or one thing gives more than one reading, the thread
 SHALL close only when at least one closing observation was read and NO named thing reads
@@ -62,6 +68,18 @@ close a thread whose change or register entry still reads open.
 #### Scenario: One named thing closed, another still open
 - **WHEN** a trace names a ticked task and a register entry whose state says open
 - **THEN** the candidate stays open
+
+#### Scenario: A commit naming an active change
+- **WHEN** a later commit subject has the name of a change that is not archived
+- **THEN** the trace result is `hint` at most and the candidate stays open
+
+#### Scenario: An unticked checkbox without a number
+- **WHEN** a named change's task list has every numbered task ticked and one unnumbered checkbox unticked
+- **THEN** the trace result is `still-open`
+
+#### Scenario: A number that is not a task
+- **WHEN** a trace names a change and says "adds 5.2 s latency", and task 5.2 of that change is ticked while another task is open
+- **THEN** the trace result is `still-open`
 
 #### Scenario: A commit matching a common word
 - **WHEN** a candidate's trace is "relay fix" and a later commit subject contains "relay"

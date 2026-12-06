@@ -94,6 +94,16 @@ case that task's tick is the reading. This leaves a commit as the closing observ
 nothing more specific can be read (a bug id the register has no entry for, a change without a
 task list), which is the direction D9 asks for.
 
+**D9b — What the first review of the trace check narrowed (2026-12-07).** Each is the same
+fail direction, closing real work as done: a commit that names a CHANGE is only a hint (the
+commit that creates a change names it too), so a commit closes only through a bug id the
+register has no entry for; "every task ticked" counts every checkbox line, because an
+unnumbered open checkbox was invisible; a number is a task number only after the word `task`;
+a change name without a hyphen counts only in backticks (`relay`, `docs`); a record without a
+usable `first_seen` gets no commit reading, since every commit in history is "after" zero. The
+check reads only records the finder stored: a thread a source collects carries no trace text
+today, and two writers closing and reopening the same record would flap.
+
 **D10 — The bug register is read through a declared shape.** Default: a Markdown file with one
 `### <ID> —` heading per entry and a `- **state:**` line below it, at the path in
 `threads.bug_register` (per project), falling back to `openspec/bugs/README.md`. A file that
