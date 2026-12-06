@@ -113,7 +113,7 @@ replay cannot see lost precision or redone work. Saved share of the main-session
 
 Nothing here moves a supervising session to a smaller model.
 
-## What changed the same afternoon (2026-12-06, 15:20–17:00)
+## What changed the same afternoon (2026-12-06, 15:20–16:10)
 
 The usage page then showed 39 % of the week used 21 hours after the reset and the Fable bar at
 9 % after 35 minutes of Fable sessions (18 M weighted). The 327 M Opus and Sonnet tokens of those
