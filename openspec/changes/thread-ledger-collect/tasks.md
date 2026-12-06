@@ -40,6 +40,7 @@
   - Looked at on 2026-12-06 after a local `pnpm build`, a restart of the dashboard service and `set-threads setup`: the header chip reads "304 !" with the tooltip "Threads: 304 open · 5 unreadable · last scan 2m ago"; the panel lists the projects with their sources, each row with a title, a pointer, `drop` and `later`. The scan it shows was the hourly timer's, not a hand-run one. Seen and left as is: every row's age reads `0d` on the first day, because age counts from when the ledger first saw the thread and the staleness is in the title; a registered project whose path is gone shows as a group with no rows (its sources are unreadable).
   - The rebuilt `web/dist` is NOT committed: the commit gate refused it on a minified two-letter name (B-206, third time). The dashboard serves the working-tree build, so the chip is live on this machine.
 - [x] 5.4 Add the `set-threads` row to `.claude/rules/capability-guide.md` and the `threads.*` settings to the config reference [REQ: the-command-lists-and-counts-threads]
+  - There is no separate config reference file in this repository; the `threads.*` keys with their defaults are listed in `set-threads --help` (the launcher's docstring), and the guide row names the family.
 
 ## Acceptance Criteria (from spec scenarios)
 

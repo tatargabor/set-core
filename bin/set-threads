@@ -8,11 +8,12 @@
     set-threads later <id> --until 2026-12-31
     set-threads setup                    # the hourly user timer (setup --remove, --status)
 
-Five script sources, no model: open OpenSpec changes with no commit for
+Six script sources, no model: open OpenSpec changes with no commit for
 threads.stale_days (14) days; handoff files nobody took up for threads.handoff_days
 (3); fleet closing records with open work; requests that failed within
-threads.request_days (30) or are held over 7 days; person-driven sessions cut off
-inside a tool call or on an unanswered prompt. State:
+threads.request_days (30) or are held over 7 days; work mandates that ended and were
+not continued; person-driven sessions cut off inside a tool call or on an unanswered
+prompt. State:
 ~/.local/state/set-core/threads/ only — a scan never writes into a project's tree.
 """
 from __future__ import annotations

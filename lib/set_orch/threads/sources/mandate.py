@@ -75,8 +75,10 @@ def _title(mandate_id: str, record: Dict[str, Any], ended: Dict[str, Any],
     work = _open_work(ended)
     unticked = work.get("unticked")
     change = work.get("change")
-    if isinstance(unticked, int) and unticked >= 1 and change:
-        text += f" · {unticked} open task(s) in {change}"
+    if isinstance(unticked, int) and not isinstance(unticked, bool) and unticked >= 1:
+        # The count is named whenever the closing record measured it; the change name
+        # is added when the record carries one (a count without a name is still a count).
+        text += f" · {unticked} open task(s)" + (f" in {change}" if change else "")
     return text if len(text) <= TITLE_MAX else text[:TITLE_MAX - 1].rstrip() + "…"
 
 

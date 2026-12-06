@@ -1431,6 +1431,20 @@ def test_a_work_mandate_ended_and_not_continued_is_a_thread(tmp_path):
     assert finding.pointer == MANDATE_ID and finding.pointer_kind == "id"
 
 
+def test_a_measured_open_count_is_named_even_when_the_record_has_no_change_name(tmp_path):
+    """Wrong pattern (spec verify, 2026-12-06): the title named the open task count only
+    when the closing record ALSO carried a change name, so a measured count without a
+    name was silently left out of the title."""
+    ended = {"at": NOW - 2 * 3600, "reason": "ended",
+             "closing": {"open_work": {"value": {"unticked": 3, "ticked": 2}}}}
+    project, _sessions, context = mandate_world(
+        tmp_path, mandates={MANDATE_ID: a_mandate(ended=ended)})
+    result = src_mandate.collect(project, "acme-app", {}, context)
+    assert result.state == "read" and len(result.findings) == 1
+    assert result.findings[0].title == ("rollout-agent: ended (ended) 2 h ago, "
+                                        "not continued · 3 open task(s)")
+
+
 def test_the_goal_text_never_reaches_the_title(tmp_path):
     project, _sessions, context = mandate_world(tmp_path)
     result = src_mandate.collect(project, "acme-app", {}, context)
