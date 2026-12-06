@@ -21,6 +21,7 @@ PREVIOUS_BASE = {"hooks": {
 
 
 GUARDED = "command -v set-hook-rule-refresh >/dev/null 2>&1 || exit 0; exec set-hook-rule-refresh"
+GUARDED_READ_RUN = "command -v set-hook-read-run >/dev/null 2>&1 || exit 0; exec set-hook-read-run"
 
 
 def commands(settings: Path) -> list:
@@ -137,8 +138,41 @@ def test_a_deploy_on_a_hand_authored_tree_only_adds_this_hooks_command_w8(tmp_pa
     after = json.loads(settings.read_text())
     for event, entries in after["hooks"].items():
         for i, entry in enumerate(entries):
-            kept = [h for h in entry["hooks"] if h["command"] != GUARDED]
+            kept = [h for h in entry["hooks"] if h["command"] not in (GUARDED, GUARDED_READ_RUN)]
             original = base["hooks"][event][i]["hooks"]
             assert kept == original, (event, i)
         assert [e.get("matcher") for e in entries] == [e.get("matcher") for e in base["hooks"][event]]
     assert commands(settings).count(GUARDED) == 3
+    assert commands(settings).count(GUARDED_READ_RUN) == 1
+
+
+def test_a_tree_canonical_before_read_run_gets_it_once_on_post_tool_use(tmp_path):
+    """read-run-nudge: the canonical check knows the new hook; no twin on a redeploy; hand-authored entries untouched."""
+    tree = tmp_path / "t"
+    (tree / ".claude").mkdir(parents=True)
+    settings = tree / ".claude" / "settings.json"
+    deploy(tree, tmp_path)
+    data = json.loads(settings.read_text())
+    for entry in data["hooks"]["PostToolUse"]:
+        entry["hooks"] = [h for h in entry["hooks"] if h["command"] != GUARDED_READ_RUN]
+    data["hooks"]["PostToolUse"].append({"matcher": "Edit", "hooks": [{"type": "command", "command": "my-lint"}]})
+    settings.write_text(json.dumps(data))
+    assert deploy(tree, tmp_path).returncode == 0
+    after = json.loads(settings.read_text())["hooks"]["PostToolUse"]
+    assert [h["command"] for e in after for h in e["hooks"]].count(GUARDED_READ_RUN) == 1
+    first_matcherless = next(e for e in after if not e.get("matcher"))
+    assert [h["command"] for h in first_matcherless["hooks"]].count(GUARDED_READ_RUN) == 1  # placement, not only a count
+    assert any(e.get("matcher") == "Edit" and [h["command"] for h in e["hooks"]] == ["my-lint"] for e in after)
+    first = settings.read_text()
+    deploy(tree, tmp_path)
+    assert settings.read_text() == first
+
+
+def test_the_read_run_command_is_a_no_op_where_the_program_is_missing(tmp_path):
+    tree = tmp_path / "t"
+    (tree / ".claude").mkdir(parents=True)
+    deploy(tree, tmp_path)
+    cmd = next(c for c in commands(tree / ".claude" / "settings.json") if "read-run" in c)
+    assert cmd == GUARDED_READ_RUN
+    proc = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, env={"PATH": "/nonexistent"}, input="{}")
+    assert proc.returncode == 0 and proc.stdout == "" and proc.stderr == ""

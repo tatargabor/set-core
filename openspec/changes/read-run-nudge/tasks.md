@@ -1,0 +1,28 @@
+## 1. Hook
+
+- [x] 1.1 `read_run.py`: read-only classification, run counter with the 1.5 s batch approximation, context lookup (snapshot, transcript tail), reminder text, ledger
+- [x] 1.2 `bin/set-hook-read-run`: thin entry point, always exit 0, no output on error
+- [x] 1.3 Per-session and per-agent state under the user's state dir (0700/0600, atomic, non-blocking lock); kill switch and thresholds through local config
+- [x] 1.4 Tests in `tests/unit/test_read_run.py`
+
+## 2. Wiring
+
+- [x] 2.1 set-core's `.claude/settings.json`: inside the first matcher-less `PostToolUse` entry
+- [x] 2.2 `set-deploy-hooks`: guarded command, canonical check; deploy tests extended
+- [x] 2.3 `install.sh` command list; capability-guide row
+
+## 3. Proof
+
+- [x] 3.1 Live: one headless stream-json session, three separate reads; hook on reports the notice, `SETCORE_READ_RUN=off` does not
+- [ ] 3.2 After a week: read `ledger.jsonl` and compare the follow-up single reads with the pre-hook share of single-read runs
+- [ ] 3.3 Decide whether one process should serve both PostToolUse hooks (rule-refresh and this one)
+
+## 4. Review findings (2026-12-06)
+
+- [x] 4.1 Allowlist classification at command position, redirect and compact curl flag holes closed
+- [x] 4.2 Lock retried for about 30 ms
+- [x] 4.3 Kill switch checked in the entry point, fails closed, spellings `off`/`0`/`false`/`no`; lazy `shutil`, no regex at all
+- [x] 4.4 Subagent recognised by `agent_id` or a `/subagents/` transcript path; real payload measured (design.md)
+- [x] 4.5 Tests for the busy lock, machine-level switch, subagent lookup, transcripts, non-dict input, clock skew, redeploy placement
+- [x] 4.6 State before ledger, `math.isfinite`, entry point mode 755
+- [x] 4.7 Spec states the `agent_id` reliance, the dropped event, pruning, switch cost, no cap, privacy

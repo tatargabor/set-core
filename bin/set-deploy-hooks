@@ -26,6 +26,8 @@
 #     The command is guarded (`command -v … || exit 0`) so a host where `install.sh` has not been
 #     re-run shows no hook error (exit 127) after every tool call.
 #     + wait detector (timeout: 60s; acts only while the question relay is on)
+#   - PostToolUse: read-run nudge (read-run-nudge) — reminds a deep session that runs single
+#     read-only lookups one call at a time; guarded like the rule refresh; never blocks (timeout: 5s)
 #
 # It REMOVES, on every run, the skill-tracking hooks retired by `hook-diet`
 # (set-hook-skill, set-hook-activity, set-hook-stop, and the old activity-track.sh path).
@@ -164,6 +166,11 @@ hook_json=$(cat << 'HOOKJSON'
           {
             "type": "command",
             "command": "command -v set-hook-rule-refresh >/dev/null 2>&1 || exit 0; exec set-hook-rule-refresh",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "command -v set-hook-read-run >/dev/null 2>&1 || exit 0; exec set-hook-read-run",
             "timeout": 5
           }
         ]
@@ -415,6 +422,7 @@ if [[ -f "$settings_file" ]]; then
         && _has_hook Stop '' set-hook-handback \
         && _has_hook UserPromptSubmit '' set-hook-rule-refresh \
         && _has_hook PostToolUse '' set-hook-rule-refresh \
+        && _has_hook PostToolUse '' set-hook-read-run \
         && _has_hook SessionStart '' set-hook-rule-refresh; then
         has_base=true
     fi
