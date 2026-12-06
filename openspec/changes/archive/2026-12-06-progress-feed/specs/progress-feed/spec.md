@@ -211,8 +211,8 @@ SHALL read and write no state.
 - **THEN** it prints the last three days' milestones and exits 0
 
 ### Requirement: Setup, removal and status
-`set-progress setup --channel <id>` SHALL refuse with exit 2 when the channel id is not a
-number or the relay's bot token is absent, naming `set-relay-discord setup` in the second case; SHALL verify the bot can read the channel and refuse
+`set-progress setup --channel <id>` SHALL refuse with exit 2 when the channel id is not 5 to
+25 digits or the relay's bot token is absent, naming `set-relay-discord setup` in the second case; SHALL verify the bot can read the channel and refuse
 with exit 1 when it cannot; and SHALL then store `progress_feed.channel_id`, record every milestone
 that every watched project holds at that moment as seen (also for a project the state already
 knows), and install and start a systemd user timer `set-progress.timer` that runs
@@ -224,7 +224,7 @@ how many projects are watched and how many filtered or skipped, and the time and
 another holding the lock SHALL exit 0 without scanning.
 
 #### Scenario: setup without the relay bot
-- **WHEN** `set-progress setup --channel 123` runs on a machine with no relay bot token
+- **WHEN** `set-progress setup --channel <a valid id>` runs on a machine with no relay bot token
 - **THEN** it exits 2, names `set-relay-discord setup`, and stores nothing
 
 #### Scenario: setup
