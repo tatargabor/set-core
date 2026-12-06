@@ -966,13 +966,15 @@ def test_the_exact_argv_decides_over_the_ps_line():
     assert count((231, 2057, "python3 -m pytest tests"), argv=lambda pid: None) == 1
 
 
-def test_an_unreadable_process_table_counts_zero():
-    """AC-8."""
-    assert count(ps=lambda: None) == 0
+def test_an_unreadable_process_table_is_unknown_not_zero():
+    """AC-8, changed deliberately for B-339: a failed `ps` used to count 0 (a blind machine read as
+    idle); it is now None, which every caller treats as "no local room". Garbage text that parses to
+    no rows is a READABLE empty table and still counts 0."""
+    assert count(ps=lambda: None) is None
 
     def boom():
         raise RuntimeError("ps broke")
-    assert count(ps=boom) == 0
+    assert count(ps=boom) is None
     assert count(ps=lambda: "garbage line\nnot numbers here at all") == 0
     good = _table(*_BASE, (250, 2057, "npm test"))()
     assert count(ps=lambda: "x y garbage line\n" + good) == 1  # a bad line costs only itself
@@ -1106,8 +1108,8 @@ def test_the_status_report_says_unreadable_instead_of_a_bare_zero():
     def boom():
         raise RuntimeError("ps broke")
     assert hr.direct_run_report(get=cfg(), ps=boom) == (None, [])
-    # the decision's count keeps its documented fail direction
-    assert _REAL_DIRECT_RUNS(get=cfg(), ps=lambda: None) == 0
+    # the decision's count says unknown too (B-339), never 0
+    assert _REAL_DIRECT_RUNS(get=cfg(), ps=lambda: None) is None
 
 
 def test_the_printed_command_word_is_a_plain_short_word_or_a_question_mark():
@@ -1516,3 +1518,211 @@ def test_the_cli_takes_because_in_the_equals_form(monkeypatch):
 def test_the_cli_rejects_a_reason_that_is_another_flag(capsys):
     assert _cli().main(["--because", "--local", "--", "true"]) == 2
     assert "reason" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- B-339: a blind table is saturated
+
+BLIND = lambda: None  # noqa: E731 — direct_count of an unreadable process table
+
+
+def test_an_unreadable_table_sends_the_run_to_a_host(tmp_path):
+    d = hr.decide(project="proj", local_only=False, get=cfg(hosts=[HOST], offload="true", platforms="darwin"),
+                  machine=roomy, probe=lambda h: 0.12, base=tmp_path, direct_count=BLIND)
+    assert d.where == "host" and d.host.name == "mini"
+    d.slot.release()
+
+
+def test_an_unreadable_table_waits_when_no_host_can_take_the_run(tmp_path):
+    d = hr.decide(project="proj", local_only=False, get=cfg(), machine=roomy, base=tmp_path, direct_count=BLIND)
+    assert d.where == "wait" and d.blind and "process table unreadable" in d.why
+    assert hr.held_slots(tmp_path / "local", 2) == 0
+
+
+def test_a_readable_empty_table_still_gives_local_room(tmp_path):
+    """The control: zero trees on a readable table is an idle machine."""
+    d = hr.decide(project="proj", local_only=False, get=cfg(), machine=roomy, base=tmp_path,
+                  direct_count=lambda: 0)
+    assert d.where == "local" and not d.blind
+    d.slot.release()
+
+
+def test_an_unreadable_table_runs_locally_after_the_bound(tmp_path):
+    g = cfg(max_wait_s=600)
+    early = hr.decide(project="proj", local_only=True, get=g, machine=roomy, base=tmp_path,
+                      direct_count=BLIND, waited_s=599)
+    assert early.where == "wait"
+    d = hr.decide(project="proj", local_only=True, get=g, machine=roomy, base=tmp_path,
+                  direct_count=BLIND, waited_s=601)
+    assert d.where == "local" and d.blind
+    assert d.why == "process table unreadable; ran locally after waiting 601 s in total"
+    d.slot.release()
+
+
+def test_the_bound_still_prefers_a_host(tmp_path):
+    d = hr.decide(project="proj", local_only=False, get=cfg(hosts=[HOST], offload="true", platforms="darwin"),
+                  machine=roomy, probe=lambda h: 0.12, base=tmp_path, direct_count=BLIND, waited_s=9999)
+    assert d.where == "host"
+    d.slot.release()
+
+
+def test_the_bound_does_not_overrun_held_slots(tmp_path):
+    held = [hr.take_slot(tmp_path / "local", 2) for _ in range(2)]
+    d = hr.decide(project="proj", local_only=True, get=cfg(), machine=roomy, base=tmp_path,
+                  direct_count=BLIND, waited_s=9999)
+    assert d.where == "wait"
+    for s in held:
+        s.release()
+
+
+def test_run_heavy_waits_a_bounded_time_on_a_blind_table_and_warns_once(tmp_path, caplog):
+    now = {"t": 1000.0}
+
+    def sleep(s):
+        now["t"] += s
+    real_decide = hr.decide
+
+    def decide_fn(**k):
+        return real_decide(direct_count=BLIND, machine=roomy, **k)
+    caplog.set_level("WARNING", logger=hr.logger.name)
+    code = hr.run_heavy(["npm test"], cwd=str(tmp_path), local_only=True, because="needs this machine",
+                        get=cfg(max_wait_s=100, wait_poll_s=30), base=tmp_path, decide_fn=decide_fn,
+                        sleep=sleep, clock=lambda: now["t"], local=lambda argv, cpus, **k: 0)
+    assert code == 0
+    entries = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    warns = [r for r in caplog.records if "process table unreadable" in r.getMessage()]
+    assert len(warns) == 1
+    assert "process table unreadable; ran locally after waiting" in entries[-1]["why"]
+    assert entries[-1]["wait_s"] >= 100
+
+
+def test_the_gate_reports_saturated_on_an_unreadable_table(tmp_path):
+    why = hr.saturated(cfg(), machine=roomy, base=tmp_path, direct_count=BLIND)
+    assert why and "process table unreadable" in why
+    assert hr.gate("npm test", get=cfg(), sat=lambda: why)
+    assert hr.saturated(cfg(), machine=roomy, base=tmp_path, direct_count=lambda: 0) is None
+
+
+def test_status_text_says_a_blind_table_counts_as_saturated(monkeypatch, capsys, tmp_path):
+    import importlib.machinery
+    import importlib.util
+    path = Path(hr.__file__).resolve().parents[2] / "bin" / "set-run-heavy"
+    loader = importlib.machinery.SourceFileLoader("set_run_heavy_cli_b339", str(path))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    # nothing of the real home or config: state dir, config, held slots, pressure and hosts are stubbed
+    monkeypatch.setattr(mod.hr.local_config, "get", cfg())
+    monkeypatch.setattr(mod.hr, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(mod.hr, "held_slots", lambda *a, **k: 0)
+    monkeypatch.setattr(mod.hr, "pressure", lambda *a, **k: None)
+    monkeypatch.setattr(mod.hr, "direct_run_report", lambda: (None, []))
+    monkeypatch.setattr(mod.hr, "measure_machine", roomy)
+    monkeypatch.setattr(mod.hr, "hosts", lambda: [])
+    assert mod.status() == 0
+    out = capsys.readouterr().out
+    assert "UNKNOWN" in out and "counted as saturated" in out and "no room" in out
+
+
+# ------------------------------------------------- review of B-339: one warning, bounds, accuracy
+
+def _blind_run(tmp_path, monkeypatch, caplog, fail, **kw):
+    """run_heavy through the REAL direct_runs and _ps_table; only the `ps` subprocess is made to fail."""
+    monkeypatch.setattr(hr, "direct_runs", _REAL_DIRECT_RUNS)
+    real_run = subprocess.run
+
+    def run(argv, *a, **k):
+        if argv and argv[0] == "ps":
+            return fail()
+        return real_run(argv, *a, **k)
+    monkeypatch.setattr(hr.subprocess, "run", run)
+    now = {"t": 1000.0}
+    polls = []
+
+    def sleep(s):
+        polls.append(s)
+        now["t"] += s
+    real_decide = hr.decide
+    caplog.set_level("DEBUG", logger=hr.logger.name)
+    code = hr.run_heavy(["npm test"], cwd=str(tmp_path), local_only=True, because="needs this machine",
+                        get=cfg(max_wait_s=100, wait_poll_s=30), base=tmp_path,
+                        decide_fn=lambda **k: real_decide(machine=roomy, **k),
+                        sleep=sleep, clock=lambda: now["t"], local=lambda argv, cpus, **k: 0, **kw)
+    return code, polls
+
+
+def _raise_oserror():
+    raise OSError("no ps")
+
+
+def test_a_failing_ps_logs_one_warning_per_run_across_polls(tmp_path, monkeypatch, caplog):
+    code, polls = _blind_run(tmp_path, monkeypatch, caplog, _raise_oserror)
+    assert code == 0 and len(polls) >= 3  # several polls went through the real ps path
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "ps failed: OSError" in warnings[0].getMessage()
+
+
+def test_a_ps_that_exits_nonzero_logs_one_warning_too(tmp_path, monkeypatch, caplog):
+    code, polls = _blind_run(tmp_path, monkeypatch, caplog,
+                             lambda: subprocess.CompletedProcess(["ps"], 1, "", ""))
+    assert code == 0 and len(polls) >= 3
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "ps exited 1" in warnings[0].getMessage()
+
+
+def test_a_table_that_fails_to_judge_names_its_cause_in_the_one_warning(tmp_path, monkeypatch, caplog):
+    def boom(*a, **k):
+        raise KeyError("x")
+    monkeypatch.setattr(hr, "_direct_run_rows", boom)
+    code, polls = _blind_run(tmp_path, monkeypatch, caplog, lambda: subprocess.CompletedProcess(["ps"], 0, "", ""))
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "judging the table failed: KeyError" in warnings[0].getMessage()
+
+
+def test_the_bound_with_every_runner_slot_held_names_the_held_slots(tmp_path):
+    held = [hr.take_slot(tmp_path / "local", 2) for _ in range(2)]
+    d = hr.decide(project="proj", local_only=True, get=cfg(), machine=roomy, base=tmp_path,
+                  direct_count=BLIND, waited_s=9999)
+    assert d.where == "wait" and d.blind
+    assert "all 2 local slots are held" in d.why and "waited 9999 s" in d.why
+    for s in held:
+        s.release()
+
+
+def test_max_wait_zero_runs_locally_at_once(tmp_path):
+    d = hr.decide(project="proj", local_only=True, get=cfg(max_wait_s=0), machine=roomy, base=tmp_path,
+                  direct_count=BLIND)
+    assert d.where == "local" and d.why == "process table unreadable; ran locally after waiting 0 s in total"
+    d.slot.release()
+
+
+def test_no_wait_on_a_blind_table_exits_75_without_a_slot(tmp_path):
+    real_decide = hr.decide
+    code = hr.run_heavy(["npm test"], cwd=str(tmp_path), local_only=True, no_wait=True, because="x",
+                        get=cfg(), base=tmp_path,
+                        decide_fn=lambda **k: real_decide(machine=roomy, direct_count=BLIND, **k),
+                        sleep=lambda s: None, local=lambda *a, **k: pytest.fail("ran"))
+    assert code == hr.EXIT_NO_WAIT
+    assert hr.held_slots(tmp_path / "local", 2) == 0
+
+
+def test_blind_then_busy_then_blind_adds_up_the_wait(tmp_path):
+    seq = iter([None, 2, None, None, None, None, None, None])
+    now = {"t": 0.0}
+
+    def sleep(s):
+        now["t"] += s
+    real_decide = hr.decide
+    code = hr.run_heavy(["npm test"], cwd=str(tmp_path), local_only=True, because="x",
+                        get=cfg(max_wait_s=100, wait_poll_s=30), base=tmp_path,
+                        decide_fn=lambda **k: real_decide(machine=roomy, direct_count=lambda: next(seq), **k),
+                        sleep=sleep, clock=lambda: now["t"], local=lambda *a, **k: 0)
+    assert code == 0
+    entry = json.loads((tmp_path / "ledger.jsonl").read_text().splitlines()[-1])
+    assert "ran locally after waiting 120 s in total" in entry["why"]  # the one busy poll is not counted
+
+
+def test_the_gate_refusal_states_the_wait_a_blind_table_costs(tmp_path):
+    why = hr.saturated(cfg(max_wait_s=600), machine=roomy, base=tmp_path, direct_count=BLIND)
+    text = hr.gate("npm test", get=cfg(max_wait_s=600), sat=lambda: why)
+    assert "up to 600 s when no host can take it" in text
+    other = hr.gate("npm test", get=cfg(), sat=lambda: "all 2 local slots are held")
+    assert "up to" not in other

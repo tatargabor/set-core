@@ -37,10 +37,13 @@ def status() -> int:
     counted, direct_lines = hr.direct_run_report()  # one snapshot for the count and the lines
     direct = counted or 0
     why = hr.pressure(m)
+    blind = counted is None
     full = held + direct >= n
     direct_txt = (f"{direct} direct heavy run(s)" if counted is not None
-                  else "direct heavy runs UNKNOWN (process table unreadable, none counted)")
-    verdict = "no room: " + why if why else ("no room: " + hr.slots_why(n, held, direct) if full else "room")
+                  else "direct heavy runs UNKNOWN (process table unreadable: counted as saturated, "
+                    "so runs go to a host or wait up to heavy_runs.max_wait_s, then run here)")
+    verdict = ("no room: " + why if why else "no room: " + hr.BLIND_WHY if blind
+               else ("no room: " + hr.slots_why(n, held, direct) if full else "room"))
     print(f"this machine: load/core {m.load_per_core:.2f}, memory available {m.mem_available_pct:.0f}%, "
           f"slots {held}/{n} held, {direct_txt} — {verdict}")
     for line in direct_lines:

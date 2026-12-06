@@ -501,6 +501,7 @@ class Decision:
     slot: Optional[Slot] = None
     host: Optional[Host] = None
     full: bool = False              # a wait for a host that is only full (bounded by max_wait_s)
+    blind: bool = False             # the process table was unreadable: local room counted as none (bounded by max_wait_s)
 
 
 def host_qualifies(host: Host, rules: ProjectRules) -> Optional[str]:
@@ -579,11 +580,25 @@ def _local_why(local_only: bool, can_offload: bool, prefer: bool,
     return "; ".join(reasons) or "no host qualifies"
 
 
+BLIND_WHY = "process table unreadable; the local slots are counted as taken"
+
+#: Why the process table was last unreadable in this process: a type or an exit code, never a payload.
+#: The caller that owns the one warning of a run reads it, so a per-poll site only logs at debug.
+_blind_cause = "unknown"
+
+
+def _note_blind(cause: str) -> None:
+    global _blind_cause
+    _blind_cause = cause
+    logger.debug("heavy runs: process table unreadable (%s)", cause)
+
+
 def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
            machine: Callable[[], Machine] = measure_machine,
            probe: Callable[[Host], Optional[float]] = probe_host,
            base: Optional[Path] = None, can_offload: bool = True, root: Optional[str] = None,
-           skip: Sequence[str] = (), direct_count: Callable[[], int] = None, waited_s: float = 0.0) -> Decision:
+           skip: Sequence[str] = (), direct_count: Callable[[], Optional[int]] = None,
+           waited_s: float = 0.0) -> Decision:
     direct_count = direct_count or (lambda: direct_runs(get))
     base = base or state_dir()
     rules = None
@@ -607,25 +622,53 @@ def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
                 full_wait = f"waited {int(waited_s)} s for a full host{still_full}; "
     m = machine()
     why = pressure(m, get)
+    blind = False
+    n = int(_num(get, "local_slots"))
     if why is None:
-        n = int(_num(get, "local_slots"))
         direct = direct_count()
-        slot = take_slot(base / "local", n) if held_slots(base / "local", n) + direct < n else None
-        if slot is not None:
-            return Decision("local", slot=slot, why=full_wait +
-                            _local_why(local_only, can_offload, prefers_remote(get), rules, reasons))
-        why = slots_why(n, held_slots(base / "local", n), direct)
+        if direct is None:
+            # B-339: a blind machine is not an idle one. No local slot while the table is unreadable.
+            blind, why = True, BLIND_WHY
+        else:
+            slot = take_slot(base / "local", n) if held_slots(base / "local", n) + direct < n else None
+            if slot is not None:
+                return Decision("local", slot=slot, why=full_wait +
+                                _local_why(local_only, can_offload, prefers_remote(get), rules, reasons))
+            why = slots_why(n, held_slots(base / "local", n), direct)
+
+    def after_bound() -> Optional[Decision]:
+        """The blind wait is bounded by max_wait_s, counted like a full-host wait; then the run starts
+        here if the runner's own slots have room (the table stays unreadable, the rest is measured)."""
+        if not blind or waited_s < _num(get, "max_wait_s"):
+            return None
+        held = held_slots(base / "local", n)
+        slot = take_slot(base / "local", n) if held < n else None
+        if slot is None:
+            # Past the bound but the runner's own slots are all held: an ordinary slot wait.
+            return Decision("wait", blind=True, why=f"process table unreadable, waited {int(waited_s)} s; "
+                            + slots_why(n, held, 0))
+        # `waited_s` is the run's TOTAL wait: a blind wait and a full-host wait add up.
+        return Decision("local", slot=slot, blind=True,
+                        why=f"process table unreadable; ran locally after waiting {int(waited_s)} s in total")
+
     if local_only or not can_offload:
-        return Decision("wait", why=why + ("" if local_only else "; not a git tree, so it cannot leave"))
+        d = after_bound()
+        if d is not None:
+            return d
+        return Decision("wait", blind=blind,
+                        why=why + ("" if local_only else "; not a git tree, so it cannot leave"))
     if rules is None or not reasons:
         rules = rules or project_rules(project, get, root)
         d, reasons = _host_decision(rules, why, get, probe, base, skip)
         if d is not None:
             return d
+    d = after_bound()
+    if d is not None:
+        return d
     if not reasons:
         reasons.append("no host is registered (heavy_runs.hosts)" if rules.offload
                        else "the project has not opted in (heavy_runs.offload)")
-    return Decision("wait", why=why + "; " + "; ".join(reasons))
+    return Decision("wait", blind=blind, why=why + "; " + "; ".join(reasons))
 
 
 # --------------------------------------------------------------------------- running
@@ -1112,8 +1155,9 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
     rel = os.path.relpath(os.path.realpath(cwd), os.path.realpath(root)) if root else "."
     start = clock()
     told = False
+    blind_told = False
     skipped: List[str] = []
-    waited = 0.0  # seconds spent WAITING for a full host, summed over the call; an offload's runtime is not wait
+    waited = 0.0  # seconds spent WAITING for a full host or a blind table, summed over the call; an offload's runtime is not wait
     wait_mark: Optional[float] = None
     while True:
         if wait_mark is not None:
@@ -1122,7 +1166,11 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
         extra = {"waited_s": waited} if waited > 0 else {}
         d = decide_fn(project=project, local_only=local_only, get=get, base=base, can_offload=root is not None,
                       root=root, skip=tuple(skipped), **extra)
-        if d.where == "wait" and d.full:
+        if d.blind and not blind_told:
+            blind_told = True  # once per run, not once per poll
+            logger.warning("heavy runs: process table unreadable (%s); %s counts the local slots as taken "
+                           "(a host, or a wait of at most heavy_runs.max_wait_s)", _blind_cause, project)
+        if d.where == "wait" and (d.full or d.blind):
             # Accumulated across the call: a host that frees and then fails its offload neither restarts
             # the bound nor lets the offload's own runtime eat it (max_wait_s bounds time spent waiting).
             wait_mark = clock()
@@ -1177,7 +1225,7 @@ def slots_why(n: int, held: int, direct: int) -> str:
 
 
 def saturated(get: Getter = local_config.get, machine: Callable[[], Machine] = measure_machine,
-              base: Optional[Path] = None, direct_count: Callable[[], int] = None) -> Optional[str]:
+              base: Optional[Path] = None, direct_count: Callable[[], Optional[int]] = None) -> Optional[str]:
     if prefers_remote(get):
         return PREFER_WHY
     why = pressure(machine(), get)
@@ -1188,6 +1236,10 @@ def saturated(get: Getter = local_config.get, machine: Callable[[], Machine] = m
     if held >= n:
         return slots_why(n, held, 0)
     direct = (direct_count or (lambda: direct_runs(get)))()
+    if direct is None:
+        logger.warning("heavy runs: process table unreadable (%s); the gate counts this machine as saturated",
+                       _blind_cause)
+        return BLIND_WHY  # B-339: unreadable counts as saturated
     if held + direct >= n:
         return slots_why(n, held, direct)
     return None
@@ -1286,10 +1338,10 @@ def _ps_table() -> Optional[str]:
         r = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True,
                            timeout=PS_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("heavy runs: process table unreadable (%s); no direct run counted", type(exc).__name__)
+        _note_blind(f"ps failed: {type(exc).__name__}")
         return None
     if r.returncode != 0:
-        logger.warning("heavy runs: ps exited %d; no direct run counted", r.returncode)
+        _note_blind(f"ps exited {r.returncode}")
         return None
     return r.stdout
 
@@ -1453,21 +1505,24 @@ def _direct_run_rows(get: Getter, ps: Callable[[], Optional[str]], self_pid: Opt
 def direct_runs(get: Getter = local_config.get, ps: Callable[[], Optional[str]] = _ps_table,
                 self_pid: Optional[int] = None,
                 argv: Callable[[int], Optional[str]] = _proc_argv,
-                cpu_age: Callable[[int], Optional[Tuple[float, float]]] = _proc_cpu_age) -> int:
+                cpu_age: Callable[[int], Optional[Tuple[float, float]]] = _proc_cpu_age) -> Optional[int]:
     """Heavy runs going on this machine WITHOUT the runner, one per process tree (B-318).
 
     Read from the live process table, so a run started seconds ago counts although the one-minute
     load average has not seen it yet. Not counted: a tree under `set-run-heavy` (it holds a slot),
     anything in the asking process's own ancestry (a heavy script that calls the runner must not
     block itself), and — B-333 — a tree older than DIRECT_RUN_MIN_AGE_S whose root and live
-    descendants together stayed under DIRECT_RUN_IDLE_CPU_FRACTION of a CPU over its lifetime. Any failure counts zero — the
-    behaviour before this count existed."""
+    descendants together stayed under DIRECT_RUN_IDLE_CPU_FRACTION of a CPU over its lifetime.
+
+    None — NOT 0 — when the process table cannot be read or judging it fails (B-339): a blind machine
+    is not an idle one, and the callers treat None as "no local room". A single unreadable tree member
+    still counts that tree (fail toward busy) inside the count."""
     try:
         rows = _direct_run_rows(get, ps, self_pid, argv, cpu_age)
-        return 0 if rows is None else sum(1 for r in rows if not r[3])
-    except Exception as exc:  # noqa: BLE001 — a broken count must not turn into a refusal
-        logger.warning("heavy runs: direct-run count failed (%s); counted zero", type(exc).__name__)
-        return 0
+        return None if rows is None else sum(1 for r in rows if not r[3])
+    except Exception as exc:  # noqa: BLE001 — the callers decide what unknown means
+        _note_blind(f"judging the table failed: {type(exc).__name__}")
+        return None
 
 
 def direct_run_report(get: Getter = local_config.get, ps: Callable[[], Optional[str]] = _ps_table,
@@ -1479,7 +1534,7 @@ def direct_run_report(get: Getter = local_config.get, ps: Callable[[], Optional[
     name each recognised direct tree: pid, command word, age, and for a skipped idle tree that it was
     skipped and why — never a command line, a path or an argument (those can carry private names).
     The count is None when the table could not be read or judging failed: `--status` then says so
-    instead of printing a bare 0. (`direct_runs`, which the decision uses, still counts 0 there.)"""
+    instead of printing a bare 0, and `direct_runs`, which the decision uses, gives None there as well."""
     try:
         rows = _direct_run_rows(get, ps, self_pid, argv, cpu_age)
     except Exception as exc:  # noqa: BLE001
@@ -1515,5 +1570,6 @@ def gate(command: str, get: Getter = local_config.get, sat: Callable[[], Optiona
         return None
     # Under `prefer remote` the machine may be idle: "saturated" would state a false reason.
     lead = "This machine sends heavy runs to a host first" if why == PREFER_WHY else f"This machine is saturated ({why})"
+    bound = (f", up to {int(_num(get, 'max_wait_s'))} s when no host can take it" if why == BLIND_WHY else "")
     return (f"{lead}. Run the heavy command through the runner, which waits "
-            f"for a slot or offloads it to a free host:\n  set-run-heavy -- {shlex.quote(command)}")
+            f"for a slot or offloads it to a free host{bound}:\n  set-run-heavy -- {shlex.quote(command)}")
