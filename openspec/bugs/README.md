@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-329 — after a clear, the new session cannot find a meeting capture the old session started, so the capture runs unattended and its poll is never re-armed
+- **state:** OPEN — routed 2026-12-06: the discovery half to the set-copilot desk, the reload half to the set-claude-handoff desk (set-core's own part is the auto-clear re-prompt wording, tracked here until both answer).
+- **reported:** 2026-12-06 by the owner in a live meeting, relayed by the Studio session (verbatim: *„kompakt és clear után detachelt neki az eredeti copilotos pid és így elvesztette a fonalat … ezt az autó clearesbe kell majd meg a copilotba”*, *„kell ezt megoldani”*).
+- **measured (by the reporter, in its own tree — not re-measured here):** a capture started `--detach` under session A kept recording after the automatic clear; session B (new `CLAUDE_CODE_SESSION_ID`) had no skill context, its poll Monitor (30 min cap) expired ~12:33 and nothing re-armed it; `set-copilot status` read the default dir and said "capture: stopped" while the capture ran; `${CLAUDE_CODE_SESSION_ID}` in the skill pointed at a dir with no capture. Recovered by hand with `SET_COPILOT_DIR` set to the old dir.
+- **fail direction:** silent loss of the meeting thread — the capture is alive, the status says stopped, nothing consumes the transcript.
+- **fixed when:** after an automatic clear in a tree with a live capture, the new session is told which runtime dir holds it and re-arms the poll, and `set-copilot status` run without `SET_COPILOT_DIR` finds the live capture by its pid file (a test with two runtime dirs, one live).
+
 ### B-328 — a replayed request in the session log reopens a finished tool call, so a finished agent reads `working` and idle-close never closes it
 - **state:** fixed 2026-12-06 (this commit) — `fleet/state.py` gains `_replayed(entry)`: an entry whose `type` is set and is not `assistant`/`user` is a copy, not a turn. `_outstanding_calls`, `who_has_the_floor`, `_last_text` and `_last_handover` skip it. Tests `test_a_replayed_request_does_not_reopen_a_finished_call`, `…_does_not_take_the_floor`, `…_is_not_the_excerpt` — all 3 failed with `_replayed` forced to `False` (`-B`, no cache), 121 passed with the fix across the state/handover/waiting/work-agent-done suites. Live: on the two agents still showing it, `_outstanding_calls` went 2 → 0 and 1 → 0, `read_state` = quiet, floor = person.
 - **reported:** 2026-12-06 ~09:30 by the owner: the fleet is full of finished sessions (screenshot: 21 tiles, nine `*-desk` tiles marked working with a cost warning).
