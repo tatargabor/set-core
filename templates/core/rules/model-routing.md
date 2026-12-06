@@ -15,6 +15,12 @@ choose the model for the WORK, not by habit:
 | steering — a desk, a coordinating session, a bus answer | `sonnet` at `medium` effort — the machine default for a new session and for a fleet start since 2026-12-06 (owner: „sonnet vezérlésre”; „betettem sonnet 5.5 medium defaultba”). Call a `fable` subagent for the hard code, and every commit gets a `sonnet` review |
 | a hard or cross-cutting fix, design | `fable`, chosen explicitly for that piece of work — never the default. Measured 2026-12-06 on the account's usage page: Fable draws on the same weekly limit (capped at half of it), and 18 M price-weighted Fable tokens in 35 minutes moved its bar by 9 %, while the 327 M Opus and Sonnet tokens of the 21 hours before moved the weekly bar by at most 39 % (`docs/research/token-usage-2026-12-06.md` in set-core) |
 
+- **No Opus, anywhere** (owner, 2026-12-06: „fontos hogy opus high ne hasznaáljunk mert azt nem
+  tudom resetelnim azért van fable”): no session, subagent, headless run or agent definition names
+  `opus`. An agent definition with `model: opus` starts on Opus whatever the machine default is —
+  on 2026-12-06 a grep found 25 of them in 13 trees after every session had already been moved
+  off Opus. Where the work needs more than `sonnet`, the explicit choice is `fable`. Check a tree
+  with `grep -rlE '^model: *(opus|claude-opus)' .claude/agents .claude/skills .claude/commands`.
 - **Why reading goes to GLM** (measured 2026-12-05/06, 24 h, every session on the owner's
   machine): 75–78 % of the Opus cost was re-reading context, at 215–245k tokens per call, while
   GLM carried 0.1 % of the volume. What a session reads stays in its context for every later
