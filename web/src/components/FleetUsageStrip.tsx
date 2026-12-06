@@ -40,10 +40,25 @@
  * failing usage read cannot delay the counts, the project column, or the grid.
  * The same read runs again immediately after a confirmed purge, so the removed
  * rows leave the screen on the act, not on the next poll.
+ *
+ * ## Two views of one place
+ *
+ * The bars say how much is left now. The owner asked (2026-12-06) to be able to
+ * switch this whole row to ONE chart of how the spend moved and which model took
+ * it. So the strip has a view control, first in every state: the account bars,
+ * or `FleetUsageChart` in their place on the same line. The chart reads its own
+ * endpoint and only while it is shown.
+ *
+ * The switch is a layout that hides something, so the rule above binds it too:
+ * the three marks and the stale time are drawn in BOTH views, and the account
+ * read keeps running under the chart so they stay current.
  */
 
 import { useEffect, useState } from 'react'
-import { ChevronDown, ChevronRight, Gauge, RefreshCw, TriangleAlert, Unplug } from 'lucide-react'
+import { BarChart3, ChevronDown, ChevronRight, Gauge, RefreshCw, TriangleAlert, Unplug } from 'lucide-react'
+
+import FleetUsageChart from './FleetUsageChart'
+import { remember, remembered } from '../lib/fleetUsageHistory'
 
 import {
   headlineWindows, isClaude, kindsLabel, rowTitle, stripState,
@@ -52,6 +67,27 @@ import {
 
 /** Every 30 s. The server polls its own upstream once a minute; this only reads. */
 const READ_INTERVAL_MS = 30_000
+
+type UsageView = 'bars' | 'chart'
+const VIEWS: readonly UsageView[] = ['bars', 'chart']
+const VIEW_KEY = 'fleet.usage.view'
+
+/** The control that swaps the account bars for the usage chart and back. It shows where a click leads. */
+function ViewSwitch({ view, onSwitch }: { view: UsageView; onSwitch: () => void }) {
+  const next = view === 'bars' ? 'chart' : 'bars'
+  const title = view === 'bars'
+    ? 'Show token usage over time, by model'
+    : 'Show the account quota bars'
+  return (
+    <button type="button" onClick={onSwitch} title={title} aria-label={title}
+            data-fleet-usage-view={view} data-fleet-usage-view-next={next}
+            className="inline-flex items-center text-fg-muted hover:text-fg-strong shrink-0">
+      {view === 'bars'
+        ? <BarChart3 size={13} strokeWidth={1.75} aria-hidden />
+        : <Gauge size={13} strokeWidth={1.75} aria-hidden />}
+    </button>
+  )
+}
 
 /**
  * One window: the consumed stripe above, the elapsed stripe below.
@@ -194,6 +230,15 @@ export default function FleetUsageStrip() {
   // Compact at rest. The detail is one click away, and nothing that is WRONG
   // waits behind that click — the marks beside the bars carry it either way.
   const [open, setOpen] = useState(false)
+  // Bars for a browser that never switched; the choice is this viewer's own.
+  const [view, setView] = useState<UsageView>(() => remembered(VIEW_KEY, VIEWS, 'bars'))
+  const switchView = () => {
+    const next: UsageView = view === 'bars' ? 'chart' : 'bars'
+    setView(next)
+    remember(VIEW_KEY, next)
+    // The accounts detail belongs to the bars; it does not survive into the chart.
+    setOpen(false)
+  }
   const [now, setNow] = useState(() => Date.now())
   // A confirmed purge bumps this, which re-runs the read effect: the removed
   // rows leave the screen on the act, not on the next poll.
@@ -224,11 +269,16 @@ export default function FleetUsageStrip() {
   // and no space taken from the counts that ARE measured.
   if (state.kind !== 'ready') {
     return (
-      <span className="ml-auto inline-flex items-center gap-1 shrink-0"
-            data-fleet-usage={state.kind} title={state.note}
-            aria-label={state.note}>
-        <Gauge size={13} strokeWidth={1.75} className="text-fg-ghost" aria-hidden />
-        <span className="text-xs text-fg-ghost">?</span>
+      <span className="ml-auto inline-flex items-center gap-3 shrink-0"
+            data-fleet-usage={state.kind} data-fleet-usage-shown={view}>
+        <ViewSwitch view={view} onSwitch={switchView} />
+        {/* The chart does not wait for the accounts: it has its own endpoint. */}
+        {view === 'chart' && <FleetUsageChart />}
+        <span className="inline-flex items-center gap-1 shrink-0"
+              data-fleet-usage-pending={state.kind} title={state.note} aria-label={state.note}>
+          <Gauge size={13} strokeWidth={1.75} className="text-fg-ghost" aria-hidden />
+          <span className="text-xs text-fg-ghost">?</span>
+        </span>
       </span>
     )
   }
@@ -293,10 +343,17 @@ export default function FleetUsageStrip() {
   return (
     <span className="ml-auto inline-flex items-center gap-3 shrink-0"
           data-fleet-usage="ready"
+          data-fleet-usage-shown={view}
           data-fleet-usage-rows={state.rows.length}
           data-fleet-usage-open={open ? 'open' : 'collapsed'}>
+      <ViewSwitch view={view} onSwitch={switchView} />
+
+      {/* The chart takes the bars' place on this line. It mounts only here, so the
+          history is read only while it is shown. */}
+      {view === 'chart' && <FleetUsageChart />}
+
       {/* Claude first: its name once, the pooled week, then each subscription by short label. */}
-      {hasClaude && (
+      {view === 'bars' && hasClaude && (
         <span className="inline-flex items-center gap-2 shrink-0" data-fleet-usage-claude>
           <span className="text-xs text-fg-strong font-medium shrink-0">Claude</span>
           {state.pool && <PoolMark pool={state.pool} />}
@@ -304,10 +361,11 @@ export default function FleetUsageStrip() {
         </span>
       )}
       {/* The other providers — their names already carry the vendor. */}
-      {otherRows.map(row => <CompactAccount key={`${row.kind}:${row.name}`} row={row} />)}
+      {view === 'bars' && otherRows.map(row => <CompactAccount key={`${row.kind}:${row.name}`} row={row} />)}
 
       {/* The three states that have no bar. Icons and counts, so compacting the
-          words cannot compact away a failure with them. */}
+          words cannot compact away a failure with them. Drawn in BOTH views: the
+          chart replaces the bars, never the news that an account is in trouble. */}
       <span className="inline-flex items-center gap-2 shrink-0">
         <Mark mark="critical-count" count={state.criticalCount} tone="text-red-400"
               icon={<TriangleAlert size={13} strokeWidth={1.75} aria-hidden />}
@@ -331,7 +389,7 @@ export default function FleetUsageStrip() {
         )}
       </span>
 
-      <button type="button"
+      {view === 'bars' && <button type="button"
               onClick={() => setOpen(!open)}
               aria-pressed={open}
               aria-label={`account usage detail ${open ? 'shown' : 'hidden'}`}
@@ -341,12 +399,12 @@ export default function FleetUsageStrip() {
         {open
           ? <ChevronDown size={13} strokeWidth={1.75} aria-hidden />
           : <ChevronRight size={13} strokeWidth={1.75} aria-hidden />}
-      </button>
+      </button>}
 
       {/* The detail, on its own layer so it cannot push the header around. Every
           account by name, every window including the model-scoped ones, and the
           one line naming whatever could not be measured. */}
-      {open && (
+      {open && view === 'bars' && (
         <div className="absolute right-4 md:right-6 top-full mt-1 z-20 flex flex-col gap-0.5
                         rounded border border-surface-line bg-surface-raised px-3 py-2 shadow-lg"
              data-fleet-usage-detail={state.rows.length}>

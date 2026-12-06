@@ -52,6 +52,18 @@ async def lifespan(app: FastAPI):
         app.state.usage_poller = None
         print(f"[SET] Usage poller startup failed: {e}", flush=True)
 
+    # Start the usage-history collector the same way: it owns its own scanning
+    # thread so reading /api/usage/history never opens a transcript — see
+    # lib/set_orch/usage/history.py. A failed start leaves no collector, and
+    # the route answers "not-running" rather than erroring.
+    try:
+        from .usage import UsageHistory
+        app.state.usage_history = UsageHistory()
+        app.state.usage_history.start()
+    except Exception as e:
+        app.state.usage_history = None
+        print(f"[SET] Usage history startup failed: {e}", flush=True)
+
     # Start Discord bot if configured
     discord_bot = None
     try:
@@ -129,6 +141,15 @@ async def lifespan(app: FastAPI):
             poller.stop()
     except Exception:
         pass
+    try:
+        history = getattr(app.state, "usage_history", None)
+        if history is not None:
+            import asyncio
+            # Off the event loop: stop() joins the scanning thread for a few
+            # seconds, and a blocked loop stalls the rest of the shutdown.
+            await asyncio.to_thread(history.stop)
+    except Exception as e:
+        print(f"[SET] Usage history stop failed: {type(e).__name__}", flush=True)
     try:
         from .api.lifecycle import shutdown as service_shutdown
         await service_shutdown()

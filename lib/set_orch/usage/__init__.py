@@ -25,6 +25,7 @@ Two rules run through all three modules and are worth stating once:
 from .accounts import Account, discover_accounts
 from .astra import KIND_ASTRA, AstraUsageClient, discover_astra_account
 from .glm import KIND_GLM, GlmUsageClient, discover_glm_account
+from .history import UsageHistory, not_running_snapshot
 from .poller import DEFAULT_INTERVAL_SECONDS, UsagePoller, UsageSource
 from .client import (
     AccountUsage,
@@ -63,6 +64,8 @@ __all__ = [
     "WindowScope",
     "UsagePoller",
     "UsageSource",
+    "UsageHistory",
+    "not_running_snapshot",
     "default_sources",
     "DEFAULT_INTERVAL_SECONDS",
 ]

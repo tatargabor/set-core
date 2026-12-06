@@ -103,8 +103,13 @@ returns rectangles. `web/src/components/FleetUsageChart.tsx` draws them, in two 
 is where "an empty bucket drawn as a full bar" would live — could not be tested. A pure layout
 function can.
 
-Colours follow the existing `MODEL_COLOR` in `TokenChart.tsx` where it has one (opus blue,
-sonnet green, haiku grey) and add fable violet, glm cyan, other dark grey. No red, no amber.
+Colours: opus `#338ced`, sonnet `#00a888`, fable `#9887ef`, haiku `#e24d8b`, glm `#0aac23`,
+other `#878a98` (grey on purpose). No red, no amber. The five hues were validated as a set for
+the stacking order on the page ground: worst adjacent colour-blind separation ΔE 10.1, worst
+normal-vision ΔE 19.4, all above 3:1 contrast. The first draft reused `MODEL_COLOR` from
+`TokenChart.tsx` (blue, green, grey) and failed the lightness, chroma and normal-vision checks.
+On the raised surface of the detail two hues fall just under 3:1, so the detail's plot area is
+drawn on the page ground.
 
 ### 7. Where the switch and the controls sit
 `FleetUsageStrip` gains a `view` state (`bars` | `chart`) read from and written to
@@ -138,6 +143,14 @@ change and the visual check are done in the steering session.
   Anthropic model name until the agent owner restarted on 2026-12-06. Those records count as
   `sonnet` here and leave the 7d range by 2026-12-14. The collector cannot tell them apart; the
   bug register entries say why.
+
+- **A transcript rewritten in place** (same inode, longer than the remembered position) is not
+  detected: the next read starts mid-line and what was rewritten before the position is not read.
+  Claude Code appends to a transcript; nothing measured here rewrites one. Left as it is — a
+  content hash per file would cost a read of every file on every pass.
+- **`start()` after `stop()`** can leave two threads if the first is mid-pass (the join gives up
+  after 5 s). The server starts the collector once and stops it at shutdown, so this path does
+  not run.
 
 ## Migration Plan
 

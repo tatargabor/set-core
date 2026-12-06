@@ -5039,6 +5039,12 @@ consumer's name, path, or content.
   pair"); the file is otherwise clean at HEAD. Pre-existing, not caused by the strip.
 - **what proves it fixed:** the same vitest file passes; `git grep -n 'text-\[10px\]' web/src`
   returns nothing.
+- **addendum, 2026-12-06 (fleet-usage-history-chart session):** still red, and the hit named
+  above is stale. `FleetUsageStrip.tsx` is clean now; the same test in a detached worktree at
+  HEAD `552972cb` fails with five hits in two other files: `components/FleetAutoAnswer.tsx:69`
+  and `components/FleetWirePanel.tsx:155`, `:166`, `:345`, `:356` (all `text-[10px]`). The gate
+  has been red on main for three months, so a new arbitrary font size anywhere lands unnoticed —
+  the pass direction. The proof of a fix is unchanged.
 
 ### B-130 — the Fleet page suites flake under the in-flight agent-tree work, and the failing test MOVES between runs
 - **state:** open

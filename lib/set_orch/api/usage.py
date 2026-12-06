@@ -30,13 +30,14 @@ and a test asserts it on every account state rather than trusting that.
 """
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from ..usage.accounts import purge_accounts
 from ..usage.chrome_scan import RescanBusy, rescan
+from ..usage.history import not_running_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -148,3 +149,21 @@ def usage_accounts(request: Request) -> Dict[str, Any]:
             "last_error": "poller-not-running",
         }
     return poller.snapshot()
+
+
+@router.get("/api/usage/history")
+def usage_history(request: Request,
+                  range: Literal["1h", "6h", "24h", "7d"] = "24h") -> Dict[str, Any]:
+    """Token usage over a named range, answered from the collector's memory.
+
+    Reading this never opens a transcript — the collector the server started
+    at boot owns the scanning, which is the point of it existing. A server
+    whose collector failed to start answers `not-running` with the range's
+    empty bucket list, so the screen can draw the shape and name the state
+    instead of showing an error. The `range` literal rejects anything outside
+    the four names with a 422, before any collector is consulted.
+    """
+    collector = getattr(request.app.state, "usage_history", None)
+    if collector is None:
+        return not_running_snapshot(range)
+    return collector.snapshot(range)
