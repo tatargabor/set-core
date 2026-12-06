@@ -5,7 +5,7 @@ When the relay removes a call's waiting record because the wait ended (answered,
 terminal, released, timed out, or the carrier ending for any other reason), it SHALL record the
 call id as ended, with the time, in its state directory, and SHALL keep such a record for at
 least one hour; the bridge SHALL ignore a record older than one day, and the relay SHALL remove
-such records when it next writes one. A wait that goes on through another carrier is not an
+such records when it writes one, at most once an hour. A wait that goes on through another carrier is not an
 end: when a hook's time runs out and the call is parked to be pulled in again, or when a
 waiting record is about to be written again for the same call id, no ended record SHALL be
 written. The record SHALL hold the id and the time only. The relay

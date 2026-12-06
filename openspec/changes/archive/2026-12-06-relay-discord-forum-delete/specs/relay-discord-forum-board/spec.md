@@ -9,10 +9,12 @@
 ### Requirement: An ended post is deleted
 When a forum post's question ends, the bridge SHALL remove the post from the forum by deleting
 its thread. A post that was answered on Discord SHALL first show its final state for
-`relay_discord.board_linger_s` and be deleted by the first poll after it. A post that ended any
-other way that the relay knows of (answered elsewhere, released, timed out, the carrier's own
-end) SHALL be deleted by the first poll that finds the end at least 20 seconds old, with no
-linger and with no acknowledgement written into it first. A post whose delete did not succeed
+`relay_discord.board_linger_s` and be deleted by the first poll after it. A post whose answer
+the relay holds from elsewhere SHALL be deleted by the poll that finds that answer. A post
+that ended any other way that the relay knows of (released, timed out, the carrier's own end)
+SHALL be deleted by the first poll that finds the end at least 20 seconds old: without an
+answer in hand, a call that is handed to another carrier looks ended for a moment. Neither
+waits for the linger, and neither gets an acknowledgement written into it first. A post whose delete did not succeed
 in that poll SHALL NOT keep looking open: it SHALL carry its outcome mark until it is gone. A post the bridge only assumes ended, because its call
 has had no waiting record for longer than the grace, SHALL keep the linger. A thread that is
 already gone SHALL count as done. A post whose late answer is still held SHALL stay open.
@@ -52,7 +54,7 @@ polled as open again: its answer was taken already.
 - **THEN** the next poll deletes the post's thread, and the record says deleted
 
 #### Scenario: Answered on the machine
-- **WHEN** the poll finds that a post's question was answered elsewhere at least 20 seconds ago
+- **WHEN** the poll finds the answer to a post's question, written elsewhere
 - **THEN** the same poll deletes the post's thread, with no linger
 
 #### Scenario: Delete refused
