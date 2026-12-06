@@ -15,16 +15,17 @@ carried it (B-331).
 - Under `prefer remote`, a host skipped only because its slots are held makes the run wait for it
   instead of taking a local slot. With no host able to take the run, the local fallback stays.
 - The ledger entry of a local run carries `why`.
+- A recognised direct heavy run that is old and has stayed idle no longer counts against the local slots (B-333, commit `808d0059`); a young tree or any read error still counts, and `--status` names each tree it counted or skipped.
 
 ## Capabilities
 
 ### Modified Capabilities
-- `heavy-run-offload`: the prefer-remote order, the `--local` flag and the ledger entry.
+- `heavy-run-offload`: the prefer-remote order, the `--local` flag, the ledger entry and the direct-run count.
 
 ## Impact
 
-- `lib/set_orch/heavy_runs.py` (`_host_decision`, `decide`, `record`, `run_heavy`),
-  `bin/set-run-heavy` (`--because`).
-- `tests/unit/test_heavy_runs.py`: nine new tests, each seen failing on the old code.
+- `lib/set_orch/heavy_runs.py` (`_host_decision`, `decide`, `record`, `run_heavy`, `direct_runs`, `direct_run_lines`),
+  `bin/set-run-heavy` (`--because`, `--status`).
+- `tests/unit/test_heavy_runs.py`: new tests, each seen failing on the old code.
 - A caller that used `--local` under `prefer remote` without a reason now exits 2 until it adds one.
 - A run that used to spill to this machine when hosts were full now waits for the host.

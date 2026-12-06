@@ -38,7 +38,7 @@ Under `heavy_runs.prefer` `remote`, a host counts as full only when all its slot
 is reachable and within its `max_load_per_core`; a host that is held and unreachable or overloaded
 SHALL NOT cause a wait. A run waiting for a full host SHALL wait at most `heavy_runs.max_wait_s`
 (machine-local, default 600 seconds, 0 = not at all), counted from the first such wait, across a
-failed offload to another host too. After that it SHALL take a local slot when this machine has
+failed offload to another host too; the bound is on the time spent waiting, so an offload's own runtime does not count. After that it SHALL take a local slot when this machine has
 room, the ledger `why` saying it waited N seconds for a full host, and otherwise keep waiting.
 `--no-wait` SHALL still exit with code 75 against a full host.
 
@@ -57,6 +57,10 @@ room, the ledger `why` saying it waited N seconds for a full host, and otherwise
 #### Scenario: a failed offload then a full host
 - **WHEN** the first host fails with a transport error and the second host is full
 - **THEN** the run waits at most `max_wait_s`, then runs on this machine when it has room
+
+#### Scenario: a long failed offload does not use up the wait
+- **WHEN** a run waited 5 seconds for full hosts, a slot freed, the offload ran 3000 seconds and failed, and the other host is still full
+- **THEN** the run keeps waiting for that host for the rest of `max_wait_s`, and the ledger `why` names the time actually waited
 
 #### Scenario: --no-wait
 - **WHEN** `--no-wait` is given and the only host is full and reachable
@@ -181,3 +185,56 @@ ledger SHALL NOT contain the command text, its output or the environment.
 #### Scenario: a local run says why it stayed
 - **WHEN** a run finishes in a local slot because no host qualified
 - **THEN** the ledger line in the file carries a `why` naming the reason, and still no command text
+
+### Requirement: The agent gate steers a direct heavy command only while the machine is saturated
+`set-hook-heavy-run`, as a `PreToolUse` hook on Bash, SHALL refuse a command that starts a
+recognised heavy run (test runners and coverage runs named in `heavy_runs.patterns`, with
+built-in defaults) and is not already run through `set-run-heavy`, while this machine is
+saturated, and always while `heavy_runs.prefer` is `remote`; the refusal SHALL tell the agent the
+exact command to run instead. Under `remote` it steers every project's direct heavy command, an opted-out one
+included: the runner then runs that one here within the local slots, so the preference also bounds
+the machine's concurrent heavy runs. The refusal SHALL name the preference as its reason, never
+claim an idle machine is saturated. Below saturation with `heavy_runs.prefer` `local`, or for any other
+command, it SHALL allow. Any failure inside the gate SHALL allow.
+
+The direct heavy runs that count against the local slots are counted one per process tree. A
+recognised tree whose root is at least `DIRECT_RUN_MIN_AGE_S` (300 s) old and whose root plus all
+its live descendants together used less than `DIRECT_RUN_IDLE_CPU_FRACTION` (1 %) of the root's
+age in CPU time SHALL NOT be counted: it holds no slot. Age is measured on the boot clock. A tree
+younger than the minimum age SHALL be counted, whatever its CPU use. An unreadable root or
+descendant, or any error while judging the tree, SHALL count the tree: the judgement fails toward
+busy, never toward a free slot. `set-run-heavy --status` SHALL name each recognised direct tree on
+one short line (pid, the command word, age) and say whether it was counted or skipped as idle; it
+SHALL NOT print a command line, a path or an argument; the command word is printed only when it is a plain program name (otherwise `?`). The count and the lines come from one process-table snapshot, and when the table cannot be read `--status` SHALL say so instead of printing a bare 0.
+
+#### Scenario: saturated, direct test run
+- **WHEN** the machine is saturated and an agent runs `npm test`
+- **THEN** the call is refused with `set-run-heavy -- npm test` as the way to run it
+
+#### Scenario: room on the machine
+- **WHEN** the machine has room, `heavy_runs.prefer` is `local`, and an agent runs `npm test`
+- **THEN** the call runs unchanged
+
+#### Scenario: the machine prefers a host
+- **WHEN** `heavy_runs.prefer` is `remote` and an agent runs `npm test` on an idle machine
+- **THEN** the call is refused with `set-run-heavy -- npm test` as the way to run it
+
+#### Scenario: a young tree counts
+- **WHEN** a recognised test-runner tree is 299 seconds old and has used no CPU
+- **THEN** it is counted as a direct heavy run
+
+#### Scenario: an idle old tree does not count
+- **WHEN** a recognised tree is 10 minutes old and its root and all descendants together used 0.15 % of that age in CPU
+- **THEN** it is not counted and holds no local slot
+
+#### Scenario: a thin launcher over a busy child counts
+- **WHEN** a recognised tree's root used almost no CPU but one of its descendants is busy
+- **THEN** the tree is counted
+
+#### Scenario: an unreadable member counts (fail closed)
+- **WHEN** the CPU time or age of the root or of one descendant cannot be read, or judging the tree raises
+- **THEN** the tree is counted
+
+#### Scenario: --status names what it counted
+- **WHEN** `set-run-heavy --status` runs while one recognised tree is counted and an idle old one is skipped
+- **THEN** it prints one line per tree with its pid, command word and age, the first marked counted and the second marked skipped as idle, and no command line, path or argument text

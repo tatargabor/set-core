@@ -1056,6 +1056,74 @@ def test_cpu_fraction_exactly_at_the_threshold_is_busy_and_counted():
     assert count((351, 2057, "npm test"), cpu_age=lambda pid: (at - 0.01, age)) == 0
 
 
+def _lines(*rows, cpu_age=lambda pid: None):
+    return hr.direct_run_lines(get=cfg(), ps=_table(*_BASE, *rows), self_pid=101, argv=lambda pid: None,
+                               cpu_age=cpu_age)
+
+
+def test_status_names_each_counted_run_and_each_skipped_idle_tree_without_the_command_line():
+    table = {400: (60.0, 600.0), 410: (0.1, 900.0)}
+    secret = "--grep=customer-private-name"
+    lines = _lines((400, 2057, f"npm test {secret} /srv/private/path"), (410, 2057, "node --test src"),
+                   cpu_age=lambda pid: table[pid])
+    assert len(lines) == 2
+    assert lines[0].startswith("pid 400 npm, 10 min old: counted")
+    assert lines[1].startswith("pid 410 node, 15 min old: skipped, idle since it started")
+    joined = " ".join(lines)
+    assert "customer-private-name" not in joined and "/srv/private" not in joined and "test" not in lines[0].split(":")[0]
+
+
+def test_status_lines_agree_with_the_count_and_fail_toward_counted():
+    rows = [(420, 2057, "npm test"), (430, 2057, "node --test src")]
+    table = {420: (0.0, 600.0), 430: (0.0, 100.0)}
+    lines = _lines(*rows, cpu_age=lambda pid: table[pid])
+    assert sum(l.endswith("counted") and "skipped" not in l for l in lines) == count(*rows, cpu_age=lambda pid: table[pid]) == 1
+    unreadable = _lines((440, 2057, "npm test"))
+    assert unreadable == ["pid 440 npm, age unreadable: counted"]
+
+
+def test_status_lines_of_an_unreadable_process_table_are_empty():
+    assert hr.direct_run_lines(get=cfg(), ps=lambda: None) == []
+
+    def boom():
+        raise RuntimeError("ps broke")
+    assert hr.direct_run_lines(get=cfg(), ps=boom) == []
+
+
+def test_the_status_report_takes_one_snapshot_for_the_count_and_the_lines():
+    calls = []
+
+    def ps():
+        calls.append(1)
+        return _table(*_BASE, (450, 2057, "npm test"))()
+    n, lines = hr.direct_run_report(get=cfg(), ps=ps, self_pid=101, argv=lambda p: None, cpu_age=lambda p: None)
+    assert (n, len(lines), len(calls)) == (1, 1, 1)
+
+
+def test_the_status_report_says_unreadable_instead_of_a_bare_zero():
+    assert hr.direct_run_report(get=cfg(), ps=lambda: None) == (None, [])
+
+    def boom():
+        raise RuntimeError("ps broke")
+    assert hr.direct_run_report(get=cfg(), ps=boom) == (None, [])
+    # the decision's count keeps its documented fail direction
+    assert _REAL_DIRECT_RUNS(get=cfg(), ps=lambda: None) == 0
+
+
+def test_the_printed_command_word_is_a_plain_short_word_or_a_question_mark():
+    assert hr._safe_word("/usr/bin/python3.12") == "python3.12"
+    assert hr._safe_word("npm") == "npm"
+    assert hr._safe_word("/opt/my") == "my"          # the fragment a spaced path leaves is only its basename
+    assert hr._safe_word("tools/bin") == "bin"
+    assert hr._safe_word("node:") == "?"            # a rewritten title
+    assert hr._safe_word("x" * 40) == "?"
+    assert hr._safe_word("") == "?"
+    lines = _lines((460, 2057, "node: something private --test"), cpu_age=lambda pid: (60.0, 600.0))
+    assert len(lines) == 1 and lines[0].startswith("pid 460 ?,") and "private" not in lines[0]
+    lines = _lines((461, 2057, "/opt/my tools/bin/pytest -x"), cpu_age=lambda pid: (60.0, 600.0))
+    assert all("tools" not in l and "private" not in l for l in lines)
+
+
 # ---- the /proc/<pid>/stat parser (pure) ----
 
 def _stat(comm="npm", utime=10, stime=5, starttime=777):
@@ -1286,6 +1354,25 @@ def test_the_wait_for_a_full_host_is_bounded_by_max_wait_s(tmp_path):
     d.slot.release(); held.release()
 
 
+def test_the_wait_note_is_not_written_for_a_full_host_that_was_never_waited_for(tmp_path):
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    get = cfg(hosts=[HOST], max_wait_s=0, **PREFER)
+    d = hr.decide(project="proj", local_only=False, get=get, machine=roomy, probe=lambda h: 0.1, base=tmp_path,
+                  waited_s=0)
+    assert d.where == "local" and "waited" not in d.why
+    d.slot.release(); held.release()
+
+
+def test_the_wait_note_survives_a_host_that_stopped_being_full(tmp_path):
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    get = cfg(hosts=[HOST], max_wait_s=600, **PREFER)
+    # 400 s were spent waiting; the host then went unreachable, so it is no longer "full".
+    d = hr.decide(project="proj", local_only=False, get=get, machine=roomy, probe=lambda h: None, base=tmp_path,
+                  waited_s=400)
+    assert d.where == "local" and "waited 400 s for a full host" in d.why
+    d.slot.release(); held.release()
+
+
 def test_a_run_waiting_for_a_full_host_goes_local_after_max_wait_s(tmp_path):
     _git_tree(tmp_path)
     held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
@@ -1323,6 +1410,75 @@ def test_a_failed_offload_then_a_full_second_host_waits_at_most_max_wait_s(tmp_p
                         local=lambda *a, **k: ran.append("local") or 0, remote=remote)
     assert code == 0 and ran == ["mini", "local"]
     held.release()
+
+
+def test_the_wait_bound_holds_across_a_slot_that_frees_and_an_offload_that_fails(tmp_path):
+    """Both hosts full -> a slot frees -> that offload fails -> the hosts are full again. The clock of
+    the first wait must keep running: the old code reset it at the host decision."""
+    _git_tree(tmp_path)
+    other = {**HOST, "name": "other"}
+    held_mini = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    held_other = hr.take_slot(tmp_path / "hosts" / "other", 1)
+    now = [0.0]
+    ran = []
+    sleeps = [0]
+
+    def sleep(_):
+        sleeps[0] += 1
+        now[0] += 400
+        if sleeps[0] == 1:
+            held_mini.release()  # the slot frees; the offload to it then fails
+
+    def remote(host, *a, **k):
+        ran.append(host.name)
+        raise hr.TransportError("boom")
+
+    def local(*a, **k):
+        ran.append(f"local@{now[0]:.0f}")
+        return 0
+    code = hr.run_heavy(["x"], cwd=str(tmp_path), get=cfg(hosts=[HOST, other], max_wait_s=600, **PREFER),
+                        base=tmp_path, sleep=sleep, clock=lambda: now[0],
+                        decide_fn=lambda **k: hr.decide(machine=roomy, probe=lambda h: 0.1, **k),
+                        local=local, remote=remote)
+    held_other.release()
+    # first wait began at t=0; at t=800 it has lasted 800 s > 600 s, so the run goes local then
+    assert code == 0 and ran == ["mini", "local@800"]
+
+
+def test_an_offloads_own_runtime_does_not_count_against_the_wait_bound(tmp_path):
+    """Both hosts full for 5 s, a slot frees, the offload runs 3000 s and fails, the other host is
+    still full: it is waited for up to the REMAINING budget, and the ledger says the real wait."""
+    _git_tree(tmp_path)
+    other = {**HOST, "name": "other"}
+    held_mini = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    held_other = hr.take_slot(tmp_path / "hosts" / "other", 1)
+    now = [0.0]
+    ran = []
+    sleeps = [0]
+
+    def sleep(_):
+        sleeps[0] += 1
+        now[0] += 5 if sleeps[0] == 1 else 400
+        if sleeps[0] == 1:
+            held_mini.release()
+
+    def remote(host, *a, **k):
+        ran.append(host.name)
+        now[0] += 3000
+        raise hr.TransportError("boom")
+
+    def local(*a, **k):
+        ran.append(f"local@{now[0]:.0f}")
+        return 0
+    hr.run_heavy(["x"], cwd=str(tmp_path), get=cfg(hosts=[HOST, other], max_wait_s=600, **PREFER),
+                 base=tmp_path, sleep=sleep, clock=lambda: now[0],
+                 decide_fn=lambda **k: hr.decide(machine=roomy, probe=lambda h: 0.1, **k),
+                 local=local, remote=remote)
+    held_other.release()
+    # waited 5 s, then 400 s, then 400 s more: 805 s >= 600 s at the third decision; the 3000 s offload is not wait
+    assert ran == ["mini", "local@3805"]
+    [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert "waited 805 s for a full host" in entry["why"]
 
 
 def test_no_wait_against_a_full_host_exits_75(tmp_path):

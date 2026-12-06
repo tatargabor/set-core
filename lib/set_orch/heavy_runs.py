@@ -600,8 +600,11 @@ def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
                 # but only up to max_wait_s.
                 return Decision("wait", full=True,
                                 why="; ".join(reasons) + " (waiting for a slot there; heavy_runs.prefer remote)")
-            if reasons.full:
-                full_wait = f"waited {int(waited_s)} s for a full host ({', '.join(reasons.full)}); "
+            if waited_s > 0:
+                # The note states a wait that HAPPENED: not a full host that was never waited for
+                # (max_wait_s 0), and not silence when the host has since stopped being full.
+                still_full = f" ({', '.join(reasons.full)})" if reasons.full else ""
+                full_wait = f"waited {int(waited_s)} s for a full host{still_full}; "
     m = machine()
     why = pressure(m, get)
     if why is None:
@@ -1110,15 +1113,19 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
     start = clock()
     told = False
     skipped: List[str] = []
-    full_since: Optional[float] = None
+    waited = 0.0  # seconds spent WAITING for a full host, summed over the call; an offload's runtime is not wait
+    wait_mark: Optional[float] = None
     while True:
-        extra = {"waited_s": clock() - full_since} if full_since is not None else {}
+        if wait_mark is not None:
+            waited += max(0.0, clock() - wait_mark)
+            wait_mark = None
+        extra = {"waited_s": waited} if waited > 0 else {}
         d = decide_fn(project=project, local_only=local_only, get=get, base=base, can_offload=root is not None,
                       root=root, skip=tuple(skipped), **extra)
         if d.where == "wait" and d.full:
-            full_since = clock() if full_since is None else full_since
-        elif d.where != "wait":
-            full_since = None
+            # Accumulated across the call: a host that frees and then fails its offload neither restarts
+            # the bound nor lets the offload's own runtime eat it (max_wait_s bounds time spent waiting).
+            wait_mark = clock()
         if d.where == "local":
             cpus = slot_cpus(d.slot.index, int(_num(get, "cpus_per_slot")), measure_machine().cpus)
             logger.info("heavy runs: %s runs locally in slot %d", project, d.slot.index)
@@ -1370,6 +1377,79 @@ def _idle_tree(cpu_age: Callable[[int], Optional[Tuple[float, float]]], pid: int
         return False
 
 
+_SAFE_WORD = re.compile(r"[A-Za-z0-9._+-]{1,32}")
+
+
+def _safe_word(first: str) -> str:
+    """The command word shown by `--status`: the basename when it is a plain program name, else `?`.
+    A path with a space gives a fragment, and a process that rewrites its title can put anything in
+    it, so only a short plain word is ever printed."""
+    word = os.path.basename(first)
+    return word if _SAFE_WORD.fullmatch(word) else "?"
+
+
+def _direct_run_rows(get: Getter, ps: Callable[[], Optional[str]], self_pid: Optional[int],
+                     argv: Callable[[int], Optional[str]],
+                     cpu_age: Callable[[int], Optional[Tuple[float, float]]]
+                     ) -> Optional[List[Tuple[int, str, Optional[float], bool]]]:
+    """One row per recognised direct tree: (pid, command word, age in seconds or None when unreadable,
+    skipped as idle). None when the process table is unreadable. May raise; callers fail safe."""
+    text = ps()
+    if text is None:
+        return None
+    parent: Dict[int, int] = {}
+    args: Dict[int, str] = {}
+    for line in text.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue  # one unreadable line costs that line, not the whole count
+        first, _, rest = parts[2].partition(" ")
+        parent[pid] = ppid
+        args[pid] = (os.path.basename(first) + (" " + rest if rest else "")).strip()
+    p = os.getpid() if self_pid is None else self_pid
+    mine: set = {p}  # even when the asker is missing from the table (it raced the listing)
+    p = parent.get(p, 0)
+    while p in parent and p not in mine:
+        mine.add(p)
+        p = parent[p]
+    children: Dict[int, List[int]] = {}
+    for c, par in parent.items():
+        children.setdefault(par, []).append(c)
+    pats = patterns(get)
+    heavy = {pid for pid, a in args.items()
+             if a.split(" ", 1)[0] not in SHELLS
+             and any(x.search(a) for x in pats) and is_heavy_text(argv(pid) or a, pats)}
+    rows: List[Tuple[int, str, Optional[float], bool]] = []
+    for pid in sorted(heavy):
+        chain, q = [], parent.get(pid)
+        while q in parent and q not in chain and len(chain) < 256:
+            chain.append(q)
+            q = parent[q]
+        if pid in mine:
+            continue  # NOT "an ancestor in mine": every process shares init and the user manager
+        if _RUNNER_PROC.search(args[pid]) or any(_RUNNER_PROC.search(args.get(a, "")) for a in chain):
+            continue
+        if any(a in heavy for a in chain):
+            continue  # counted once, at the top of its tree
+        idle = _idle_tree(cpu_age, pid, children)
+        try:
+            read = cpu_age(pid)
+        except Exception as exc:  # noqa: BLE001 — the age is only for display
+            logger.debug("heavy runs: age of pid %d unreadable (%s)", pid, type(exc).__name__)
+            read = None
+        word = _safe_word(args[pid].split(" ", 1)[0])
+        rows.append((pid, word, read[1] if read else None, idle))
+        if idle:
+            logger.debug("heavy runs: direct run pid %d idle since it started; not counted", pid)
+        else:
+            logger.debug("heavy runs: direct run pid %d", pid)
+    return rows
+
+
 def direct_runs(get: Getter = local_config.get, ps: Callable[[], Optional[str]] = _ps_table,
                 self_pid: Optional[int] = None,
                 argv: Callable[[int], Optional[str]] = _proc_argv,
@@ -1383,56 +1463,44 @@ def direct_runs(get: Getter = local_config.get, ps: Callable[[], Optional[str]] 
     descendants together stayed under DIRECT_RUN_IDLE_CPU_FRACTION of a CPU over its lifetime. Any failure counts zero — the
     behaviour before this count existed."""
     try:
-        text = ps()
-        if text is None:
-            return 0
-        parent: Dict[int, int] = {}
-        args: Dict[int, str] = {}
-        for line in text.splitlines():
-            parts = line.split(None, 2)
-            if len(parts) < 3:
-                continue
-            try:
-                pid, ppid = int(parts[0]), int(parts[1])
-            except ValueError:
-                continue  # one unreadable line costs that line, not the whole count
-            first, _, rest = parts[2].partition(" ")
-            parent[pid] = ppid
-            args[pid] = (os.path.basename(first) + (" " + rest if rest else "")).strip()
-        p = os.getpid() if self_pid is None else self_pid
-        mine: set = {p}  # even when the asker is missing from the table (it raced the listing)
-        p = parent.get(p, 0)
-        while p in parent and p not in mine:
-            mine.add(p)
-            p = parent[p]
-        children: Dict[int, List[int]] = {}
-        for c, par in parent.items():
-            children.setdefault(par, []).append(c)
-        pats = patterns(get)
-        heavy = {pid for pid, a in args.items()
-                 if a.split(" ", 1)[0] not in SHELLS
-                 and any(x.search(a) for x in pats) and is_heavy_text(argv(pid) or a, pats)}
-        count = 0
-        for pid in heavy:
-            chain, q = [], parent.get(pid)
-            while q in parent and q not in chain and len(chain) < 256:
-                chain.append(q)
-                q = parent[q]
-            if pid in mine:
-                continue  # NOT "an ancestor in mine": every process shares init and the user manager
-            if _RUNNER_PROC.search(args[pid]) or any(_RUNNER_PROC.search(args.get(a, "")) for a in chain):
-                continue
-            if any(a in heavy for a in chain):
-                continue  # counted once, at the top of its tree
-            if _idle_tree(cpu_age, pid, children):
-                logger.debug("heavy runs: direct run pid %d idle since it started; not counted", pid)
-                continue
-            logger.debug("heavy runs: direct run pid %d", pid)
-            count += 1
-        return count
+        rows = _direct_run_rows(get, ps, self_pid, argv, cpu_age)
+        return 0 if rows is None else sum(1 for r in rows if not r[3])
     except Exception as exc:  # noqa: BLE001 — a broken count must not turn into a refusal
         logger.warning("heavy runs: direct-run count failed (%s); counted zero", type(exc).__name__)
         return 0
+
+
+def direct_run_report(get: Getter = local_config.get, ps: Callable[[], Optional[str]] = _ps_table,
+                      self_pid: Optional[int] = None,
+                      argv: Callable[[int], Optional[str]] = _proc_argv,
+                      cpu_age: Callable[[int], Optional[Tuple[float, float]]] = _proc_cpu_age
+                      ) -> Tuple[Optional[int], List[str]]:
+    """(count, lines) for `set-run-heavy --status`, both from ONE process-table snapshot. The lines
+    name each recognised direct tree: pid, command word, age, and for a skipped idle tree that it was
+    skipped and why — never a command line, a path or an argument (those can carry private names).
+    The count is None when the table could not be read or judging failed: `--status` then says so
+    instead of printing a bare 0. (`direct_runs`, which the decision uses, still counts 0 there.)"""
+    try:
+        rows = _direct_run_rows(get, ps, self_pid, argv, cpu_age)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("heavy runs: direct-run listing failed (%s); status reports it unreadable", type(exc).__name__)
+        return None, []
+    if rows is None:
+        return None, []
+    out = []
+    for pid, word, age, idle in rows:
+        shown = f"{age / 60:.0f} min old" if age is not None else "age unreadable"
+        if idle:
+            out.append(f"pid {pid} {word}, {shown}: skipped, idle since it started "
+                       f"(under {DIRECT_RUN_IDLE_CPU_FRACTION:.0%} CPU, older than {DIRECT_RUN_MIN_AGE_S:.0f} s)")
+        else:
+            out.append(f"pid {pid} {word}, {shown}: counted")
+    return sum(1 for r in rows if not r[3]), out
+
+
+def direct_run_lines(*a, **k) -> List[str]:
+    """The lines of `direct_run_report` alone."""
+    return direct_run_report(*a, **k)[1]
 
 
 def gate(command: str, get: Getter = local_config.get, sat: Callable[[], Optional[str]] = None) -> Optional[str]:
