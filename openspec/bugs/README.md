@@ -76,6 +76,13 @@ consumer's name, path, or content.
 - **fail direction:** an absence that reads as "nothing known". The fleet saw a clean exit with one task unticked and a handoff armed, and recorded the cause as unmeasured; nothing restarted the agent and nothing told the owner, who found it by looking. The successor never loaded the handoff by itself.
 - **fixed when:** the closing record of an agent the owner reaped carries what the owner observed (exited cleanly / exit code / signal), with a test on the builder; and an end that is not `agent-done` with nothing continuing the session appears as an open thread within the hour (`thread-ledger-collect`).
 
+### B-349 — two fleet start tests read the machine's own lean-start setting, so they fail on a machine that has one
+- **state:** open
+- **reported:** 2026-12-06 by the session that built `mandate-done-open-work`, while rerunning the mandate test files.
+- **measured:** `.venv/bin/pytest tests/unit/test_fleet_mandate_delivery.py -q` → 2 failed: `test_a_start_without_a_mandate_is_exactly_what_it_was` (`assert call["argv"] == list(ownerd_mod.DEFAULT_AGENT_ARGV)`: "Left contains 2 more items, first extra item: '--settings'") and `test_a_recovery_without_a_mandate_is_untouched` (`resume_argv` is a list that ends in `--settings {...}`, expected None). Both fail the same way in a clean worktree of `HEAD` without that change. Cause, by reading: `ownerd` calls `lean_start.plan` (`lib/set_orch/fleet/ownerd.py:680`, `:822`), which reads the plugin and MCP-server lists through `local_config.get`; the tests' `_daemon` helper does not stub it, so the argv they assert carries whatever this machine has configured.
+- **fail direction:** closed (a false red), and only on a machine with a lean-start list — a clean CI runner passes. The cost is that the two tests cannot tell a real regression of the no-mandate start from the machine's setting.
+- **fixed when:** the helper pins the lean-start plan (or the config directory) so the argv does not depend on the machine, and both tests pass with a lean-start list configured AND fail when a start without a mandate gains an argument.
+
 ### B-348 — `set-fleet-mandate done` ends the mandate and stops the calling session at once, with no look at work still open or running, and nothing continues it
 - **state:** open
 - **reported:** 2026-12-06 by the owner, with a screenshot of a fleet work agent he had to reopen by hand: *„ezt én nyitottam ujra mert bezarta de utana semmi nem folytatat … nem nyilt uj session a workerek meg gondolom mentek a lecsóba"*.

@@ -1,21 +1,60 @@
 ## 1. The done step (core: `lib/set_orch/fleet/`)
 
-- [ ] 1.1 `close_record.open_work(mandate)`: the public name of the existing measurement; `build` uses it [REQ: the-done-step-refuses-while-measurable-work-is-open]
-- [ ] 1.2 Measure, on a live session, what a still-running command of the session looks like from a command-line step (the process that holds the runtime session record, its shell children, which of them is the step's own ancestor); write the commands and the output shape HERE before coding it [REQ: the-done-step-refuses-while-measurable-work-is-open]
-- [ ] 1.3 `mandate_cli._done`: measure first; refuse with exit 3 and the named items; say what was not measured; nothing posted, ended or stopped on a refusal [REQ: the-done-step-refuses-while-measurable-work-is-open]
-- [ ] 1.4 `done --partial "<line>"`: post marked partial and waking, keep `{at, line}` on the mandate (`MandateStore`), no end, no stop [REQ: a-partial-result-is-reported-without-ending-the-mandate]
-- [ ] 1.5 `mandate_delivery`: the instruction text names the whole order, background work and `--partial` [REQ: the-agent-is-told-how-to-end]
-- [ ] 1.6 `close_record.flagged()`: `open-work` when the measured open work has unticked tasks [REQ: a-close-with-unticked-tasks-is-flagged]
+- [x] 1.1 `close_record.open_work(mandate)`: the public name of the existing measurement; `build` uses it [REQ: the-done-step-refuses-while-measurable-work-is-open]
+- [x] 1.2 Measure, on a live session, what a still-running command of the session looks like from a command-line step (the process that holds the runtime session record, its shell children, which of them is the step's own ancestor); write the commands and the output shape HERE before coding it [REQ: the-done-step-refuses-while-measurable-work-is-open]
+
+  Measured 2026-12-06 from a Bash call of the session itself (redacted: `~` for the home, no ids):
+
+  ```
+  p=$$; while [ "$p" -gt 1 ]; do echo "pid $p: $(ps -o ppid=,comm= -p $p) record=$([ -f ~/.claude/sessions/$p.json ] && echo yes || echo no)"; p=$(ps -o ppid= -p $p | tr -d ' '); done
+    <shell>   bash    record=no
+    <session> claude  record=yes     <- the process that holds ~/.claude/sessions/<pid>.json
+    <parent>  python3 record=no
+    systemd   record=no
+  sleep 120   (Bash tool, run_in_background)
+  ps --ppid <session> -o pid,etimes,stat,args
+    <pid> 13117 Ss   /bin/bash -c source ~/.claude/shell-snapshots/snapshot-bash-<n>-<x>.sh ... (an older background command: child = node ...)
+    <pid>     2 Ss   /bin/bash -c source ~/.claude/shell-snapshots/snapshot-bash-<n>-<x>.sh ... (child = sleep 120)
+    <pid>     0 Ss   /bin/bash -c source ~/.claude/shell-snapshots/snapshot-bash-<n>-<x>.sh ... (the lookup's own shell = ancestor of the step)
+    <pid> 16506 Sl+  node ~/.local/share/<tool>/app/<hash>/bin/<x>.mjs serve        (MCP server)
+    <pid> 16506 Sl+  uv --directory <repo>/mcp-server run python set_mcp_server.py   (MCP server)
+  ```
+
+  Measured on bash: GNU bash, version 5.1.16(1)-release (x86_64-pc-linux-gnu) (a bash that exec-optimises the last command of `bash -c 'a && b'` shows that command's own line instead of the wrapper and is NOT seen).
+
+  Shape: a still-running tool call is a child of the session process whose argv is
+  `bash -c source <home>/.claude/shell-snapshots/snapshot-bash-...`; MCP servers never match;
+  the step's own shell is an ancestor and is excluded. Limits: another tool call running in
+  parallel at the same moment also counts (correct: it is a running command of the session);
+  a command that daemonised out of its shell is not a child and is not seen.
+  Implemented as `mandate_cli.measure_running_commands` / `running_commands` (injected readers).
+- [x] 1.3 `mandate_cli._done`: measure first; refuse with exit 3 and the named items; say what was not measured; nothing posted, ended or stopped on a refusal [REQ: the-done-step-refuses-while-measurable-work-is-open]
+- [x] 1.4 `done --partial "<line>"`: post marked partial and waking, keep `{at, line}` on the mandate (`MandateStore`), no end, no stop [REQ: a-partial-result-is-reported-without-ending-the-mandate]
+- [x] 1.5 `mandate_delivery`: the instruction text names the whole order, background work and `--partial` [REQ: the-agent-is-told-how-to-end]
+- [x] 1.6 `close_record.flagged()`: `open-work` when the measured open work has unticked tasks [REQ: a-close-with-unticked-tasks-is-flagged]
 
 ## 2. The panel (web)
 
-- [ ] 2.1 `FleetCloses`: the words for the `open-work` flag [REQ: a-close-with-unticked-tasks-is-flagged]
+- [x] 2.1 `FleetCloses`: the words for the `open-work` flag [REQ: a-close-with-unticked-tasks-is-flagged]
 
 ## 3. Proof
 
-- [ ] 3.1 Tests in `tests/unit/test_fleet_work_agent_done.py` and `tests/unit/test_fleet_close_record.py`: every scenario; the refusal asserted by what was NOT called (post, end, stop) [REQ: the-done-step-refuses-while-measurable-work-is-open]
-- [ ] 3.2 Web test for the flag's words [REQ: a-close-with-unticked-tasks-is-flagged]
-- [ ] 3.3 A `sonnet` review of the diff, findings fixed; a mutation run: no refusal, refusal after the post, `--partial` ending the mandate, the flag dropped — each fails a test [REQ: the-done-step-refuses-while-measurable-work-is-open]
+- [x] 3.1 Tests in `tests/unit/test_fleet_work_agent_done.py` and `tests/unit/test_fleet_close_record.py`: every scenario; the refusal asserted by what was NOT called (post, end, stop) [REQ: the-done-step-refuses-while-measurable-work-is-open]
+- [x] 3.2 Web test for the flag's words [REQ: a-close-with-unticked-tasks-is-flagged]
+- [x] 3.3 A `sonnet` review of the diff, findings fixed; a mutation run: no refusal, refusal after the post, `--partial` ending the mandate, the flag dropped — each fails a test [REQ: the-done-step-refuses-while-measurable-work-is-open]
+
+  Three `sonnet` reviews (2026-12-06). Round 1 required: a FAILED measurement went on to post,
+  end and stop; a change name with `/` or `..` was joined into a path; no real-/proc test;
+  only direct children counted. Round 2 required: the unsafe name had become `change-not-found`
+  (a go-on) — now `unsafe-change-name`, and an unreadable file `change-unreadable`, both refuse;
+  the refusal showed the wrapper's `pwd -P` link instead of the agent's command (the wrapper was
+  read from a live tool shell: `... && eval '<command>' && pwd -P >| <file>`; 16 live shells,
+  6 waiters, 0 unrecognised); a session whose tree cannot be counted went on — it refuses now.
+  Round 3: nothing required. Mutation run, 17 mutations (no refusal for tasks / for a running
+  command, refusal after the post, `--partial` ending the mandate, kept after a failed post, the
+  flag dropped, a failed measurement going on, `..` joined, waiter counted, ancestors counted,
+  unsafe name / unreadable file read as not found, uncountable session going on, no-session
+  refusing, waiter matched anywhere, wrapper tail shown, a store error raised): each fails a test.
 - [ ] 3.4 Live: a work agent with an unticked task calls the done step and is refused; `--partial` reaches the requester and the session stays; recorded here with the commands [REQ: a-partial-result-is-reported-without-ending-the-mandate]
 - [ ] 3.5 B-348 closed with the commit; the capability guide if a row names the done step [REQ: the-done-step-refuses-while-measurable-work-is-open]
 
@@ -29,7 +68,15 @@
 - [ ] AC-6: WHEN another command the session started is still running when the done step is called THEN the step exits 3 and says how many commands are running, and nothing is posted, ended or stopped [REQ: the-done-step-refuses-while-measurable-work-is-open, scenario: a-background-command-is-still-running]
 - [ ] AC-7: WHEN the mandate declares no change THEN the step says that open work was not measured because no change is declared, and goes on to post, end and stop [REQ: the-done-step-refuses-while-measurable-work-is-open, scenario: no-change-declared]
 - [ ] AC-8: WHEN the step cannot find the process of the calling session THEN it says that background work was not measured, and the task measurement decides alone [REQ: the-done-step-refuses-while-measurable-work-is-open, scenario: the-session-s-process-is-not-found]
-- [ ] AC-9: WHEN a work agent runs `set-fleet-mandate done --partial "the first screen is released; three are left"` THEN the requester seat receives the line marked partial, the mandate stays open with the line kept on it, and the agent's session goes on [REQ: a-partial-result-is-reported-without-ending-the-mandate, scenario: a-milestone-is-reached]
-- [ ] AC-10: WHEN the partial line does not reach the requester THEN the step exits 1, prints why, and keeps nothing on the mandate [REQ: a-partial-result-is-reported-without-ending-the-mandate, scenario: the-post-fails]
-- [ ] AC-11: WHEN the agent runs the partial form with an empty line THEN the step refuses and posts nothing [REQ: a-partial-result-is-reported-without-ending-the-mandate, scenario: an-empty-line]
-- [ ] AC-12: WHEN an agent-requested `work` agent starts or resumes THEN its delivered mandate contains the done-step instruction with the partial form named, and a person-started agent's does not [REQ: the-agent-is-told-how-to-end, scenario: a-started-work-agent-reads-its-mandate]
+- [ ] AC-9: WHEN the open-work measurement raises or answers an unmeasured reason other than no change, no working directory or change not found THEN the step exits 3, says open work could not be measured, and nothing is posted, ended or stopped [REQ: the-done-step-refuses-while-measurable-work-is-open, scenario: the-measurement-itself-fails]
+- [ ] AC-10: WHEN the only other command under the session is the framework's inbox waiter THEN it is not counted and the step goes on [REQ: the-done-step-refuses-while-measurable-work-is-open, scenario: the-session-s-inbox-waiter-is-running]
+- [ ] AC-11: WHEN a command of the session starts other work and the inbox waiter together THEN it is counted as a running command [REQ: the-done-step-refuses-while-measurable-work-is-open, scenario: the-waiter-runs-beside-other-work-in-one-command]
+- [ ] AC-12: WHEN the mandate declares a change whose name holds a path separator or a `..` segment THEN the step exits 3 and says open work could not be measured, no file is read through that name, and nothing is posted, ended or stopped [REQ: the-done-step-refuses-while-measurable-work-is-open, scenario: a-change-name-that-is-not-a-folder-name]
+- [ ] AC-13: WHEN the declared change's tasks file exists and reading it fails THEN the step exits 3 and says open work could not be measured, and nothing is posted, ended or stopped [REQ: the-done-step-refuses-while-measurable-work-is-open, scenario: the-tasks-file-is-there-and-cannot-be-read]
+- [ ] AC-14: WHEN the session's process is found and its process tree is past the step's bounds or cannot be read THEN the step exits 3 and says background work could not be measured, and nothing is posted, ended or stopped [REQ: the-done-step-refuses-while-measurable-work-is-open, scenario: the-session-s-commands-cannot-be-counted]
+- [ ] AC-15: WHEN the step refuses for a running command THEN each listed command is the text the agent ran, cut to a bounded length, not the shell wrapper around it [REQ: the-done-step-refuses-while-measurable-work-is-open, scenario: the-refusal-shows-the-agent-s-own-command]
+- [ ] AC-16: WHEN a work agent runs `set-fleet-mandate done --partial "the first screen is released; three are left"` THEN the requester seat receives the line marked partial, the mandate stays open with the line kept on it, and the agent's session goes on [REQ: a-partial-result-is-reported-without-ending-the-mandate, scenario: a-milestone-is-reached]
+- [ ] AC-17: WHEN the partial line does not reach the requester THEN the step exits 1, prints why, and keeps nothing on the mandate [REQ: a-partial-result-is-reported-without-ending-the-mandate, scenario: the-post-fails]
+- [ ] AC-18: WHEN the partial line reached the requester and the mandate store cannot be written or the mandate has ended THEN the step says the line was not kept and why, does not say the mandate stays open, and exits 0 [REQ: a-partial-result-is-reported-without-ending-the-mandate, scenario: the-line-cannot-be-kept-after-the-post]
+- [ ] AC-19: WHEN the agent runs the partial form with an empty line THEN the step refuses and posts nothing [REQ: a-partial-result-is-reported-without-ending-the-mandate, scenario: an-empty-line]
+- [ ] AC-20: WHEN an agent-requested `work` agent starts or resumes THEN its delivered mandate contains the done-step instruction with the partial form named, and a person-started agent's does not [REQ: the-agent-is-told-how-to-end, scenario: a-started-work-agent-reads-its-mandate]

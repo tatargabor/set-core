@@ -121,7 +121,10 @@ export function reasonText(row: Pick<CloseRow, 'reason' | 'cause'>): string {
 }
 
 export function flagText(flags: string[]): string {
-  return flags.map(f => (f === 'unanswered' ? 'a requester is still waiting' : f === 'cut' ? 'cut mid-work' : f)).join(' · ')
+  return flags.map(f => (f === 'unanswered'
+    ? 'a requester is still waiting'
+    : f === 'cut' ? 'cut mid-work'
+    : f === 'open-work' ? 'closed with tasks still open' : f)).join(' · ')
 }
 
 export function requestsText(f: Field<Requests>): string {

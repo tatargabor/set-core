@@ -25,12 +25,22 @@ that declares no change.
    (no change declared, change not found, no cwd) does not refuse — there is nothing to name —
    and the step prints that open work was not measured and why. Fail direction: an unmeasured
    mandate closes as before, announced; it is never reported as "nothing open".
+   **A measurement that FAILED refuses** (two review rounds, 2026-12-06): an error, an unknown
+   reason, a declared name that is not a plain folder name (`unsafe-change-name`), a tasks file
+   that is there and unreadable (`change-unreadable`). "Not found" stays a go-on, so an unsafe
+   name must not be folded into it — that was a fail-open route the first fix opened.
 3. **Background commands: the session's other tool shells.** The step walks its own parent
    processes up to the one that has a runtime session record (`~/.claude/sessions/<pid>.json`),
    and counts that process's other shell children that are not its own ancestors. The exact
    shape of such a child is MEASURED during implementation on a live session and written into
    tasks.md; if the session process cannot be found, the step says background work was not
-   measured and goes on. Alternative rejected: the runtime record's `status == "shell"` — the
+   measured and goes on (there is nothing to look under — refusing would make the step
+   impossible wherever the runtime keeps no such record). If the session process IS found and
+   its tree is past the bounds (5000 processes, 32 levels) or a read fails, the step refuses:
+   a large tree is what heavy work looks like. The inbox waiter (`sac wait`) is left out only
+   when it is the agent's whole command, read out of the wrapper's `eval '<command>'` link
+   (measured on 16 live tool shells: 6 waiters, 0 unrecognised wrappers); a wrapper that is
+   not recognised falls back to a substring match, so the step stays callable. Alternative rejected: the runtime record's `status == "shell"` — the
    step itself runs inside a tool call, so the record says `busy` at that moment.
 4. **`--partial` is a flag of `done`, not a new command.** The agent already knows `done`; the
    refusal message names the flag. It posts `[partial] <label> (mandate <id>): <line>`, always

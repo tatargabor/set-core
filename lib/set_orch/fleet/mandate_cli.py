@@ -16,13 +16,14 @@ import argparse
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import urllib.parse
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import bus_addressed, mandate, mandate_delivery
 
@@ -231,25 +232,222 @@ def _stop_label(label: str) -> Optional[str]:
         return f"the dashboard could not be reached at {_api_base()}: {exc}"
 
 
-def _done(args: argparse.Namespace) -> int:
-    """fleet-work-agent-done: tell the requester, end the mandate, stop this agent.
+# -- running commands of the calling session (fleet-work-agent-done) -------------------------
+#
+# Measured 2026-12-06 on a live session (see tasks.md 1.2 of mandate-done-open-work): the
+# process that holds `~/.claude/sessions/<pid>.json` is the session; each tool call runs in a
+# child `/bin/bash -c source <home>/.claude/shell-snapshots/snapshot-bash-... && ...`, which
+# lives exactly as long as the command does. MCP servers are other children and never match.
+# The step's own shell is an ancestor of the step and is excluded. The wrapper's last two
+# links are `... && eval '<the command, single-quoted>' && pwd -P >| <cwd file>` (read from
+# /proc/<pid>/cmdline of a live tool shell the same day).
 
-    The ORDER is the contract. The post comes first, so a bus that cannot be reached leaves
-    everything as it was (nothing ended, nothing stopped). The end comes before the stop:
-    the stop ends the caller, and a listing that sees the agent vanish first would end the
-    mandate as `ended` and lose the agent's own `agent-done` (measured by the session that
-    owns the record: `_settle_mandates` runs on every listing).
+SHELL_SNAPSHOT = re.compile(r"shell-snapshots/snapshot-(?:bash|zsh)-")
+#: The framework's own inbox waiter. It is armed to live as long as the session (it is what
+#: wakes an idle agent), so counting it would make the done step refuse for every agent that
+#: has one — the step could then never be called.
+#: Matched against the WHOLE command the agent ran (so `npm run dev & sac wait` is counted):
+#: optional `NAME=value` words, an optional node binary, `sac` or `sac.mjs`, then `wait`.
+INBOX_WAITER = re.compile(
+    r"""\A\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\S*node\S*\s+)?["']?\S*\bsac(?:\.mjs)?["']?"""
+    r"""\s+wait\b[^;&|`$()<>\n]*(?:\s+(?:[12]?>\s*/dev/null|2>&1))*\s*\Z""")
+#: Only for a shell whose wrapper was not recognised: there the command cannot be cut out.
+_INBOX_WAITER_ANYWHERE = re.compile(r"\bsac(?:\.mjs)?[\"']?\s+wait\b")
+_WRAPPED = re.compile(r"&&\s+eval\s+'(.*)'\s+(?:<\s*/dev/null\s+)?&&\s+pwd\s+-P\b[^']*\Z", re.DOTALL)
+#: `measure_running_commands` answers this when there is no session process to look under.
+NO_SESSION = "the process of the calling session was not found"
+_MAX_HOPS = 64
+_MAX_PROCESSES = 5000
+_MAX_DEPTH = 32
+
+#: The reasons that mean "nothing is declared to measure". Every other reason (an unsafe
+#: change name, a file that is there and unreadable, an error) is a FAILED measurement.
+_REFUSED_UNMEASURED_OK = ("not-declared", "no-cwd", "change-not-found")
+
+
+def _claude_dir() -> str:
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def _parse_stat_ppid(text: str) -> Optional[int]:
+    """The parent pid out of a `/proc/<pid>/stat` line. The comm field may hold spaces and
+    parentheses, so the split is at the LAST `)`."""
+    try:
+        return int(text.rsplit(")", 1)[1].split()[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def _proc_parent(pid: int) -> Optional[int]:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+            return _parse_stat_ppid(fh.read())
+    except OSError:
+        return None
+
+
+def _proc_index() -> Dict[int, List[int]]:
+    """parent pid -> child pids, from one pass over /proc."""
+    index: Dict[int, List[int]] = {}
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            parent = _proc_parent(int(name))
+            if parent is not None:
+                index.setdefault(parent, []).append(int(name))
+    return index
+
+
+def _proc_cmdline(pid: int) -> Optional[str]:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            return fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+
+
+def _proc_children(pid: int, index: Optional[Dict[int, List[int]]] = None) -> List[Tuple[int, str]]:
+    """The direct children of `pid` with their command lines (those that vanished are left out)."""
+    out: List[Tuple[int, str]] = []
+    for child in (_proc_index() if index is None else index).get(pid, []):
+        cmd = _proc_cmdline(child)
+        if cmd is not None:
+            out.append((child, cmd))
+    return out
+
+
+def _session_record_exists(pid: int) -> bool:
+    return os.path.isfile(os.path.join(_claude_dir(), "sessions", f"{pid}.json"))
+
+
+def _is_tool_shell(cmd: str) -> bool:
+    head = cmd.split(" ", 2)
+    return (len(head) >= 2 and os.path.basename(head[0]) in ("bash", "zsh") and head[1] == "-c"
+            and SHELL_SNAPSHOT.search(cmd) is not None)
+
+
+def _inner_command(cmd: str) -> Optional[str]:
+    """The command the agent ran, cut out of the tool shell's wrapper; None when the wrapper
+    is not the measured one (`... && eval '<command>' && pwd -P >| <file>`)."""
+    found = _WRAPPED.search(cmd)
+    if found is None:
+        return None
+    # Inside the single-quoted word a `'` is written as `'"'"'`.
+    return found.group(1).replace("'\"'\"'", "'").strip()
+
+
+def _command_text(cmd: str) -> str:
+    """What the agent itself ran, at most 100 characters; the tail of an unrecognised line."""
+    inner = _inner_command(cmd)
+    return (cmd[-100:].strip() if inner is None else inner)[:100]
+
+
+def _is_inbox_waiter(cmd: str) -> bool:
+    inner = _inner_command(cmd)
+    if inner is None:
+        return _INBOX_WAITER_ANYWHERE.search(cmd) is not None
+    return INBOX_WAITER.match(inner) is not None
+
+
+def measure_running_commands(
+    pid_of_self: Optional[int] = None, *,
+    parent_of: Callable[[int], Optional[int]] = _proc_parent,
+    children_of: Optional[Callable[[int], List[Tuple[int, str]]]] = None,
+    has_record: Callable[[int], bool] = _session_record_exists,
+) -> Tuple[Optional[int], str, List[Tuple[int, str]]]:
+    """(count, why, [(pid, command)]): the other tool shells under the calling session, or
+    (None, reason, []).
+
+    Descendants of the session process, not only its children, minus every ancestor of the
+    step itself and minus the inbox waiter. Never raises: any failure is "not measured".
     """
-    line = (args.line or "").strip()
-    if not line:
-        print("say in one line what was done: set-fleet-mandate done \"<line>\"", file=sys.stderr)
-        return 2
+    try:
+        me = os.getpid() if pid_of_self is None else pid_of_self
+        ancestors: List[int] = []
+        session: Optional[int] = None
+        pid: Optional[int] = me
+        for _ in range(_MAX_HOPS):
+            if pid is None or pid <= 1:
+                break
+            if has_record(pid):
+                session = pid
+                break
+            ancestors.append(pid)
+            pid = parent_of(pid)
+        if session is None:
+            return None, NO_SESSION, []
+        if children_of is None:
+            index = _proc_index()
+            children_of = lambda p: _proc_children(p, index)  # noqa: E731
+        found: List[Tuple[int, str]] = []
+        seen = 0
+        level = [session]
+        for _depth in range(_MAX_DEPTH):
+            nxt: List[int] = []
+            for parent in level:
+                for child, cmd in children_of(parent):
+                    seen += 1
+                    if seen > _MAX_PROCESSES:
+                        return None, "process tree too large", []
+                    nxt.append(child)
+                    if (child not in ancestors and _is_tool_shell(cmd)
+                            and not _is_inbox_waiter(cmd)):
+                        found.append((child, cmd))
+            if not nxt:
+                return len(found), "", found
+            level = nxt
+        return None, "process tree too large", []
+    except Exception as exc:  # noqa: BLE001 — a failed measurement is "not measured"
+        logger.warning("set-fleet-mandate done: running commands not measured (%s)",
+                       type(exc).__name__)
+        return None, f"reading the process table failed ({type(exc).__name__})", []
+
+
+def running_commands(pid_of_self: Optional[int] = None, **readers: Any) -> Optional[int]:
+    """How many other commands of the calling session are still running; None = not measured."""
+    return measure_running_commands(pid_of_self, **readers)[0]
+
+
+def _refuse_open_work(record: Dict[str, Any], open_work: Dict[str, Any],
+                      running: Optional[int], commands: List[Tuple[int, str]]) -> int:
+    from . import close_record
+    mandate_id = record.get("id")
+    value = open_work.get("value") if isinstance(open_work, dict) else None
+    unticked = value.get("unticked") if isinstance(value, dict) else 0
+    if not _positive(unticked):
+        unticked = 0
+    print(f"refused: mandate {mandate_id} is not finished — nothing was posted, ended or stopped.",
+          file=sys.stderr)
+    if unticked > 0:
+        print(f"- {unticked} task(s) unticked in change {value.get('change')}:", file=sys.stderr)
+        for task in close_record.unticked_lines(record, limit=5, width=160):
+            print(f"    {task}", file=sys.stderr)
+    if running:
+        print(f"- {running} other command(s) of this session are still running:", file=sys.stderr)
+        for pid, cmd in commands:
+            # The agent's own command, printed back to it and never logged.
+            print(f"    pid {pid}: {_command_text(cmd)}", file=sys.stderr)
+        print("  A command started in parallel with this step counts too — run the done step "
+              "alone. A background command that is meant to keep running has to be stopped "
+              "first, or report with --partial.", file=sys.stderr)
+    print("Finish them, or report a partial result with "
+          "`set-fleet-mandate done --partial \"<what is left>\"`, which tells the requester and "
+          "keeps this session open.", file=sys.stderr)
+    logger.info("set-fleet-mandate done: %s refused (unticked=%s, running=%s)", mandate_id,
+                unticked, running)
+    return 3
+
+
+def _positive(n: Any) -> bool:
+    return isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0
+
+
+def _open_work_mandate(store: "mandate.MandateStore"):
+    """The calling agent's open work mandate as (record, id, requester, label), or an exit code."""
     mandate_id = (os.environ.get(mandate.ENV_MANDATE) or "").strip()
     if not mandate_id:
         print("refused: this session carries no mandate id — it was not started by the fleet "
               "with a mandate, so there is nothing to end", file=sys.stderr)
         return 2
-    store = mandate.MandateStore()
     try:
         record = store.get(mandate_id)
     except mandate.MandateStoreUnreadable as exc:
@@ -276,6 +474,95 @@ def _done(args: argparse.Namespace) -> int:
         print(f"refused: mandate {mandate_id} names no label, so this agent cannot be stopped "
               "through the fleet", file=sys.stderr)
         return 2
+
+    return record, mandate_id, requester, label
+
+
+def _partial(store: "mandate.MandateStore", mandate_id: str, requester: str, label: str,
+             line: str) -> int:
+    """fleet-work-agent-done: tell the requester a partial result; end and stop nothing."""
+    why_not = _post_to_requester(requester, f"[partial] {label} (mandate {mandate_id}): {line}",
+                                 quiet=False)
+    if why_not:
+        print(f"not reported: the line did not reach {requester} ({why_not}). Nothing was kept.",
+              file=sys.stderr)
+        return 1
+    try:
+        kept = store.add_partial(mandate_id, line)
+    except Exception as exc:  # noqa: BLE001 — the post is out; a store error is said, not raised
+        logger.warning("set-fleet-mandate done: partial line not kept (%s)", type(exc).__name__)
+        kept = f"the mandate store could not be written: {type(exc).__name__}"
+    if kept:
+        print(f"told {requester}, but the line was not kept on the mandate ({kept})",
+              file=sys.stderr)
+        return 0
+    print(f"told {requester}; mandate {mandate_id} stays open and this session goes on")
+    return 0
+
+
+def _done(args: argparse.Namespace) -> int:
+    """fleet-work-agent-done: tell the requester, end the mandate, stop this agent.
+
+    The ORDER is the contract. The post comes first, so a bus that cannot be reached leaves
+    everything as it was (nothing ended, nothing stopped). The end comes before the stop:
+    the stop ends the caller, and a listing that sees the agent vanish first would end the
+    mandate as `ended` and lose the agent's own `agent-done` (measured by the session that
+    owns the record: `_settle_mandates` runs on every listing).
+    """
+    line = (args.line or "").strip()
+    if not line:
+        print("say in one line what was done: set-fleet-mandate done \"<line>\"", file=sys.stderr)
+        return 2
+    store = mandate.MandateStore()
+    checked = _open_work_mandate(store)
+    if isinstance(checked, int):
+        return checked
+    record, mandate_id, requester, label = checked
+
+    if getattr(args, "partial", False):
+        return _partial(store, mandate_id, requester, label, line)
+
+    from . import close_record
+    # fleet-work-agent-done: measure BEFORE anything is posted, ended or stopped.
+    try:
+        open_work = close_record.open_work(record)
+    except Exception as exc:  # noqa: BLE001 — a failed measurement refuses, below
+        logger.warning("set-fleet-mandate done: open work measurement failed (%s)",
+                       type(exc).__name__)
+        open_work = {"unmeasured": f"error-{type(exc).__name__}"}
+    work_value = open_work.get("value") if isinstance(open_work, dict) else None
+    why = open_work.get("unmeasured") if isinstance(open_work, dict) else "malformed"
+    if not isinstance(work_value, dict) and why not in _REFUSED_UNMEASURED_OK:
+        # Only "nothing to measure" goes on. A measurement that FAILED says nothing about
+        # the work, so it must not read as "none open".
+        print(f"refused: open work could not be measured ({why}); nothing was ended. "
+              + ("The change name on this mandate is not a plain folder name: declare the "
+                 "change again (`set-fleet-mandate declare \"<goal>\" --change <name>`), or report "
+                 "with --partial and ask the requester to end the mandate."
+                 if why == "unsafe-change-name"
+                 else "Report with --partial or fix the cause."), file=sys.stderr)
+        logger.info("set-fleet-mandate done: %s refused (open work not measurable: %s)",
+                    mandate_id, why)
+        return 3
+    unticked = work_value.get("unticked") if isinstance(work_value, dict) else 0
+    running, running_why, commands = measure_running_commands()
+    if _positive(unticked) or _positive(running):
+        return _refuse_open_work(record, open_work, running, commands)
+    if running is None and running_why != NO_SESSION:
+        # There IS a session process and its commands could not be counted (a process tree
+        # past the bounds, a failed read). A large tree is what heavy work looks like, so
+        # this must not read as "nothing running".
+        print(f"refused: background work could not be measured ({running_why}); nothing was "
+              "ended. Report with --partial, or run the done step again when the session's "
+              "commands have ended.", file=sys.stderr)
+        logger.info("set-fleet-mandate done: %s refused (background work not measurable)",
+                    mandate_id)
+        return 3
+    if not isinstance(work_value, dict):
+        print(f"open work was not measured ({why}"
+              + ("; no change is declared on this mandate" if why == "not-declared" else "") + ")")
+    if running is None:
+        print(f"background work was not measured ({running_why})")
 
     reported_at = already_reported(record, requester)
     why_not = _post_to_requester(requester, f"[done] {label} (mandate {mandate_id}): {line}",
@@ -324,7 +611,9 @@ def build_parser() -> argparse.ArgumentParser:
     d.set_defaults(func=_declare)
 
     f = sub.add_parser("done", help="end this agent's work mandate: tell the requester, end, stop")
-    f.add_argument("line", help="one line: what was done")
+    f.add_argument("line", help="one line: what was done (with --partial: what is left)")
+    f.add_argument("--partial", action="store_true",
+                   help="report a partial result: tell the requester, keep the mandate and session")
     f.set_defaults(func=_done)
     return parser
 

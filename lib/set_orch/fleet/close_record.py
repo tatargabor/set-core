@@ -134,7 +134,54 @@ _UNTICKED = re.compile(r"^\s*-\s\[ \]", re.MULTILINE)
 _TICKED = re.compile(r"^\s*-\s\[[xX]\]", re.MULTILINE)
 
 
-def _open_work(mandate: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+def _safe_change(change: Any) -> Optional[str]:
+    """The change name when it is a plain folder name, else None. A name with a separator,
+    a `..` segment or nothing in it is never joined into a path."""
+    name = str(change).strip()
+    if not name or "/" in name or "\\" in name or ".." in name or "\0" in name:
+        return None
+    return name
+
+
+def _tasks_path(mandate: Optional[Mapping[str, Any]]) -> Optional[Path]:
+    scope = (mandate or {}).get("scope") or {}
+    change = scope.get("change") if isinstance(scope, dict) else None
+    cwd = (mandate or {}).get("cwd")
+    name = _safe_change(change) if change else None
+    if not name or not cwd:
+        return None
+    return Path(cwd) / "openspec" / "changes" / name / "tasks.md"
+
+
+def _read_tasks(path: Path) -> str:
+    # `replace`, so one stray byte cannot turn a countable file into an exception.
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def unticked_lines(mandate: Optional[Mapping[str, Any]], limit: int = 5,
+                   width: int = 160) -> List[str]:
+    """The first `limit` unticked task lines of the declared change, each cut to `width`.
+
+    The same file `open_work` counts. Never raises: whatever cannot be read answers [].
+    """
+    try:
+        path = _tasks_path(mandate)
+        if path is None:
+            return []
+        out: List[str] = []
+        for raw in _read_tasks(path).splitlines():
+            if _UNTICKED.match(raw):
+                out.append(raw.strip()[:width])
+                if len(out) >= limit:
+                    break
+        return out
+    except Exception as exc:  # noqa: BLE001 — naming open tasks is help, never a failure
+        logger.warning("fleet close record: unticked lines not read (%s)", type(exc).__name__)
+        return []
+
+
+def open_work(mandate: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Ticked and unticked task counts of the change the mandate declares, or why not measured."""
     scope = (mandate or {}).get("scope") or {}
     change = scope.get("change") if isinstance(scope, dict) else None
     if not change:
@@ -142,11 +189,18 @@ def _open_work(mandate: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     cwd = (mandate or {}).get("cwd")
     if not cwd:
         return unmeasured("no-cwd")
-    tasks = Path(cwd) / "openspec" / "changes" / str(change) / "tasks.md"
+    tasks = _tasks_path(mandate)
+    if tasks is None:
+        # A declared name that is not a plain folder name. Its own word: "not found" would
+        # read as "nothing to measure", and the done step goes on for that.
+        return unmeasured("unsafe-change-name")
     try:
-        text = tasks.read_text(encoding="utf-8")
-    except OSError:
+        text = _read_tasks(tasks)
+    except (FileNotFoundError, NotADirectoryError):
         return unmeasured("change-not-found")
+    except OSError:
+        # The file is there and could not be read (a directory in its place, no permission).
+        return unmeasured("change-unreadable")
     return value({"change": change, "unticked": len(_UNTICKED.findall(text)),
                   "ticked": len(_TICKED.findall(text))})
 
@@ -269,7 +323,7 @@ def build(reason: str, *, mandate: Optional[Mapping[str, Any]] = None,
             "focus": _focus(session_id, seats),
             "report": _report(done_line, requests),
             "requests": requests,
-            "open_work": _open_work(mandate),
+            "open_work": open_work(mandate),
         }
         if cause is not None:
             record["cause"] = cause
@@ -330,6 +384,13 @@ def flagged(record: Mapping[str, Any], *, had_mandate: bool = True) -> List[str]
         why.append("unanswered")
     if record.get("reason") in CUT_REASONS or not had_mandate:
         why.append("cut")
+    # fleet-close-record: unticked tasks at the close, whatever the reason. A non-dict, an
+    # `unmeasured` answer or a non-number never flags.
+    opened = record.get("open_work")
+    opened_value = opened.get("value") if isinstance(opened, dict) else None
+    unticked = opened_value.get("unticked") if isinstance(opened_value, dict) else None
+    if isinstance(unticked, (int, float)) and not isinstance(unticked, bool) and unticked > 0:
+        why.append("open-work")
     return why
 
 

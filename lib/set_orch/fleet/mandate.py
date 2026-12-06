@@ -168,6 +168,20 @@ def _takeover(raw: Any) -> Optional[Dict[str, Optional[str]]]:
     return out if out["room"] and out["ts"] else None
 
 
+#: fleet-work-agent-done: how many partial reports one mandate keeps, and how long a line may be.
+PARTIALS_MAX = 50
+PARTIAL_LINE_MAX = 500
+
+
+def _partials(raw: Any) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("line"), str) \
+                and isinstance(item.get("at"), (int, float)):
+            out.append({"at": item["at"], "line": item["line"][:PARTIAL_LINE_MAX]})
+    return out[-PARTIALS_MAX:]
+
+
 def _normalise(raw: Any) -> Optional[Dict[str, Any]]:
     """One stored record made safe to use, or None for something that is not a record."""
     if not isinstance(raw, dict) or not _text(raw.get("id")):
@@ -196,6 +210,7 @@ def _normalise(raw: Any) -> Optional[Dict[str, Any]]:
         "declared_at": raw.get("declared_at") if isinstance(raw.get("declared_at"), (int, float)) else None,
         "ended": ended,
         "takeover": _takeover(raw.get("takeover")),
+        "partials": _partials(raw.get("partials")),
     }
 
 
@@ -357,6 +372,30 @@ class MandateStore:
             atomic_write_json({"version": VERSION, "mandates": records}, self.path)
         logger.debug("fleet mandate: %s now lists %d session(s)", mandate_id, len(record["session_ids"]))
         return True
+
+    def add_partial(self, mandate_id: str, line: str) -> Optional[str]:
+        """Keep a partial report `{at, line}` on an OPEN mandate. None when kept, else why not
+        (`empty`, `not-found`, `ended`).
+
+        Capped at PARTIALS_MAX entries (the oldest drop) and PARTIAL_LINE_MAX characters.
+        The line is text, so it is never logged — the count is.
+        """
+        text = (line or "").strip()[:PARTIAL_LINE_MAX]
+        if not text:
+            return "empty"
+        with file_lock(self.path):
+            records = self._load()
+            record = records.get(mandate_id)
+            if record is None:
+                return "not-found"
+            if record["ended"] is not None:
+                return "ended"
+            record["partials"] = (list(record.get("partials") or [])
+                                  + [{"at": self._clock(), "line": text}])[-PARTIALS_MAX:]
+            atomic_write_json({"version": VERSION, "mandates": records}, self.path)
+        logger.info("fleet mandate: %s partial report kept (%d on the mandate)", mandate_id,
+                    len(record["partials"]))
+        return None
 
     def mark_delivered(self, mandate_id: str) -> bool:
         """The carrier handed the mandate to the agent. True when the flag changed."""

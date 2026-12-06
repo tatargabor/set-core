@@ -27,6 +27,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(mandate_cli, "_stop_label",
                         lambda label: calls.append(("stop", label, store.get(made_id[0])["ended"])) or None)
     made_id = [None]
+    # The real measurement walks this test process's ancestors; a stub keeps the suite
+    # independent of the session it runs in.
+    monkeypatch.setattr(mandate_cli, "measure_running_commands", lambda *a, **k: (0, "", []))
 
     def make(**over):
         args = dict(kind="work", goal="answer three questions", project="p", cwd="/x/p",
@@ -190,7 +193,11 @@ def _record(**over):
 
 
 def test_an_agent_requested_work_mandate_is_told_how_to_end():
-    assert mandate_delivery.DONE_COMMAND in mandate_delivery.render_context(_record())
+    text = mandate_delivery.render_context(_record())
+    assert mandate_delivery.DONE_COMMAND in text
+    assert "WHOLE order" in text and "no background work" in text
+    assert f"{mandate_delivery.DONE_COMMAND} --partial" in text
+    assert "keeps this session open" in text
 
 
 @pytest.mark.parametrize("over", [dict(requested_by=None), dict(kind="desk")])
@@ -335,3 +342,438 @@ def test_the_done_command_the_mandate_names_is_in_the_install_list():
     assert (root / "bin" / tool).exists()
     assert tool in listed
     assert "set-fleet-ask" in listed
+
+
+# --------------------------------------------------------------------------- #
+# the done step measures first (mandate-done-open-work, B-348)
+# --------------------------------------------------------------------------- #
+
+def _change(tmp_path, tasks, name="c1"):
+    f = tmp_path / "proj" / "openspec" / "changes" / name / "tasks.md"
+    f.parent.mkdir(parents=True)
+    f.write_text(tasks)
+    return dict(cwd=str(tmp_path / "proj"), scope={"paths": [], "change": name})
+
+
+def _wrapped(command):
+    """A tool shell's command line as read from /proc on a live session (2026-12-06): the
+    wrapper ends `&& eval '<command>' && pwd -P >| <cwd file>`, a `'` written as `'"'"'`."""
+    quoted = command.replace("'", "'\"'\"'")
+    return ("/bin/bash -c source ~/.claude/shell-snapshots/snapshot-bash-1-x.sh 2>/dev/null || true"
+            " && { 'eval' 'case x in esac' 2>/dev/null || :; }"
+            f" && eval '{quoted}' && pwd -P >| /tmp/claude-ab12-cwd")
+
+
+def _assert_nothing_happened(store, calls, rec):
+    assert calls == []                                  # no post, no stop
+    assert store.get(rec["id"])["ended"] is None        # still open
+
+
+def test_unticked_tasks_refuse_and_name_them(env, tmp_path, capsys):
+    store, calls, make = env
+    rec = make(**_change(tmp_path, "- [x] a\n- [ ] write the thing\n"))
+    assert mandate_cli.main(["done", "x"]) == 3
+    err = capsys.readouterr().err
+    assert "1 task(s) unticked in change c1" in err and "write the thing" in err
+    assert err.count("--partial") == 1
+    _assert_nothing_happened(store, calls, rec)
+
+
+def test_at_most_five_tasks_are_named_each_cut(env, tmp_path, capsys):
+    store, calls, make = env
+    make(**_change(tmp_path, "".join(f"- [ ] t{i} " + "y" * 300 + "\n" for i in range(8))))
+    assert mandate_cli.main(["done", "x"]) == 3
+    err = capsys.readouterr().err
+    assert "8 task(s) unticked" in err
+    named = [ln for ln in err.splitlines() if ln.startswith("    - [ ]")]
+    assert len(named) == 5 and all(len(ln.strip()) <= 160 for ln in named)
+
+
+def test_the_refusal_comes_before_the_post(env, tmp_path, monkeypatch):
+    store, calls, make = env
+    make(**_change(tmp_path, "- [ ] a\n"))
+    order = []
+    monkeypatch.setattr(mandate_cli, "_post_to_requester",
+                        lambda *a, **k: order.append("post") or None)
+    monkeypatch.setattr(mandate_cli.mandate.MandateStore, "end",
+                        lambda *a, **k: order.append("end"))
+    assert mandate_cli.main(["done", "x"]) == 3
+    assert order == []
+
+
+def test_every_task_ticked_posts_ends_and_stops_as_before(env, tmp_path):
+    store, calls, make = env
+    rec = make(**_change(tmp_path, "- [x] a\n- [x] b\n"))
+    assert mandate_cli.main(["done", "x"]) == 0
+    assert [c[0] for c in calls] == ["post", "stop"]
+    assert store.get(rec["id"])["ended"]["reason"] == "agent-done"
+
+
+def test_a_running_command_refuses(env, monkeypatch, capsys):
+    store, calls, make = env
+    rec = make()
+    monkeypatch.setattr(mandate_cli, "measure_running_commands", lambda *a, **k: (2, "", [(77, _wrapped("cd web && pnpm dev --port 1")), (78, "sleep 9")]))
+    assert mandate_cli.main(["done", "x"]) == 3
+    err = capsys.readouterr().err
+    assert "2 other command(s)" in err
+    assert "pid 77: cd web && pnpm dev --port 1\n" in err and "pid 78: sleep 9" in err
+    assert "run the done step alone" in err
+    _assert_nothing_happened(store, calls, rec)
+
+
+def test_no_change_declared_says_so_and_goes_on(env, capsys):
+    store, calls, make = env
+    rec = make()
+    assert mandate_cli.main(["done", "x"]) == 0
+    out = capsys.readouterr().out
+    assert "open work was not measured (not-declared; no change is declared" in out
+    assert [c[0] for c in calls] == ["post", "stop"]
+
+
+def test_session_process_not_found_says_so_and_tasks_decide_alone(env, monkeypatch, capsys):
+    store, calls, make = env
+    make()
+    monkeypatch.setattr(mandate_cli, "measure_running_commands",
+                        lambda *a, **k: (None, mandate_cli.NO_SESSION, []))
+    assert mandate_cli.main(["done", "x"]) == 0
+    assert "background work was not measured (the process of the calling session" in capsys.readouterr().out
+    assert [c[0] for c in calls] == ["post", "stop"]
+
+
+@pytest.mark.parametrize("why", ["process tree too large",
+                                 "reading the process table failed (OSError)"])
+def test_a_session_whose_commands_cannot_be_counted_refuses(env, monkeypatch, capsys, why):
+    """A session process WAS found and its tree could not be read. Heavy work is what a large
+    tree looks like, so this is not "nothing running"."""
+    store, calls, make = env
+    rec = make()
+    monkeypatch.setattr(mandate_cli, "measure_running_commands", lambda *a, **k: (None, why, []))
+    assert mandate_cli.main(["done", "x"]) == 3
+    assert f"background work could not be measured ({why}); nothing was ended" in capsys.readouterr().err
+    _assert_nothing_happened(store, calls, rec)
+
+
+def test_the_real_walk_says_no_session_with_the_word_the_done_step_compares():
+    r = mandate_cli.measure_running_commands(20, **_procs({}, {20: 12, 12: 1}, set()))
+    assert r == (None, mandate_cli.NO_SESSION, [])
+
+
+def test_a_failing_open_work_measurement_refuses(env, monkeypatch, capsys):
+    store, calls, make = env
+    rec = make()
+    from set_orch.fleet import close_record
+    monkeypatch.setattr(close_record, "open_work", lambda m: 1 / 0)
+    assert mandate_cli.main(["done", "x"]) == 3
+    assert "could not be measured (error-ZeroDivisionError); nothing was ended" in capsys.readouterr().err
+    _assert_nothing_happened(store, calls, rec)
+
+
+def test_any_other_unmeasured_reason_refuses(env, monkeypatch, capsys):
+    store, calls, make = env
+    rec = make()
+    from set_orch.fleet import close_record
+    monkeypatch.setattr(close_record, "open_work", lambda m: {"unmeasured": "something-new"})
+    assert mandate_cli.main(["done", "x"]) == 3
+    _assert_nothing_happened(store, calls, rec)
+
+
+def test_a_non_utf8_tasks_file_still_counts_and_refuses(env, tmp_path, capsys):
+    store, calls, make = env
+    kw = _change(tmp_path, "")
+    (tmp_path / "proj" / "openspec" / "changes" / "c1" / "tasks.md").write_bytes(
+        b"- [x] caf\xe9\n- [ ] one \xff\xfe\n- [ ] two\n")
+    rec = make(**kw)
+    assert mandate_cli.main(["done", "x"]) == 3
+    assert "2 task(s) unticked in change c1" in capsys.readouterr().err
+    _assert_nothing_happened(store, calls, rec)
+
+
+@pytest.mark.parametrize("name", ["../../x", "a/b", "a\\b", "..", "a..b", "  "])
+def test_a_change_name_that_climbs_is_never_read(env, tmp_path, name):
+    from set_orch.fleet import close_record
+    outside = tmp_path / "x"
+    outside.mkdir()
+    (outside / "tasks.md").write_text("- [ ] secret\n")
+    (tmp_path / "proj" / "openspec" / "changes").mkdir(parents=True)
+    m = {"cwd": str(tmp_path / "proj"), "scope": {"change": name}}
+    assert close_record.open_work(m) == {"unmeasured": "unsafe-change-name"}
+    assert close_record.unticked_lines(m) == []
+
+
+def test_a_climbing_change_name_refuses_and_is_never_read(env, tmp_path, capsys):
+    """Its own word, not "not found": a name the step will not read says nothing about the work."""
+    store, calls, make = env
+    (tmp_path / "x").mkdir()
+    (tmp_path / "x" / "tasks.md").write_text("- [ ] secret\n")
+    (tmp_path / "proj" / "openspec" / "changes").mkdir(parents=True)
+    rec = make(cwd=str(tmp_path / "proj"), scope={"paths": [], "change": "../../x"})
+    assert mandate_cli.main(["done", "x"]) == 3
+    cap = capsys.readouterr()
+    assert "could not be measured (unsafe-change-name)" in cap.err
+    assert "--change <name>" in cap.err and "--partial" in cap.err
+    assert "secret" not in cap.err + cap.out
+    _assert_nothing_happened(store, calls, rec)
+
+
+def test_a_tasks_file_that_is_there_and_unreadable_refuses(env, tmp_path, capsys):
+    from set_orch.fleet import close_record
+    store, calls, make = env
+    (tmp_path / "proj" / "openspec" / "changes" / "c1" / "tasks.md").mkdir(parents=True)
+    rec = make(cwd=str(tmp_path / "proj"), scope={"paths": [], "change": "c1"})
+    assert close_record.open_work(rec) == {"unmeasured": "change-unreadable"}
+    assert mandate_cli.main(["done", "x"]) == 3
+    assert "could not be measured (change-unreadable)" in capsys.readouterr().err
+    _assert_nothing_happened(store, calls, rec)
+
+
+def test_a_change_that_is_not_there_goes_on_announced(env, tmp_path, capsys):
+    store, calls, make = env
+    (tmp_path / "proj" / "openspec" / "changes").mkdir(parents=True)
+    (tmp_path / "proj" / "openspec" / "changes" / "afile").write_text("x")
+    for name in ("gone", "afile"):          # no folder; a FILE where the folder would be
+        make(cwd=str(tmp_path / "proj"), scope={"paths": [], "change": name})
+        assert mandate_cli.main(["done", "x"]) == 0
+        assert "open work was not measured (change-not-found)" in capsys.readouterr().out
+
+
+# --- running_commands, with injected readers (the shape was measured live) ---
+
+SHELL = "/bin/bash -c source ~/.claude/shell-snapshots/snapshot-bash-1-x.sh && sleep 120"
+
+
+def _procs(children, parents, records):
+    return dict(parent_of=lambda p: parents.get(p), children_of=lambda p: children.get(p, []),
+                has_record=lambda p: p in records)
+
+
+def test_running_commands_counts_descendants_not_mcp_nor_own_ancestors():
+    kids = {10: [(11, SHELL), (12, SHELL), (13, "node devauth.mjs serve"), (15, "sleep 5")],
+            13: [(30, SHELL)],                       # behind an intermediary: still counted
+            11: [(31, "sleep 120")]}
+    # the step runs in pid 12 (a tool shell, an ancestor of the step at pid 20)
+    count, why, found = mandate_cli.measure_running_commands(
+        20, **_procs(kids, {20: 12, 12: 10}, {10}))
+    assert (count, why) == (2, "") and sorted(p for p, _ in found) == [11, 30]
+
+
+def test_the_inbox_waiter_is_not_counted_a_sleep_is():
+    waiter = "/bin/bash -c source ~/.claude/shell-snapshots/snapshot-bash-1-x.sh && sac wait --room r"
+    waiter2 = "/bin/bash -c source ~/.claude/shell-snapshots/snapshot-zsh-1-x.sh && node sac.mjs wait"
+    nap = "/bin/bash -c source ~/.claude/shell-snapshots/snapshot-bash-1-x.sh && sleep 9"
+    other = "/bin/bash -c source ~/.claude/shell-snapshots/snapshot-bash-1-x.sh && echo sacred waiting"
+    kids = {10: [(11, waiter), (12, waiter2), (13, nap), (14, other)]}
+    count, _why, found = mandate_cli.measure_running_commands(20, **_procs(kids, {20: 5, 5: 10}, {10}))
+    assert count == 2 and sorted(p for p, _ in found) == [13, 14]
+
+
+@pytest.mark.parametrize("command", [
+    "sac wait --once",
+    "SET_AGENT_NAME=p SET_AGENT_ROOM=a,b /opt/node/25.6.1/bin/node /src/set-agent-comm/bin/sac.mjs wait --once",
+    "node '/src/bin/sac.mjs' wait",
+    "sac wait --once 2>&1",
+    "sac wait --once >/dev/null 2>&1",
+])
+def test_the_waiter_alone_in_a_real_wrapper_is_not_counted(command):
+    kids = {10: [(11, _wrapped(command))]}
+    assert mandate_cli.running_commands(20, **_procs(kids, {20: 5, 5: 10}, {10})) == 0
+
+
+@pytest.mark.parametrize("command", [
+    "npm run dev & sac wait",
+    "sleep 3000; sac wait --once",
+    "sac wait --once && pnpm build",
+    "sac wait --once | tee log",
+    "sac wait --once > /tmp/out.txt",
+    "sac wait --once 2>&1; pnpm dev",
+    "echo sac wait",
+    "sac waiting",
+    "sac send room FACT 'wait'",
+    "pnpm dev",
+])
+def test_a_waiter_beside_other_work_is_counted(command):
+    """The exclusion reads the WHOLE command the agent ran, not a substring of the wrapper."""
+    kids = {10: [(11, _wrapped(command))]}
+    assert mandate_cli.running_commands(20, **_procs(kids, {20: 5, 5: 10}, {10})) == 1
+
+
+def test_a_zsh_snapshot_shell_is_a_tool_shell():
+    assert mandate_cli._is_tool_shell("/bin/zsh -c source ~/.claude/shell-snapshots/snapshot-zsh-1-x.sh && ls")
+    assert not mandate_cli._is_tool_shell("sleep 120")
+    assert not mandate_cli._is_tool_shell("")
+
+
+def test_command_text_is_the_agents_own_command_and_cut():
+    # the command itself holds `&&` and a quote: neither the wrapper's cwd link nor the last
+    # `&&` link of the command is what the agent is shown
+    assert mandate_cli._command_text(_wrapped("cd web && echo 'a b' && pnpm dev")) \
+        == "cd web && echo 'a b' && pnpm dev"
+    assert "pwd -P" not in mandate_cli._command_text(_wrapped("true"))
+    assert mandate_cli._command_text(_wrapped("z" * 300)) == "z" * 100
+    assert mandate_cli._inner_command(_wrapped("a\nb")) == "a\nb"
+    # an unrecognised wrapper: the tail, never an exception
+    assert mandate_cli._inner_command("bash -c source x && a && b") is None
+    assert mandate_cli._command_text("sleep " + "9" * 300) == ("sleep " + "9" * 300)[-100:].strip()
+
+
+def test_running_commands_none_when_no_session_record():
+    r = mandate_cli.measure_running_commands(20, **_procs({}, {20: 12, 12: 1}, set()))
+    assert r[0] is None and "not found" in r[1]
+
+
+def test_running_commands_none_when_a_reader_raises():
+    def boom(_p):
+        raise OSError("gone")
+    r = mandate_cli.measure_running_commands(20, parent_of=boom, children_of=boom,
+                                             has_record=lambda p: False)
+    assert r[0] is None
+
+
+def test_running_commands_zero_when_only_own_shell():
+    kids = {10: [(12, SHELL)]}
+    assert mandate_cli.running_commands(20, **_procs(kids, {20: 12, 12: 10}, {10})) == 0
+
+
+def test_the_hop_cap_and_the_pid_one_break():
+    # a parent chain that never ends: the walk stops at the cap and says "not found"
+    r = mandate_cli.measure_running_commands(
+        100, parent_of=lambda p: p + 1, children_of=lambda p: [], has_record=lambda p: False)
+    assert r[0] is None and "not found" in r[1]
+    seen = []
+    r = mandate_cli.measure_running_commands(
+        100, parent_of=lambda p: seen.append(p) or 1, children_of=lambda p: [],
+        has_record=lambda p: p == 1)
+    assert r[0] is None and seen == [100]       # pid 1 is never asked for a record
+
+
+def test_a_process_tree_that_is_too_deep_or_too_big_is_not_measured():
+    deep = mandate_cli.measure_running_commands(
+        20, parent_of=lambda p: 10, has_record=lambda p: p == 10,
+        children_of=lambda p: [(p + 1000, "x")])
+    assert deep[0] is None and "too large" in deep[1]
+    wide = mandate_cli.measure_running_commands(
+        20, parent_of=lambda p: 10, has_record=lambda p: p == 10,
+        children_of=lambda p: [(i, "x") for i in range(6000)] if p == 10 else [])
+    assert wide[0] is None and "too large" in wide[1]
+
+
+# --- the default readers on the real /proc ---
+
+def test_proc_parent_of_this_process_is_its_parent():
+    import os
+    assert mandate_cli._proc_parent(os.getpid()) == os.getppid()
+
+
+def test_the_stat_parser_survives_a_comm_with_a_space_and_a_paren():
+    assert mandate_cli._parse_stat_ppid("42 (a b) c)d) S 7 42 42 0 -1") == 7
+    assert mandate_cli._parse_stat_ppid("garbage") is None
+
+
+def test_the_default_reader_finds_a_spawned_tool_shell_under_this_process():
+    import os
+    import subprocess
+    proc = subprocess.Popen(["bash", "-c",
+                             "source /dev/null && : shell-snapshots/snapshot-bash-test && sleep 5 && true"])
+    try:
+        found = []
+        for _ in range(100):      # the child's command line is empty until its exec finishes
+            found = [c for c in mandate_cli._proc_children(os.getpid())
+                     if c[0] == proc.pid and c[1]]
+            if found:
+                break
+            time.sleep(0.02)
+        assert found and mandate_cli._is_tool_shell(found[0][1])
+        count, _why, items = mandate_cli.measure_running_commands(
+            os.getpid(), has_record=lambda p: p == os.getppid())
+        assert proc.pid in [p for p, _ in items]
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+# --- --partial ---
+
+def test_partial_posts_waking_keeps_the_line_and_ends_nothing(env, capsys, monkeypatch):
+    store, calls, make = env
+    rec = make()
+    assert mandate_cli.main(["done", "--partial", "first screen out; three left"]) == 0
+    assert calls == [("post", "other#abcd1234",
+                      f"[partial] p-1 (mandate {rec['id']}): first screen out; three left", False)]
+    kept = store.get(rec["id"])
+    assert kept["ended"] is None
+    assert [p["line"] for p in kept["partials"]] == ["first screen out; three left"]
+    assert isinstance(kept["partials"][0]["at"], float)
+    assert "stays open and this session goes on" in capsys.readouterr().out
+
+
+def test_partial_ignores_open_work(env, tmp_path):
+    store, calls, make = env
+    make(**_change(tmp_path, "- [ ] a\n"))
+    assert mandate_cli.main(["done", "--partial", "half"]) == 0
+
+
+def test_partial_post_failure_keeps_nothing(env, monkeypatch, capsys):
+    store, calls, make = env
+    rec = make()
+    monkeypatch.setattr(mandate_cli, "_post_to_requester", lambda *a, **k: "bus down")
+    assert mandate_cli.main(["done", "--partial", "half"]) == 1
+    assert "bus down" in capsys.readouterr().err
+    assert store.get(rec["id"])["partials"] == [] and store.get(rec["id"])["ended"] is None
+
+
+def test_partial_on_an_ended_mandate_does_not_claim_it_stays_open(env, monkeypatch, capsys):
+    store, calls, make = env
+    rec = make()
+    monkeypatch.setattr(mandate.MandateStore, "add_partial", lambda self, i, line: "ended")
+    assert mandate_cli.main(["done", "--partial", "half"]) == 0
+    cap = capsys.readouterr()
+    assert "was not kept on the mandate (ended)" in cap.err
+    assert "stays open" not in cap.out + cap.err
+
+
+def test_a_store_that_cannot_keep_the_partial_line_says_so_and_does_not_raise(env, monkeypatch, capsys):
+    store, calls, make = env
+    rec = make()
+
+    def boom(self, i, line):
+        raise OSError("disk full")
+    monkeypatch.setattr(mandate.MandateStore, "add_partial", boom)
+    assert mandate_cli.main(["done", "--partial", "half"]) == 0
+    cap = capsys.readouterr()
+    assert "was not kept on the mandate (the mandate store could not be written: OSError)" in cap.err
+    assert "stays open" not in cap.out + cap.err
+    assert [c[0] for c in calls] == ["post"] and store.get(rec["id"])["ended"] is None
+
+
+def test_add_partial_says_why_not(env):
+    store, calls, make = env
+    rec = make()
+    assert store.add_partial("m-nope", "x") == "not-found"
+    assert store.add_partial(rec["id"], "  ") == "empty"
+    assert store.add_partial(rec["id"], "x") is None
+    store.end(rec["id"], "agent-done")
+    assert store.add_partial(rec["id"], "y") == "ended"
+
+
+@pytest.mark.parametrize("line", ["", "   "])
+def test_partial_empty_line_is_refused(env, line):
+    store, calls, make = env
+    rec = make()
+    assert mandate_cli.main(["done", "--partial", line]) == 2
+    _assert_nothing_happened(store, calls, rec)
+
+
+@pytest.mark.parametrize("over", [dict(kind="desk"), dict(requested_by=None)])
+def test_partial_has_the_same_eligibility_as_done(env, over):
+    store, calls, make = env
+    make(**over)
+    assert mandate_cli.main(["done", "--partial", "half"]) == 2
+    assert calls == []
+
+
+def test_partials_are_capped_in_count_and_length(env):
+    store, calls, make = env
+    rec = make()
+    for i in range(55):
+        store.add_partial(rec["id"], f"{i} " + "z" * 600)
+    kept = store.get(rec["id"])["partials"]
+    assert len(kept) == 50 and kept[0]["line"].startswith("5 ") and len(kept[0]["line"]) == 500

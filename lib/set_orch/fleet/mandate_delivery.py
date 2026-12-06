@@ -163,10 +163,15 @@ def render_context(record: Mapping[str, Any]) -> str:
             # operator's own window is theirs to close, and a desk closes on quiet.
             lines += [
                 "",
-                "When the work is done: answer the requester on the bus, then run "
+                "When the WHOLE order is done and no background work of this session is still "
+                "running: answer the requester on the bus, then run "
                 f"`{DONE_COMMAND} \"<one line: what you did>\"` as your LAST act. It sends that "
                 "line to the requester, ends this mandate and closes this session; the session "
-                "stays resumable from the roster. Do not keep waiting for more work.",
+                "stays resumable from the roster. Do not keep waiting for more work. It refuses "
+                "while tasks of your change are unticked or a command of this session is still "
+                "running. For a partial result, report it with "
+                f"`{DONE_COMMAND} --partial \"<what is left>\"`: it tells the requester and "
+                "keeps this session open.",
             ]
         lines += [
             "",

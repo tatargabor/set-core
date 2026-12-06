@@ -53,5 +53,7 @@ describe('fleetCloses', () => {
     expect(openWorkText(s.open_work)).toBeNull()
     expect(openWorkText({ value: { change: 'x', unticked: 3, ticked: 1 } })).toBe('x: 3 tasks open')
     expect(flagText(['unanswered', 'cut'])).toBe('a requester is still waiting · cut mid-work')
+    expect(flagText(['open-work'])).toBe('closed with tasks still open')
+    expect(flagText(['cut', 'open-work'])).toBe('cut mid-work · closed with tasks still open')
   })
 })

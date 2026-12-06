@@ -178,6 +178,7 @@ def test_the_done_step_writes_the_done_line_into_the_closing_record(monkeypatch)
     monkeypatch.setattr(mandate_cli, "_post_to_requester", lambda who, text, quiet=False: None)
     monkeypatch.setattr(mandate_cli, "_stop_label", lambda label: None)
     monkeypatch.setattr(CR, "_read_seats", lambda: {})
+    monkeypatch.setattr(mandate_cli, "measure_running_commands", lambda *a, **k: (0, "", []))
     rec = store.create(kind="work", goal="g", project="p", cwd="/x/p", label="p-1",
                        unit="set-agent-p-1.scope", requested_by="other#abcd1234")
     monkeypatch.setenv(mandate.ENV_MANDATE, rec["id"])
@@ -563,3 +564,57 @@ def test_an_unreadable_mandate_store_is_not_reported_as_no_mandate(monkeypatch):
     monkeypatch.setattr(M, "MandateStore", lambda *a, **k: Unreadable())
     rec = CR.for_mandate("work-idle", "m-1")
     assert rec["requests"] == {"unmeasured": "mandate-unreadable"}
+
+
+# --------------------------------------------------------------------------- #
+# Requirement: a close with unticked tasks is flagged (mandate-done-open-work)
+# --------------------------------------------------------------------------- #
+
+def test_an_agent_done_close_with_tasks_left_is_flagged_open_work():
+    rec = {"reason": "agent-done", "report": {"value": {"done_line": "x"}},
+           "open_work": {"value": {"change": "c", "unticked": 2, "ticked": 1}}}
+    assert CR.flagged(rec) == ["open-work"]
+
+
+def test_open_work_flag_is_added_to_other_flags():
+    rec = {"reason": "stopped", "open_work": {"value": {"unticked": 1}}}
+    assert CR.flagged(rec) == ["cut", "open-work"]
+
+
+@pytest.mark.parametrize("open_work", [
+    {"unmeasured": "not-declared"}, None, "x", [], {"value": None}, {"value": {"unticked": 0}},
+    {"value": {"unticked": "3"}}, {"value": {"unticked": True}}, {"value": "x"}])
+def test_open_work_that_is_not_a_positive_number_never_flags(open_work):
+    assert CR.flagged({"reason": "agent-done", "open_work": open_work}) == []
+
+
+def test_a_clean_done_with_every_task_ticked_is_not_flagged():
+    rec = {"reason": "agent-done", "report": {"value": {"done_line": "x"}},
+           "open_work": {"value": {"change": "c", "unticked": 0, "ticked": 4}}}
+    assert CR.flagged(rec) == []
+
+
+def test_unticked_lines_never_raises_and_is_bounded(tmp_path):
+    assert CR.unticked_lines(None) == [] and CR.unticked_lines({"scope": "x"}) == []
+    assert CR.unticked_lines({"cwd": str(tmp_path), "scope": {"change": "nope"}}) == []
+    t = tmp_path / "openspec" / "changes" / "c" / "tasks.md"
+    t.parent.mkdir(parents=True)
+    t.write_text("- [x] a\n" + "".join(f"- [ ] {i}\n" for i in range(9)))
+    got = CR.unticked_lines({"cwd": str(tmp_path), "scope": {"change": "c"}})
+    assert got == [f"- [ ] {i}" for i in range(5)]
+
+
+def test_a_change_named_dot_dot_never_reads_the_folder_above(tmp_path):
+    """`..` alone has no separator: joined, it would read `openspec/tasks.md`."""
+    from set_orch.fleet import close_record
+    (tmp_path / "openspec" / "changes").mkdir(parents=True)
+    (tmp_path / "openspec" / "tasks.md").write_text("- [ ] not this change's task\n")
+    for name in ("..", " .. ", "a..b"):
+        mandate = {"scope": {"change": name}, "cwd": str(tmp_path)}
+        measured = close_record.open_work(mandate)
+        assert "value" not in measured, (name, measured)
+        assert close_record.unticked_lines(mandate) == []
+    (tmp_path / "openspec" / "changes" / "real").mkdir()
+    (tmp_path / "openspec" / "changes" / "real" / "tasks.md").write_text("- [ ] one\n- [x] two\n")
+    real = close_record.open_work({"scope": {"change": "real"}, "cwd": str(tmp_path)})
+    assert real["value"]["unticked"] == 1 and real["value"]["ticked"] == 1
