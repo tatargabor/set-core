@@ -364,6 +364,18 @@ def _wrapped(command):
             f" && eval '{quoted}' && pwd -P >| /tmp/claude-ab12-cwd")
 
 
+#: The real measurement, taken at import: the `env` fixture replaces the module's name.
+_REAL_MEASURE = mandate_cli.measure_running_commands
+
+
+def _session_with(monkeypatch, *commands):
+    """The done step counts for real, over an injected process table: a session (pid 10)
+    whose tool shells run `commands`; the step itself is pid 20 under its own shell 5."""
+    kids = {10: [(11 + i, _wrapped(c)) for i, c in enumerate(commands)] + [(5, _wrapped("done"))]}
+    monkeypatch.setattr(mandate_cli, "measure_running_commands",
+                        lambda: _REAL_MEASURE(20, **_procs(kids, {20: 5, 5: 10}, {10})))
+
+
 def _assert_nothing_happened(store, calls, rec):
     assert calls == []                                  # no post, no stop
     assert store.get(rec["id"])["ended"] is None        # still open
@@ -594,6 +606,25 @@ def test_a_waiter_beside_other_work_is_counted(command):
     """The exclusion reads the WHOLE command the agent ran, not a substring of the wrapper."""
     kids = {10: [(11, _wrapped(command))]}
     assert mandate_cli.running_commands(20, **_procs(kids, {20: 5, 5: 10}, {10})) == 1
+
+
+def test_the_done_step_goes_on_when_only_the_inbox_waiter_runs(env, monkeypatch):
+    store, calls, make = env
+    rec = make()
+    _session_with(monkeypatch, "SET_AGENT_NAME=p node /src/bin/sac.mjs wait --once")
+    assert mandate_cli.main(["done", "x"]) == 0
+    assert [c[0] for c in calls] == ["post", "stop"]
+    assert store.get(rec["id"])["ended"]["reason"] == "agent-done"
+
+
+def test_the_done_step_refuses_a_waiter_started_beside_other_work(env, monkeypatch, capsys):
+    store, calls, make = env
+    rec = make()
+    _session_with(monkeypatch, "sac wait --once", "pnpm dev & sac wait --once")
+    assert mandate_cli.main(["done", "x"]) == 3
+    err = capsys.readouterr().err
+    assert "1 other command(s)" in err and "pid 12: pnpm dev & sac wait --once\n" in err
+    _assert_nothing_happened(store, calls, rec)
 
 
 def test_a_zsh_snapshot_shell_is_a_tool_shell():

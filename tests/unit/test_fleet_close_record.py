@@ -415,6 +415,34 @@ def test_closes_are_listed_flagged_first_and_newest_first(listed):
     assert by[ids["agent"]]["flags"] == ["cut"] and by[ids["clean"]]["flags"] == []
 
 
+def test_an_agent_done_close_with_tasks_left_counts_in_the_flagged_number(listed):
+    """The header's number, not only the flag: `agent-done` was never flagged before."""
+    import json as _json
+    import time as _time
+    api, ids = listed
+    store = mandate.MandateStore()
+    left = store.create(kind="work", goal="g", project="p", cwd="/x/p", label="left",
+                        requested_by="o#1")
+    assert store.add_partial(left["id"], "PARTIAL-LINE-TEXT") is None
+    store.end(left["id"], "agent-done", closing={
+        "at": _time.time() - 5, "reason": "agent-done", "session_id": "S-left",
+        "report": {"value": {"done_line": "x"}}, "requests": {"unmeasured": "none-held"},
+        "open_work": {"value": {"change": "c", "unticked": 2, "ticked": 1}}})
+    out = api.fleet_closes()
+    assert out["counts"] == {"shown": 4, "flagged": 3, "dismissed": 0}
+    by = {r["id"]: r for r in out["closes"]}
+    assert by[left["id"]]["flags"] == ["open-work"]
+    # a partial line stays in the machine-local store: never on the panel's answer
+    assert "PARTIAL-LINE-TEXT" not in _json.dumps(out)
+
+
+def test_a_partial_line_is_never_written_into_a_closing_record():
+    import json as _json
+    rec = CR.build("agent-done", seats={}, engagements=[], mandate=_mandate(
+        kind="work", partials=[{"at": 1.0, "line": "PARTIAL-LINE-TEXT"}]))
+    assert "PARTIAL-LINE-TEXT" not in _json.dumps(rec, default=str)
+
+
 def test_resumability_is_read_from_the_transcripts_at_read_time(listed):
     api, ids = listed
     by = {r["id"]: r for r in api.fleet_closes()["closes"]}
