@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""set-progress — one Discord channel for what was finished, across every project.
+
+Opt in per machine (the bot and its token are the question relay's —
+`set-relay-discord setup --token-stdin` wires the token once, no second bot):
+
+    set-progress preview --days 7        # what the feed would have shown; posts nothing
+    set-progress setup --channel <id>    # baseline every project + a timer scanning every 5 min
+    set-progress status
+    set-progress announce "fast-login is live on the test system" --kind deploy
+
+A scan posts one message per archived OpenSpec change and per new tag on a registered
+project's default branch — the project's own first proposal line, the author, the commit.
+The first sight of a project is a silent baseline; a burst becomes one roll-up; another
+machine's post is not repeated. Filters: set-config keys `progress_feed.skip` (registry
+name patterns), `progress_feed.kinds` (archive,tag,announce), `progress_feed.rollup_over`.
+`setup --remove` stops it. The state lives under
+~/.local/state/set-core/progress-feed/ (hashes only). The timer runs `scan`, so its
+output goes to the journal: `journalctl --user -u set-progress`.
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+_SET_TOOLS_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_LIB = os.path.join(_SET_TOOLS_ROOT, "lib")
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+from set_orch.fleet.progress_feed import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
