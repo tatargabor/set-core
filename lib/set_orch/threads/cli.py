@@ -1,0 +1,729 @@
+"""`set-threads` — scan, list, status, drop, later, setup.
+
+OpenSpec change: thread-ledger-collect. The scan reads six sources for every
+registered project that is not archived and not matched by ``threads.skip``; a path
+registered under two names is read once. It only reads: no fetch, no commit, no hook,
+no model call, and nothing is written into a project's tree — the ledger lives under
+the user's local state directory, one file per project, behind a scan lock.
+
+The LOGGING RULE: log lines and the scan summary carry counts, source names, states,
+reason classes and thread ids only — never a title, a pointer, a path inside a project,
+or any text read from a project. The ledger file itself holds titles and pointers (the
+owner's own data, mode 600); the log never does.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from .. import local_config
+from ..fleet.close_record import CloseStore, CloseStoreUnreadable
+from ..fleet.engagement import EngagementStore, EngagementStoreUnreadable
+from ..fleet.mandate import MandateStore, MandateStoreUnreadable
+from ..fleet.relay_discord import unit_dir
+from ..project_registry import load_projects
+from . import ledger as th
+from . import transcripts
+from . import view as tview
+from .sources import STORE_UNREADABLE, Ctx, unreadable
+from .sources import change as src_change
+from .sources import close as src_close
+from .sources import handoff as src_handoff
+from .sources import mandate as src_mandate
+from .sources import request as src_request
+from .sources import session as src_session
+
+logger = logging.getLogger(__name__)
+
+KEY_SOURCES = "threads.sources"
+
+# The reader side — ledger listing, registry filtering, pointer display and the
+# drop/later mutation — lives in view.py, shared with /api/fleet/threads, so the
+# terminal and the fleet screen cannot disagree about what is open.
+_text = tview._text
+skipped = tview.skipped
+
+#: In this module's declared order: the ledger's sources.
+SOURCES: Tuple[Tuple[str, Callable[..., Any]], ...] = (
+    ("change", src_change.collect),
+    ("handoff", src_handoff.collect),
+    ("close", src_close.collect),
+    ("mandate", src_mandate.collect),
+    ("request", src_request.collect),
+    ("session", src_session.collect),
+)
+
+GIT_TIMEOUT_S = 15
+#: The runner's sentinel code for "git could not be started, failed, or timed out".
+GIT_UNAVAILABLE = 124
+
+#: Set by git itself when it runs a hook — inherited, they would point every read at
+#: the wrong repository.
+_GIT_ENV_DROP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                 "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE", "GIT_PREFIX")
+
+GitRunner = Callable[[List[str], Path], Tuple[int, str, Optional[str]]]
+Getter = Callable[..., Any]
+
+UNIT_NAME = "set-threads"
+CARRIED_ENV = ("SET_CONFIG_DIR", "SET_THREADS_DIR", "XDG_STATE_HOME")
+
+
+def _run_git(args: List[str], cwd: Path) -> Tuple[int, str, Optional[str]]:
+    """(code, stdout, unavailable-reason). The reason is ``timeout`` or ``git-failed``
+    — never None together with the sentinel code — so a caller can name which one
+    stopped it. ``core.quotepath=off`` and an explicit UTF-8 decode keep non-ASCII
+    names intact. ``core.fsmonitor=false`` and ``core.hooksPath=/dev/null`` keep the
+    project's own config from executing anything: the scan never runs a project's
+    hooks (``GIT_OPTIONAL_LOCKS=0`` does not cover these)."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false",
+             "-c", "core.hooksPath=/dev/null", *args],
+            cwd=str(cwd), capture_output=True, timeout=GIT_TIMEOUT_S, env=env)
+        return proc.returncode, proc.stdout.decode("utf-8", errors="replace"), None
+    except subprocess.TimeoutExpired:
+        return GIT_UNAVAILABLE, "", "timeout"
+    except OSError:
+        return GIT_UNAVAILABLE, "", "git-failed"
+
+
+# --------------------------------------------------------------------------- #
+# settings
+# --------------------------------------------------------------------------- #
+
+def enabled_sources(get: Getter) -> Optional[Set[str]]:
+    """``threads.sources``: when present, only those are read and the others are off."""
+    items = tview._patterns(get, KEY_SOURCES)
+    if not items:
+        return None
+    known = {source for source, _fn in SOURCES}
+    unknown = set(items) - known
+    if unknown:
+        logger.warning("threads: %s holds %d unknown source(s); ignored", KEY_SOURCES,
+                       len(unknown))
+    return (set(items) & known) or None
+
+
+# --------------------------------------------------------------------------- #
+# the world — every outside seam injectable
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class World:
+    get: Getter = local_config.get
+    projects: Callable[[], List[dict]] = load_projects
+    git: GitRunner = _run_git
+    now: Callable[[], float] = time.time
+    close_store: Callable[[], Any] = CloseStore
+    engagement_store: Callable[[], Any] = EngagementStore
+    mandate_store: Callable[[], Any] = MandateStore
+    sessions_root: Optional[Path] = None
+    state_dir: Optional[Path] = None
+    units: Optional[Path] = None
+    systemctl: Callable[..., Any] = subprocess.run
+    out: Callable[[str], None] = print
+
+
+def _load_close_data(w: World) -> Any:
+    try:
+        store = w.close_store()
+        return (store.closes(), store.dismissed())
+    except CloseStoreUnreadable:
+        return STORE_UNREADABLE
+    except Exception as exc:                        # noqa: BLE001 — unreadable, not empty
+        logger.warning("threads: the close store cannot be read (%s)", type(exc).__name__)
+        return STORE_UNREADABLE
+
+
+def _load_engagements(w: World) -> Any:
+    try:
+        return dict(w.engagement_store().all())
+    except EngagementStoreUnreadable:
+        return STORE_UNREADABLE
+    except Exception as exc:                        # noqa: BLE001
+        logger.warning("threads: the engagement store cannot be read (%s)", type(exc).__name__)
+        return STORE_UNREADABLE
+
+
+def _load_mandates(w: World) -> Any:
+    try:
+        return dict(w.mandate_store().all())
+    except MandateStoreUnreadable:
+        return STORE_UNREADABLE
+    except Exception as exc:                        # noqa: BLE001
+        logger.warning("threads: the mandate store cannot be read (%s)", type(exc).__name__)
+        return STORE_UNREADABLE
+
+
+# --------------------------------------------------------------------------- #
+# scan
+# --------------------------------------------------------------------------- #
+
+def _scan_project(w: World, directory: Path, resolved: Path, name: str, only: Optional[Set[str]],
+                  close_data: Any, engagements: Any, mandates: Any,
+                  per_source: Dict[str, Dict[str, int]]) -> None:
+    pkey = th.project_key(resolved)
+    ledger = th.load_ledger(directory, pkey)
+    ledger["project"] = name
+    now = w.now()
+    facts_state: List[List[Dict[str, Any]]] = []
+
+    def facts() -> List[Dict[str, Any]]:
+        if not facts_state:
+            facts_state.append(transcripts.read_facts(directory, resolved, w.sessions_root, w.now()))
+        return facts_state[0]
+
+    ctx = Ctx(get=w.get, git=w.git, now=w.now, facts=facts, close_data=close_data,
+              engagements=engagements, mandates=mandates)
+    sources = ledger.setdefault("sources", {})
+    for source, collect in SOURCES:
+        if only is not None and source not in only:
+            sources[source] = {"state": th.OFF, "at": now}
+            per_source[source]["off"] += 1
+            continue
+        open_threads = th.open_threads_of(ledger, source)
+        try:
+            result = collect(resolved, name, open_threads, ctx)
+        except Exception as exc:                    # noqa: BLE001 — one source must not sink the project
+            # Any exception inside a source reads as THIS source being unreadable for
+            # this project: the other sources still run and the ledger is still saved.
+            # The log carries the source name and the exception class name only.
+            logger.warning("threads: source %s could not be read (%s)", source,
+                           type(exc).__name__)
+            result = unreadable("shape-not-recognised")
+        sources[source] = {"state": result.state, "at": now}
+        stats = per_source[source]
+        if result.state == th.READ:
+            stats["read"] += 1
+            counts = th.merge_source(ledger, source, result.findings, result.evidence,
+                                     pkey, name, now)
+            for key in ("found", "new", "closed", "reopened", "kept"):
+                stats[key] += counts[key]
+        else:
+            stats["unreadable"] += 1
+            logger.warning("threads: source %s is %s", source, result.state)
+    ledger["last_scan"] = now
+    th.save_ledger(directory, pkey, ledger)
+
+
+def scan(args: argparse.Namespace, w: World) -> int:
+    directory = w.state_dir or th.state_dir()
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
+    except OSError as exc:
+        logger.error("threads: the state directory cannot be created (%s)", type(exc).__name__)
+        w.out("✗ the state directory cannot be created")
+        return 1
+    try:
+        lock = th.ScanLock(directory)
+    except OSError as exc:
+        logger.error("threads: the scan lock cannot be opened (%s)", type(exc).__name__)
+        w.out("✗ the scan lock cannot be opened")
+        return 1
+    with lock as mine:
+        if not mine:
+            w.out("scan already running")
+            return 0
+        return _scan_body(w, directory)
+
+
+def _quarantine_ledger(w: World, directory: Path, resolved: Path) -> None:
+    """A ledger file that exists but cannot be parsed is renamed aside (never deleted,
+    never overwritten): merging into an empty read would erase every ``dropped``
+    thread of the project at the next save. The scan skips the project instead."""
+    pkey = th.project_key(resolved)
+    src = th.ledger_path(directory, pkey)
+    aside = directory / f"{pkey}.unreadable-{int(w.now())}"
+    try:
+        os.replace(src, aside)
+    except OSError as exc:
+        logger.warning("threads: an unreadable ledger could not be moved aside (%s)",
+                       type(exc).__name__)
+        return
+    logger.warning("threads: an unreadable ledger file was moved aside "
+                   "(LedgerUnreadable, 1 file, project skipped)")
+
+
+def _scan_body(w: World, directory: Path) -> int:
+    only = enabled_sources(w.get)
+    close_data = _load_close_data(w)
+    engagements = _load_engagements(w)
+    mandates = _load_mandates(w)
+    try:
+        registry = list(w.projects() or [])
+    except Exception as exc:                        # noqa: BLE001
+        logger.warning("threads: the project registry cannot be read (%s)", type(exc).__name__)
+        w.out("✗ the project registry cannot be read")
+        return 1
+    per_source: Dict[str, Dict[str, int]] = {
+        source: {"found": 0, "new": 0, "closed": 0, "reopened": 0, "kept": 0,
+                 "read": 0, "unreadable": 0, "off": 0} for source, _fn in SOURCES}
+    projects_read, skipped_count = 0, 0
+    seen_paths: Set[Path] = set()
+    for entry in registry:
+        name = _text(entry.get("name"))
+        path_text = _text(entry.get("path"))
+        if entry.get("archived") or skipped(name, w.get) or not path_text:
+            skipped_count += 1
+            continue
+        try:
+            resolved = Path(path_text).resolve()
+        except OSError:
+            skipped_count += 1
+            continue
+        if resolved in seen_paths:
+            continue                                # one path, two names: read once
+        seen_paths.add(resolved)
+        try:
+            _scan_project(w, directory, resolved, name, only, close_data, engagements,
+                          mandates, per_source)
+            projects_read += 1
+        except th.LedgerUnreadable as exc:
+            if exc.kind == "os":
+                # The file could not be READ (EIO, EACCES — maybe transient): moving
+                # it aside would make the next scan start from an empty ledger and
+                # reopen every dropped thread, the very failure the quarantine guards.
+                # Skip the project and leave the file in place.
+                logger.warning("threads: a ledger file could not be read (%s); "
+                               "project skipped, file left in place", type(exc).__name__)
+            else:
+                _quarantine_ledger(w, directory, resolved)
+            skipped_count += 1
+        except Exception as exc:                    # noqa: BLE001 — one odd project must not stick
+            logger.warning("threads: a project was skipped (%s)", type(exc).__name__)
+            skipped_count += 1
+    w.out(f"scan: {projects_read} project(s) read · {skipped_count} skipped")
+    for source, _fn in SOURCES:
+        stats = per_source[source]
+        w.out(f"  {source}: found {stats['found']} · new {stats['new']} · "
+              f"closed {stats['closed']} · reopened {stats['reopened']} · "
+              f"kept {stats['kept']} · "
+              f"read {stats['read']} · unreadable {stats['unreadable']} · off {stats['off']}")
+    logger.info("threads: scan projects=%d skipped=%d %s", projects_read, skipped_count,
+                " ".join(f"{source}={per_source[source]['found']}/{per_source[source]['read']}"
+                         f"/{per_source[source]['unreadable']}/{per_source[source]['off']}"
+                         for source, _fn in SOURCES))
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# list, status
+# --------------------------------------------------------------------------- #
+
+def list_threads(args: argparse.Namespace, w: World) -> int:
+    directory = w.state_dir or th.state_dir()
+    now = w.now()
+    index = tview._registry_index(w)
+    try:
+        files = tview._ledger_files(directory)
+        # files the scan moved aside count too: their projects are missing from
+        # this list, and that absence has to be named, not passed over silently
+        unreadable = tview._quarantined_ledger_count(directory, index)
+    except OSError as exc:
+        logger.error("threads: the state directory cannot be listed (%s)", type(exc).__name__)
+        w.out("✗ the state directory cannot be read")
+        return 1
+    fallback = tview._project_paths(w) if index is None else {n: p for n, p in index.values()}
+    rows: List[Tuple[Dict[str, Any], Optional[Path]]] = []
+    for file in files:
+        if index is not None and file.stem not in index:
+            continue        # archived, skip-matched or no longer registered: hidden,
+                             # and its records are left exactly as they are
+        ledger = tview._load_for_display(file)
+        if ledger is None:
+            unreadable += 1
+            continue
+        base = index.get(file.stem, (None, None))[1] if index is not None else None
+        for record in (ledger.get("threads") or {}).values():
+            if args.project and record.get("project") != args.project:
+                continue
+            if args.source and record.get("source") != args.source:
+                continue
+            if not args.all and not th.open_for_display(record, now):
+                continue
+            rows.append((record, base))
+    rows.sort(key=lambda r: (str(r[0].get("project")), str(r[0].get("source")),
+                             float(r[0].get("first_seen") or 0)))
+    if args.json:
+        payload = [{**r, "pointer": tview._display_pointer(r, base, fallback),
+                    "open": th.open_for_display(r, now)} for r, base in rows]
+        w.out(json.dumps(payload, indent=1, sort_keys=True))
+    else:
+        current: Optional[Tuple[str, str]] = None
+        for record, base in rows:
+            key = (str(record.get("project")), str(record.get("source")))
+            if key != current:
+                w.out(f"{key[0]} · {key[1]}")
+                current = key
+            age_days = max(0, int((now - float(record.get("first_seen") or now)) // 86400))
+            state = "" if record.get("state") == "open" else f" [{record.get('state')}]"
+            w.out(f"  {record.get('id')}  {age_days}d  {record.get('title')}{state}  "
+                  f"{tview._display_pointer(record, base, fallback)}")
+        w.out(f"{len(rows)} thread(s)")
+    if unreadable:
+        # A skipped file must shrink neither the count nor the exit code silently:
+        # the listing is incomplete, and the reader has to be told.
+        w.out(f"{unreadable} ledger file(s) unreadable")
+        return 1
+    return 0
+
+
+def status(w: World) -> int:
+    directory = w.state_dir or th.state_dir()
+    now = w.now()
+    index = tview._registry_index(w)
+    try:
+        files = tview._ledger_files(directory)
+        unreadable = tview._quarantined_ledger_count(directory, index)
+    except OSError as exc:
+        logger.error("threads: the state directory cannot be listed (%s)", type(exc).__name__)
+        w.out("✗ the state directory cannot be read")
+        return 1
+    if not files and not unreadable:
+        w.out("no scan has run yet")
+        return 0
+    for file in files:
+        if index is not None and file.stem not in index:
+            continue        # archived, skip-matched or no longer registered
+        ledger = tview._load_for_display(file)
+        if ledger is None:
+            unreadable += 1
+            continue
+        name = str(ledger.get("project") or "unknown")
+        last = ledger.get("last_scan")
+        try:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last))) \
+                if isinstance(last, (int, float)) else "unknown"
+        except (OverflowError, OSError, ValueError):
+            when = "unknown"
+        w.out(f"{name} · last scan {when}")
+        open_counts: Dict[str, int] = {}
+        for record in (ledger.get("threads") or {}).values():
+            if th.open_for_display(record, now):
+                open_counts[str(record.get("source"))] = \
+                    open_counts.get(str(record.get("source")), 0) + 1
+        for source, _fn in SOURCES:
+            state = (ledger.get("sources") or {}).get(source, {}).get("state")
+            if state == th.READ:
+                w.out(f"  {source}: {open_counts.get(source, 0)} open")
+            elif state:
+                w.out(f"  {source}: {open_counts.get(source, 0)} open · {state}")
+            else:
+                w.out(f"  {source}: never read")
+    if unreadable:
+        w.out(f"{unreadable} ledger file(s) unreadable")
+        return 1
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# drop, later — under the scan lock
+# --------------------------------------------------------------------------- #
+
+def _with_lock(w: World, mutate: Callable[[], int]) -> int:
+    directory = w.state_dir or th.state_dir()
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = th.ScanLock(directory)
+    except OSError as exc:
+        logger.error("threads: the scan lock cannot be opened (%s)", type(exc).__name__)
+        w.out("✗ the scan lock cannot be opened")
+        return 1
+    with lock as mine:
+        if not mine:
+            w.out("✗ a scan is running; try again when it finishes")
+            return 1
+        return mutate()
+
+
+def _refuse_unreadable(w: World) -> int:
+    w.out("✗ a ledger file cannot be read; nothing was changed")
+    return 1
+
+
+def _refuse_state_dir(w: World) -> int:
+    w.out("✗ the state directory cannot be read; nothing was changed")
+    return 1
+
+
+def _say_refusal(w: World, reason: str) -> Optional[int]:
+    """The CLI face of a view refusal — the printed line and the exit code, or
+    None when `reason` names no refusal this command knows."""
+    if reason == "unreadable-ledger":
+        return _refuse_unreadable(w)
+    if reason == "state-dir":
+        return _refuse_state_dir(w)
+    if reason == "lock":
+        w.out("✗ the scan lock cannot be opened")
+        return 1
+    if reason == "scan-running":
+        w.out("✗ a scan is running; try again when it finishes")
+        return 1
+    return None
+
+
+def drop(args: argparse.Namespace, w: World) -> int:
+    reason = _text(getattr(args, "reason", None))
+    if not reason:
+        w.out("✗ a reason is required: drop <id> --reason <text>")
+        return 2
+    if args.source and args.source not in th.SOURCES_ALL:
+        w.out(f"✗ unknown source {args.source!r}; known: {', '.join(th.SOURCES_ALL)}")
+        return 2
+    if args.id:
+        # One thread: the same mutation the fleet screen's Drop button reaches.
+        result = tview.drop(args.id, reason, w)
+        if result.get("ok"):
+            if result.get("result") == "already-dropped":
+                w.out(f"already dropped {args.id} ({result.get('kept_reason')})")
+            else:
+                w.out(f"dropped {args.id} ({reason})")
+            return 0
+        if result.get("reason") == "no-such-thread":
+            w.out(f"✗ no thread {args.id}")
+            return 1
+        said = _say_refusal(w, str(result.get("reason")))
+        return 1 if said is None else said
+    now = w.now()
+
+    def mutate() -> int:
+        directory = w.state_dir or th.state_dir()
+        try:
+            files = tview._ledger_files(directory)
+        except OSError:
+            return _refuse_state_dir(w)
+        if not (args.source and args.project):
+            w.out("✗ give a thread id, or --source and --project for a bulk drop")
+            return 2
+        dropped = 0
+        for file in files:
+            try:
+                ledger = th.load_ledger_file(file)
+            except th.LedgerUnreadable:
+                return _refuse_unreadable(w)
+            if ledger.get("project") != args.project:
+                continue
+            hit = False
+            for record in (ledger.get("threads") or {}).values():
+                if record.get("source") == args.source and record.get("state") in ("open", "later"):
+                    tview._apply_drop(record, reason, now)
+                    hit = True
+                    dropped += 1
+            if hit:
+                th.save_ledger(directory, file.stem, ledger)
+        w.out(f"dropped {dropped} thread(s) of {args.project}/{args.source} ({reason})")
+        return 0 if dropped else 1
+
+    return _with_lock(w, mutate)
+
+
+def later(args: argparse.Namespace, w: World) -> int:
+    result = tview.later(args.id, args.until, w)
+    if result.get("ok"):
+        w.out(f"later {args.id} until {result.get('until')}")
+        return 0
+    reason = str(result.get("reason"))
+    if reason == "bad-date":
+        w.out("✗ --until must be a date in YYYY-MM-DD form")
+        return 2
+    if reason == "no-such-thread":
+        w.out(f"✗ no thread {args.id}")
+        return 1
+    if reason == "closed":
+        w.out(f"✗ thread {args.id} is closed; later does not reopen it")
+        return 1
+    said = _say_refusal(w, reason)
+    return 1 if said is None else said
+
+
+# --------------------------------------------------------------------------- #
+# setup — the hourly user timer, modelled on the progress feed's
+# --------------------------------------------------------------------------- #
+
+def threads_command(sub: str) -> str:
+    """The ExecStart command: the absolute path of the executable, quoted so a path
+    with a space stays one argument, with `%` doubled for systemd."""
+    here = Path(__file__).resolve().parents[3] / "bin" / "set-threads"
+    exe = os.path.abspath(shutil.which("set-threads") or str(here))
+    escaped = exe.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}" {sub}'
+
+
+def _env_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "%%").replace('"', '\\"')
+
+
+def unit_texts(command: str, env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = {k: v for k, v in (env if env is not None else os.environ).items()
+           if k in CARRIED_ENV and v}
+    lines = "".join(f'Environment="{k}={_env_escape(v)}"\n' for k, v in sorted(env.items()))
+    service = ("[Unit]\nDescription=Scan every project for unfinished threads\n\n"
+               "[Service]\nType=oneshot\n"
+               f"{lines}ExecStart={command}\n")
+    timer = ("[Unit]\nDescription=Scan every project for unfinished threads every hour\n\n"
+             "[Timer]\nOnBootSec=120\nOnUnitActiveSec=3600\nAccuracySec=30\n\n"
+             "[Install]\nWantedBy=timers.target\n")
+    return {f"{UNIT_NAME}.service": service, f"{UNIT_NAME}.timer": timer}
+
+
+def install_timer(systemctl: Callable[..., Any] = subprocess.run,
+                  folder: Optional[Path] = None) -> Path:
+    folder = folder or unit_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, text in unit_texts(threads_command("scan")).items():
+        (folder / name).write_text(text, encoding="utf-8")
+    systemctl(["systemctl", "--user", "daemon-reload"], check=True)
+    systemctl(["systemctl", "--user", "enable", "--now", f"{UNIT_NAME}.timer"], check=True)
+    logger.info("threads: timer installed in %s", folder)
+    return folder
+
+
+def remove_timer(systemctl: Callable[..., Any] = subprocess.run,
+                 folder: Optional[Path] = None) -> None:
+    folder = folder or unit_dir()
+    systemctl(["systemctl", "--user", "disable", "--now", f"{UNIT_NAME}.timer"], check=False)
+    for name in unit_texts("x"):
+        try:
+            (folder / name).unlink()
+        except FileNotFoundError:
+            pass
+    systemctl(["systemctl", "--user", "daemon-reload"], check=False)
+
+
+def _last_scan_time(w: World) -> Optional[float]:
+    directory = w.state_dir or th.state_dir()
+    best: Optional[float] = None
+    try:
+        files = tview._ledger_files(directory)
+    except OSError:
+        return None
+    for file in files:
+        ledger = tview._load_for_display(file)
+        if ledger is None:
+            continue
+        last = ledger.get("last_scan")
+        if isinstance(last, (int, float)) and (best is None or last > best):
+            best = float(last)
+    return best
+
+
+def setup(args: argparse.Namespace, w: World) -> int:
+    units = w.units
+    if args.status:
+        try:
+            res = w.systemctl(["systemctl", "--user", "is-active", f"{UNIT_NAME}.timer"],
+                              capture_output=True, text=True, check=False)
+            timer = (_text(res.stdout) or "unknown")
+        except (OSError, TypeError):
+            timer = "unknown"
+        w.out(f"timer: {timer}")
+        last = _last_scan_time(w)
+        if last is None:
+            w.out("last scan: none yet")
+        else:
+            try:
+                w.out(f"last scan: {time.strftime('%Y-%m-%d %H:%M', time.localtime(last))}")
+            except (OverflowError, OSError, ValueError):
+                w.out("last scan: unknown")
+        return 0
+    if args.remove:
+        try:
+            remove_timer(w.systemctl, units)
+        except (subprocess.CalledProcessError, FileNotFoundError, OSError) as exc:
+            logger.warning("threads: the timer could not be removed (%s)", type(exc).__name__)
+            w.out(f"✗ the timer could not be removed ({type(exc).__name__})")
+            return 1
+        w.out(f"timer {UNIT_NAME}.timer removed")
+        return 0
+    try:
+        install_timer(w.systemctl, units)
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError) as exc:
+        logger.warning("threads: the timer install failed (%s)", type(exc).__name__)
+        w.out(f"✗ the timer could not be installed ({type(exc).__name__})")
+        return 1
+    w.out(f"✓ timer {UNIT_NAME}.timer installed — scan every hour")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+USAGE = """\
+the flow:
+  set-threads scan                  what the timer runs: read every source, merge the ledger
+  set-threads list [--project P] [--source S] [--all] [--json]
+                                    the open threads, grouped by project and source, oldest first
+  set-threads status                per project: counts per source, unreadable sources, last scan
+  set-threads drop <id> --reason <text>
+                                    close a thread with the owner's reason (never deleted)
+  set-threads drop --source S --project P --reason <text>
+                                    the bulk form
+  set-threads later <id> --until YYYY-MM-DD
+                                    hide a thread from the open list until that date
+  set-threads setup [--remove] [--status]
+                                    the hourly user timer
+
+filters: set-config keys threads.skip (registry name patterns), threads.sources
+(change,handoff,close,mandate,request,session), threads.stale_days (14),
+threads.handoff_days (3), threads.request_days (30), threads.mandate_hours (1).
+State: ~/.local/state/set-core/threads/ only; the scan
+never writes into a project's tree.
+"""
+
+
+def main(argv: Optional[List[str]] = None, w: Optional[World] = None) -> int:
+    parser = argparse.ArgumentParser(prog="set-threads", description=__doc__.split("\n\n")[0],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog=USAGE)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan", help="read every source of every watched project (the timer runs this)")
+    listing = sub.add_parser("list", help="the open threads, oldest first")
+    listing.add_argument("--project", help="only this registry name")
+    listing.add_argument("--source", help="only this source")
+    listing.add_argument("--all", action="store_true", help="closed and later threads included")
+    listing.add_argument("--json", action="store_true", help="one JSON array")
+    sub.add_parser("status", help="counts per source, unreadable sources, last scan")
+    dropping = sub.add_parser("drop", help="close a thread with a reason")
+    dropping.add_argument("id", nargs="?", help="the thread id")
+    dropping.add_argument("--reason", help="why it is dropped; required, never empty")
+    dropping.add_argument("--source", help="bulk: every open thread of this source")
+    dropping.add_argument("--project", help="bulk: the project's registry name")
+    lat = sub.add_parser("later", help="postpone a thread until a date")
+    lat.add_argument("id", help="the thread id")
+    lat.add_argument("--until", required=True, help="YYYY-MM-DD")
+    setting = sub.add_parser("setup", help="install, remove or inspect the hourly timer")
+    group = setting.add_mutually_exclusive_group()
+    group.add_argument("--remove", action="store_true", help="stop and remove the timer")
+    group.add_argument("--status", action="store_true", help="is it installed; when did it last run")
+    args = parser.parse_args(argv)
+    w = w or World()
+    if args.cmd == "scan":
+        return scan(args, w)
+    if args.cmd == "list":
+        return list_threads(args, w)
+    if args.cmd == "status":
+        return status(w)
+    if args.cmd == "drop":
+        return drop(args, w)
+    if args.cmd == "later":
+        return later(args, w)
+    return setup(args, w)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

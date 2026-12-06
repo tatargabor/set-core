@@ -1,0 +1,322 @@
+/**
+ * Threads on the fleet header (thread-ledger-collect, task 4.4): the count, the mark for an
+ * unreadable source and for a stale scan, the grouped rows, and the panel's two actions — Drop
+ * refusing an empty reason without a POST, Later sending the date.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+
+import FleetThreads from '../../src/components/FleetThreads'
+import { parseThreads, threadsMarked, threadsTitle } from '../../src/components/FleetThreads'
+
+afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+const NOW = Date.now() / 1000
+const THREAD = {
+  id: 'aaaabbbbcccc', source: 'change', title: 'fast-login: 1 of 2 tasks', age_days: 5,
+  state: 'open', first_seen: NOW - 5 * 86400, pointer: 'openspec/changes/fast-login/tasks.md',
+  pointer_kind: 'file', pointer_abs: '/repos/acme/openspec/changes/fast-login/tasks.md',
+}
+function state(over: Record<string, unknown> = {}) {
+  return {
+    schema: 'set-threads/1', last_scan: NOW - 600, scan_age_s: 600, stale: false,
+    total_open: 1, unreadable_ledgers: 0, unreadable_sources: [],
+    projects: [{ project: 'acme-app', root: '/repos/acme', counts: { change: 1 }, threads: [THREAD] }],
+    ...over,
+  }
+}
+
+function stubFetch(answer: unknown, calls: Array<[string, RequestInit | undefined]> = []) {
+  vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+    calls.push([url, init])
+    const body = url === '/api/fleet/threads' ? answer : { ok: true }
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(body) })
+  }))
+  return calls
+}
+
+describe('parseThreads', () => {
+  it('refuses an unknown shape instead of reading it as calm', () => {
+    expect(parseThreads({ total_open: 0 })).toBeNull()
+    expect(parseThreads({ ...state(), schema: 'other' })).toBeNull()
+    expect(parseThreads({ ...state(), projects: 'no' })).toBeNull()
+  })
+  it('counts an unreadable source and an unreadable ledger as the mark', () => {
+    const unreadable = parseThreads(state({
+      unreadable_sources: [{ project: 'acme-app', source: 'handoff', reason: 'unreadable:missing' }],
+      unreadable_ledgers: 1,
+    }))!
+    expect(threadsMarked(unreadable)).toBe(true)
+    expect(threadsMarked(parseThreads(state()))).toBe(false)
+    expect(threadsMarked(null)).toBe(false)
+  })
+  it('names the stale scan in the title, never as a calm count', () => {
+    const stale = parseThreads(state({ stale: true, last_scan: null, scan_age_s: null }))!
+    expect(threadsTitle(stale, null, '—')).toContain('STALE')
+    expect(threadsTitle(parseThreads(state({ stale: true, scan_age_s: 14400 }))!, null, '4h')).toContain('4h')
+    expect(threadsTitle(null, 'HTTP 500', '—')).toContain('not read')
+  })
+})
+
+describe('FleetThreads badge', () => {
+  it('shows the open count', async () => {
+    stubFetch(state())
+    const { container } = render(<FleetThreads />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-badge="count"]')!).not.toBeNull())
+    expect(container.querySelector('[data-fleet-threads-count]')?.textContent).toBe('1')
+    expect(container.querySelector('[data-fleet-threads-mark]')).toBeNull()
+  })
+
+  it('marks the badge when a source is unreadable', async () => {
+    stubFetch(state({
+      unreadable_sources: [{ project: 'acme-app', source: 'handoff', reason: 'unreadable:missing' }],
+    }))
+    const { container } = render(<FleetThreads />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-mark="yes"]')).not.toBeNull())
+  })
+
+  it('shows a visible ! beside the count when a source is unreadable and the scan is fresh', async () => {
+    // review round 4, finding 6: an unreadable source or ledger used to change
+    // only the chip's COLOUR — the same bare number in amber.
+    stubFetch(state({
+      unreadable_sources: [{ project: 'acme-app', source: 'handoff', reason: 'unreadable:missing' }],
+    }))
+    const { container } = render(<FleetThreads />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-alert]')!).not.toBeNull())
+    expect(container.querySelector('[data-fleet-threads-alert]')?.textContent).toBe('!')
+    expect(container.querySelector('[data-fleet-threads-stale-mark]')).toBeNull()
+  })
+
+  it('marks the badge when the scan is stale (AC-19 shape)', async () => {
+    stubFetch(state({ stale: true, scan_age_s: 5 * 3600 }))
+    const { container } = render(<FleetThreads />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-stale="yes"]')).not.toBeNull())
+  })
+
+  it('an unreadable answer is unread, never ok', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: false, status: 502, json: () => Promise.resolve({}) })))
+    const { container } = render(<FleetThreads />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-badge="unread"]')).not.toBeNull())
+  })
+})
+
+describe('FleetThreads panel', () => {
+  async function openPanel(calls: Array<[string, RequestInit | undefined]>) {
+    const { container } = render(<FleetThreads />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-count]')).not.toBeNull())
+    fireEvent.click(container.querySelector('[data-fleet-threads-badge]')!)
+    expect(container.querySelector('[data-fleet-threads-panel="read"]')).not.toBeNull()
+    return container
+  }
+
+  it('groups the rows by project and source with age and pointer', async () => {
+    const container = await openPanel(stubFetch(state()))
+    expect(container.querySelector('[data-fleet-threads-project="acme-app"]')).not.toBeNull()
+    const row = container.querySelector('[data-fleet-thread="aaaabbbbcccc"]')!
+    expect(row).not.toBeNull()
+    expect(row.textContent).toContain('change')
+    expect(row.textContent).toContain('fast-login')
+    expect(row.textContent).toContain('5d')
+    expect(container.querySelector('[data-fleet-thread-pointer="aaaabbbbcccc"]')).not.toBeNull()
+  })
+
+  it('names the unreadable source and ledger files at the bottom (AC-17 shape)', async () => {
+    const container = await openPanel(stubFetch(state({
+      unreadable_sources: [{ project: 'gone-app', source: 'handoff', reason: 'unreadable:missing' }],
+      unreadable_ledgers: 2,
+    })))
+    expect(container.querySelector('[data-fleet-threads-unreadable-source="gone-app/handoff"]')!.textContent)
+      .toContain('unreadable:missing')
+    expect(container.querySelector('[data-fleet-threads-unreadable-ledgers="2"]')).not.toBeNull()
+  })
+
+  it('Drop sends the reason and refuses an empty one without a POST (AC-18 shape)', async () => {
+    const calls = stubFetch(state())
+    const container = await openPanel(calls)
+    const posted = () => calls.filter(([u, i]) => u.endsWith('/drop') && i?.method === 'POST')
+    const gets = () => calls.filter(([u, i]) => u === '/api/fleet/threads' && !i?.method)
+    fireEvent.click(container.querySelector('[data-fleet-thread-drop="aaaabbbbcccc"]')!)
+    // an empty reason: refused where the reader stands, nothing leaves the page
+    fireEvent.click(container.querySelector('[data-fleet-thread-drop-confirm="aaaabbbbcccc"]')!)
+    expect(posted()).toHaveLength(0)
+    expect(container.querySelector('[data-fleet-thread-drop-error="aaaabbbbcccc"]')).not.toBeNull()
+    fireEvent.change(container.querySelector('[data-fleet-thread-drop-input="aaaabbbbcccc"]')!, {
+      target: { value: 'not wanted' },
+    })
+    fireEvent.click(container.querySelector('[data-fleet-thread-drop-confirm="aaaabbbbcccc"]')!)
+    await waitFor(() => expect(posted()).toHaveLength(1))
+    const [, init] = posted()[0]
+    expect(String(init?.body)).toBe('{"reason":"not wanted"}')
+    // the action reloads the list (review round 4, finding 9): a second GET follows the POST
+    await waitFor(() => expect(gets()).toHaveLength(2))
+  })
+
+  it('Later sends the date', async () => {
+    const calls = stubFetch(state())
+    const container = await openPanel(calls)
+    const posted = () => calls.filter(([u, i]) => u.endsWith('/later') && i?.method === 'POST')
+    const gets = () => calls.filter(([u, i]) => u === '/api/fleet/threads' && !i?.method)
+    fireEvent.click(container.querySelector('[data-fleet-thread-later="aaaabbbbcccc"]')!)
+    fireEvent.change(container.querySelector('[data-fleet-thread-later-input="aaaabbbbcccc"]')!, {
+      target: { value: '2035-01-01' },
+    })
+    fireEvent.click(container.querySelector('[data-fleet-thread-later-confirm="aaaabbbbcccc"]')!)
+    await waitFor(() => expect(posted()).toHaveLength(1))
+    const [, init] = posted()[0]
+    expect(String(init?.body)).toBe('{"until":"2035-01-01"}')
+    await waitFor(() => expect(gets()).toHaveLength(2))
+  })
+
+  it('a refused Drop keeps the row, the typed text and a plain-words message after the reload', async () => {
+    // review round 4, findings 5 and 11: a 503 used to look like nothing happened —
+    // the reload cleared the error within one round trip and the row had already
+    // collapsed and thrown the typed reason away.
+    const calls: Array<[string, RequestInit | undefined]> = []
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push([url, init])
+      if (init?.method === 'POST') {
+        return Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({ detail: 'scan-running' }) })
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve(state()) })
+    }))
+    const container = await openPanel(calls)
+    fireEvent.click(container.querySelector('[data-fleet-thread-drop="aaaabbbbcccc"]')!)
+    fireEvent.change(container.querySelector('[data-fleet-thread-drop-input="aaaabbbbcccc"]')!, {
+      target: { value: 'not wanted' },
+    })
+    fireEvent.click(container.querySelector('[data-fleet-thread-drop-confirm="aaaabbbbcccc"]')!)
+    // the reload ran and finished — and the message still stands
+    await waitFor(() => expect(calls.filter(([u, i]) => u === '/api/fleet/threads' && !i?.method)).toHaveLength(2))
+    const message = container.querySelector('[data-fleet-threads-action-error]')!
+    expect(message).not.toBeNull()
+    expect(message.textContent).toContain('a scan is running')
+    const input = container.querySelector('[data-fleet-thread-drop-input="aaaabbbbcccc"]') as HTMLInputElement
+    expect(input).not.toBeNull()                       // the row stayed open…
+    expect(input.value).toBe('not wanted')             // …with the typed text in it
+  })
+
+  it('a failed reload keeps the last list and marks it old instead of dropping the rows', async () => {
+    // review round 4, suggestion 7: a transient poll failure used to null the
+    // state, so the open panel dropped every row — and a typed reason with them.
+    const calls: Array<[string, RequestInit | undefined]> = []
+    let failReads = false
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push([url, init])
+      const isRead = url === '/api/fleet/threads' && !init?.method
+      const body = isRead && !failReads ? state() : { ok: true }
+      return Promise.resolve({ ok: !(isRead && failReads), json: () => Promise.resolve(body) })
+    }))
+    const container = await openPanel(calls)
+    failReads = true
+    fireEvent.click(container.querySelector('[data-fleet-thread-later="aaaabbbbcccc"]')!)
+    fireEvent.change(container.querySelector('[data-fleet-thread-later-input="aaaabbbbcccc"]')!, {
+      target: { value: '2035-01-01' },
+    })
+    fireEvent.click(container.querySelector('[data-fleet-thread-later-confirm="aaaabbbbcccc"]')!)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-old]')).not.toBeNull())
+    expect(container.querySelector('[data-fleet-threads-read-error]')).not.toBeNull()
+    expect(container.querySelector('[data-fleet-thread="aaaabbbbcccc"]')).not.toBeNull()
+    // review round 5, finding A: the CHIP must say so too. The kept list is a frozen
+    // snapshot whose own stale flag can never turn true; before the fix the chip went on
+    // showing the old count in its calm tone for as long as the API stayed down.
+    const chip = container.querySelector('[data-fleet-threads-badge]')!
+    expect(chip.getAttribute('data-fleet-threads-badge')).toBe('marked')
+    expect(chip.querySelector('[data-fleet-threads-not-reread]')).not.toBeNull()
+    expect(chip.getAttribute('title')).toContain('NOT RE-READ')
+  })
+
+  it('an action whose request never completes says the outcome is unknown', async () => {
+    const calls: Array<[string, RequestInit | undefined]> = []
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push([url, init])
+      if (init?.method === 'POST') return Promise.reject(new TypeError('network'))
+      return Promise.resolve({ ok: true, json: () => Promise.resolve(state()) })
+    }))
+    const container = await openPanel(calls)
+    fireEvent.click(container.querySelector('[data-fleet-thread-later="aaaabbbbcccc"]')!)
+    fireEvent.change(container.querySelector('[data-fleet-thread-later-input="aaaabbbbcccc"]')!, {
+      target: { value: '2035-01-01' },
+    })
+    fireEvent.click(container.querySelector('[data-fleet-thread-later-confirm="aaaabbbbcccc"]')!)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-action-error]')).not.toBeNull())
+    const text = container.querySelector('[data-fleet-threads-action-error]')!.textContent ?? ''
+    expect(text).toContain('outcome unknown')
+    expect(text).not.toContain('was not changed')
+  })
+
+  it('an action answered with a body that cannot be read is not a success', async () => {
+    const calls: Array<[string, RequestInit | undefined]> = []
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push([url, init])
+      if (init?.method === 'POST') return Promise.resolve({ ok: true, json: () => Promise.reject(new Error('bad json')) })
+      return Promise.resolve({ ok: true, json: () => Promise.resolve(state()) })
+    }))
+    const container = await openPanel(calls)
+    fireEvent.click(container.querySelector('[data-fleet-thread-later="aaaabbbbcccc"]')!)
+    fireEvent.change(container.querySelector('[data-fleet-thread-later-input="aaaabbbbcccc"]')!, {
+      target: { value: '2035-01-01' },
+    })
+    fireEvent.click(container.querySelector('[data-fleet-thread-later-confirm="aaaabbbbcccc"]')!)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-action-error]')).not.toBeNull())
+    expect(container.querySelector('[data-fleet-thread-later-input="aaaabbbbcccc"]')).not.toBeNull()
+  })
+
+  it('names the project whose own scan is old (finding 1 shape)', async () => {
+    stubFetch(state({
+      stale: true,
+      projects: [{ project: 'acme-app', root: '/repos/acme', last_scan: NOW - 5 * 3600,
+                   stale: true, counts: { change: 1 }, threads: [THREAD] }],
+    }))
+    const { container } = render(<FleetThreads />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-count]')).not.toBeNull())
+    // not openPanel(): a stale summary renders the panel as "stale", not "read"
+    fireEvent.click(container.querySelector('[data-fleet-threads-badge]')!)
+    expect(container.querySelector('[data-fleet-threads-project-stale="acme-app"]')).not.toBeNull()
+  })
+
+  it('opens a file pointer in the file view with one click', async () => {
+    // review round 4, finding 10: the pointer was only checked to exist — a wrong
+    // root, a wrong path or a dead handler all passed. The file endpoints answer
+    // with shapes FleetFileView can render (a listing, a typed refusal).
+    const calls: Array<[string, RequestInit | undefined]> = []
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      calls.push([url, init])
+      if (url === '/api/fleet/threads') {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(state()) })
+      }
+      if (url.startsWith('/api/fleet/files/content')) {
+        return Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({ detail: 'no such file' }) })
+      }
+      if (url.startsWith('/api/fleet/files')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({
+          root: '/repos/acme', source: 'walk', files: [], total: 0, cap: 100,
+          truncated: false, status: null }) })
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) })
+    }))
+    const container = await openPanel(calls)
+    fireEvent.click(container.querySelector('[data-fleet-thread-pointer="aaaabbbbcccc"]')!)
+    await waitFor(() => expect(
+      calls.some(([u]) => u === '/api/fleet/files?root=%2Frepos%2Facme')).toBe(true))
+    expect(calls.some(([u]) => u.startsWith('/api/fleet/files/content?root=%2Frepos%2Facme')
+      && u.includes('path=openspec%2Fchanges%2Ffast-login%2Ftasks.md'))).toBe(true)
+  })
+
+  it('closes on Escape and moves nothing under it', async () => {
+    const container = await openPanel(stubFetch(state()))
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(container.querySelector('[data-fleet-threads-panel]')).toBeNull()
+  })
+
+  it('Escape does not close the panel while a reason is being typed', async () => {
+    const container = await openPanel(stubFetch(state()))
+    fireEvent.click(container.querySelector('[data-fleet-thread-drop="aaaabbbbcccc"]')!)
+    const input = container.querySelector('[data-fleet-thread-drop-input="aaaabbbbcccc"]')!
+    input.focus()
+    fireEvent.keyDown(input, { key: 'Escape' })        // bubbles to the document handler
+    expect(container.querySelector('[data-fleet-threads-panel]')).not.toBeNull()
+    input.blur()
+    fireEvent.keyDown(document, { key: 'Escape' })     // focus off the input: it closes
+    expect(container.querySelector('[data-fleet-threads-panel]')).toBeNull()
+  })
+})

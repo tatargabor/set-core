@@ -49,6 +49,7 @@ import { publishAgentNames } from '../lib/fleetAutoAnswer'
 import FleetIdleClose from '../components/FleetIdleClose'
 import FleetCloses from '../components/FleetCloses'
 import FleetWatchdog from '../components/FleetWatchdog'
+import FleetThreads from '../components/FleetThreads'
 import FleetSplitter from '../components/FleetSplitter'
 import { useFileListings } from '../hooks/useFileListings'
 import {
@@ -3925,6 +3926,7 @@ export default function Fleet() {
         {/* The watchdog (fleet-watchdog): open findings, red on a fail, and a distinct
             STALE state when its timer stopped; the panel floats like the others. */}
         <FleetWatchdog />
+        <FleetThreads />
         {/* B-185 — jump to the agent asking you, for reading at the machine. The
             pulsing dot is the asking state's colour everywhere else on this screen,
             so the chip borrows it rather than inventing a second mark. Absent while

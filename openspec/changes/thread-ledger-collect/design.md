@@ -75,6 +75,15 @@ cost every older handoff its writer. The cache of transcript facts (ids and coun
 keeps a transcript's facts after the store deletes the file, or every open handoff thread
 would flip when its writer ages out.
 
+**D3e — A successor that updates the handoff is not its writer.** The first real scan with
+the mandate source listed the very case that prompted it as "not continued", while the owner
+was watching the restarted agent work: the new session had loaded the handoff and then edited
+the same file, which made it a writer, and writers were excluded from "another session saw the
+header". A session that saw the header before its first write of the file loaded it; it is a
+successor. Measured on the same machine: handoff threads went from 25 to 16, and the reported
+mandate closed with "a handoff of the session was taken up". The cached facts carry a version
+so a change in what a fact means makes them be read again.
+
 **D3b — "Resumed" is measured, not read.** The closing record's store has no resume marker; a
 resume goes through the roster restore. The first version waited for a `resumed_at` field that
 nothing writes. A close counts as resumed when the closed session's transcript changed more

@@ -24,7 +24,9 @@ project it SHALL produce a thread for:
   activity now.
 - **handoff** — a file in `.set/handoff/` older than `threads.handoff_days` (default 3) whose
   header line (`HANDOFF:` … `ID: <id>`) appears in no `user` or `attachment` record of any
-  session of that project other than the sessions that wrote the file. A handoff for which
+  session of that project other than the sessions that wrote the file. A session that saw
+  the header before it first wrote the file loaded the handoff and is not one of its writers.
+  A handoff for which
   no writing session is known SHALL NOT be judged: it produces no thread and closes none.
   What a session wrote and saw SHALL stay known after the session store deletes its
   transcript.
@@ -59,6 +61,10 @@ Sources listed in `threads.sources` SHALL be the only ones read when that settin
 #### Scenario: A handoff injected by a hook counts as taken up
 - **WHEN** a handoff's header line appears in an `attachment` record of a later session that never called `Read` on the file
 - **THEN** the scan produces no thread for that handoff
+
+#### Scenario: The successor updates the handoff it loaded
+- **WHEN** a later session loads a handoff and then edits the same file
+- **THEN** the handoff counts as taken up and the scan produces no thread for it
 
 #### Scenario: A handoff older than the session store
 - **WHEN** a handoff file is 90 days old and no transcript of the session that wrote it was ever read
