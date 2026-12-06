@@ -5,7 +5,7 @@
 - [x] 1.3 Wire into the recover path with the project recorded at start; unchanged when nothing is configured
 - [x] 1.4 Tests: value forms, project override, merge with provider and mandate settings, opening line last, recover
 - [x] 1.5 Set the machine values (five plugins, four connectors, per-project exceptions where they are used)
-- [ ] 1.6 After the next agent-owner restart, measure a fleet start's first-call context against the 93 k (desk) and 105 k (worker) medians of 2026-12-05/06
+- [x] 1.6 After the next agent-owner restart, measure a fleet start's first-call context against the 93 k (desk) and 105 k (worker) medians of 2026-12-05/06 — measured 2026-12-06 after the 16:08 restart, n=3: two workers of one tree 100.7 k against that tree's 102.2 k median (−1.4 k), one desk of another tree 86.5 k against its 95.2 k (−8.7 k); well under the headless −13.5 k (`docs/research/token-usage-2026-12-06.md`, last section). Repeat over a day's starts.
 
 ## 2. Doctor start-context
 

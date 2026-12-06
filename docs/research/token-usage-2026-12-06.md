@@ -137,3 +137,37 @@ The usage page then showed 39 % of the week used 21 hours after the reset and th
   workers in one tree cost 69 % of it, 26 of them never edited a file, and the median worker has
   spent 72 % of its cost before its first edit; a plan-review chain on Opus is 14 % of the other.
   The items went to the desks that own them.
+
+## Re-measured after the restart (2026-12-06, 16:10–16:25)
+
+Same scan (`scripts/usage_scan.py 2 rows.jsonl`), rows of the day bucketed per 5 minutes and model.
+⚠ A 15-minute window: it shows that the burn stopped, not what an hour costs now. The hourly
+figure is owed after a working day on the new default.
+
+| 5 min from | Fable | Sonnet | total |
+|---|---|---|---|
+| 15:50 | 6.9 M, 13 sessions | 5.4 M | 12.5 M |
+| 16:05 | 4.3 M, 12 sessions | 8.4 M (the restart's cache writes) | 12.8 M |
+| 16:10 | 0.7 M, 1 session | 5.2 M | 6.0 M |
+| 16:20 | 0.35 M, 1 session | 3.9 M | 4.2 M |
+
+- **Fable:** one session is left on it, this thread's own. **Opus:** no request since 15:15.
+  Every fleet-started process carries `--model claude-sonnet-5-5` or no model, and the lean
+  `--settings` (`ps`, 16:18). The 11 `model from request` lines after the restart are the restore
+  itself, all `sonnet` (`journalctl --user -u set-agent-owner --since 16:08`).
+- **Opus was still pinned where nobody had looked:** 25 agent definitions in 13 other trees carry
+  `model: opus`, 12 with `effort: high` (`grep -rlE '^model: *(opus|claude-opus)'` over each
+  registered tree's `.claude/agents`). A definition's model outranks the machine default. The
+  owner's rule — no Opus — is now in the routing rule; the trees' desks were asked to move them
+  to `sonnet`, and the migration seed's Anthropic default went from `opus` to `sonnet`.
+- **Lean start, at real fleet starts — far less than the headless figure.** First-call context
+  against earlier starts of the same tree and class (2026-12-05 to the restart): two workers of
+  one tree **100.7 k** against a median of 102.2 k (n=113; 102.1 k for the 53 started before any
+  lean setting) — **−1.4 k**; one desk of another tree **86.5 k** against 95.2 k (n=13) — −8.7 k.
+  The −13.5 k above was a headless one-word run in set-core. ⚠ A proxy: a fleet start is an
+  interactive session, where MCP tools are already deferred to their names, so dropping a server
+  frees less. n=3; repeat over a day's starts before quoting either number.
+- **What a worker's start in the busiest tree is made of:** 27.7 k shared prefix (cache read,
+  identical in all three starts) + 73 k written for the tree. That tree's always-loaded rules are
+  100 KB, one file 36.5 KB (`wc -c`, rules without `paths:`). The family's umbrella desk holds
+  that item already; it is about three times what the lean start can save there.
