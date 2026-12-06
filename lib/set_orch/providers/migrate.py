@@ -38,7 +38,9 @@ logger = logging.getLogger(__name__)
 _ANTHROPIC_DECL = {
     "requires_credential": False,
     "credential": None,
-    "default_model": "opus",
+    # sonnet, not opus: the machine default for a session since 2026-12-06
+    # (.claude/rules/model-routing.md). A migrated setup must not fall back to Opus.
+    "default_model": "sonnet",
     "env": {},
     "args": [],
 }
