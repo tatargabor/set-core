@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-333 — idle test-runner trees count as direct heavy runs and hold both local slots
+- **state:** open.
+- **reported:** 2026-12-06 14:12 by a peer session over the bus (a FACT, read 15:45).
+- **measured (by the reporter, not re-measured here):** four test-runner process trees at 0.0–0.3 % CPU, 6–26 minutes old, in lane worktrees, counted as direct heavy runs and filled both local slots while load per core was 0.09 — a `--local` run waited with no end. The direct-run count (B-318) reads the process table for command lines the gate recognises; it does not look at whether the tree is doing anything.
+- **fail direction:** false busy — the machine reports no room while idle. Since B-332's fix a run no longer goes local by default, so the cost moves to runs that state a reason to stay.
+- **fixed when:** a recognised tree that has used under ~1 % CPU for five minutes is not counted (test with a fake process table carrying CPU time and age), and `set-run-heavy --status` names what it counted.
+
 ### B-332 — under `heavy_runs.prefer remote`, `--local` and a full host both send the run back to this machine
 - **state:** open — fix in progress 2026-12-06 (this session).
 - **reported:** 2026-12-06 ~15:25 by the owner, with a process list: this machine at load 19–27 running node test runners and headless browsers while the main run host stood idle („megint ez a gép terhel pedig [the run host] meg üresen áll tesztekre?”, „miért nem kapcsolt be a heavy run stratégia?”, „network gyors, szinkeljen a tavoli gépre és mehetnek a futások tesztek ott ez votl a terv”).
