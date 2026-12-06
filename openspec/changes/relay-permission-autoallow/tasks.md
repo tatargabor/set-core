@@ -1,6 +1,6 @@
 ## 1. Evaluator module (Layer 1)
 
-- [x] 1.1 Create `lib/set_orch/fleet/permission_verdict.py` with the config readers (`enabled`, `model`, `timeout_s`, `min_confidence`, `daily_max`, `repeat_notify_after`, `notify_window_s`), all fail-closed, default off [REQ: the-permission-verdict-pass-is-off-by-default-and-off-changes-nothing]
+- [x] 1.1 Create `lib/set_orch/fleet/permission_verdict.py` with the config readers (`enabled`, `model`, `timeout_s`, `min_confidence`, `daily_max`, `repeat_notify_after`, `notify_window_s`), all fail-closed except `daily_max` (no allowance by default since 2026-12-06), default off [REQ: the-permission-verdict-pass-is-off-by-default-and-off-changes-nothing]
 - [x] 1.2 Fingerprint a prompt (project + tool + `fold()`ed command + ask-reason source) and persist per-fingerprint counts with last-seen ageing in the relay state dir [REQ: a-recurring-block-is-reported-to-the-project-that-owns-it]
 - [x] 1.3 Build the evaluator prompt (tool, masked command excerpt, ask reason) and parse the reply into verdict/confidence/reason; unparseable, missing, or low-confidence replies become `dangerous` [REQ: a-permission-prompt-is-judged-before-it-can-be-allowed]
 - [x] 1.4 Pattern gate: run the decider's compiled outward families plus never-patterns over the command and the ask reason BEFORE any model call; a hit blocks the allow outright, with no per-family opt-out [REQ: outward-and-irreversible-acts-are-never-auto-allowed]

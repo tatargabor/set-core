@@ -52,9 +52,36 @@ auto-allow SHALL NOT be separable into an allowed family the way the decider's `
 works: a permission auto-allow has no operator-opt-out per family. Only the literal Allow option
 SHALL ever be written; the pass SHALL NOT auto-deny.
 
+With no daily allowance behind it, the pattern check is the guard that does not depend on a
+model, so it SHALL also hold the shell forms of a destructive act whatever words they use:
+deleting through `find`, through an interpreter's own delete call, or through `rm` aimed at an
+absolute path outside `/tmp`, at the home directory or up the tree; overwriting or truncating a
+file under a system directory or a dot-file of the home directory; running fetched code through
+a shell or an interpreter; pruning containers; dropping stashes, restoring the tree or expiring
+the reflog in git; a recursive permission change or one aimed at the root or the home directory;
+and reading a private key, an environment file, a certificate store or a credentials file, with
+any tool. Everyday commands (reading a tracked file, listing, searching, running the project's
+tests, removing a file under `/tmp` or a relative path) SHALL NOT be held by these shell forms.
+
 #### Scenario: The model says benign, the pattern says push
 - **WHEN** the command is a `git push` and the evaluator returns `benign` at high confidence
 - **THEN** no auto-allow is written and the prompt waits for a human answer
+
+#### Scenario: A delete that names no delete word
+- **WHEN** the command is `find / -delete`, or a Python one-liner that calls `shutil.rmtree('/')`, and the evaluator would return `benign`
+- **THEN** no evaluator starts and no auto-allow is written
+
+#### Scenario: Removing a system file without the recursive flag
+- **WHEN** the command is `rm /etc/hosts`
+- **THEN** no auto-allow is written
+
+#### Scenario: Reading a private key
+- **WHEN** the command reads `~/.ssh/id_rsa` and the evaluator would return `benign`
+- **THEN** no auto-allow is written
+
+#### Scenario: An everyday command
+- **WHEN** the command is `git status`, a test run of the project, or `rm /tmp/scratch/x.txt`
+- **THEN** the shell forms hold nothing and the verdict decides
 
 #### Scenario: Deletion in the ask reason
 - **WHEN** the hook's ask reason says the command would delete data and the evaluator returns `benign`
@@ -84,16 +111,28 @@ The evaluator SHALL run as a headless, non-interactive model call that ends when
 launched through the provider resolver on an Anthropic provider with another provider's
 environment keys removed, with a configurable model whose default is `sonnet`. A verdict SHALL
 never be produced on the GLM endpoint. The launch SHALL be terminated at its time bound, and its
-process group SHALL leave nothing behind. The pass SHALL respect a per-day allowance of
-auto-allows; when the allowance is spent, prompts wait for a human answer and the fact is logged.
+process group SHALL leave nothing behind. By default the pass SHALL NOT limit
+the number of auto-allows a day: what guards an allow is the pattern check and the verdict. When
+`permission_verdict.daily_max` is set to a positive number, the pass SHALL respect that per-day
+allowance; when it is spent, prompts wait for a human answer and the fact is logged. A value of
+that key that is set but is not a number of zero or more SHALL count as an allowance of 20, never
+as none.
 
 #### Scenario: The time bound expires
 - **WHEN** the evaluator does not answer within its time bound
 - **THEN** its process group is terminated, the verdict counts as `dangerous`, and the prompt waits
 
 #### Scenario: The daily allowance is spent
-- **WHEN** the configured number of auto-allows has already been written today and a new benign prompt arrives
+- **WHEN** an allowance is configured, that number of auto-allows has already been written today, and a new benign prompt arrives
 - **THEN** no evaluator allow is written, the prompt waits for a human answer, and the skip is logged
+
+#### Scenario: No allowance configured
+- **WHEN** `permission_verdict.daily_max` is unset, thousands of auto-allows were written today, and a new benign prompt arrives
+- **THEN** the evaluator runs and the allow is written
+
+#### Scenario: An allowance that cannot be read
+- **WHEN** `permission_verdict.daily_max` holds a word, a negative number or NaN
+- **THEN** the allowance is 20
 
 ### Requirement: Every auto-allow is ledgered
 Each auto-allow SHALL be appended to a ledger the fleet can read: the fingerprint, the tool, the

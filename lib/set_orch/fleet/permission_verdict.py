@@ -15,7 +15,7 @@ reason that names an outward or irreversible act (push, deploy, production, send
 deleting, paying, credentials, plus the configured never-patterns) is never auto-allowed,
 whatever the model would say. The model then runs bounded, headless, on an Anthropic
 provider — a verdict is never produced on the GLM endpoint (the measured routing rule) —
-and only a `benign` verdict at or above the confidence bar, within the daily allowance,
+and only a `benign` verdict at or above the confidence bar, within the daily allowance when one is configured (none by default),
 writes the Allow. Every other path — unreadable config, resolver failure, launch failure,
 timeout, unparseable reply, low confidence, an answer already present — leaves the record
 waiting for the human exactly as before the change.
@@ -72,7 +72,14 @@ KEY_NOTIFY_WINDOW = "permission_verdict.notify_window_s"
 DEFAULT_MODEL = "sonnet"
 DEFAULT_TIMEOUT_S = 45.0
 DEFAULT_MIN_CONFIDENCE = 0.8
-DEFAULT_DAILY_MAX = 20.0
+#: 0 = no daily allowance. The owner, 2026-12-06, on the allowance that had stopped the pass after
+#: twenty allows: „kell ilyen? mi érelme van. azt kell megszurni ha pl root-ot akar törölni” — what
+#: guards an allow is the pattern check and the verdict, not a count. A machine that wants a
+#: count sets `permission_verdict.daily_max` to a positive number.
+DEFAULT_DAILY_MAX = 0.0
+#: The allowance a config value that is set but unreadable falls back to: a typo in a cap
+#: somebody asked for must not remove the cap.
+UNREADABLE_DAILY_MAX = 20.0
 DEFAULT_REPEAT_AFTER = 3.0
 DEFAULT_NOTIFY_WINDOW_S = 86400.0
 
@@ -124,7 +131,40 @@ SHELL_DANGER = tuple(re.compile(p) for p in (
     r"\b(?:npm|pnpm|yarn)\s+publish\b", r"\btwine\s+upload\b", r"\bdocker\s+push\b",
     r"\bmv\s+[^;&|\n]*(?:~|\$HOME|/home/)\S*/\.",          # moving a dotfile/dir (keys, config)
     r"(?:>|>>|\btee\b)\s*\S*(?:\.ssh|\.claude|\.config|\.bashrc|\.profile|settings\.json)",
+    # Added 2026-12-06 with the removal of the daily allowance: until then a count stood behind
+    # these holes, each one read out of the patterns above by a review. With no count, the check
+    # on what the command does is the only guard before the verdict (owner: „azt kell megszurni
+    # ha pl root-ot akar törölni”).
+    r"\bfind\b[^;&|\n]*(?:\s-delete\b|-exec(?:dir)?\s+(?:\S*/)?(?:rm|shred|unlink|mv)\b)",
+    # any rm (no -r needed) aimed at an absolute path outside /tmp, at home, or up the tree
+    r"\brm(?=\s)[^;&|\n]*?\s[\"']?(?:~|\$HOME\b|\$\{HOME\}|\.\./|/(?!tmp/)[^\s;&|]*)",
+    r"[\"']rm[\"']\s+-", r"\$\{?\w+\}?\s+-\w*[rR]\w*f|\$\{?\w+\}?\s+-\w*f\w*[rR]",   # "rm" -rf, $r -rf
+    r"\b(?:shred|unlink)\s", r"\btruncate\b[^;&|\n]*-s\s*0\b",
+    r"\b(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|rmSync|rmdirSync|unlinkSync"
+    r"|fs\.(?:rm|rmdir|unlink)\b|FileUtils\.rm|File\.delete)|\.(?:unlink|rmdir)\(",
+    r"\b(?:eval|source)\b[^;\n]*\$\(", r"\b(?:ba|z|da)?sh\b[^;&|\n]*(?:\$\(|<\()\s*(?:curl|wget)\b",
+    r"\b(?:curl|wget)\b[^;&\n]*\|\s*(?:sudo\s+)?(?:python[0-9.]*|perl|ruby|node)\b",
+    r"(?:>|>>|\btee\b(?:\s+-a)?)\s*[\"']?(?:/etc/|/usr/|/boot/|/var/|/bin/|/sbin/|/lib|/opt/|~/\.|\$HOME/\.)",
+    r"\bdocker\s+(?:(?:system|volume|image|container|builder|network)\s+prune|rm|rmi|volume\s+rm)\b",
+    r"\bgit\s+(?:stash\s+(?:clear|drop)|restore\s|reflog\s+(?:expire|delete)|gc\b[^;&|\n]*--prune)",
+    r"\b(?:chmod|chown|chgrp)\b[^;&|\n]*(?:--recursive\b|\s[\"']?(?:/|~|\$HOME)[\"']?(?:\s|$))",
+    # secrets, whichever tool reads them (the pass also allows Read, Grep and Glob)
+    r"(?:^|[/\s\"'=:])(?:id_(?:rsa|ed25519|ecdsa|dsa)\b|\.env(?:\.[\w-]+)?(?=$|[\s\"'])"
+    r"|[\w.-]+\.(?:pem|p12|pfx|kdbx)(?=$|[\s\"'])|\.netrc\b|\.pgpass\b|\.aws/|\.gnupg/|\.ssh/"
+    r"|providers\.json\b|credentials(?:\.json)?(?=$|[\s\"']))",
 ))
+
+
+def _daily_count(daily: Any) -> int:
+    """The day's count out of the counts file; a value that is not a number counts as 0.
+
+    With no allowance configured nothing reads the count before an allow is written, so a
+    damaged file must not raise AFTER the answer and the ledger line exist.
+    """
+    try:
+        return int((daily or {}).get("count") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0
 
 
 def shell_danger_hits(command: str) -> List[str]:
@@ -141,8 +181,9 @@ def _text(value: Any) -> str:
 def _number(get: Getter, key: str, default: float, low: float, high: float) -> float:
     """A numeric config value clamped to its sane range; anything unreadable is the default.
 
-    The default is the FAIL-CLOSED side of every key here: a broken config cannot raise the
-    timeout, lower the bar, or lift the budget.
+    The default is the FAIL-CLOSED side of every key read through here: a broken config cannot
+    raise the timeout or lower the bar. The daily allowance is read by `daily_max`, which has
+    its own rule (none by default; an unreadable value keeps a cap).
     """
     raw = get(key)
     try:
@@ -169,7 +210,22 @@ def min_confidence(get: Getter = local_config.get) -> float:
 
 
 def daily_max(get: Getter = local_config.get) -> float:
-    return _number(get, KEY_DAILY_MAX, DEFAULT_DAILY_MAX, 1.0, 1000.0)
+    """The most automatic allows a day; 0 means NO allowance, i.e. no limit (the default).
+
+    0 does not mean "allow nothing": the switch for that is `permission_verdict.enabled`.
+    """
+    raw = get(KEY_DAILY_MAX)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_DAILY_MAX  # unset, or set to nothing: no allowance
+    if isinstance(raw, bool):
+        return UNREADABLE_DAILY_MAX  # `off`/`on` from a loader is not a number anybody meant
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return UNREADABLE_DAILY_MAX
+    if value != value or value < 0:  # NaN or negative: not a cap anybody meant
+        return UNREADABLE_DAILY_MAX
+    return min(value, 1000000.0)
 
 
 def repeat_notify_after(get: Getter = local_config.get) -> float:
@@ -258,7 +314,7 @@ def count_fingerprint(fp: str, project: str, *, base: Path, get: Getter,
 def _daily_allows(data: Dict[str, Any], wall: float) -> int:
     day = time.strftime("%Y-%m-%d", time.localtime(wall))
     daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
-    return int(daily.get("count") or 0) if daily.get("date") == day else 0
+    return _daily_count(daily) if daily.get("date") == day else 0
 
 
 # --------------------------------------------------------------------------- #
@@ -386,7 +442,8 @@ def consider(record: Dict[str, Any], tool: str, command: str, why: Optional[Dict
         return None
 
     data = _read_counts(base)
-    if _daily_allows(data, wall()) >= daily_max(get):
+    cap = daily_max(get)
+    if cap > 0 and _daily_allows(data, wall()) >= cap:
         logger.warning("permission verdict [%s]: daily allowance spent; %s left to the human", sid, fp[:12])
         return None
 
@@ -426,7 +483,7 @@ def consider(record: Dict[str, Any], tool: str, command: str, why: Optional[Dict
         data = _read_counts(base)
         day = time.strftime("%Y-%m-%d", time.localtime(wall()))
         daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
-        data["daily"] = {"date": day, "count": (int(daily.get("count") or 0) + 1)
+        data["daily"] = {"date": day, "count": (_daily_count(daily) + 1)
                          if daily.get("date") == day else 1}
         _write_counts(base, data, wall())
     except OSError as exc:

@@ -63,7 +63,7 @@ auto-deny; no teaching/standing delegation for permissions; no new surface in th
   "noted", the exact failure mode the fact route exists to avoid.
 - **D8 — Config, all local (`permission_verdict.*`), off by default**: `enabled`, `model`
   (default `sonnet`), `timeout_s` (default 45), `min_confidence` (default 0.8), `daily_max`
-  (default 20), `repeat_notify_after` (default 3), `notify_window_s` (default 86400). Machine
+  (default 0 = no allowance since 2026-12-06, on the owner's word; it was 20), `repeat_notify_after` (default 3), `notify_window_s` (default 86400). Machine
   policy, not repo content — the same split the relay's own switches use.
 - **D9 — Fail-closed is structural.** Every exceptional path (unreadable config, resolver
   failure, launch failure, timeout, parse failure, low confidence, ledger write failure) leaves
@@ -74,11 +74,15 @@ auto-deny; no teaching/standing delegation for permissions; no new surface in th
 
 - [The evaluator allows something the operator would have denied] → pattern check is
   deterministic and broader than the model's judgement; the ledger makes every allow auditable;
-  `daily_max` caps blast radius per day; the switch turns the whole pass off in one key.
+  the switch turns the whole pass off in one key. A per-day allowance (`daily_max`) is optional
+  and off by default: on 2026-12-06 the default of 20 was spent by 18:35 and every later prompt
+  went back to the owner although its verdict was benign; his answer was that a count guards
+  nothing — the check on what the command does is the guard.
 - [Latency added to every relayed permission] → the operator path is unchanged (the record is
   posted before the evaluator starts); the evaluator only shortens the wait when it allows.
-- [The evaluator's cost] → one bounded call per prompt, `daily_max` caps it; prompts that hit
-  the pattern check skip the model call entirely (check first, launch second).
+- [The evaluator's cost] → one bounded call per prompt; prompts that hit the pattern check skip
+  the model call entirely (check first, launch second). `daily_max` never bounded this: it
+  counts allows, not calls.
 - [Fingerprint drift hides a recurrence] → the fingerprint deliberately ignores the command's
   volatile parts only via `fold`; if a gate's reason text varies per occurrence, D6 keeps
   counting on the command, and the threshold is a default, not a constant.
