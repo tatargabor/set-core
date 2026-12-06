@@ -15,4 +15,4 @@
 ## 3. Proof
 
 - [x] 3.1 Live: one headless session process, rule edited between two messages; hook on answers with the new text, hook off with the old
-- [ ] 3.2 Re-measure after a Claude Code upgrade: `--resume` re-reads instruction files by itself, so only a single running process proves delivery
+- [x] 3.2 Re-measure after a Claude Code upgrade: `--resume` re-reads instruction files by itself, so only a single running process proves delivery — a standing follow-up, not work of this change: moved to `docs/research/token-usage-2026-12-06.md`, "Measurements still owed"

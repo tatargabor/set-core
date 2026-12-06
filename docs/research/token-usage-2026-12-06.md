@@ -171,3 +171,13 @@ figure is owed after a working day on the new default.
   identical in all three starts) + 73 k written for the tree. That tree's always-loaded rules are
   100 KB, one file 36.5 KB (`wc -c`, rules without `paths:`). The family's umbrella desk holds
   that item already; it is about three times what the lean start can save there.
+
+## Measurements still owed
+
+- The hourly weighted spend over a working day on the sonnet default (the window above is 13 minutes).
+- The lean start over a day's fleet starts, per tree and class (n=3 so far).
+- The read-run ledger after a week: the share of single read-only runs before and after the notice
+  (`read-run-nudge` task 3.2).
+- Rule refresh after a Claude Code upgrade: `--resume` re-reads instruction files by itself, so
+  only one running process proves delivery — edit a rule between two messages of one headless
+  session, hook on and hook off, and record the version (moved here from `rule-refresh-hook` task 3.2).
