@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan Claude Code transcripts: one row per unique requestId, with trigger and tool names.
+"""Scan Claude Code transcripts: one row per unique request (requestId, or message.id where a provider sends none), with trigger and tool names.
 
 usage: usage_scan.py <hours> <out.jsonl>
 """
@@ -87,7 +87,9 @@ for f in files:
             if rec.get("type") == "assistant":
                 msg = rec.get("message") or {}
                 u = msg.get("usage")
-                rid = rec.get("requestId")
+                # GLM records carry message.id and no requestId: keying on requestId alone counted
+                # none of them (B-340).
+                rid = rec.get("requestId") or (rec.get("message") or {}).get("id")
                 if not u or not rid:
                     continue
                 tools = []

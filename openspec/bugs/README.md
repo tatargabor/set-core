@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-340 — the usage scan counted no GLM request at all: it keyed a request on `requestId`, which a GLM record does not carry
+- **state:** fixed 2026-12-06 (this commit) — `docs/research/scripts/usage_scan.py` keys on `requestId`, or on `message.id` where a provider sends none. Rerun over 24 h: 18 251 requests where the old key gave 18 097; GLM 144 requests, 2.3 M weighted, 0.4 % of the day.
+- **reported:** 2026-12-06 by a peer session of this project (the usage-history chart thread), over the bus; it measured 1327 GLM requests in 7 days that the scan never saw.
+- **measured:** over the transcripts touched in 24 h, counting assistant records with a `usage` block: Claude 18 097 with `requestId`, GLM 144 with `message.id` only, synthetic 10 with `message.id` only. The script's `if not u or not rid: continue` dropped every one of the 154.
+- **fail direction:** a zero that looks like a measurement — every "GLM carried x % of the volume" figure taken from this scan was a floor, and a GLM desk's cost was invisible in the per-project and per-class tables. The size of the miss is small here (0.4 % weighted), but the scan could not have shown it growing.
+- **fixed when:** a transcript holding a GLM assistant record yields a row for it; the 24 h rerun reports a non-zero GLM count.
+
 ### B-339 — when the process table cannot be read, the direct heavy-run count is 0: the gate reads a blind machine as an idle one
 - **state:** closed (`c881ad18`) — decided 2026-12-06 by the owner through the question relay: an unreadable process table counts as saturated ("Telítettnek számít"). `direct_runs()` returns `None` for unreadable; `decide`, `saturated` and `--status` treat it as no local room; the wait is bounded by `max_wait_s`, then the run starts locally and the ledger says so. Tests: `test_an_unreadable_process_table_is_unknown_not_zero` and the blind-table tests of `tests/unit/test_heavy_runs.py` (142 passed); change `heavy-runs-blind-is-saturated`, verified on sonnet (0 findings above suggestion) and archived, so the rule is in `openspec/specs/heavy-run-offload/spec.md`.
 - **reported:** 2026-12-06 by a sonnet review of the B-333 follow-up.

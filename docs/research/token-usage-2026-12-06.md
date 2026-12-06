@@ -172,6 +172,20 @@ figure is owed after a working day on the new default.
   100 KB, one file 36.5 KB (`wc -c`, rules without `paths:`). The family's umbrella desk holds
   that item already; it is about three times what the lean start can save there.
 
+## Correction: the scan did not see GLM (B-340)
+
+`scripts/usage_scan.py` keyed a request on `requestId`; a GLM record carries `message.id` only, so
+every table above counts **zero** GLM requests. Found by the session building the usage chart. With
+the key fixed, the 24 hours ending 2026-12-06 17:40: 18 251 requests, 570 M weighted — Opus 59.8 %,
+Sonnet 23.3 %, Fable 16.0 % (91 M), Haiku 0.5 %, **GLM 0.4 %** (144 requests, 2.3 M). ⚠ The weights
+are Anthropic price ratios; a GLM token is not priced or limited the same way, so its share is a
+volume, not a cost. The Opus-era figures above are otherwise unaffected: every Claude record carries
+a `requestId`.
+
+A second host was checked the same day: the run host's own account made 3 requests in 7 days
+(0.3 M); its default model was `opus` and is now `sonnet`. Another account runs an agent there; it was
+not read.
+
 ## Measurements still owed
 
 - The hourly weighted spend over a working day on the sonnet default (the window above is 13 minutes).
