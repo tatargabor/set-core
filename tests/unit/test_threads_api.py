@@ -27,6 +27,25 @@ NOW = time.time()
 
 TID = "aaaabbbbcccc"
 
+CID = "dddd00001111"
+
+
+def candidate(cid, *, first_seen=NOW - 3 * 86400, state_word="started-not-finished",
+              trace_result=None, trace_observation=None):
+    """A candidate record in the shape the finder's `_store` writes."""
+    return {
+        "id": cid, "project": "acme-app",
+        "title": "a session left the fast-login change unfinished",
+        "source": "found", "origin": "found", "state": "candidate",
+        "source_key": f"sess-1:{cid}", "pointer": "sess-1", "pointer_kind": "session",
+        "session": "sess-1", "quote": "the fast-login change still has task 5.1 unticked",
+        "state_word": state_word, "trace": "change fast-login, task 5.1",
+        "model": "glm-5.3", "first_seen": first_seen, "last_seen": NOW,
+        "later_until": None, "closed": None, "session_end": NOW - 3600,
+        **({"trace_result": trace_result} if trace_result is not None else {}),
+        **({"trace_observation": trace_observation} if trace_observation is not None else {}),
+    }
+
 
 class Store(dict):
     def __call__(self, key, project=None, default=None):
@@ -209,6 +228,194 @@ def test_a_project_the_scan_would_not_read_is_hidden_records_kept(env, client, m
     assert data["projects"] == [] and data["total_open"] == 0
     # the records stay on disk even when the registry stops naming the project
     assert TID in read_threads(env)
+
+
+# --------------------------------------------------------------------------- #
+# candidates — the finder's unjudged findings, shown apart (thread-ledger-find)
+# --------------------------------------------------------------------------- #
+
+def test_candidates_are_listed_apart_with_their_own_fields(env, client):
+    seed(env, threads={
+        TID: {"id": TID, "project": "acme-app", "source": "change",
+              "title": "fast-login: 1 of 2 tasks, no commit for 20 days",
+              "pointer": "openspec/changes/fast-login/tasks.md", "pointer_kind": "file",
+              "state": "open", "first_seen": NOW - 5 * 86400, "last_seen": NOW,
+              "later_until": None, "closed": None},
+        CID: candidate(CID, trace_result="still-open", trace_observation="task 5.1 open"),
+    })
+    data = client.get("/api/fleet/threads").json()
+    (project,) = data["projects"]
+    (cand,) = project["candidates"]
+    assert cand["id"] == CID and cand["age_days"] == 3
+    assert cand["title"] == "a session left the fast-login change unfinished"
+    assert cand["state_word"] == "started-not-finished"
+    assert cand["quote"] == "the fast-login change still has task 5.1 unticked"
+    assert cand["trace_result"] == "still-open"
+    assert cand["trace_observation"] == "task 5.1 open"
+    assert cand["model"] == "glm-5.3"
+    assert data["total_candidates"] == 1
+
+
+def test_twelve_candidates_change_no_existing_count(env, client):
+    """The spec's own scenario: 12 candidates stored, the fleet header count is
+    unchanged — `total_open`, every project's counts and its `threads` list are
+    exactly what they are without them."""
+    threads = {TID: {
+        "id": TID, "project": "acme-app", "source": "change",
+        "title": "fast-login: 1 of 2 tasks, no commit for 20 days",
+        "pointer": "openspec/changes/fast-login/tasks.md", "pointer_kind": "file",
+        "state": "open", "first_seen": NOW - 5 * 86400, "last_seen": NOW,
+        "later_until": None, "closed": None}}
+    for i in range(12):
+        cid = f"{i:012x}"
+        threads[cid] = candidate(cid)
+    seed(env, threads=threads)
+    data = client.get("/api/fleet/threads").json()
+    assert data["total_candidates"] == 12
+    assert data["total_open"] == 1
+    (project,) = data["projects"]
+    assert project["counts"] == {"change": 1}
+    assert [row["id"] for row in project["threads"]] == [TID]
+    assert len(project["candidates"]) == 12
+
+
+def test_a_project_with_candidates_and_no_open_thread_still_appears(env, client):
+    seed(env, threads={CID: candidate(CID)})
+    data = client.get("/api/fleet/threads").json()
+    (project,) = data["projects"]
+    assert project["project"] == "acme-app"
+    assert project["threads"] == [] and project["counts"] == {}
+    assert [cand["id"] for cand in project["candidates"]] == [CID]
+    assert data["total_open"] == 0 and data["total_candidates"] == 1
+
+
+def test_candidates_are_oldest_first_and_an_absent_trace_reads_not_checked(env, client):
+    fresh = f"{1:012x}"
+    old = f"{2:012x}"
+    middle = f"{3:012x}"
+    seed(env, threads={
+        fresh: candidate(fresh, first_seen=NOW - 86400,
+                         trace_result="still-open", trace_observation="task 5.1 open"),
+        old: candidate(old, first_seen=NOW - 9 * 86400),
+        middle: candidate(middle, first_seen=NOW - 4 * 86400, trace_result="hint"),
+    })
+    data = client.get("/api/fleet/threads").json()
+    (project,) = data["projects"]
+    assert [cand["id"] for cand in project["candidates"]] == [old, middle, fresh]
+    by_id = {cand["id"]: cand for cand in project["candidates"]}
+    assert [by_id[cid]["age_days"] for cid in (old, middle, fresh)] == [9, 4, 1]
+    assert by_id[old]["trace_result"] == "not-checked"
+    assert by_id[old]["trace_observation"] == ""
+    assert by_id[middle]["trace_result"] == "hint"
+    assert by_id[middle]["trace_observation"] == ""
+
+
+@pytest.mark.parametrize("hidden", ["unregistered", "archived", "skipped"])
+def test_candidates_of_a_hidden_project_are_not_shown(env, client, monkeypatch, hidden):
+    """Archived, `threads.skip`-matched and unregistered projects are hidden the
+    way the summary already hides their threads — records kept on disk. Each of
+    the three is its own case: with only the unregistered one tested, dropping the
+    archived or the skip condition from the registry filter stayed green."""
+    seed(env, threads={CID: candidate(CID)})
+    entry = {"name": "acme-app", "path": str(env.repo)}
+    projects = {"unregistered": [], "archived": [{**entry, "archived": True}],
+                "skipped": [entry]}[hidden]
+    get = Store({"threads.skip": ["acme-*"]}) if hidden == "skipped" else Store()
+    monkeypatch.setattr(tcli, "World", lambda: SimpleNamespace(
+        projects=lambda: projects, get=get, state_dir=env.state, now=lambda: NOW))
+    data = client.get("/api/fleet/threads").json()
+    assert data["projects"] == [] and data["total_candidates"] == 0
+    assert CID in read_threads(env) and read_threads(env)[CID]["state"] == "candidate"
+
+
+@pytest.mark.parametrize("damaged", ["yesterday", float("nan"), float("inf"), True, None])
+def test_a_candidate_with_a_damaged_time_does_not_break_the_summary(env, client, damaged):
+    """WRONG before: `float(first_seen)` on a candidate — a non-numeric or NaN value
+    raised ValueError, the API answered 500 and ONE bad candidate hid every open
+    thread. It reads as seen now; the open thread is still listed."""
+    bad = candidate(CID)
+    bad["first_seen"] = damaged
+    seed(env, threads={
+        TID: {"id": TID, "project": "acme-app", "source": "change", "title": "fast-login",
+              "pointer": "openspec/changes/fast-login/tasks.md", "pointer_kind": "file",
+              "state": "open", "first_seen": NOW - 5 * 86400, "last_seen": NOW,
+              "later_until": None, "closed": None},
+        CID: bad})
+    res = client.get("/api/fleet/threads")
+    assert res.status_code == 200
+    (project,) = res.json()["projects"]
+    assert [row["id"] for row in project["threads"]] == [TID]
+    assert [(c["id"], c["age_days"]) for c in project["candidates"]] == [(CID, 0)]
+
+
+def _finder_only_ledger(env, repo) -> None:
+    """The ledger the finder writes for a project no scan has reached: no scan
+    time, no source state, candidates only."""
+    env.state.mkdir(parents=True, exist_ok=True)
+    (env.state / f"{th.project_key(repo.resolve())}.json").write_text(json.dumps({
+        "project": "beta-app", "last_scan": None, "sources": {},
+        "threads": {CID: {**candidate(CID), "project": "beta-app"}}}))
+
+
+def test_a_finder_only_ledger_does_not_turn_the_header_stale(env, client, monkeypatch, tmp_path):
+    """WRONG before: a ledger the finder created (no `last_scan`) made the top-level
+    `stale` true, so the chip read STALE only because candidates exist. The
+    project's OWN mark stays — it was never scanned — and its candidates are shown."""
+    beta = tmp_path / "beta-app"
+    beta.mkdir()
+    seed(env)                                             # acme-app, scanned at NOW
+    _finder_only_ledger(env, beta)
+    monkeypatch.setattr(tcli, "World", lambda: SimpleNamespace(
+        projects=lambda: [{"name": "acme-app", "path": str(env.repo)},
+                          {"name": "beta-app", "path": str(beta)}],
+        get=Store(), state_dir=env.state, now=lambda: NOW))
+    data = client.get("/api/fleet/threads").json()
+    assert data["stale"] is False
+    by_name = {p["project"]: p for p in data["projects"]}
+    assert by_name["beta-app"]["stale"] is True
+    assert [c["id"] for c in by_name["beta-app"]["candidates"]] == [CID]
+    assert data["total_open"] == 1 and data["total_candidates"] == 1
+
+
+def test_only_finder_ledgers_and_no_scan_at_all_is_still_stale(env, client, monkeypatch, tmp_path):
+    """The other direction: when NO project was ever scanned, leaving the
+    finder-only ledgers out must not make the header read calm."""
+    beta = tmp_path / "beta-app"
+    beta.mkdir()
+    _finder_only_ledger(env, beta)
+    monkeypatch.setattr(tcli, "World", lambda: SimpleNamespace(
+        projects=lambda: [{"name": "beta-app", "path": str(beta)}],
+        get=Store(), state_dir=env.state, now=lambda: NOW))
+    data = client.get("/api/fleet/threads").json()
+    assert data["last_scan"] is None and data["stale"] is True
+
+
+def test_a_scanned_project_with_an_old_scan_still_turns_the_header_stale(env, client):
+    """The guard on the finder-only rule: a ledger WITH a scan time, however many
+    candidates it holds, keeps counting toward the header's stale mark."""
+    seed(env, last_scan=NOW - 6 * 3600, threads={CID: candidate(CID)})
+    data = client.get("/api/fleet/threads").json()
+    assert data["stale"] is True
+
+
+def test_drop_works_on_a_candidate_and_it_leaves_the_candidates(env, client):
+    seed(env, threads={CID: candidate(CID)})
+    res = client.post(f"/api/fleet/threads/{CID}/drop", json={"reason": "not real"})
+    assert res.status_code == 200 and res.json()["ok"] is True
+    rec = read_threads(env)[CID]
+    assert rec["state"] == "closed"
+    assert rec["closed"]["kind"] == "dropped" and rec["closed"]["reason"] == "not real"
+    data = client.get("/api/fleet/threads").json()
+    (project,) = data["projects"]
+    assert project["candidates"] == [] and data["total_candidates"] == 0
+
+
+def test_later_on_a_candidate_is_refused_with_400(env, client):
+    seed(env, threads={CID: candidate(CID)})
+    res = client.post(f"/api/fleet/threads/{CID}/later", json={"until": "2035-01-01"})
+    assert res.status_code == 400
+    assert res.json()["detail"] == "a candidate can only be dropped"
+    assert read_threads(env)[CID]["state"] == "candidate"
 
 
 # --------------------------------------------------------------------------- #

@@ -430,7 +430,7 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
             "quote": str(r.get("quote") or ""),
             "trace": str(r.get("trace") or ""),
             "trace_result": r["trace_result"] if isinstance(r.get("trace_result"), str)
-            else "not checked",
+            else "not-checked",
             "model": str(r.get("model") or ""),
             "session": str(r.get("session") or ""),
         } for r in rows]
@@ -453,7 +453,7 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
         w.out(f"    quote: {record.get('quote')}")
         trace = str(record.get("trace") or "")
         trace_result = record.get("trace_result") if isinstance(
-            record.get("trace_result"), str) else "not checked"
+            record.get("trace_result"), str) else "not-checked"
         w.out(f"    trace: {trace or '(none)'} · {trace_result}")
     w.out(f"{len(rows)} candidate(s)")
     if unreadable:

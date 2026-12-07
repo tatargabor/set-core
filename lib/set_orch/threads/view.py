@@ -196,13 +196,31 @@ def _source_rank(source: str) -> Tuple[int, str]:
 # summary — what the fleet header reads
 # --------------------------------------------------------------------------- #
 
+def _first_seen(record: Dict[str, Any], now: float) -> float:
+    """A candidate's ``first_seen`` as a finite number, else ``now``. One candidate
+    with a damaged time must not turn the whole summary into an error that hides
+    every open thread."""
+    value = record.get("first_seen")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return now
+    return float(value) if math.isfinite(value) else now
+
+
 def summary(w: Any) -> Dict[str, Any]:
     """The open threads, grouped by project then source, oldest first, with the
     read state of every source and the age of each project's own last scan.
     ``stale`` follows the OLDEST shown project, not the newest scan: a project
     whose scan keeps being skipped keeps its old counts, and that must read as
     unmeasured, never as calm. Raises OSError when the state directory cannot be
-    listed — that is an error, never "no scan yet"."""
+    listed — that is an error, never "no scan yet".
+
+    Candidates (state ``candidate``, the finder's unjudged findings) are carried
+    per project under ``candidates``, oldest first, with ``total_candidates`` at
+    the top level — APART from the open list: they never reach ``threads``,
+    ``counts`` or ``total_open``, and a project with candidates and no open
+    thread still appears (with an empty ``threads`` list) so its candidates can
+    be shown. Nothing is logged here; the summary dict itself carries the titles
+    and quotes (the owner's own screen, served from the owner-only ledger)."""
     directory = w.state_dir or th.state_dir()
     files = _ledger_files(directory)
     now = w.now()
@@ -210,6 +228,7 @@ def summary(w: Any) -> Dict[str, Any]:
     fallback = _project_paths(w) if index is None else {n: p for n, p in index.values()}
     unreadable_ledgers = _quarantined_ledger_count(directory, index)
     projects: List[Dict[str, Any]] = []
+    scanned: List[bool] = []        # the stale mark of every project a scan has reached
     unreadable_sources: List[Dict[str, str]] = []
     last_scan: Optional[float] = None
     for file in files:
@@ -231,7 +250,26 @@ def summary(w: Any) -> Dict[str, Any]:
             last_scan = p_last
         counts: Dict[str, int] = {}
         rows: List[Dict[str, Any]] = []
+        found: List[Tuple[float, Dict[str, Any]]] = []
         for record in (ledger.get("threads") or {}).values():
+            if record.get("state") == "candidate":
+                # The finder's unjudged findings: shown apart, never on the open
+                # list, never in a count the fleet header reads. Titles and quotes
+                # are model-written text; they go into the dict only — never a log.
+                first = _first_seen(record, now)
+                trace_result = record.get("trace_result")
+                found.append((first, {
+                    "id": str(record.get("id")),
+                    "age_days": max(0, int((now - first) // 86400)),
+                    "title": str(record.get("title") or ""),
+                    "state_word": str(record.get("state_word") or ""),
+                    "quote": str(record.get("quote") or ""),
+                    "trace_result": trace_result if isinstance(trace_result, str)
+                    and trace_result else "not-checked",
+                    "trace_observation": str(record.get("trace_observation") or ""),
+                    "model": str(record.get("model") or ""),
+                }))
+                continue
             if not th.open_for_display(record, now):
                 continue
             source = str(record.get("source"))
@@ -254,6 +292,13 @@ def summary(w: Any) -> Dict[str, Any]:
             if isinstance(state, str) and state.startswith(th.UNREADABLE_PREFIX):
                 unreadable_sources.append({"project": name, "source": source, "reason": state})
         rows.sort(key=lambda r: (r["project"], _source_rank(r["source"]), r["first_seen"]))
+        found.sort(key=lambda pair: pair[0])
+        # A ledger the finder created before any scan reached the project: no scan
+        # time, no source state, candidates only. Its own mark stays (it was never
+        # scanned), but it must not turn the HEADER stale — candidates never reach
+        # what the header reads.
+        if not (last is None and not ledger.get("sources") and found and not rows):
+            scanned.append(p_last is None or now - p_last > STALE_S)
         projects.append({
             "project": name,
             "root": None if base is None else str(base),
@@ -261,13 +306,15 @@ def summary(w: Any) -> Dict[str, Any]:
             "stale": p_last is None or now - p_last > STALE_S,
             "counts": counts,
             "threads": rows,
+            "candidates": [row for _first, row in found],
         })
     return {
         "schema": "set-threads/1",
         "last_scan": last_scan,
         "scan_age_s": None if last_scan is None else round(now - last_scan, 1),
-        "stale": (not projects) or any(p["stale"] for p in projects),
+        "stale": (not projects) or last_scan is None or any(scanned),
         "total_open": sum(len(p["threads"]) for p in projects),
+        "total_candidates": sum(len(p["candidates"]) for p in projects),
         "unreadable_ledgers": unreadable_ledgers,
         "unreadable_sources": unreadable_sources,
         "projects": projects,

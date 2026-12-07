@@ -320,3 +320,207 @@ describe('FleetThreads panel', () => {
     expect(container.querySelector('[data-fleet-threads-panel]')).toBeNull()
   })
 })
+
+describe('FleetThreads candidates group (thread-ledger-find)', () => {
+  const CANDIDATE = {
+    id: 'dddd00000000', age_days: 3,
+    title: 'a session left the fast-login change unfinished',
+    state_word: 'started-not-finished',
+    quote: 'the fast-login change still has task 5.1 unticked',
+    trace_result: 'still-open', trace_observation: 'task 5.1 open', model: 'glm-5.3',
+  }
+  function candidates(n: number) {
+    return Array.from({ length: n }, (_, i) => ({ ...CANDIDATE, id: `dddd0000${String(i).padStart(4, '0')}` }))
+  }
+  async function openPanel(calls: Array<[string, RequestInit | undefined]>) {
+    const { container } = render(<FleetThreads />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-count]')).not.toBeNull())
+    fireEvent.click(container.querySelector('[data-fleet-threads-badge]')!)
+    expect(container.querySelector('[data-fleet-threads-panel="read"]')).not.toBeNull()
+    return container
+  }
+  /** A summary with NO open thread and n candidates — the shape a finder-only
+   *  project produces. `over` lets a test add an open thread back. */
+  function candState(n: number, over: Record<string, unknown> = {}) {
+    return state({
+      total_open: 0, total_candidates: n,
+      projects: [{ project: 'acme-app', root: '/repos/acme', last_scan: NOW - 600,
+                   stale: false, counts: {}, threads: [], candidates: candidates(n) }],
+      ...over,
+    })
+  }
+
+  it('the section is absent with zero candidates', async () => {
+    const container = await openPanel(stubFetch(state()))
+    expect(container.querySelector('[data-fleet-threads-candidates]')).toBeNull()
+  })
+
+  it('is collapsed by default and opens on click', async () => {
+    const container = await openPanel(stubFetch(candState(5)))
+    const section = container.querySelector('[data-fleet-threads-candidates]')!
+    expect(section).not.toBeNull()
+    expect(container.querySelector('[data-fleet-threads-candidates-toggle]')!
+      .getAttribute('data-fleet-threads-candidates-toggle')).toBe('closed')
+    expect(container.querySelector('[data-fleet-threads-candidate-row]')).toBeNull()
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidates-toggle]')!)
+    expect(container.querySelector('[data-fleet-threads-candidates-toggle]')!
+      .getAttribute('data-fleet-threads-candidates-toggle')).toBe('open')
+    expect(container.querySelectorAll('[data-fleet-threads-candidate-row]')).toHaveLength(5)
+    expect(container.querySelector('[data-fleet-threads-candidates-count]')!.textContent).toBe('5')
+  })
+
+  it('a row shows the quote, the state word and the trace result with its observation', async () => {
+    const container = await openPanel(stubFetch(candState(1)))
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidates-toggle]')!)
+    const row = container.querySelector('[data-fleet-threads-candidate-row="dddd00000000"]')!
+    expect(row).not.toBeNull()
+    expect(container.querySelector('[data-fleet-threads-candidate-quote="dddd00000000"]')!.textContent)
+      .toContain('the fast-login change still has task 5.1 unticked')
+    expect(container.querySelector('[data-fleet-threads-candidate-state="dddd00000000"]')!.textContent)
+      .toBe('started-not-finished')
+    expect(container.querySelector('[data-fleet-threads-candidate-trace="dddd00000000"]')!.textContent)
+      .toBe('still-open')
+    expect(row.textContent).toContain('task 5.1 open')
+    expect(row.textContent).toContain('3d')
+  })
+
+  it('drop on a candidate posts to the same endpoint as a thread drop, and an empty reason is refused without a POST', async () => {
+    const calls = stubFetch(candState(1))
+    const container = await openPanel(calls)
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidates-toggle]')!)
+    const posted = () => calls.filter(([u, i]) => u.endsWith('/drop') && i?.method === 'POST')
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidate-drop="dddd00000000"]')!)
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidate-drop-confirm="dddd00000000"]')!)
+    expect(posted()).toHaveLength(0)                   // an empty reason never leaves the page
+    expect(container.querySelector('[data-fleet-threads-candidate-drop-error="dddd00000000"]')).not.toBeNull()
+    fireEvent.change(container.querySelector('[data-fleet-threads-candidate-drop-input="dddd00000000"]')!, {
+      target: { value: 'not real' },
+    })
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidate-drop-confirm="dddd00000000"]')!)
+    await waitFor(() => expect(posted()).toHaveLength(1))
+    const [url, init] = posted()[0]
+    expect(url).toBe('/api/fleet/threads/dddd00000000/drop')   // the SAME endpoint a thread uses
+    expect(String(init?.body)).toBe('{"reason":"not real"}')
+  })
+
+  it('no later button in a candidate row', async () => {
+    // WRONG before: the test looked for two attribute names that exist nowhere in
+    // a candidate row, so a Later button under any other name passed. It reads
+    // what the row OFFERS: its buttons, and no date input once drop is open.
+    const container = await openPanel(stubFetch(candState(1)))
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidates-toggle]')!)
+    const row = container.querySelector('[data-fleet-threads-candidate-row="dddd00000000"]')!
+    const buttons = () => Array.from(row.querySelectorAll('button')).map(b => (b.textContent ?? '').trim())
+    expect(buttons()).toEqual(['drop'])
+    expect(row.textContent).not.toMatch(/later/i)
+    fireEvent.click(row.querySelector('[data-fleet-threads-candidate-drop="dddd00000000"]')!)
+    expect(row.querySelector('input[type="date"]')).toBeNull()
+    expect(buttons().filter(Boolean)).toEqual(['confirm'])
+  })
+
+  it('the whole quote is reachable: in the title, and opened by a click or the keyboard', async () => {
+    const container = await openPanel(stubFetch(candState(1)))
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidates-toggle]')!)
+    const quote = container.querySelector('[data-fleet-threads-candidate-quote="dddd00000000"]')!
+    expect(quote.getAttribute('title')).toBe('the fast-login change still has task 5.1 unticked')
+    expect(quote.getAttribute('data-fleet-threads-candidate-quote-open')).toBe('no')
+    expect(quote.className).toContain('line-clamp-3')
+    fireEvent.click(quote)
+    expect(quote.getAttribute('data-fleet-threads-candidate-quote-open')).toBe('yes')
+    expect(quote.className).not.toContain('line-clamp-3')
+    fireEvent.keyDown(quote, { key: 'Enter' })
+    expect(quote.getAttribute('data-fleet-threads-candidate-quote-open')).toBe('no')
+    expect(quote.className).toContain('line-clamp-3')
+  })
+
+  it('an open thread and a candidate of one project: the candidate is never among the open rows', async () => {
+    const container = await openPanel(stubFetch(state({
+      total_open: 1, total_candidates: 1,
+      projects: [{ project: 'acme-app', root: '/repos/acme', last_scan: NOW - 600, stale: false,
+                   counts: { change: 1 }, threads: [THREAD], candidates: candidates(1) }],
+    })))
+    const group = container.querySelector('[data-fleet-threads-project="acme-app"]')!
+    expect(group.querySelectorAll('[data-fleet-thread]')).toHaveLength(1)
+    expect(group.querySelector('[data-fleet-thread="aaaabbbbcccc"]')).not.toBeNull()
+    expect(container.querySelector('[data-fleet-thread="dddd00000000"]')).toBeNull()
+    expect(group.textContent).not.toContain('a session left the fast-login change unfinished')
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidates-toggle]')!)
+    expect(container.querySelector('[data-fleet-thread="dddd00000000"]')).toBeNull()   // still not an open row
+    expect(group.querySelector('[data-fleet-threads-candidate-row]')).toBeNull()        // and not inside the open group
+    expect(container.querySelectorAll('[data-fleet-threads-candidate-row]')).toHaveLength(1)
+  })
+
+  it('a project with candidates only is no group of the open area, which says Nothing open', async () => {
+    // WRONG before: such a project rendered as a bare project header among the open
+    // groups and suppressed "Nothing open." — unjudged findings read as open work.
+    const container = await openPanel(stubFetch(candState(2)))
+    expect(container.querySelector('[data-fleet-threads-project]')).toBeNull()
+    expect(container.querySelector('[data-fleet-threads-panel]')!.textContent).toContain('Nothing open.')
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidates-toggle]')!)
+    expect(container.querySelector('[data-fleet-threads-candidates-project="acme-app"]')).not.toBeNull()
+    expect(container.querySelector('[data-fleet-threads-project]')).toBeNull()
+  })
+
+  it('a project whose own scan is old keeps its group even with nothing open', async () => {
+    stubFetch(state({
+      total_open: 0, stale: true,
+      projects: [{ project: 'acme-app', root: '/repos/acme', last_scan: null, stale: true,
+                   counts: {}, threads: [], candidates: [] }],
+    }))
+    const { container } = render(<FleetThreads />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-count]')).not.toBeNull())
+    fireEvent.click(container.querySelector('[data-fleet-threads-badge]')!)
+    expect(container.querySelector('[data-fleet-threads-panel="stale"]')).not.toBeNull()
+    expect(container.querySelector('[data-fleet-threads-project="acme-app"]')).not.toBeNull()
+    expect(container.querySelector('[data-fleet-threads-project-stale="acme-app"]')).not.toBeNull()
+  })
+
+  it('a trace the check could not read is marked on the collapsed section header', async () => {
+    const unreadable = candidates(3).map((c, i) =>
+      i === 1 ? { ...c, trace_result: 'unreadable: shape-not-recognised', trace_observation: '' } : c)
+    const container = await openPanel(stubFetch(state({
+      total_open: 0, total_candidates: 3,
+      projects: [{ project: 'acme-app', root: '/repos/acme', last_scan: NOW - 600, stale: false,
+                   counts: {}, threads: [], candidates: unreadable }],
+    })))
+    // collapsed: no row is rendered, the mark is
+    expect(container.querySelector('[data-fleet-threads-candidate-row]')).toBeNull()
+    expect(container.querySelector('[data-fleet-threads-candidates-unreadable]')!.textContent)
+      .toContain('1 trace unreadable')
+    cleanup()
+    const calm = await openPanel(stubFetch(candState(3)))
+    expect(calm.querySelector('[data-fleet-threads-candidates]')).not.toBeNull()
+    expect(calm.querySelector('[data-fleet-threads-candidates-unreadable]')).toBeNull()
+  })
+
+  it('the chip is unchanged by candidates: 0 open with 5 candidates reads like 0 open with none', async () => {
+    const withCandidates = candState(5)
+    const without = state({
+      total_open: 0,
+      projects: [{ project: 'acme-app', root: '/repos/acme', last_scan: NOW - 600,
+                   stale: false, counts: {}, threads: [], candidates: [] }],
+    })
+    const chipOf = async (answer: unknown) => {
+      stubFetch(answer)
+      const { container } = render(<FleetThreads />)
+      await waitFor(() => expect(container.querySelector('[data-fleet-threads-count]')).not.toBeNull())
+      const chip = container.querySelector('[data-fleet-threads-badge]')!
+      return {
+        badge: chip.getAttribute('data-fleet-threads-badge'),
+        count: chip.getAttribute('data-fleet-threads-count'),
+        open: chip.querySelector('[data-fleet-threads-open]'),
+        title: chip.getAttribute('title'),
+      }
+    }
+    const a = await chipOf(withCandidates)
+    const b = await chipOf(without)
+    expect(a.badge).toBe('ok')                          // calm, not marked: candidates are not open work
+    expect(a.badge).toBe(b.badge)
+    expect(a.count).toBe('0')
+    expect(a.count).toBe(b.count)
+    expect(a.open).toBeNull()                           // the count glyph stays hidden at zero
+    expect(a.open).toBe(b.open)
+    expect(a.title).toBe(b.title)
+    expect(a.title).not.toContain('candidate')
+  })
+})

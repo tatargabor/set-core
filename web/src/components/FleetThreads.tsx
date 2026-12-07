@@ -14,12 +14,16 @@
  * click — the same `FleetFileView` the files panel renders, over the same
  * endpoints, floated above this panel. Each row offers Drop (an inline reason
  * input, never a browser prompt) and Later (an inline date input); after either,
- * the list reloads. The bottom section names every unreadable source and the
- * count of unreadable ledger files, so an incomplete list says it is incomplete.
+ * the list reloads. Below the project groups, a collapsed section of its own
+ * carries the finder's CANDIDATES — found by reading, not yet judged (never on
+ * the chip): per project, age, title, the model's state word, the QUOTE the
+ * candidate rests on and the trace result, with Drop only. The bottom section
+ * names every unreadable source and the count of unreadable ledger files, so an
+ * incomplete list says it is incomplete.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ListTree, X } from 'lucide-react'
+import { ChevronRight, ListTree, X } from 'lucide-react'
 
 import { age } from '../lib/fleetAge'
 import FleetFileView, { type FileRequest } from './FleetFileView'
@@ -38,6 +42,20 @@ export interface ThreadRow {
   pointer_abs: string
 }
 
+/** A candidate — the finder's unjudged finding (thread-ledger-find). Not a
+ *  thread: it rests on a QUOTE from a session digest, carries the model's own
+ *  state word, and is never counted on the chip. */
+export interface CandidateRow {
+  id: string
+  age_days: number
+  title: string
+  state_word: string
+  quote: string
+  trace_result: string
+  trace_observation: string
+  model: string
+}
+
 export interface ProjectThreads {
   project: string
   root: string | null
@@ -48,6 +66,7 @@ export interface ProjectThreads {
   stale: boolean
   counts: Record<string, number>
   threads: ThreadRow[]
+  candidates: CandidateRow[]
 }
 
 export interface ThreadsState {
@@ -55,6 +74,7 @@ export interface ThreadsState {
   scan_age_s: number | null
   stale: boolean
   total_open: number
+  total_candidates: number
   unreadable_ledgers: number
   unreadable_sources: { project: string; source: string; reason: string }[]
   projects: ProjectThreads[]
@@ -87,10 +107,20 @@ export function parseThreads(d: any): ThreadsState | null {
           first_seen: Number(t.first_seen ?? 0), pointer: String(t.pointer ?? ''),
           pointer_kind: String(t.pointer_kind ?? ''), pointer_abs: String(t.pointer_abs ?? ''),
         })),
+      candidates: (Array.isArray(p.candidates) ? p.candidates : [])
+        .filter((c: any) => c && typeof c.id === 'string')
+        .map((c: any) => ({
+          id: c.id, age_days: Math.max(0, Number(c.age_days ?? 0)),
+          title: String(c.title ?? ''), state_word: String(c.state_word ?? ''),
+          quote: String(c.quote ?? ''), trace_result: String(c.trace_result ?? 'not-checked'),
+          trace_observation: String(c.trace_observation ?? ''), model: String(c.model ?? ''),
+        })),
     }))
   return {
     last_scan: num(d.last_scan), scan_age_s: num(d.scan_age_s), stale: d.stale === true,
-    total_open: d.total_open, unreadable_ledgers: d.unreadable_ledgers,
+    total_open: d.total_open,
+    total_candidates: typeof d.total_candidates === 'number' ? d.total_candidates : 0,
+    unreadable_ledgers: d.unreadable_ledgers,
     unreadable_sources: sources, projects,
   }
 }
@@ -226,6 +256,96 @@ function Row({ t, root, projectName, busy, onDrop, onLater, onOpenFile }: {
   )
 }
 
+/** One candidate — deliberately NOT shaped like an open-thread row: no source,
+ *  no pointer, no Later. What it rests on is the QUOTE, shown quoted; the state
+ *  word is the model's own vocabulary, and the trace result is what the script
+ *  check read. Drop asks for a reason exactly like a thread's drop. */
+function CandidateItem({ c, busy, onDrop }: {
+  c: CandidateRow
+  busy: boolean
+  onDrop: (id: string, reason: string) => Promise<boolean>
+}) {
+  const [dropping, setDropping] = useState(false)
+  const [reason, setReason] = useState('')
+  const [refused, setRefused] = useState(false)
+  const [quoteOpen, setQuoteOpen] = useState(false)
+  return (
+    <li className="px-3 py-1.5 border-b border-surface-line last:border-b-0 bg-surface-raised/20"
+        data-fleet-threads-candidate-row={c.id}>
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="shrink-0 text-fg-ghost tabular-nums" title="age of the candidate">
+          {c.age_days}d
+        </span>
+        <span className="min-w-0 truncate text-fg-normal" title={c.title}>{c.title}</span>
+        <span className="ml-auto shrink-0 px-1 rounded border border-surface-line text-fg-ghost"
+              data-fleet-threads-candidate-state={c.id} title="the state word the finding model used">
+          {c.state_word}
+        </span>
+      </div>
+      {/* The words the candidate rests on: visibly quoted, wrapping, clamped to
+          three lines. A click — or Enter / Space — opens the whole quote, so the
+          reader never drops a candidate without seeing all it rests on; a hover
+          title alone is unreachable by keyboard and by touch. */}
+      <blockquote role="button" tabIndex={0} aria-expanded={quoteOpen}
+                  onClick={() => setQuoteOpen(o => !o)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setQuoteOpen(o => !o) }
+                  }}
+                  className={`mt-1 border-l-2 border-surface-line pl-2 italic text-fg-muted break-words cursor-pointer ${quoteOpen ? '' : 'line-clamp-3'}`}
+                  title={c.quote} data-fleet-threads-candidate-quote={c.id}
+                  data-fleet-threads-candidate-quote-open={quoteOpen ? 'yes' : 'no'}>
+        “{c.quote}”
+      </blockquote>
+      <div className="mt-1 flex items-center gap-2 min-w-0">
+        <span className="shrink-0 px-1 rounded border border-surface-line text-fg-ghost"
+              data-fleet-threads-candidate-trace={c.id}
+              title="what the trace check read against the project">
+          {c.trace_result}
+        </span>
+        {c.trace_observation && (
+          <span className="min-w-0 truncate text-fg-ghost" title={c.trace_observation}>
+            · {c.trace_observation}
+          </span>
+        )}
+        <span className="ml-auto shrink-0 flex items-center gap-1">
+          {dropping ? (
+            <>
+              <input value={reason} onChange={e => { setReason(e.target.value); setRefused(false) }}
+                     placeholder="why it is dropped" aria-label="Reason for dropping this candidate"
+                     data-fleet-threads-candidate-drop-input={c.id}
+                     className="w-44 rounded border border-surface-line bg-surface-page px-1.5 py-0.5 text-fg-normal" />
+              <button type="button" disabled={busy}
+                      onClick={() => {
+                        if (!reason.trim()) { setRefused(true); return }
+                        void onDrop(c.id, reason.trim()).then(ok => {
+                          if (ok) { setDropping(false); setReason(''); setRefused(false) }
+                        })
+                      }}
+                      data-fleet-threads-candidate-drop-confirm={c.id}
+                      className="px-1.5 rounded border border-surface-line text-fg-muted hover:text-fg-strong">confirm</button>
+              <button type="button" onClick={() => { setDropping(false); setRefused(false) }}
+                      aria-label="Cancel the drop" className="text-fg-muted hover:text-fg-strong">
+                <X size={12} aria-hidden />
+              </button>
+            </>
+          ) : (
+            <button type="button" disabled={busy} onClick={() => setDropping(true)}
+                    data-fleet-threads-candidate-drop={c.id}
+                    className="px-1.5 rounded border border-surface-line text-fg-muted hover:text-fg-strong">drop</button>
+          )}
+        </span>
+      </div>
+      {/* An empty reason is refused where the reader can see it — the same rule
+          as a thread's drop; a candidate has NO Later: it is not judged yet. */}
+      {refused && (
+        <div className="text-amber-400" data-fleet-threads-candidate-drop-error={c.id}>
+          a reason is required — the candidate stays without one
+        </div>
+      )}
+    </li>
+  )
+}
+
 export function FleetThreadsPanel({ state, busy, error, actionError, onDrop, onLater, onOpenFile, onClose }: {
   state: ThreadsState | null
   busy: boolean
@@ -250,7 +370,18 @@ export function FleetThreadsPanel({ state, busy, error, actionError, onDrop, onL
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [onClose])
-  const rows = state?.projects ?? []
+  // The open area lists a project only when it has an open thread or its own scan
+  // is old. A project that is in the summary for its CANDIDATES alone is not an
+  // open group: a bare header there would make unjudged findings read as open work.
+  const rows = (state?.projects ?? []).filter(p => p.threads.length > 0 || p.stale)
+  // Collapsed by default and remembered NOWHERE: these are unjudged candidates,
+  // not open work — the panel must not present them with the open list's weight.
+  const [candidatesOpen, setCandidatesOpen] = useState(false)
+  const candidateProjects = (state?.projects ?? []).filter(p => p.candidates.length > 0)
+  // A trace the check could not READ is wrong, and it sits inside a collapsed
+  // section: it is marked on the section's own header, where the reader stands.
+  const candidatesUnreadable = candidateProjects.reduce((n, p) =>
+    n + p.candidates.filter(c => c.trace_result.startsWith('unreadable')).length, 0)
   return (
     <div className="fixed z-40 top-14 right-2 w-[min(680px,calc(100vw-5rem))] max-h-[75vh] flex flex-col
                     rounded border border-surface-strong bg-surface-page shadow-2xl text-xs"
@@ -309,6 +440,46 @@ export function FleetThreadsPanel({ state, busy, error, actionError, onDrop, onL
                   </ul>
                 </div>
               ))}
+            {state.total_candidates > 0 && (
+              <div className="border-t border-surface-strong" data-fleet-threads-candidates>
+                <button type="button" onClick={() => setCandidatesOpen(o => !o)}
+                        aria-expanded={candidatesOpen}
+                        data-fleet-threads-candidates-toggle={candidatesOpen ? 'open' : 'closed'}
+                        className="flex w-full items-center gap-2 px-3 py-1.5 border-b border-surface-line
+                                   bg-surface-raised/40 text-left italic text-fg-muted hover:text-fg-strong">
+                  <ChevronRight size={12} aria-hidden
+                                className={`shrink-0 transition-transform ${candidatesOpen ? 'rotate-90' : ''}`} />
+                  <span>Found by reading — not yet judged</span>
+                  <span className="not-italic tabular-nums text-fg-ghost"
+                        data-fleet-threads-candidates-count>{state.total_candidates}</span>
+                  {candidatesUnreadable > 0 && (
+                    <span className="not-italic text-amber-400" data-fleet-threads-candidates-unreadable
+                          title="the trace check could not read what these candidates name">
+                      · {candidatesUnreadable} trace unreadable
+                    </span>
+                  )}
+                </button>
+                {candidatesOpen && (
+                  <div data-fleet-threads-candidates-body>
+                    <div className="px-3 py-1 text-fg-ghost">
+                      unjudged findings from session digests — drop what is not real
+                    </div>
+                    {candidateProjects.map(p => (
+                      <div key={p.project} data-fleet-threads-candidates-project={p.project}>
+                        <div className="px-3 py-1 text-fg-muted border-y border-surface-line">
+                          {p.project}
+                        </div>
+                        <ul>
+                          {p.candidates.map(c => (
+                            <CandidateItem key={c.id} c={c} busy={busy} onDrop={onDrop} />
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             {(state.unreadable_sources.length > 0 || state.unreadable_ledgers > 0) && (
               <div className="px-3 py-1.5 border-t border-surface-line text-amber-400"
                    data-fleet-threads-unreadable>
@@ -338,7 +509,7 @@ function actionMessage(text: string): string {
   if (text === 'scan-running') return 'a scan is running — try again when it finishes'
   if (text === 'unreadable-ledger') return 'a ledger file is unreadable — nothing was changed'
   if (text === 'state-dir' || text === 'lock') return 'the ledger could not be written — nothing was changed'
-  if (text === 'no-such-thread') return 'this thread is not in the ledger any more'
+  if (text === 'no-such-thread') return 'this item is not in the ledger any more'
   return text
 }
 
@@ -400,7 +571,7 @@ export default function FleetThreads() {
         const message = String(e?.message ?? e)
         if (alive.current) {
           setActionError(message === OUTCOME_UNKNOWN ? OUTCOME_UNKNOWN
-            : `${actionMessage(message)} — the thread was not changed and your text is still in its row`)
+            : `${actionMessage(message)} — the item was not changed and your text is still in its row`)
         }
         return false
       })

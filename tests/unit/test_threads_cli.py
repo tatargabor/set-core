@@ -999,13 +999,13 @@ def test_list_candidates_shows_quote_state_word_and_trace(tmp_path):
     assert "acme-app" in joined and FIND_QUOTE in joined
     assert "[started-not-finished]" in joined and "copper kettle" in joined
     assert "openspec change copper-kettle" in joined
-    assert "not checked" in joined                       # no trace check yet
+    assert "not-checked" in joined                       # no trace check yet
     assert "1 candidate(s)" in joined
     outs.clear()
     assert tcli.main(["list", "--candidates", "--json"], w) == 0
     payload = json.loads("\n".join(outs))
     assert len(payload) == 1 and payload[0]["quote"] == FIND_QUOTE
-    assert payload[0]["trace_result"] == "not checked"
+    assert payload[0]["trace_result"] == "not-checked"
 
 
 def test_drop_works_on_a_candidate(tmp_path):

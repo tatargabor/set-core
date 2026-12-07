@@ -39,6 +39,13 @@ _REASONS = {
     "lock": 500,
 }
 
+#: A view refusal reason → what the reader can act on, when the reason word
+#: alone does not say it. `later` on a candidate is the only one today: the
+#: view refuses (`view._later_by_id`), this says what the rule is.
+_DETAILS = {
+    "candidate": "a candidate can only be dropped",
+}
+
 
 class DropBody(BaseModel):
     reason: str = ""
@@ -63,7 +70,8 @@ def _map(result: Dict[str, Any]) -> Dict[str, Any]:
     if result.get("ok"):
         return result
     reason = str(result.get("reason"))
-    raise HTTPException(status_code=_REASONS.get(reason, 400), detail=reason)
+    raise HTTPException(status_code=_REASONS.get(reason, 400),
+                        detail=_DETAILS.get(reason, reason))
 
 
 @router.get("/api/fleet/threads")
