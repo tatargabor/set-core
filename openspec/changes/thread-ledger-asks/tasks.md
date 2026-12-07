@@ -87,33 +87,55 @@
 
 ## Acceptance Criteria (from spec scenarios)
 
-- [ ] AC-1: WHEN a candidate's quote stands inside a typed prompt THEN it is stored with `said_by` `person` and that prompt's time [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-quote-from-a-typed-prompt]
-- [ ] AC-2: WHEN a candidate's quote stands inside a dictation THEN it is stored with `said_by` `person-dictated` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-quote-from-a-dictation]
-- [ ] AC-3: WHEN a candidate's quote stands inside an agent's closing text THEN it is stored with `said_by` `agent` and no `said_at` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-quote-from-the-agents-closing-text]
-- [ ] AC-4: WHEN the answer says the person asked and the quote stands in agent text THEN `said_by` is `agent` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: the-model-names-the-wrong-speaker]
-- [ ] AC-5: WHEN a candidate has no `said_by` and its transcript is gone THEN it reads `unknown` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-candidate-from-before-and-its-transcript-is-gone]
+- [x] AC-1: WHEN a candidate's quote stands inside a typed prompt THEN it is stored with `said_by` `person` and that prompt's time [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-quote-from-a-typed-prompt]
+  - Test: `tests/unit/test_threads_finder.py::test_a_stored_candidate_says_who_said_its_quote`
+- [x] AC-2: WHEN a candidate's quote stands inside a dictation THEN it is stored with `said_by` `person-dictated` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-quote-from-a-dictation]
+  - Test: `tests/unit/test_threads_links.py::test_a_dictated_instruction_is_linked_too`; `tests/unit/test_threads_finder.py::test_said_by_reads_the_label_of_the_line_the_quote_starts_in`
+- [x] AC-3: WHEN a candidate's quote stands inside an agent's closing text THEN it is stored with `said_by` `agent` and no `said_at` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-quote-from-the-agents-closing-text]
+  - Test: `tests/unit/test_threads_finder.py::test_a_stored_candidate_says_who_said_its_quote`
+- [x] AC-4: WHEN the answer says the person asked and the quote stands in agent text THEN `said_by` is `agent` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: the-model-names-the-wrong-speaker]
+  - Test: `tests/unit/test_threads_finder.py::test_a_stored_candidate_says_who_said_its_quote`
+- [x] AC-5: WHEN a candidate has no `said_by` and its transcript is gone THEN it reads `unknown` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-candidate-from-before-and-its-transcript-is-gone]
+  - Test: `tests/unit/test_threads_finder.py::test_a_record_from_before_gets_said_by_on_the_next_run`
 - [ ] AC-6: WHEN a dictation asks for three things and one has a commit THEN two candidates quote the dictation, one finished line is accepted, two threads are stored [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: a-dictation-with-three-instructions-one-of-them-done]
 - [ ] AC-7: WHEN an instruction is never referred to again THEN it is a `never-started` candidate quoting the person's line [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: an-instruction-the-agent-never-mentioned-again]
-- [ ] AC-8: WHEN a finished line's proof differs from the digest by one word THEN the instruction is stored as `started-not-finished` and the unproven count rises [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-finish-with-a-paraphrased-proof]
-- [ ] AC-9: WHEN a finished line's instruction quote stands only in agent text THEN it is dropped and counted [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-finish-for-words-the-person-did-not-say]
+- [x] AC-8: WHEN a finished line's proof differs from the digest by one word THEN the instruction is stored as `started-not-finished` and the unproven count rises [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-finish-with-a-paraphrased-proof]
+  - Test: `tests/unit/test_threads_finder.py::test_a_finish_with_a_paraphrased_proof_is_stored_as_open`
+- [x] AC-9: WHEN a finished line's instruction quote stands only in agent text THEN it is dropped and counted [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-finish-for-words-the-person-did-not-say]
+  - Test: `tests/unit/test_threads_finder.py::test_a_finish_for_words_the_person_did_not_say_is_dropped`
 - [ ] AC-10: WHEN two sessions hold five instructions, three finished with proof THEN the summary reads five listed, three finished, two open [REQ: the-run-summary-counts-instructions, scenario: a-run-over-two-sessions]
-- [ ] AC-11: WHEN a short prompt stands in the middle of an over-long session THEN it is in the digest whole [REQ: a-shortened-digest-keeps-the-persons-words, scenario: a-long-session-with-a-short-instruction-in-the-middle]
-- [ ] AC-12: WHEN one dictation is longer than the digest THEN the digest has its beginning and a marker, and the summary counts one session with a cut line [REQ: a-shortened-digest-keeps-the-persons-words, scenario: a-dictation-longer-than-the-digest]
+- [x] AC-11: WHEN a short prompt stands in the middle of an over-long session THEN it is in the digest whole [REQ: a-shortened-digest-keeps-the-persons-words, scenario: a-long-session-with-a-short-instruction-in-the-middle]
+  - Test: `tests/unit/test_threads_digest.py::test_a_short_prompt_in_the_middle_of_a_long_session_is_kept_whole`
+- [x] AC-12: WHEN one dictation is longer than the digest THEN the digest has its beginning and a marker, and the summary counts one session with a cut line [REQ: a-shortened-digest-keeps-the-persons-words, scenario: a-dictation-longer-than-the-digest]
+  - Test: `tests/unit/test_threads_digest.py::test_a_dictation_longer_than_the_whole_digest_carries_its_beginning_and_a_marker`; `tests/unit/test_threads_finder.py::test_the_cursor_and_the_summary_count_a_session_with_a_cut_person_line`
 - [ ] AC-13: WHEN four candidates quote the agent and two the person THEN `list --asks` prints the two, newer first [REQ: the-persons-open-instructions-can-be-listed-apart, scenario: asks-only]
-- [ ] AC-14: WHEN the owner runs `set-threads list` THEN no candidate is printed [REQ: the-persons-open-instructions-can-be-listed-apart, scenario: the-default-list-is-unchanged]
-- [ ] AC-15: WHEN a labelled session has four instructions and three are covered THEN `eval` prints four labelled, three found, one missed by its label id [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine, scenario: one-missed-instruction]
-- [ ] AC-16: WHEN the sample file does not exist THEN `eval` says so, names where it is read from, and prints no figure [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine, scenario: no-sample]
-- [ ] AC-17: WHEN a dictation in project A names another project by its alias THEN the candidate is under A with `about_project` naming the other [REQ: the-project-a-thread-is-about-is-named-by-script, scenario: an-instruction-about-another-project]
-- [ ] AC-18: WHEN an instruction names no project THEN `about_project` is the session's own [REQ: the-project-a-thread-is-about-is-named-by-script, scenario: no-project-named]
-- [ ] AC-19: WHEN an instruction has a word that is only part of a project's name THEN that project is not recorded [REQ: the-project-a-thread-is-about-is-named-by-script, scenario: a-common-word-that-is-part-of-a-project-name]
-- [ ] AC-20: WHEN the words match a requirement of one capability THEN the first link is a `capability` with that path and heading [REQ: a-thread-is-linked-to-places-in-the-projects-own-knowledge-index, scenario: an-instruction-that-matches-a-capability]
-- [ ] AC-21: WHEN the search returns nothing THEN the link list is empty and the links state is `searched` [REQ: a-thread-is-linked-to-places-in-the-projects-own-knowledge-index, scenario: nothing-matches]
-- [ ] AC-22: WHEN the project has never been indexed THEN the links state is `not-searched` with `no-index`, counted in the summary [REQ: a-project-that-could-not-be-searched-is-reported-never-shown-as-no-links, scenario: no-index]
-- [ ] AC-23: WHEN a link search passes its time limit THEN the candidate is stored without links with `timeout` and its session is marked read [REQ: a-project-that-could-not-be-searched-is-reported-never-shown-as-no-links, scenario: the-search-is-slow]
-- [ ] AC-24: WHEN two instructions about B were said in A and C THEN `list --about B` prints both with where each was said [REQ: what-was-asked-about-a-project-can-be-listed, scenario: asked-elsewhere]
-- [ ] AC-25: WHEN nothing is about the named project THEN the command says so and exits zero [REQ: what-was-asked-about-a-project-can-be-listed, scenario: a-project-nobody-asked-about]
+- [x] AC-14: WHEN the owner runs `set-threads list` THEN no candidate is printed [REQ: the-persons-open-instructions-can-be-listed-apart, scenario: the-default-list-is-unchanged]
+  - Test: `tests/unit/test_threads_finder.py::test_list_asks_prints_only_what_the_person_said`; `tests/unit/test_threads_finder.py::test_storing_candidates_leaves_the_header_count_and_default_list_unchanged`
+- [x] AC-15: WHEN a labelled session has four instructions and three are covered THEN `eval` prints four labelled, three found, one missed by its label id [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine, scenario: one-missed-instruction]
+  - Test: `tests/unit/test_threads_eval.py::test_one_missed_instruction_is_named_by_its_label_id`
+- [x] AC-16: WHEN the sample file does not exist THEN `eval` says so, names where it is read from, and prints no figure [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine, scenario: no-sample]
+  - Test: `tests/unit/test_threads_eval.py::test_no_sample_is_reported_with_its_place_and_no_figure`
+- [x] AC-17: WHEN a dictation in project A names another project by its alias THEN the candidate is under A with `about_project` naming the other [REQ: the-project-a-thread-is-about-is-named-by-script, scenario: an-instruction-about-another-project]
+  - Test: `tests/unit/test_threads_links.py::test_an_instruction_about_another_project`; `tests/unit/test_threads_links.py::test_a_dictated_instruction_is_linked_too`
+- [x] AC-18: WHEN an instruction names no project THEN `about_project` is the session's own [REQ: the-project-a-thread-is-about-is-named-by-script, scenario: no-project-named]
+  - Test: `tests/unit/test_threads_links.py::test_no_project_named`
+- [x] AC-19: WHEN an instruction has a word that is only part of a project's name THEN that project is not recorded [REQ: the-project-a-thread-is-about-is-named-by-script, scenario: a-common-word-that-is-part-of-a-project-name]
+  - Test: `tests/unit/test_threads_links.py::test_a_common_word_that_is_part_of_a_project_name`
+- [x] AC-20: WHEN the words match a requirement of one capability THEN the first link is a `capability` with that path and heading [REQ: a-thread-is-linked-to-places-in-the-projects-own-knowledge-index, scenario: an-instruction-that-matches-a-capability]
+  - Test: `tests/unit/test_threads_links.py::test_an_instruction_that_matches_a_capability`
+- [x] AC-21: WHEN the search returns nothing THEN the link list is empty and the links state is `searched` [REQ: a-thread-is-linked-to-places-in-the-projects-own-knowledge-index, scenario: nothing-matches]
+  - Test: `tests/unit/test_threads_links.py::test_nothing_matches`
+- [x] AC-22: WHEN the project has never been indexed THEN the links state is `not-searched` with `no-index`, counted in the summary [REQ: a-project-that-could-not-be-searched-is-reported-never-shown-as-no-links, scenario: no-index]
+  - Test: `tests/unit/test_threads_links.py::test_no_index`
+- [x] AC-23: WHEN a link search passes its time limit THEN the candidate is stored without links with `timeout` and its session is marked read [REQ: a-project-that-could-not-be-searched-is-reported-never-shown-as-no-links, scenario: the-search-is-slow]
+  - Test: `tests/unit/test_threads_links.py::test_the_search_is_slow`
+- [x] AC-24: WHEN two instructions about B were said in A and C THEN `list --about B` prints both with where each was said [REQ: what-was-asked-about-a-project-can-be-listed, scenario: asked-elsewhere]
+  - Test: `tests/unit/test_threads_links.py::test_asked_elsewhere`
+- [x] AC-25: WHEN nothing is about the named project THEN the command says so and exits zero [REQ: what-was-asked-about-a-project-can-be-listed, scenario: a-project-nobody-asked-about]
+  - Test: `tests/unit/test_threads_links.py::test_a_project_nobody_asked_about`
 - [ ] AC-26: WHEN the sample has ten dictated and ten typed instructions with a place THEN `eval --links` prints both counts for each group [REQ: link-quality-is-measured-before-a-technology-is-added, scenario: dictated-and-typed-apart]
-- [ ] AC-27: WHEN a labelled instruction's candidate is `not-searched` THEN it is counted as not searched and in neither hit count [REQ: link-quality-is-measured-before-a-technology-is-added, scenario: a-labelled-instruction-that-was-not-searched]
+- [x] AC-27: WHEN a labelled instruction's candidate is `not-searched` THEN it is counted as not searched and in neither hit count [REQ: link-quality-is-measured-before-a-technology-is-added, scenario: a-labelled-instruction-that-was-not-searched]
+  - Test: `tests/unit/test_threads_eval.py::test_links_classes_are_exclusive_and_keep_the_denominator`
 - [x] AC-28: WHEN a session was read before the instruction pass was on and has not grown THEN it is read once more with it, and not a third time [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: a-session-read-by-the-older-prompt]
 - [x] AC-29: WHEN the instruction pass is on and `threads.find.asks_reader` is not set THEN a project whose rules allow GLM is read by the Sonnet reader [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: a-project-whose-rules-allow-glm]
 - [x] AC-30: WHEN a finished line's proof stands in agent text from before the instruction THEN the instruction is stored as `started-not-finished` [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-proof-from-before-the-instruction]
