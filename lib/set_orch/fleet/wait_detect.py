@@ -262,6 +262,60 @@ def dictation_live(hook_input: Dict[str, Any]) -> bool:
     return True
 
 
+#: B-366: a session past the clear threshold that has just written its handoff is not waiting on
+#: anybody and has no "next step" to be offered: the auto-clear watcher clears it and reloads the
+#: handoff. Measured 2026-12-07: such a turn ("the handoff is up to date, I stop here") was
+#: re-asked as a wait on the user, then posted as a continuation decision, answered by the
+#: auto-answer, and the session was woken in its 414 k context instead of being cleared.
+KEY_CLEAR_FLOOR = "question_relay.clear_floor_tokens"
+DEFAULT_CLEAR_FLOOR = 400000     # the handoff gate's default clear threshold
+HANDOFF_FRESH_S = 1800.0         # a handoff written this recently is this stretch of work's own
+
+
+def _handoff_dir(cwd: str) -> Optional[Path]:
+    """The `.set/handoff` folder of the tree `cwd` is in (a session's cwd may be a subfolder)."""
+    try:
+        here = Path(cwd).resolve()
+    except OSError:
+        return None
+    for folder in (here, *here.parents):
+        candidate = folder / ".set" / "handoff"
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def awaiting_clear(hook_input: Dict[str, Any], get=local_config.get,
+                   wall: Optional[Callable[[], float]] = None) -> Optional[str]:
+    """Why this turn's next step is the automatic clear, or None.
+
+    Two files the handoff tooling keeps per session in the tree's `.set/handoff`, both read as
+    data: `.context-tokens-<session8>` (the statusline's last context size) and
+    `.written-<session8>` (touched when the session's handoff passes the gate). Anything
+    missing, unreadable or old is None: the turn is then judged as before.
+    """
+    raw = get(KEY_CLEAR_FLOOR)
+    try:
+        floor = DEFAULT_CLEAR_FLOOR if raw is None else int(str(raw).strip())
+    except (TypeError, ValueError):
+        floor = DEFAULT_CLEAR_FLOOR
+    sid = qr._safe_id(str(hook_input.get("session_id") or ""))[:8]
+    cwd = str(hook_input.get("cwd") or "")
+    if floor <= 0 or not sid or not cwd:
+        return None
+    folder = _handoff_dir(cwd)
+    if folder is None:
+        return None
+    try:
+        tokens = int(json.loads((folder / f".context-tokens-{sid}").read_text(encoding="utf-8"))["totalInputTokens"])
+        age = (wall or time.time)() - (folder / f".written-{sid}").stat().st_mtime
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if tokens < floor or not (-60.0 <= age <= HANDOFF_FRESH_S):
+        return None
+    return f"context {tokens} >= {floor} and its handoff was written {max(0, int(age))} s ago"
+
+
 def decide(hook_input: Dict[str, Any], *, get=local_config.get,
            classifier: Optional[Classifier] = None,
            env: Optional[Dict[str, str]] = None,
@@ -307,6 +361,11 @@ def decide(hook_input: Dict[str, Any], *, get=local_config.get,
     if dictation_live(hook_input):
         logger.info("wait detect [%s]: a dictation runs in this session; the user is at the terminal", sid)
         _record(hook_input, "SKIPPED", base)
+        return None
+    clear = awaiting_clear(hook_input, get)
+    if clear:
+        logger.info("wait detect [%s]: %s; the auto-clear owns the next step, not a wait on the user", sid, clear)
+        _record(hook_input, "SELF", base)
         return None
     own = own_background_work(hook_input)
     # B-293: a `NEED INPUT:` line is the agent's own declaration that the OWNER is asked — the

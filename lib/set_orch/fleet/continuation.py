@@ -288,6 +288,11 @@ def continue_turn(hook_input: Dict[str, Any], *,
     sid = qr._safe_id(session_id)[:8]
     if not sid:
         return None
+    clear = wd.awaiting_clear(hook_input, get, wall)
+    if clear:
+        # B-366: no "what next?" for a session the auto-clear is about to clear and reload.
+        logger.info("continuation [%s]: %s; the auto-clear owns the next step — nothing posted", sid, clear)
+        return None
     base = base or qr.state_dir()
     armed = wall()
     turn = wd.turn_key(hook_input)
