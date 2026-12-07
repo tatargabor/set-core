@@ -34,8 +34,30 @@
 
 ## 5. Measurement
 
-- [ ] 5.1 Build the labelled set: ten sessions from three projects, at least two dictation-heavy; an independent Sonnet pass lists the open work of each from the full digest; review the lists by hand [REQ: a-candidate-without-an-exact-quote-is-dropped]
-- [ ] 5.2 Run the finder on the same ten; record found, missed, dropped-by-quote and wrong per model in this file [REQ: a-candidate-without-an-exact-quote-is-dropped]
+- [x] 5.1 Build the labelled set: ten sessions from three projects, at least two dictation-heavy; an independent Sonnet pass lists the open work of each from the full digest; review the lists by hand [REQ: a-candidate-without-an-exact-quote-is-dropped]
+  - Measured 2026-12-07. Ten settled, person-driven sessions: this repository (4) and two other projects the deny list does not name (3 each); four of them dictation-heavy (15, 4, 4 and 4 dictated prompts), digests of 9 000 to 46 700 characters, 235 699 in all.
+  - The independent pass: Sonnet, ONE session per call, its own prompt ("list every piece of open work, mark each sure or doubtful, name who it waits on, copy the words it rests on"), through the finder's own reader. Ten calls, 11 to 38 s each. It listed **137 items, 56 of them `sure`**; the quote of 128 is a verbatim substring of the digest.
+  - The hand review found the set incomplete, in the direction that matters for reading the numbers below: ten finder candidates that match no label were checked against their quote and the text that follows it, and none was invented or contradicted there (seven clearly open, three undecidable without re-reading the session). So a "missed" below is measured against a list that itself misses real items; recall against the true open work is lower than these figures, by an amount this measurement cannot give.
+- [x] 5.2 Run the finder on the same ten; record found, missed, dropped-by-quote and wrong per model in this file [REQ: a-candidate-without-an-exact-quote-is-dropped]
+  - Measured 2026-12-07 through the production path (batching, prompt file, reader, parser, admission gate) with storing switched off. A candidate counts as finding a label when their quotes sit within 250 characters of each other in the digest, or when a hand read of the two says they are the same item (the hand read added 8 matches for Sonnet, 3 for GLM).
+
+    | | Sonnet, ten sessions | Sonnet, this repository's four | GLM-5.3, this repository's four |
+    |---|---|---|---|
+    | labels (of them `sure`) | 137 (56) | 50 (13) | 50 (13) |
+    | found | 100 = 73 % | 36 = 72 % | 34 = 68 % |
+    | found among `sure` | 50 = 89 % | 11 of 13 | 10 of 13 |
+    | missed | 37 (6 `sure`) | 14 (2 `sure`) | 16 (3 `sure`) |
+    | candidates kept | 102 | 40 | 30 |
+    | kept and matching no label | 10 | 6 | 5 |
+    | wrong (invented, or shown finished) among those | 0 seen, 3 undecided | 0 | 0 |
+    | dropped by the quote rule | 1 | 1 | 1 |
+    | lines that were no JSON object | 1 | 1 | 0 |
+    | calls, wall time | 5 calls, 132 s | 2 calls, 53 s | 2 calls, 258 s and 898 s |
+
+  - **GLM read this repository's four sessions only.** The other six digests belong to projects whose sessions carry client names; the deny list does not name those projects, so the night run as configured WOULD send them to GLM. Whether it may is the owner's decision and was not taken by running a measurement.
+  - **The quote rule cost one real item.** Both models' dropped candidate was the same `sure` label (a decided change that was never built). Sonnet also returned it once with a verbatim quote, so it was found; GLM's only mention was the paraphrased one, so GLM lost it. Two drops in 134 returned candidates, one per model: the rule is cheap, and what it cost was a real item both times.
+  - **Where recall is weak.** Per session, Sonnet found between 3 of 5 and 12 of 14 — except two: 6 of 14 on a session batched with a 45 000-character digest (three `sure` labels missed, 4 candidates kept), and 5 of 12 on a session where GLM found 9. A long neighbour in the batch is the visible suspect; it was not isolated by a rerun.
+  - **GLM's second call took 898 s against a 900 s timeout** (two digests, 36 000 characters together). A night of such calls is ten hours, and two seconds more would have left both sessions unread. Task 5.3 has to record the per-call wall time; the timeout or the batch size is likely to need changing after it.
 - [ ] 5.3 Run one real night on GLM-allowed projects; record calls, tokens, wall time, unread and dropped counts in this file [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time]
 - [ ] 5.4 The owner reads the candidates for a week on the panel; record his verdict on whether they are worth pushing before `thread-ledger-judge-act` is applied [REQ: candidates-are-shown-apart-until-judged]
 - [x] 5.5 Add `set-threads find` to `.claude/rules/capability-guide.md` and the new settings to the config reference [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time]
