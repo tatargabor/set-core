@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -882,7 +883,60 @@ def _record_roster(agents, owned: Optional[Dict[int, Dict[str, Any]]]) -> None:
         logger.warning("fleet api: roster not recorded (%s); the agent list is unaffected", exc)
 
 
+#: The listing is polled by every open dashboard tab, and one computation is seconds of CPU
+#: on a machine with many projects (measured 2026-12-07: 2.5 s for 152 projects, with no
+#: cache and no limit on how many ran at once; the service sat at 116-163 % CPU and one
+#: answer took 24 s, so the fleet page showed "Looking for agents…" and no question relay).
+#: The ROUTE shares one computation between the callers that arrive while it runs and reuses
+#: its answer for this long. The function below stays uncached: the desk resolver and the
+#: takeover watch call it directly and must read the fleet as it is.
+CONFIG_LISTING_CACHE = "fleet_listing_cache_s"
+DEFAULT_LISTING_CACHE_S = 2.0
+#: How long one project's servable checkouts are reused (`_servable_checkouts`): a
+#: `git worktree list` and a verdict per worktree, per project, was 1.9 s of the 2.5 s.
+CONFIG_CHECKOUTS_CACHE = "fleet_checkouts_cache_s"
+DEFAULT_CHECKOUTS_CACHE_S = 30.0
+
+_listing_lock = threading.Lock()
+_listing_cache: Dict[bool, tuple] = {}
+_checkouts_cache: Dict[str, tuple] = {}
+
+
+def _cache_seconds(key: str, default: float) -> float:
+    """A cache window from local config; unreadable or negative reads as the default, `0` disables."""
+    from .. import local_config
+    raw = local_config.get(key)
+    try:
+        value = default if raw is None else float(str(raw).strip())
+    except (TypeError, ValueError):
+        value = default
+    return value if value >= 0 else default
+
+
 @router.get("/api/fleet/agents")
+def fleet_agents_route(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
+    """The polled listing: one computation at a time, its answer reused for a short window."""
+    key = include_oneshot is True
+    ttl = _cache_seconds(CONFIG_LISTING_CACHE, DEFAULT_LISTING_CACHE_S)
+    if ttl <= 0:
+        return fleet_agents(include_oneshot=key)
+    hit = _listing_cache.get(key)
+    if hit is not None and time.monotonic() - hit[0] < ttl:
+        return hit[1]
+    with _listing_lock:
+        # Whoever waited here gets the answer computed while it waited, not a second run.
+        hit = _listing_cache.get(key)
+        if hit is not None and time.monotonic() - hit[0] < ttl:
+            return hit[1]
+        started = time.monotonic()
+        payload = fleet_agents(include_oneshot=key)
+        done = time.monotonic()
+        _listing_cache[key] = (done, payload)
+        if done - started > 5.0:
+            logger.warning("fleet api: the agent listing took %.1f s to compute", done - started)
+        return payload
+
+
 def fleet_agents(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
     """Every live agent session, grouped by project.
 
@@ -1447,6 +1501,22 @@ def _servable_checkouts(root: str, roots: set) -> List[str]:
     if not root:
         return []
     real = os.path.realpath(root)
+    ttl = _cache_seconds(CONFIG_CHECKOUTS_CACHE, DEFAULT_CHECKOUTS_CACHE_S)
+    if ttl <= 0:
+        return _servable_checkouts_now(real, roots)
+    hit = _checkouts_cache.get(real)
+    now = time.monotonic()
+    if hit is not None and now - hit[0] < ttl:
+        return list(hit[1])
+    found = _servable_checkouts_now(real, roots)
+    if len(_checkouts_cache) > 4096:      # roots that no longer exist must not pile up
+        _checkouts_cache.clear()
+    _checkouts_cache[real] = (now, found)
+    return list(found)
+
+
+def _servable_checkouts_now(real: str, roots: set) -> List[str]:
+    """`_servable_checkouts` without its cache: asks git and the verdict every time."""
     found: List[str] = []
     if _start_location_verdict(real, roots)[0]:
         found.append(real)

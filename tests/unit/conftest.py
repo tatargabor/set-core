@@ -69,6 +69,15 @@ def _desk_autostart_not_read_from_the_machine(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fleet_listing_caches_off(monkeypatch):
+    """Unit tests read the fleet as it is: the listing's two caches are off unless a test turns one on."""
+    from set_orch import local_config
+    monkeypatch.setenv(local_config.env_key("fleet_listing_cache_s"), "0")
+    monkeypatch.setenv(local_config.env_key("fleet_checkouts_cache_s"), "0")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_real_relay_backfill(monkeypatch):
     """No unit test may pull in, or type into, the machine's real open questions.
 

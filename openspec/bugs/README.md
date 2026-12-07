@@ -68,6 +68,28 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-365 — the fleet unit test files hang when they run in one pytest process; each file alone finishes in seconds
+- **state:** open; the test and the order that trigger it are not identified.
+- **reported:** 2026-12-07 by this session, while testing B-363.
+- **measured:** `pytest tests/unit/test_fleet_*.py tests/unit/test_files_api.py` in one process: on the owner's machine the process sat 11 min 23 s in state `S`, 1.6 % CPU, `/proc/<pid>/wchan` = `pipe_read`, with one child, `[systemctl] <defunct>`, the pipes it read held open only by itself (stopped by PID); on the heavy-run host the same command ran into `timeout 420` (exit 124). The same 85 files run one by one under a 90 s limit: every file finished, the slowest in 7 s; 2153 passed, 5 failed (B-364). NOT measured: which test it is, whether the committed code hangs the same way (the run with the files at `HEAD` was done only for the three files with red tests), and what the real `systemctl` call asked the machine to do.
+- **fail direction:** hang, with no result: the suite cannot be run as one command, and a unit test reaches the machine's real service manager.
+- **fixed when:** the test is named (bisect the file list under a timeout), it starts no real `systemctl`, and the glob finishes as one process on this machine and on the host.
+
+### B-364 — five fleet unit tests fail on the committed code
+- **state:** open. Not caused by the listing cache: the failure set is identical with `lib/set_orch/api/fleet.py` and `tests/unit/conftest.py` at `HEAD` and with the change (5 failed, 160 passed in the three files, both ways; `diff` of the `FAILED` lines is empty).
+- **reported:** 2026-12-07 by this session, while testing B-363.
+- **measured:** `tests/unit/test_fleet_api.py::test_a_rename_carries_the_record_and_the_layout` (the rename answer carries an `agent_order` key the test does not expect); `tests/unit/test_fleet_discovery.py::test_a_recorded_origin_outranks_ancestry_and_says_which_it_is`; `tests/unit/test_fleet_owner_provider.py`: `test_a_recovery_resumes_on_the_provider_the_session_was_started_on` (asserts `resume_argv[-4:] == ["--setting", "x", "--model", "glm-4.6"]`), `test_a_start_naming_a_provider_resolves_it_on_the_owner_s_side`, `test_a_start_naming_nothing_does_not_resolve_at_all`. Run on the heavy-run host.
+- **fail direction:** red tests that hide the next real failure in those files.
+- **fixed when:** each of the five is either updated to behaviour that changed on purpose or its code is repaired, and the three files are green.
+
+### B-363 — the dashboard's agent listing is seconds of CPU, was computed once per poll with no limit on how many ran at once, and the service saturated: the fleet page showed "Looking for agents…" and no question relay
+- **state:** closed 2026-12-07, in the commit that adds this entry. The route shares one computation between the polls that arrive while it runs and reuses the answer for `fleet_listing_cache_s` (2 s); a project's servable checkouts are reused for `fleet_checkouts_cache_s` (30 s). The uncached function stays for the desk resolver and the takeover watch. Proof on the live service after a restart: three listings took 2.41 s (cold), 0.33 s, 0.32 s; over a 25 s window with a poll every 4 s the service used 41 % CPU; the fleet page loaded and its Question relay panel listed the 2 waiting questions with their options (looked at in a browser). Tests: `tests/unit/test_fleet_listing_cache.py`, 9 tests, among them six polls arriving during one computation.
+- **reported:** 2026-12-07 by the owner: „nem latom a kerdest a question relay felületen valam inem OK", then „most már 3 düöntéset sem latok".
+- **measured:** `/api/fleet/question-relay` answered in 0.24 s with 2 waiting, and the four forum posts existed on Discord, unarchived; `/api/fleet/agents` took 24.4 s. The service process was at 160 % CPU, 58 min of CPU in 35 min of wall time. A profile of one listing in a separate process: 2.51 s, of which `_servable_checkouts` 1.90 s — 152 projects, 152 `git worktree list` calls, 3935 start-location verdicts (a worktree that is on the bus counts as a project and lists every worktree of its repository again). The page waits for this listing before it draws anything, the header's relay panel included.
+- **the pattern that was WRONG:** the first reading was "the restart of the service at 15:11 broke it". The earlier instances' own totals say otherwise: 09:15-14:02, 147 min of CPU in 287 min (51 %); 14:02-15:11, 80 min in 69 min (116 %). It was saturated before that restart; live agents had grown from 7 to 12 that hour.
+- **fail direction:** absence, silently: the page says discovery has not answered, the relay's waiting questions are not shown, and nothing reports that the listing takes longer than its poll interval.
+- **fixed when:** a listing answers in under 2 s with a dozen agents and 150 projects, and the service's CPU stays under one core while pages poll (done; the route also logs a WARNING when one computation takes over 5 s).
+
 ### B-362 — an answer the auto-answer decider wrote reaches the asking session with no mark of who wrote it, so the session records it as the owner's decision
 - **state:** open.
 - **reported:** 2026-12-07 by the owner („nem latom a kerdest a question relay felületen valam inem OK"), after this session told him a register entry was closed by his decision.
