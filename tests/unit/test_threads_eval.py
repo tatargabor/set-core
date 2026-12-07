@@ -393,6 +393,38 @@ def test_links_classes_are_exclusive_and_keep_the_denominator(tmp_path):
     # own project (no about_project), a9 never returned -> not-found, a6 wrong project
 
 
+def test_links_text_prints_the_counts_of_each_group_apart(tmp_path):
+    """AC-26: ten dictated and ten typed instructions that each name a place; the text
+    output carries the first and among-three counts of each group, and the two groups
+    differ, so a swapped group fails."""
+    kinds = ("dictated", "typed")
+    labels = [label(f"{kind[0]}{i}", f"{kind}{i} alpha beta", kind, False, place("x.md"))
+              for kind in kinds for i in range(10)]
+    w, outs, project = read_with(tmp_path, labels, lines=[])
+    # per group: (first, among three), the rest no hit: dictated 6/3/1, typed 2/5/3
+    plan = {"dictated": (6, 3), "typed": (2, 5)}
+    for kind in kinds:
+        first, among = plan[kind]
+        for i in range(10):
+            if i < first:
+                links = [link("x.md")]
+            elif i < first + among:
+                links = [link("y.md"), link("x.md")]
+            else:
+                links = [link("no.md")]
+            add_record(w, project, f"{kind}{i} alpha beta", about_project="acme-app",
+                       links_state="searched", links=links)
+    outs.clear()
+    assert run(w, "--links") == 0
+    lines = {l.split(":")[0]: l for l in outs if l.startswith(("dictated:", "typed:"))}
+    assert ("group 10 · not found 0 · no record 0 · wrong project 0 · not searched 0 · "
+            "first 6 · among three (not first) 3 · no hit 1 · first or among three 9 of 10"
+            ) in lines["dictated"]
+    assert ("group 10 · not found 0 · no record 0 · wrong project 0 · not searched 0 · "
+            "first 2 · among three (not first) 5 · no hit 3 · first or among three 7 of 10"
+            ) in lines["typed"]
+
+
 def rule_of(tmp_path, count, hits):
     labels = [label(f"d{i}", f"word{i} one two", "dictated", False, place("x.md"))
               for i in range(count)]

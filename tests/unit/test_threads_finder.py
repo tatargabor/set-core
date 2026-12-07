@@ -628,6 +628,37 @@ def test_list_asks_prints_only_what_the_person_said(tmp_path):
     assert "gate" not in "\n".join(outs)
 
 
+@pytest.mark.parametrize("first_days, second_days", [(3, 1), (1, 3)])
+def test_list_asks_prints_two_of_six_newest_said_first(tmp_path, first_days, second_days):
+    """AC-13: four candidates quote the agent, two the person; `list --asks` prints
+    the two, the newer `said_at` first (not insertion order: the times are swapped)."""
+    first, second = "please sand the old oak table", "please wax the pine bookshelf"
+    promises = ["I will order the new varnish soon", "I will check the shelf glue later",
+                "I will email the supplier tonight", "I will book the delivery slot"]
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-o", [
+        r_user(first, first_days), r_assistant_text(promises[0] + ". " + promises[1], first_days),
+        r_user(second, second_days),
+        r_assistant_text(promises[2] + ". " + promises[3], second_days),
+        r_user("thanks, that is all", second_days), r_assistant_text("noted", second_days)])
+    cands = [cand("sess-o", first, title="first ask"), cand("sess-o", second, title="second ask")]
+    cands += [cand("sess-o", q, title=f"promise {i}") for i, q in enumerate(promises)]
+    stub = StubReader(handler=lambda _k, _p, _i: answer(*cands))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}], reader=stub)
+    assert tcli.main(["find"], w) == 0
+    del outs[:]
+    assert tcli.main(["list", "--asks"], w) == 0
+    joined = "\n".join(outs)
+    assert "2 candidate(s) that quote the person" in joined
+    assert joined.count("said: person") == 2 and "said: agent" not in joined
+    assert "promise" not in joined
+    newer, older = ("first ask", "second ask") if first_days < second_days \
+        else ("second ask", "first ask")
+    assert joined.index(newer) < joined.index(older)
+
+
 def test_a_record_from_before_gets_said_by_on_the_next_run(tmp_path):
     """AC-5 and the backfill: a record stored without the field gets it by script on
     the next run (no model call for it), and reads `unknown` once its transcript is
@@ -776,6 +807,85 @@ def test_three_instructions_one_of_them_finished(tmp_path):
     assert "One PERSON line can hold several" in stub.calls[0][1]      # the new prompt
     counts = tfinder.load_cursor(w.state_dir)["last_run"]["total"]["asks"]["glm"]
     assert counts == {"listed": 3, "finished": 1, "open": 2, "unproven": 0, "dropped": 0}
+
+
+def test_three_instructions_in_a_dictation_one_of_them_finished(tmp_path):
+    """AC-6 (dictation): the same scenario with the three instructions dictated — two
+    candidates quoting the dictation as `person-dictated`, the finished one accepted."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    call = {"type": "assistant", "timestamp": _ts(2), "message": {
+        "role": "assistant", "content": [{"type": "tool_use", "id": "d1", "name": "Bash",
+                                          "input": {"command": "set-copilot stop --print"}}]}}
+    spoken = r_tool_result(THREE_ASKS, 2, tool_id="d1")
+    write_session(sessions, project, "sess-i", [
+        r_user("good morning, shall we start", 2), r_assistant_text("yes", 2), call, spoken,
+        r_commit(COMMIT_SUBJECT, 2), r_assistant_text("The fence is painted and committed.", 2),
+        r_user("good, thank you for today", 2), r_assistant_text("noted", 2)])
+    stub = StubReader(handler=lambda _k, _p, _i: answer(
+        FINISHED_FENCE,
+        cand("sess-i", "fix the squeaky garden door hinge", title="door hinge"),
+        cand("sess-i", "order new brass screws online", title="brass screws")))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         get=Store({"threads.find.asks": "on",
+                                    "threads.find.asks_reader": "project"}), reader=stub)
+    assert tcli.main(["find"], w) == 0
+    records = list(candidates_of(w, project).values())
+    assert sorted(r["title"] for r in records) == ["brass screws", "door hinge"]
+    assert {r["said_by"] for r in records} == {"person-dictated"}
+    assert all(r["quote"] in THREE_ASKS for r in records)
+    assert "listed 3 · finished 1 · open 2" in "\n".join(outs)
+
+
+def test_an_instruction_never_referred_to_again_is_stored_never_started(tmp_path):
+    """AC-7: the agent never mentions the screws again; the stored record carries the
+    state word `never-started` and the person's own line as its quote."""
+    w, _outs, project, _stub = instructions_world(tmp_path, [
+        cand("sess-i", "order new brass screws online", title="brass screws",
+             state="never-started")])
+    assert tcli.main(["find"], w) == 0
+    (record,) = candidates_of(w, project).values()
+    assert record["state_word"] == "never-started"
+    assert record["quote"] == "order new brass screws online"
+    assert record["quote"] in THREE_ASKS and "screws" not in COMMIT_SUBJECT
+    assert record["said_by"] == "person"
+
+
+def test_the_summary_counts_instructions_across_two_sessions(tmp_path):
+    """AC-10: two sessions hold five instructions, three finished with proof — the
+    summary line reads listed 5, finished 3, open 2, and the cursor's totals agree."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    second_asks = "please clean the old gutter this week, and also water the tomato plants daily"
+    write_session(sessions, project, "sess-a", [
+        r_user(THREE_ASKS, 2), r_commit(COMMIT_SUBJECT, 2),
+        r_commit("the squeaky garden door hinge is oiled", 2),
+        r_assistant_text("Fence and hinge are done.", 2),
+        r_user("good, thank you for today", 2), r_assistant_text("noted", 2)])
+    write_session(sessions, project, "sess-b", [
+        r_user(second_asks, 2), r_commit("the old gutter is clean now", 2),
+        r_assistant_text("The gutter is clean.", 2),
+        r_user("good, thank you for today", 2), r_assistant_text("noted", 2)])
+    stub = StubReader(handler=lambda _k, _p, _i: answer(
+        FINISHED_FENCE | {"session": "sess-a"},
+        {"session": "sess-a", "ask": "fix the squeaky garden door hinge",
+         "done": "the squeaky garden door hinge is oiled"},
+        cand("sess-a", "order new brass screws online", title="brass screws"),
+        {"session": "sess-b", "ask": "please clean the old gutter this week",
+         "done": "the old gutter is clean now"},
+        cand("sess-b", "water the tomato plants daily", title="tomato plants")))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         get=Store({"threads.find.asks": "on",
+                                    "threads.find.asks_reader": "project"}), reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert len(stub.calls) == 1                       # both sessions, one batch
+    assert "listed 5 · finished 3 · open 2 · unproven finishes 0 · dropped 0" \
+        in "\n".join(outs)
+    counts = tfinder.load_cursor(w.state_dir)["last_run"]["total"]["asks"]["glm"]
+    assert counts == {"listed": 5, "finished": 3, "open": 2, "unproven": 0, "dropped": 0}
+    assert len(candidates_of(w, project)) == 2
 
 
 def test_a_session_with_only_a_finished_line_is_read(tmp_path):

@@ -97,18 +97,22 @@
   - Test: `tests/unit/test_threads_finder.py::test_a_stored_candidate_says_who_said_its_quote`
 - [x] AC-5: WHEN a candidate has no `said_by` and its transcript is gone THEN it reads `unknown` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-candidate-from-before-and-its-transcript-is-gone]
   - Test: `tests/unit/test_threads_finder.py::test_a_record_from_before_gets_said_by_on_the_next_run`
-- [ ] AC-6: WHEN a dictation asks for three things and one has a commit THEN two candidates quote the dictation, one finished line is accepted, two threads are stored [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: a-dictation-with-three-instructions-one-of-them-done]
-- [ ] AC-7: WHEN an instruction is never referred to again THEN it is a `never-started` candidate quoting the person's line [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: an-instruction-the-agent-never-mentioned-again]
+- [x] AC-6: WHEN a dictation asks for three things and one has a commit THEN two candidates quote the dictation, one finished line is accepted, two threads are stored [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: a-dictation-with-three-instructions-one-of-them-done]
+  - Test: `tests/unit/test_threads_finder.py::test_three_instructions_in_a_dictation_one_of_them_finished`; `tests/unit/test_threads_finder.py::test_three_instructions_one_of_them_finished`
+- [x] AC-7: WHEN an instruction is never referred to again THEN it is a `never-started` candidate quoting the person's line [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: an-instruction-the-agent-never-mentioned-again]
+  - Test: `tests/unit/test_threads_finder.py::test_an_instruction_never_referred_to_again_is_stored_never_started`
 - [x] AC-8: WHEN a finished line's proof differs from the digest by one word THEN the instruction is stored as `started-not-finished` and the unproven count rises [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-finish-with-a-paraphrased-proof]
   - Test: `tests/unit/test_threads_finder.py::test_a_finish_with_a_paraphrased_proof_is_stored_as_open`
 - [x] AC-9: WHEN a finished line's instruction quote stands only in agent text THEN it is dropped and counted [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-finish-for-words-the-person-did-not-say]
   - Test: `tests/unit/test_threads_finder.py::test_a_finish_for_words_the_person_did_not_say_is_dropped`
-- [ ] AC-10: WHEN two sessions hold five instructions, three finished with proof THEN the summary reads five listed, three finished, two open [REQ: the-run-summary-counts-instructions, scenario: a-run-over-two-sessions]
+- [x] AC-10: WHEN two sessions hold five instructions, three finished with proof THEN the summary reads five listed, three finished, two open [REQ: the-run-summary-counts-instructions, scenario: a-run-over-two-sessions]
+  - Test: `tests/unit/test_threads_finder.py::test_the_summary_counts_instructions_across_two_sessions`
 - [x] AC-11: WHEN a short prompt stands in the middle of an over-long session THEN it is in the digest whole [REQ: a-shortened-digest-keeps-the-persons-words, scenario: a-long-session-with-a-short-instruction-in-the-middle]
   - Test: `tests/unit/test_threads_digest.py::test_a_short_prompt_in_the_middle_of_a_long_session_is_kept_whole`
 - [x] AC-12: WHEN one dictation is longer than the digest THEN the digest has its beginning and a marker, and the summary counts one session with a cut line [REQ: a-shortened-digest-keeps-the-persons-words, scenario: a-dictation-longer-than-the-digest]
   - Test: `tests/unit/test_threads_digest.py::test_a_dictation_longer_than_the_whole_digest_carries_its_beginning_and_a_marker`; `tests/unit/test_threads_finder.py::test_the_cursor_and_the_summary_count_a_session_with_a_cut_person_line`
-- [ ] AC-13: WHEN four candidates quote the agent and two the person THEN `list --asks` prints the two, newer first [REQ: the-persons-open-instructions-can-be-listed-apart, scenario: asks-only]
+- [x] AC-13: WHEN four candidates quote the agent and two the person THEN `list --asks` prints the two, newer first [REQ: the-persons-open-instructions-can-be-listed-apart, scenario: asks-only]
+  - Test: `tests/unit/test_threads_finder.py::test_list_asks_prints_two_of_six_newest_said_first`
 - [x] AC-14: WHEN the owner runs `set-threads list` THEN no candidate is printed [REQ: the-persons-open-instructions-can-be-listed-apart, scenario: the-default-list-is-unchanged]
   - Test: `tests/unit/test_threads_finder.py::test_list_asks_prints_only_what_the_person_said`; `tests/unit/test_threads_finder.py::test_storing_candidates_leaves_the_header_count_and_default_list_unchanged`
 - [x] AC-15: WHEN a labelled session has four instructions and three are covered THEN `eval` prints four labelled, three found, one missed by its label id [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine, scenario: one-missed-instruction]
@@ -133,7 +137,8 @@
   - Test: `tests/unit/test_threads_links.py::test_asked_elsewhere`
 - [x] AC-25: WHEN nothing is about the named project THEN the command says so and exits zero [REQ: what-was-asked-about-a-project-can-be-listed, scenario: a-project-nobody-asked-about]
   - Test: `tests/unit/test_threads_links.py::test_a_project_nobody_asked_about`
-- [ ] AC-26: WHEN the sample has ten dictated and ten typed instructions with a place THEN `eval --links` prints both counts for each group [REQ: link-quality-is-measured-before-a-technology-is-added, scenario: dictated-and-typed-apart]
+- [x] AC-26: WHEN the sample has ten dictated and ten typed instructions with a place THEN `eval --links` prints both counts for each group [REQ: link-quality-is-measured-before-a-technology-is-added, scenario: dictated-and-typed-apart]
+  - Test: `tests/unit/test_threads_eval.py::test_links_text_prints_the_counts_of_each_group_apart`
 - [x] AC-27: WHEN a labelled instruction's candidate is `not-searched` THEN it is counted as not searched and in neither hit count [REQ: link-quality-is-measured-before-a-technology-is-added, scenario: a-labelled-instruction-that-was-not-searched]
   - Test: `tests/unit/test_threads_eval.py::test_links_classes_are_exclusive_and_keep_the_denominator`
 - [x] AC-28: WHEN a session was read before the instruction pass was on and has not grown THEN it is read once more with it, and not a third time [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: a-session-read-by-the-older-prompt]
