@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-355 — 5 of 18 deployed copies of the model-routing rule still send hard fixes and the coordinating session to Opus, a day after the no-Opus decision
+- **state:** open.
+- **reported:** 2026-12-07 by a peer session over the bus, as "set-core's deployed rule still routes to opus and allows opus for verdicts". Checked before entering: the template is clean, the stale thing is the deployed copy.
+- **measured:** over the project registry, `grep -E '^\|.*\| *`opus`'` on each `.claude/rules/set-model-routing.md`: 18 projects have the file, 5 have a table row whose model is `opus` (in the reporter's tree: line 13, "a hard or cross-cutting fix, design, the session that coordinates"). The same pattern on `templates/core/rules/model-routing.md`: 0.
+- **fail direction:** act, against a stated decision: a session in one of the five trees that follows its own rule picks the one model the owner cannot reset.
+- **fixed when:** the same grep over the registry prints 0 of N. The repair is a re-deploy of the rule (`set-project init`, `--dry-run` first) in the five trees, which writes into other projects and is the owner's call; a running session keeps the old text until the rule-refresh hook delivers the new one.
+
 ### B-354 — long-running `general-purpose` subagents start at about 83 k tokens and grow to 400-500 k: 36 runs that grew past 200 k are 63 % of a day's subagent spend
 - **state:** open, first measure shipped 2026-12-07: the read-run hook tells a subagent whose own context reaches `read_run.agent_bound_tokens` (200000) to finish its step and return a report (change `read-run-nudge`, tasks 5.1-5.4; live-proved with a lowered bound). A notice is an instruction, not a constraint: task 5.5 measures whether the grown runs fell.
 - **reported:** 2026-12-07 by this session, while answering the owner's question about the 09:00 bar of the fleet's token chart („ez nagyon gáz").
