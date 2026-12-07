@@ -1,6 +1,8 @@
 ## 1. Measure first
 
-- [ ] 1.1 After the first run over every project, count the stored candidates by where their quote stands (person, dictation, agent, header), per reader, with the script from the design's context; record the figures here as the baseline [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+- [x] 1.1 After the first run over every project, count the stored candidates by where their quote stands (person, dictation, agent, header), per reader, with the script from the design's context; record the figures here as the baseline [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+  - Measured 2026-12-07 after the first run over every project (40 calls, 343 sessions read, 224 left by the budget), with the backfill of 2.3 and the old prompt: 1 179 candidates in 28 projects — **agent 1 108, person 49, dictation 16, header 6, unknown 0**. So 65 of 1 179 (5.5 %) quote the person; their state words: never-started 32, started-not-finished 21, waiting-on-person 6, deferred-on-purpose 4, handed-to-another-agent 2. Nine projects have no person-said candidate at all. Not split per reader: the record keeps the model of the last run that saw it, so the split is taken in 3.5, where both readers read the same sessions.
+  - This is the baseline group 3 has to move: the same sessions, read with the new prompt, should return more person-said lines, and the labelled sample (group 8) says how many there are to find.
 - [ ] 1.2 Over the sessions `find --dry-run` plans, count the digests that reach `threads.find.digest_chars`, and in them the person's lines left out or cut by the per-line caps; record the figures and say whether the default size changes [REQ: a-shortened-digest-keeps-the-persons-words]
 
 ## 2. Who said it
