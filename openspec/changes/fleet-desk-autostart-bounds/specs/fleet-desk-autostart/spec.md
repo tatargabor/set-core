@@ -11,6 +11,14 @@ The framework SHALL read local config `fleet_desk_autostart` on every decision a
 - **WHEN** the key holds `onn`
 - **THEN** the mode is `bounded`, not `on`
 
+#### Scenario: the machine config file is damaged
+- **WHEN** the machine config file exists but cannot be read as a JSON object, and no value for the mode was read from the environment
+- **THEN** the mode is `off`, the cap reads as 0, and a refused request names the file as the reason
+
+#### Scenario: the machine config file does not exist
+- **WHEN** there is no machine config file
+- **THEN** the mode is `bounded` with the default cap
+
 #### Scenario: a live desk in any mode
 - **WHEN** the project has a live desk and the mode is `off` or `bounded` with the cap reached
 - **THEN** the request resolves to that desk and nothing is started

@@ -40,7 +40,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict
 
 from ..fleet import discover_agents, discover_projects, read_state
@@ -82,7 +83,41 @@ from ..project_status import resolve_status_config as _status_config
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+#: Bumped by every request on this router that is not a read. The polled listing keeps the
+#: number it STARTED under and is not reused once the number moved: an answer computed before
+#: a start, a stop or a rename must not be served after it (review of 3230e3e1, 2026-12-07).
+_listing_generation = 0
+_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+
+def _fleet_changed() -> None:
+    global _listing_generation
+    _listing_generation += 1
+
+
+class _ChangeNotingRoute(APIRoute):
+    """Marks the fleet as changed before AND after a request that is not a read.
+
+    Before, so a listing that starts while the handler runs is not reused afterwards; after and
+    before the response leaves, so the caller's own next poll cannot be answered from the past.
+    """
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def noting(request: Request):
+            if request.method in _SAFE_METHODS:
+                return await handler(request)
+            _fleet_changed()
+            try:
+                return await handler(request)
+            finally:
+                _fleet_changed()
+
+        return noting
+
+
+router = APIRouter(route_class=_ChangeNotingRoute)
 
 
 def _owned_by_pid() -> Optional[Dict[int, Dict[str, Any]]]:
@@ -913,28 +948,53 @@ def _cache_seconds(key: str, default: float) -> float:
     return value if value >= 0 else default
 
 
+#: How long a poll waits for a computation that is running before it stops waiting. A
+#: computation that hangs must not take every worker thread with it.
+LISTING_LOCK_WAIT_S = 20.0
+
+
+def _listing_hit(key: bool, ttl: float) -> Optional[Dict[str, Any]]:
+    """The stored answer, if it is inside the window and nothing changed the fleet since it started."""
+    hit = _listing_cache.get(key)
+    if hit is None or hit[1] != _listing_generation or time.monotonic() - hit[0] >= ttl:
+        return None
+    return hit[2]
+
+
 @router.get("/api/fleet/agents")
-def fleet_agents_route(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
-    """The polled listing: one computation at a time, its answer reused for a short window."""
+def fleet_agents_route(include_oneshot: bool = Query(False), fresh: bool = Query(False)) -> Dict[str, Any]:
+    """The polled listing: one computation at a time, its answer reused for a short window.
+
+    `fresh=1` computes now and waits for nobody: for a caller that ACTS on the answer (the idle
+    close stops agents by it), where a two-second-old "idle" is the wrong side to err on.
+    """
     key = include_oneshot is True
     ttl = _cache_seconds(CONFIG_LISTING_CACHE, DEFAULT_LISTING_CACHE_S)
-    if ttl <= 0:
+    if ttl <= 0 or fresh is True:
         return fleet_agents(include_oneshot=key)
-    hit = _listing_cache.get(key)
-    if hit is not None and time.monotonic() - hit[0] < ttl:
-        return hit[1]
-    with _listing_lock:
+    hit = _listing_hit(key, ttl)
+    if hit is not None:
+        return hit
+    if not _listing_lock.acquire(timeout=LISTING_LOCK_WAIT_S):
+        last = _listing_cache.get(key)
+        logger.warning("fleet api: the agent listing has been computing for over %.0f s; answering %s",
+                       LISTING_LOCK_WAIT_S, "with the last listing" if last is not None else "with a second computation")
+        return last[2] if last is not None else fleet_agents(include_oneshot=key)
+    try:
         # Whoever waited here gets the answer computed while it waited, not a second run.
-        hit = _listing_cache.get(key)
-        if hit is not None and time.monotonic() - hit[0] < ttl:
-            return hit[1]
+        hit = _listing_hit(key, ttl)
+        if hit is not None:
+            return hit
+        generation = _listing_generation
         started = time.monotonic()
         payload = fleet_agents(include_oneshot=key)
         done = time.monotonic()
-        _listing_cache[key] = (done, payload)
+        _listing_cache[key] = (done, generation, payload)
         if done - started > 5.0:
             logger.warning("fleet api: the agent listing took %.1f s to compute", done - started)
         return payload
+    finally:
+        _listing_lock.release()
 
 
 def fleet_agents(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
@@ -1503,20 +1563,28 @@ def _servable_checkouts(root: str, roots: set) -> List[str]:
     real = os.path.realpath(root)
     ttl = _cache_seconds(CONFIG_CHECKOUTS_CACHE, DEFAULT_CHECKOUTS_CACHE_S)
     if ttl <= 0:
-        return _servable_checkouts_now(real, roots)
+        return _servable_checkouts_read(real, roots)[0]
     hit = _checkouts_cache.get(real)
     now = time.monotonic()
     if hit is not None and now - hit[0] < ttl:
         return list(hit[1])
-    found = _servable_checkouts_now(real, roots)
-    if len(_checkouts_cache) > 4096:      # roots that no longer exist must not pile up
-        _checkouts_cache.clear()
-    _checkouts_cache[real] = (now, found)
-    return list(found)
+    found, complete = _servable_checkouts_read(real, roots)
+    if complete:
+        # Keyed on the root alone: `roots` is the registry's set and is the same for every
+        # caller of one listing, so a de-registered project stays listed for up to the window.
+        if len(_checkouts_cache) > 4096:      # roots that no longer exist must not pile up
+            _checkouts_cache.clear()
+        _checkouts_cache[real] = (now, list(found))
+    return found
 
 
-def _servable_checkouts_now(real: str, roots: set) -> List[str]:
-    """`_servable_checkouts` without its cache: asks git and the verdict every time."""
+def _servable_checkouts_read(real: str, roots: set) -> tuple:
+    """`_servable_checkouts` without its cache: `(checkouts, complete)`.
+
+    `complete` is False when git could not be asked, or answered nothing for a directory that IS
+    a repository (a timeout reads as an empty listing). Such an answer is returned and never
+    kept: on a saturated machine it would hide a project's worktrees for the whole window.
+    """
     found: List[str] = []
     if _start_location_verdict(real, roots)[0]:
         found.append(real)
@@ -1524,7 +1592,8 @@ def _servable_checkouts_now(real: str, roots: set) -> List[str]:
         locations = list_worktree_locations(Path(real))
     except Exception as exc:                      # never lose a project for it
         logger.warning("fleet api: worktrees unreadable for %s: %s", real, type(exc).__name__)
-        return found
+        return found, False
+    complete = bool(locations) or not os.path.exists(os.path.join(real, ".git"))
     for location in locations:
         candidate = os.path.realpath(location.get("path") or "")
         if not candidate or candidate in found:
@@ -1533,7 +1602,7 @@ def _servable_checkouts_now(real: str, roots: set) -> List[str]:
         # verdict is asked to DECIDE rather than to look anything up again.
         if _start_location_verdict(candidate, roots, real, locations)[0]:
             found.append(candidate)
-    return found
+    return found, complete
 
 
 @router.get("/api/fleet/projects/{name}/worktrees")

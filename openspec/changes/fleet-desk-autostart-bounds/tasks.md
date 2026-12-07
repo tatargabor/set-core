@@ -21,4 +21,5 @@
 - [x] 4.2 `autostart-off` and `autostart-cap` are stored on the engagement as themselves, not as `start-refused`
 - [x] 4.3 The unit tests pin the cap; the "declared mandates do not count" test creates declared desks and fails without the source filter
 - [x] 4.4 The role rule and the held request's bus marker no longer say a batch is handed over "once a day": in the bounded mode it waits for a live desk
-- [ ] 4.5 Open findings of the same review: B-357 (damaged config; open, the owner's call — a line here said he had closed it, but the answer was the auto-answer decider's, see B-362), B-358 (a start that may have happened), B-359 (batched requests and the asker's bound), B-360 (the watchdog's retry), B-361 (a read-run test)
+- [x] 4.6 B-357: a machine config file that cannot be read means `off` and a cap of 0, the refusal names the file (the owner's own answer, 2026-12-07 16:22: „javitsd meg"); spec scenarios, three tests, one mutation
+- [ ] 4.5 Open findings of the same review: B-358 (a start that may have happened), B-359 (batched requests and the asker's bound), B-360 (the watchdog's retry), B-361 (a read-run test)

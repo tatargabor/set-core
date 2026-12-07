@@ -150,7 +150,8 @@ def run(base_url: str = DEFAULT_BASE_URL, *, threshold_s: float, dry_run: bool =
     """Read the listing, close what qualifies, record each close. Raises if the listing is unreachable."""
     now = time.time() if now is None else now
     base = base_url.rstrip("/")
-    listing = http("GET", f"{base}/api/fleet/agents")
+    # `fresh=1`: the listing decides which agents are STOPPED, so it is never a reused answer.
+    listing = http("GET", f"{base}/api/fleet/agents?fresh=1")
     groups = select(listed_agents(listing or {}), threshold_s)
 
     closed: List[Dict[str, Any]] = []

@@ -141,15 +141,28 @@ def autostart_mode() -> str:
     """`off`, `on` or `bounded`, from local config, read every call.
 
     Unset is `bounded`, and so is a value that is none of the known words: a typo must not
-    restore the unbounded behaviour.
+    restore the unbounded behaviour. A machine config file that exists and cannot be read is
+    `off` (B-357, the owner's decision 2026-12-07): a damaged file read as "unset" turned an
+    `off` he had written into `bounded` without a word.
     """
     raw = local_config.get(CONFIG_AUTOSTART)
+    if raw is None and config_damaged():
+        return AUTOSTART_OFF
     word = "" if raw is None else str(raw).strip().lower()
     if word in _AUTOSTART_OFF:
         return AUTOSTART_OFF
     if word in _AUTOSTART_ON:
         return AUTOSTART_ON
     return AUTOSTART_BOUNDED
+
+
+def config_damaged() -> bool:
+    """True when the machine config file exists but cannot be read as a JSON object."""
+    try:
+        return local_config.machine_file_state() == "unreadable"
+    except Exception:  # noqa: BLE001 — a state that cannot be measured is not a reason to start
+        logger.warning("fleet desk: the machine config file's state could not be read; treated as damaged")
+        return True
 
 
 def autostart_enabled() -> bool:
@@ -165,6 +178,8 @@ def takeover_may_start() -> bool:
 def autostart_max_per_hour() -> int:
     """The machine-wide cap of the bounded mode. Unreadable reads as the default; never negative."""
     raw = local_config.get(CONFIG_AUTOSTART_MAX)
+    if raw is None and config_damaged():
+        return 0          # a cap of 0 written in a damaged file must not read as the default
     try:
         value = DEFAULT_AUTOSTART_MAX if raw is None else int(str(raw).strip())
     except (TypeError, ValueError):
@@ -381,6 +396,13 @@ class DeskResolver:
             return self._wait_for_seat(project, started=False)
 
         mode = autostart_mode()
+        if mode == AUTOSTART_OFF and local_config.get(CONFIG_AUTOSTART) is None and config_damaged():
+            raise DeskRefused(
+                "autostart-off",
+                f"{project} has no live desk, and the machine config file ({local_config.machine_file()}) "
+                "cannot be read, so automatic desk starts are off until it is repaired: the setting that "
+                "decides them is in that file. Nothing was started and the request was not delivered. "
+                "Do not retry and do not start a session there yourself: tell the owner the file is damaged.")
         if mode == AUTOSTART_OFF:
             raise DeskRefused(
                 "autostart-off",

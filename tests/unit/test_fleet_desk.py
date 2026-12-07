@@ -277,9 +277,42 @@ def _started_desks(world, n):
 def test_the_mode_is_bounded_unless_a_known_word_says_otherwise(monkeypatch, value, mode):
     monkeypatch.delenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART), raising=False)
     monkeypatch.setattr(desk_mod.local_config, "get", lambda k: value)
+    monkeypatch.setattr(desk_mod.local_config, "machine_file_state", lambda: "ok")
     assert desk_mod.autostart_mode() == mode
     assert desk_mod.takeover_may_start() is (mode == "on")
     assert desk_mod.autostart_enabled() is (mode != "off")
+
+
+@pytest.mark.parametrize("state, mode, cap", [("unreadable", "off", 0), ("absent", "bounded", 3), ("ok", "bounded", 3)])
+def test_a_damaged_config_file_means_off_and_a_missing_one_means_the_default(monkeypatch, state, mode, cap):
+    """B-357: an unreadable file read as "unset", so an `off` written in it became `bounded`."""
+    for key in (desk_mod.CONFIG_AUTOSTART, desk_mod.CONFIG_AUTOSTART_MAX):
+        monkeypatch.delenv(desk_mod.local_config.env_key(key), raising=False)
+    monkeypatch.setattr(desk_mod.local_config, "get", lambda k: None)
+    monkeypatch.setattr(desk_mod.local_config, "machine_file_state", lambda: state)
+    assert desk_mod.autostart_mode() == mode
+    assert desk_mod.autostart_max_per_hour() == cap
+    assert desk_mod.takeover_may_start() is False
+
+
+def test_a_value_that_was_read_outranks_a_damaged_file(monkeypatch):
+    """The environment is read before the file: a mode that WAS read is not overruled by the file's state."""
+    monkeypatch.setattr(desk_mod.local_config, "machine_file_state", lambda: "unreadable")
+    monkeypatch.setenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART), "bounded")
+    monkeypatch.setenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART_MAX), "2")
+    assert desk_mod.autostart_mode() == "bounded" and desk_mod.autostart_max_per_hour() == 2
+
+
+def test_with_a_damaged_config_file_no_desk_starts_and_the_refusal_names_the_file(world, monkeypatch):
+    for key in (desk_mod.CONFIG_AUTOSTART, desk_mod.CONFIG_AUTOSTART_MAX):
+        monkeypatch.delenv(desk_mod.local_config.env_key(key), raising=False)
+    monkeypatch.setattr(desk_mod.local_config, "machine_file_state", lambda: "unreadable")
+    monkeypatch.setattr(desk_mod.local_config, "_read_value", lambda path, key: None)
+    with pytest.raises(DeskRefused) as err:
+        world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert err.value.reason == "autostart-off"
+    assert "config.json" in err.value.detail and "cannot be read" in err.value.detail
+    assert world.starts == [] and world.mandates.all() == {}
 
 
 def test_bounded_a_request_made_now_starts_a_desk_below_the_cap(world, monkeypatch):
