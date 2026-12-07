@@ -1,0 +1,85 @@
+## 1. Measure first
+
+- [ ] 1.1 After the first run over every project, count the stored candidates by where their quote stands (person, dictation, agent, header), per reader, with the script from the design's context; record the figures here as the baseline [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+- [ ] 1.2 Over the sessions `find --dry-run` plans, count the digests that reach `threads.find.digest_chars`, and in them the person's lines left out or cut by the per-line caps; record the figures and say whether the default size changes [REQ: a-shortened-digest-keeps-the-persons-words]
+
+## 2. Who said it
+
+- [ ] 2.1 `digest.py`: return the start offset, label and time of every digest line next to the text [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+- [ ] 2.2 `finder.py`: at store time locate the quote with the quote rule's own match, write `said_by` and `said_at`; never read them from the answer [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+- [ ] 2.3 Backfill: a stored candidate without `said_by` gets it when its session's digest is built in a run; `unknown` while the transcript is gone [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+- [ ] 2.4 Tests: typed, dictated, agent, header, a quote that starts in one line and ends in the next, an answer that names the wrong speaker, a missing transcript [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+
+## 3. The person's instructions, one by one
+
+- [ ] 3.1 `finder_prompt.txt`: start from the person's lines, one line per separate instruction, the finished line with its two quotes; keep the candidate keys as they are [REQ: every-separate-instruction-of-the-person-gets-an-answer]
+- [ ] 3.2 `parse_answer` and the gate: accept a finished line only with the instruction quote in a person's line and the proof quote in the digest; an unproven finish becomes a `started-not-finished` candidate; a finish for words the person did not say is dropped and counted [REQ: a-finished-claim-needs-a-quote-that-shows-it]
+- [ ] 3.3 The run summary and the run record: instructions listed, finished, open, unproven finishes, dropped, in all and per reader; counts only [REQ: the-run-summary-counts-instructions]
+- [ ] 3.4 Tests with a stubbed reader: a dictation with three instructions and one commit, an instruction never mentioned again, a paraphrased proof, a finish quoting agent text, the summary counts [REQ: every-separate-instruction-of-the-person-gets-an-answer]
+- [ ] 3.5 Read the same real sessions with the old and the new prompt on both readers (GLM at low effort, Sonnet); record candidates stored, dropped, lines that were no object and wall time for each; set the default of `threads.find.asks` from it [REQ: every-separate-instruction-of-the-person-gets-an-answer]
+
+## 4. A shortened digest
+
+- [ ] 4.1 `digest.py`: leave out agent closing texts first, from the middle outward; cut a person's line only when the person's lines alone exceed the budget; the `[cut: N characters]` marker at every cut, the per-line caps included [REQ: a-shortened-digest-keeps-the-persons-words]
+- [ ] 4.2 The gate refuses a quote that includes a marker; the read record and the summary count sessions with a cut person line [REQ: a-shortened-digest-keeps-the-persons-words]
+- [ ] 4.3 Tests: a short prompt in the middle of a long session, a dictation longer than the digest, a quote across a marker [REQ: a-shortened-digest-keeps-the-persons-words]
+
+## 5. What a thread is about
+
+- [ ] 5.1 `links.py`: `about_project` by whole-word match of registry names and of `threads.links.aliases`, without diacritics and case, the alias suffix rule from design D4; several names kept in order [REQ: the-project-a-thread-is-about-is-named-by-script]
+- [ ] 5.2 `set-threads status` reports an alias that names no registered project; such an alias matches nothing [REQ: the-project-a-thread-is-about-is-named-by-script]
+- [ ] 5.3 `links.py`: search the title and quote in the target project's own index through the knowledge search, index as it stands, a time limit per search and one bound per run; specification and change sections first; three links as project, kind, path, heading [REQ: a-thread-is-linked-to-places-in-the-projects-own-knowledge-index]
+- [ ] 5.4 The links state: `searched`, or `not-searched` with a reason word (`no-index`, `no-checkout`, `failed`, `timeout`, `budget`); searched again on a later run; counted per reason in the summary; never a reason to leave a session unread [REQ: a-project-that-could-not-be-searched-is-reported-never-shown-as-no-links]
+- [ ] 5.5 Tests with a fixture project and index: another project by alias, no project named, a common word that is part of a name, a capability match, no match, no index, a slow search [REQ: the-project-a-thread-is-about-is-named-by-script]
+
+## 6. Views
+
+- [ ] 6.1 `set-threads list --asks`: person-said candidates and threads, newest `said_at` first, by project, with `likely about`; `list` and `list --candidates` unchanged [REQ: the-persons-open-instructions-can-be-listed-apart]
+- [ ] 6.2 `set-threads list --about <project>[:<capability>]` over every project's ledger, grouped by first link, naming the project each was said in [REQ: what-was-asked-about-a-project-can-be-listed]
+- [ ] 6.3 `fleet_threads.py` and `view.py`: `said_by`, `said_at`, `about_project`, links and links state in the candidates data [REQ: the-persons-open-instructions-can-be-listed-apart]
+- [ ] 6.4 `web/`: the candidates block marks the person's instructions and shows what each is likely about; unit tests updated, `pnpm build`, and a look at the rendered panel [REQ: the-persons-open-instructions-can-be-listed-apart]
+- [ ] 6.5 Tests for 6.1 to 6.3, including that the default list prints no candidate [REQ: the-persons-open-instructions-can-be-listed-apart]
+
+## 7. The sample and `eval`
+
+- [ ] 7.1 The sample file's shape and its reader in the machine's state directory; a missing or malformed file is reported, never read as empty [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
+- [ ] 7.2 `set-threads eval`: labelled, found, missed, returned but not labelled, per session and in all, apart for typed and dictated; from the ledger and the kept finished-line hashes; `--read` reads the sample's sessions again [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
+- [ ] 7.3 `set-threads eval --links`: first-link and among-three counts, apart for dictated and typed, with the not-searched count [REQ: link-quality-is-measured-before-a-technology-is-added]
+- [ ] 7.4 Tests with a fixture sample: one missed instruction, no sample, dictated and typed apart, a not-searched instruction [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
+- [ ] 7.5 `set-threads --help`, the capability guide row and the `threads.find.asks` / `threads.links.*` keys [REQ: the-persons-open-instructions-can-be-listed-apart]
+
+## 8. The real figures
+
+- [ ] 8.1 With the owner, label a sample: at least five sessions, two of them mostly dictated, every instruction listed with typed/dictated, finished or not, and its place where he can name it [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
+- [ ] 8.2 Run `eval` and `eval --links` after a night with the new prompt; record the figures here, counts only [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
+- [ ] 8.3 Apply the decision rule of design D7 to the dictated group's among-three figure and record the outcome: a semantic-lane change is proposed, or none is needed [REQ: link-quality-is-measured-before-a-technology-is-added]
+
+## Acceptance Criteria (from spec scenarios)
+
+- [ ] AC-1: WHEN a candidate's quote stands inside a typed prompt THEN it is stored with `said_by` `person` and that prompt's time [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-quote-from-a-typed-prompt]
+- [ ] AC-2: WHEN a candidate's quote stands inside a dictation THEN it is stored with `said_by` `person-dictated` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-quote-from-a-dictation]
+- [ ] AC-3: WHEN a candidate's quote stands inside an agent's closing text THEN it is stored with `said_by` `agent` and no `said_at` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-quote-from-the-agents-closing-text]
+- [ ] AC-4: WHEN the answer says the person asked and the quote stands in agent text THEN `said_by` is `agent` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: the-model-names-the-wrong-speaker]
+- [ ] AC-5: WHEN a candidate has no `said_by` and its transcript is gone THEN it reads `unknown` [REQ: who-said-a-quote-is-read-from-the-digest-by-script, scenario: a-candidate-from-before-and-its-transcript-is-gone]
+- [ ] AC-6: WHEN a dictation asks for three things and one has a commit THEN two candidates quote the dictation, one finished line is accepted, two threads are stored [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: a-dictation-with-three-instructions-one-of-them-done]
+- [ ] AC-7: WHEN an instruction is never referred to again THEN it is a `never-started` candidate quoting the person's line [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: an-instruction-the-agent-never-mentioned-again]
+- [ ] AC-8: WHEN a finished line's proof differs from the digest by one word THEN the instruction is stored as `started-not-finished` and the unproven count rises [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-finish-with-a-paraphrased-proof]
+- [ ] AC-9: WHEN a finished line's instruction quote stands only in agent text THEN it is dropped and counted [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-finish-for-words-the-person-did-not-say]
+- [ ] AC-10: WHEN two sessions hold five instructions, three finished with proof THEN the summary reads five listed, three finished, two open [REQ: the-run-summary-counts-instructions, scenario: a-run-over-two-sessions]
+- [ ] AC-11: WHEN a short prompt stands in the middle of an over-long session THEN it is in the digest whole [REQ: a-shortened-digest-keeps-the-persons-words, scenario: a-long-session-with-a-short-instruction-in-the-middle]
+- [ ] AC-12: WHEN one dictation is longer than the digest THEN the digest has its beginning and a marker, and the summary counts one session with a cut line [REQ: a-shortened-digest-keeps-the-persons-words, scenario: a-dictation-longer-than-the-digest]
+- [ ] AC-13: WHEN four candidates quote the agent and two the person THEN `list --asks` prints the two, newer first [REQ: the-persons-open-instructions-can-be-listed-apart, scenario: asks-only]
+- [ ] AC-14: WHEN the owner runs `set-threads list` THEN no candidate is printed [REQ: the-persons-open-instructions-can-be-listed-apart, scenario: the-default-list-is-unchanged]
+- [ ] AC-15: WHEN a labelled session has four instructions and three are covered THEN `eval` prints four labelled, three found, one missed by its label id [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine, scenario: one-missed-instruction]
+- [ ] AC-16: WHEN the sample file does not exist THEN `eval` says so, names where it is read from, and prints no figure [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine, scenario: no-sample]
+- [ ] AC-17: WHEN a dictation in project A names another project by its alias THEN the candidate is under A with `about_project` naming the other [REQ: the-project-a-thread-is-about-is-named-by-script, scenario: an-instruction-about-another-project]
+- [ ] AC-18: WHEN an instruction names no project THEN `about_project` is the session's own [REQ: the-project-a-thread-is-about-is-named-by-script, scenario: no-project-named]
+- [ ] AC-19: WHEN an instruction has a word that is only part of a project's name THEN that project is not recorded [REQ: the-project-a-thread-is-about-is-named-by-script, scenario: a-common-word-that-is-part-of-a-project-name]
+- [ ] AC-20: WHEN the words match a requirement of one capability THEN the first link is a `capability` with that path and heading [REQ: a-thread-is-linked-to-places-in-the-projects-own-knowledge-index, scenario: an-instruction-that-matches-a-capability]
+- [ ] AC-21: WHEN the search returns nothing THEN the link list is empty and the links state is `searched` [REQ: a-thread-is-linked-to-places-in-the-projects-own-knowledge-index, scenario: nothing-matches]
+- [ ] AC-22: WHEN the project has never been indexed THEN the links state is `not-searched` with `no-index`, counted in the summary [REQ: a-project-that-could-not-be-searched-is-reported-never-shown-as-no-links, scenario: no-index]
+- [ ] AC-23: WHEN a link search passes its time limit THEN the candidate is stored without links with `timeout` and its session is marked read [REQ: a-project-that-could-not-be-searched-is-reported-never-shown-as-no-links, scenario: the-search-is-slow]
+- [ ] AC-24: WHEN two instructions about B were said in A and C THEN `list --about B` prints both with where each was said [REQ: what-was-asked-about-a-project-can-be-listed, scenario: asked-elsewhere]
+- [ ] AC-25: WHEN nothing is about the named project THEN the command says so and exits zero [REQ: what-was-asked-about-a-project-can-be-listed, scenario: a-project-nobody-asked-about]
+- [ ] AC-26: WHEN the sample has ten dictated and ten typed instructions with a place THEN `eval --links` prints both counts for each group [REQ: link-quality-is-measured-before-a-technology-is-added, scenario: dictated-and-typed-apart]
+- [ ] AC-27: WHEN a labelled instruction's candidate is `not-searched` THEN it is counted as not searched and in neither hit count [REQ: link-quality-is-measured-before-a-technology-is-added, scenario: a-labelled-instruction-that-was-not-searched]
