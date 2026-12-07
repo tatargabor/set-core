@@ -42,6 +42,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from .. import glm_read
 from . import digest as tdigest
 from . import ledger as th
+from . import links
 from . import transcripts
 from . import view as tview
 
@@ -845,6 +846,135 @@ def _backfill_said_by(w: Any, conf: Settings, directory: Path, resolved: Path,
 
 
 # --------------------------------------------------------------------------- #
+# links — what a person's instruction is about (thread-ledger-asks, group 5)
+# --------------------------------------------------------------------------- #
+
+class _NoLock:
+    """Stands in for a scan lock that could not even be opened: never obtained."""
+    def __enter__(self) -> bool:
+        return False
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+
+def _new_link_tally() -> Dict[str, Any]:
+    return {"searches": 0, "searched": 0, "linked": 0, "reasons": {}}
+
+
+def _link_pass(w: Any, lconf: "links.LinkSettings", conf: Settings, directory: Path,
+               entries: Sequence[Tuple[str, Path, Tuple[str, ...]]],
+               name_paths: Dict[str, Path], reg_names: Sequence[str],
+               tally: Dict[str, Any],
+               canonical: Optional[Dict[str, str]] = None) -> None:
+    """A script pass, no model: every stored ``found`` record the person said that has no
+    links state, or has ``not-searched``, gets the project it is about and a link search
+    in that project's own index. Written under the ledger's scan lock exactly like
+    ``_backfill_said_by`` (read outside, re-load inside, only this module's fields). One
+    bound for all searches of the run: what is over it stays ``not-searched`` with the
+    reason ``budget`` and is tried again on the next run. A failure of one record is
+    logged by its type name and skipped; it never makes a session unread."""
+    search = getattr(w, "link_search", None)
+    root = Path(w.sessions_root) if w.sessions_root is not None else transcripts.default_root()
+    for name, resolved, _names in entries:
+        pkey = th.project_key(resolved)
+        try:
+            ledger = th.load_ledger(directory, pkey)
+        except th.LedgerUnreadable:
+            continue
+        wanted = [(tid, rec) for tid, rec in (ledger.get("threads") or {}).items()
+                  if isinstance(rec, dict) and rec.get("source") == "found"
+                  and rec.get("state") != "closed" and rec.get("said_by") in PERSON_SAID
+                  and rec.get("links_state") in (None, links.NOT_SEARCHED)]
+        if not wanted:
+            continue
+        digests: Dict[str, Optional[str]] = {}
+        results: Dict[str, Dict[str, Any]] = {}
+        for tid, rec in wanted:
+            try:
+                names = rec.get("about_projects")
+                if not (isinstance(names, list) and names):
+                    session = str(rec.get("session") or "")
+                    if session not in digests:
+                        try:
+                            built = tdigest.build_digest(
+                                _transcript_path(root, resolved, session), conf.markers,
+                                _UNCAPPED)
+                            digests[session] = built.text if built is not None else None
+                        except OSError:
+                            digests[session] = None
+                    text = digests[session]
+                    if text is None:
+                        continue            # the digest is gone: nothing to name, tried again
+                    _who, _when, index, line = _locate(str(rec.get("quote") or ""), text)
+                    if index < 0:
+                        # the quote is not in the rebuilt digest: naming the own project
+                        # would be a guess written as a fact; tried again next run
+                        tally["reasons"]["quote-not-located"] = \
+                            tally["reasons"].get("quote-not-located", 0) + 1
+                        continue
+                    names = links.about_projects(line, name, reg_names, lconf.aliases,
+                                                 canonical)
+                target = str(names[0])
+                if tally["searches"] >= lconf.max_searches:
+                    result = links.LinkResult(links.NOT_SEARCHED, "budget")
+                else:
+                    result = links.find_links(target, name_paths.get(target),
+                                              str(rec.get("title") or ""),
+                                              str(rec.get("quote") or ""),
+                                              lconf.timeout_s, search)
+                    if result.reason not in ("no-checkout", "no-index"):
+                        tally["searches"] += 1
+                results[tid] = links.link_fields([str(n) for n in names], result)
+            except Exception as exc:        # noqa: BLE001 - one record, not the run
+                logger.warning("threads find: a link search failed for a record (%s)",
+                               type(exc).__name__)
+        if not results:
+            continue
+        try:
+            lock = th.ScanLock(directory)
+        except OSError as exc:
+            logger.warning("threads find: the scan lock cannot be opened (%s); "
+                           "links not written", type(exc).__name__)
+            lock = None
+        with (lock if lock is not None else _NoLock()) as mine:
+            if not mine:
+                tally["reasons"]["ledger-busy"] = \
+                    tally["reasons"].get("ledger-busy", 0) + len(results)
+                logger.warning("threads find: the ledger of project %s is busy; "
+                               "%d record(s) get their links on the next run",
+                               pkey, len(results))
+                continue
+            try:
+                fresh = th.load_ledger(directory, pkey)
+            except th.LedgerUnreadable:
+                continue
+            written: List[Dict[str, Any]] = []
+            for tid, fields in results.items():
+                record = (fresh.get("threads") or {}).get(tid)
+                if not isinstance(record, dict) or record.get("source") != "found":
+                    continue
+                record.update(fields)
+                written.append(fields)
+            try:
+                th.save_ledger(directory, pkey, fresh)
+            except OSError as exc:
+                logger.warning("threads find: the ledger could not be saved (%s); "
+                               "links not written", type(exc).__name__)
+                continue
+        for fields in written:
+            if fields["links_state"] == links.SEARCHED:
+                tally["searched"] += 1
+                if fields["links"]:
+                    tally["linked"] += 1
+            else:
+                reason = str(fields["links_reason"])
+                tally["reasons"][reason] = tally["reasons"].get(reason, 0) + 1
+        logger.info("threads find: links written for %d record(s) of project %s",
+                    len(written), pkey)
+
+
+# --------------------------------------------------------------------------- #
 # storing — per call, under the ledger's scan lock
 # --------------------------------------------------------------------------- #
 
@@ -855,7 +985,8 @@ def _source_key(session: str, quote: str) -> str:
 def _store(directory: Path, pkey: str, name: str, model: str, now: float,
            candidates: List[dict], sleep: Callable[[float], None] = time.sleep,
            tries: int = 30, session_ends: Optional[Dict[str, Optional[float]]] = None,
-           digests: Optional[Dict[str, tdigest.Digest]] = None) -> Tuple[str, int, int]:
+           digests: Optional[Dict[str, tdigest.Digest]] = None,
+           about: Optional[Callable[[str], List[str]]] = None) -> Tuple[str, int, int]:
     """Merge admissible candidates into the project's ledger under the existing
     ScanLock (tried up to ``tries`` times, one second apart). Returns
     (outcome, new, seen-again) with outcome ``ok`` | ``ledger-busy`` |
@@ -896,6 +1027,15 @@ def _store(directory: Path, pkey: str, name: str, model: str, now: float,
                 # were cleaned out of the stored copy
                 who, when = said_by(str(cand.get("quote")), digest.text) \
                     if digest is not None else (SAID_UNKNOWN, None)
+                # which project a person's instruction is about: the registered names in
+                # the digest LINE the quote starts in (thread-ledger-asks, D4); the
+                # links themselves are searched by the pass after the run's reads
+                about_fields: Dict[str, Any] = {}
+                if about is not None and who in PERSON_SAID and digest is not None:
+                    line = _locate(str(cand.get("quote")), digest.text)[3]
+                    about_fields = links.link_fields(about(line), None)
+                # written only onto a record STORED as the person's (a seen-again record
+                # stored as the agent's stays without)
                 if record is None:
                     threads[tid] = {
                         "id": tid,
@@ -920,6 +1060,7 @@ def _store(directory: Path, pkey: str, name: str, model: str, now: float,
                         "session_end": (session_ends or {}).get(session),
                         "said_by": who,
                         "said_at": when,
+                        **about_fields,
                     }
                     new += 1
                 elif record.get("source") == "found":
@@ -933,6 +1074,9 @@ def _store(directory: Path, pkey: str, name: str, model: str, now: float,
                     if record.get("said_by") in (None, SAID_UNKNOWN) and who != SAID_UNKNOWN:
                         record["said_by"] = who
                         record["said_at"] = when
+                    if about_fields and "about_projects" not in record \
+                            and record.get("said_by") in PERSON_SAID:
+                        record.update(about_fields)
                     again += 1
             ledger["project"] = name
             try:
@@ -1084,8 +1228,25 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                        type(exc).__name__)
         w.out("✗ the project registry cannot be read")
         return 1
+    all_registry = registry
     if only:
         registry = [(n, p, names) for n, p, names in registry if n == only]
+    try:
+        lconf = links.link_settings(w.get)
+    except Exception as exc:                            # noqa: BLE001 - never the run
+        logger.warning("threads find: the link settings cannot be read (%s)",
+                       type(exc).__name__)
+        lconf = links.LinkSettings()
+    name_paths: Dict[str, Path] = {nm: p for _n, p, names in all_registry for nm in names}
+    canonical: Dict[str, str] = {nm: n for n, _p, names in all_registry for nm in names}
+    reg_names = sorted(name_paths)
+
+    def about_for(own: str) -> Optional[Callable[[str], List[str]]]:
+        if not lconf.on:
+            return None
+        return lambda line: links.about_projects(line, own, reg_names, lconf.aliases,
+                                                 canonical)
+
     now = w.now()
     sessions = cursor["sessions"]
     projects: List[_Project] = []
@@ -1299,7 +1460,7 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                 directory, project.pkey, project.name, model, now, admissible, sleep=sleep,
                 session_ends={s.session: transcripts._epoch(s.digest.last_ts)
                               for s in batch},
-                digests=digests)
+                digests=digests, about=about_for(project.name))
             if outcome_store != "ok":
                 for session in batch:
                     miss(session, outcome_store)
@@ -1325,6 +1486,16 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                 miss(session, "not-answered")
         checkpoint()
 
+    # the links: a script pass over the person's instructions stored now or earlier
+    link_tally = _new_link_tally()
+    if lconf.on:
+        try:
+            _link_pass(w, lconf, conf, directory, registry if not only else
+                       [e for e in registry if e[0] == only], name_paths, reg_names,
+                       link_tally, canonical)
+        except Exception as exc:                        # noqa: BLE001 - never the run
+            logger.warning("threads find: the link pass failed (%s)", type(exc).__name__)
+
     # sessions whose digest built to None: read by script, zero candidates, no call
     for project in projects:
         for key, _size in project.auto:
@@ -1348,6 +1519,8 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             "unreadable": unreadable_total,
             "skipped_projects": store_skipped,
             "asks": {k: v for k, v in sorted(asks_total.items()) if conf.asks},
+            "links": {"searched": link_tally["searched"], "linked": link_tally["linked"],
+                      "not_searched": dict(sorted(link_tally["reasons"].items()))},
         },
         "projects": {pkey: data for pkey, data in sorted(stats.items())},
         "wall_s": {kind: {"calls": len(times), "total": round(sum(times)),
@@ -1382,6 +1555,10 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                   f" · finished {counts['finished']} · open {counts['open']}"
                   f" · unproven finishes {counts['unproven']}"
                   f" · dropped {counts['dropped']}")
+    if link_tally["searched"] or link_tally["reasons"]:
+        w.out(f"  links: searched {link_tally['searched']} · linked {link_tally['linked']}"
+              + (f" · not searched {_reasons_line(link_tally['reasons'])}"
+                 if link_tally["reasons"] else ""))
     for kind, times in sorted(call_s.items()):
         w.out(f"  {kind} wall time: {len(times)} call(s) · {round(sum(times))} s in all"
               f" · longest {round(max(times))} s of {round(conf.timeout_s)} s allowed")

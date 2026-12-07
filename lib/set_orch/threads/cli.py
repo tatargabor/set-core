@@ -34,6 +34,7 @@ from ..fleet.relay_discord import unit_dir
 from ..project_registry import load_projects
 from . import finder as tfinder
 from . import ledger as th
+from . import links as tlinks
 from . import trace as ttrace
 from . import transcripts
 from . import view as tview
@@ -152,6 +153,9 @@ class World:
     # ledger-busy retry sleep — injectable so no test starts a model or waits.
     find_reader: Optional[Callable[[str, str], Any]] = None
     sleep: Callable[[float], None] = time.sleep
+    # the link search's seam (thread-ledger-asks): (project root, query, time limit)
+    # -> hits; None runs `set-kb search` as a bounded child process
+    link_search: Optional[Callable[[Path, str, float], List[Dict[str, Any]]]] = None
 
 
 def _load_close_data(w: World) -> Any:
@@ -444,6 +448,11 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
             "session": str(r.get("session") or ""),
             "said_by": r["said_by"] if isinstance(r.get("said_by"), str) else "unknown",
             "said_at": r["said_at"] if isinstance(r.get("said_at"), str) else None,
+            "about_project": r["about_project"] if isinstance(r.get("about_project"), str)
+            else None,
+            "links": r["links"] if isinstance(r.get("links"), list) else [],
+            "links_state": r["links_state"] if isinstance(r.get("links_state"), str)
+            else None,
         } for r in rows]
         w.out(json.dumps(payload, indent=1, sort_keys=True))
         if unreadable:
@@ -464,6 +473,9 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
         w.out(f"    quote: {record.get('quote')}")
         if asks:
             w.out(f"    said: {record.get('said_by')} · {record.get('said_at') or '(no time)'}")
+            lead = _likely_about(record)
+            if lead:
+                w.out(f"    {lead}")
         trace = str(record.get("trace") or "")
         trace_result = record.get("trace_result") if isinstance(
             record.get("trace_result"), str) else "not-checked"
@@ -476,7 +488,86 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
     return 0
 
 
+def _likely_about(record: Dict[str, Any]) -> Optional[str]:
+    """``likely about: <project> · <kind> <path> › <heading>`` — the project only when it
+    differs from the session's, the link as a lead. None when there is nothing to say."""
+    about = record.get("about_project")
+    other = isinstance(about, str) and about != record.get("project")
+    place = tlinks.first_link_text(record)
+    if not other and not place:
+        return None
+    return "likely about: " + " · ".join(
+        part for part in (str(about) if other else None, place) if part)
+
+
+def _list_about(args: argparse.Namespace, w: World) -> int:
+    """What was asked about one project, from every project's ledger: ``--about P`` or
+    ``--about P:<capability>``, newest said first, grouped by the first link, each row
+    naming the project it was said in."""
+    target, _sep, capability = str(args.about).partition(":")
+    directory = w.state_dir or th.state_dir()
+    index = tview._registry_index(w)
+    try:
+        files = tview._ledger_files(directory)
+        unreadable = tview._quarantined_ledger_count(directory, index)
+    except OSError as exc:
+        logger.error("threads: the state directory cannot be listed (%s)", type(exc).__name__)
+        w.out("✗ the state directory cannot be read")
+        return 1
+    rows: List[Dict[str, Any]] = []
+    for file in files:
+        if index is not None and file.stem not in index:
+            continue
+        ledger = tview._load_for_display(file)
+        if ledger is None:
+            unreadable += 1
+            continue
+        for record in (ledger.get("threads") or {}).values():
+            if record.get("about_project") != target or record.get("state") == "closed":
+                continue
+            if capability and not any(
+                    isinstance(link, dict) and link.get("project") == target
+                    and link.get("kind") == "capability"
+                    and str(link.get("path")).startswith(f"openspec/specs/{capability}/")
+                    for link in (record.get("links") or [])):
+                continue
+            rows.append(record)
+    rows.sort(key=lambda r: str(r.get("said_at") or ""), reverse=True)
+    if args.json:
+        w.out(json.dumps([{
+            "id": str(r.get("id")), "project": str(r.get("project")),
+            "title": str(r.get("title") or ""), "quote": str(r.get("quote") or ""),
+            "said_at": r.get("said_at") if isinstance(r.get("said_at"), str) else None,
+            "about_project": target,
+            "links": r.get("links") if isinstance(r.get("links"), list) else [],
+            "links_state": r.get("links_state") if isinstance(r.get("links_state"), str)
+            else None} for r in rows], indent=1, sort_keys=True))
+        if unreadable:
+            logger.warning("threads: %d ledger file(s) unreadable", unreadable)
+            return 1
+        return 0
+    if not rows:
+        w.out(f"nothing is about {args.about}")
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for record in rows:                 # dicts keep the order a group first appears in
+        groups.setdefault(tlinks.first_link_text(record) or "(no link)", []).append(record)
+    for place, members in groups.items():
+        w.out(place)
+        for record in members:
+            w.out(f"  {record.get('id')}  {record.get('title')}  "
+                  f"(said in {record.get('project')} · {record.get('said_at') or 'no time'})")
+            w.out(f"    quote: {record.get('quote')}")
+    if rows:
+        w.out(f"{len(rows)} item(s) about {args.about}")
+    if unreadable:
+        w.out(f"{unreadable} ledger file(s) unreadable")
+        return 1
+    return 0
+
+
 def list_threads(args: argparse.Namespace, w: World) -> int:
+    if getattr(args, "about", None):
+        return _list_about(args, w)
     if getattr(args, "candidates", False) or getattr(args, "asks", False):
         return _list_candidates(args, w)
     directory = w.state_dir or th.state_dir()
@@ -629,6 +720,19 @@ def status(w: World) -> int:
         if pkey in dropped_only:
             w.out(f"{name} · find: {dropped_only[pkey]} read session(s) whose candidate "
                   f"lines were all dropped")
+    try:
+        registered = [tview._text(e.get("name")) for e in (w.projects() or [])]
+        dead = tlinks.alias_problems(tlinks.link_settings(w.get).aliases, registered)
+        short = tlinks.short_aliases(tlinks.link_settings(w.get).aliases)
+    except Exception as exc:                        # noqa: BLE001 - status never dies of this
+        logger.warning("threads: the aliases could not be checked (%s)", type(exc).__name__)
+        dead, short = [], []
+    if short:
+        w.out(f"links: {len(short)} alias(es) in {tlinks.KEY_ALIASES} are shorter than "
+              f"{tlinks.MIN_ALIAS} characters and match nothing: " + ", ".join(short))
+    if dead:
+        w.out(f"links: {len(dead)} alias(es) in {tlinks.KEY_ALIASES} name no registered "
+              f"project and match nothing: " + ", ".join(dead))
     if cursor is not None:
         # Tolerant on every read: a malformed `last_run` (not a dict, or totals that
         # are not numbers) prints zeros, never a traceback — one bad field must not
@@ -996,6 +1100,8 @@ the flow:
   set-threads list --asks [--project P] [--json]
                                     only the candidates that quote the person's own
                                     words (typed or dictated), newest first
+  set-threads list --about PROJECT[:CAPABILITY] [--json]
+                                    what was asked about a project, grouped by its first link
   set-threads status                per project: counts per source, unreadable sources, last scan
   set-threads drop <id> --reason <text>
                                     close a thread with the owner's reason (never deleted)
@@ -1040,6 +1146,9 @@ def main(argv: Optional[List[str]] = None, w: Optional[World] = None) -> int:
     listing.add_argument("--asks", action="store_true",
                          help="only the candidates that quote the person's own words "
                               "(typed or dictated), newest first")
+    listing.add_argument("--about", metavar="PROJECT[:CAPABILITY]",
+                         help="what was asked about this project (or capability), from "
+                              "every project's ledger, newest said first")
     listing.add_argument("--json", action="store_true", help="one JSON array")
     sub.add_parser("status", help="counts per source, unreadable sources, last scan")
     dropping = sub.add_parser("drop", help="close a thread with a reason")

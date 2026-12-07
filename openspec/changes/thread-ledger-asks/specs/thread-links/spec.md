@@ -17,8 +17,12 @@
 For every candidate whose `said_by` is `person` or `person-dictated`, the finder SHALL record
 `about_project`: the registered project whose registry name, or whose alias in
 `threads.links.aliases`, stands as a whole word in the instruction's line, compared
-case-insensitively and without diacritics. When the line names none, `about_project` SHALL be
-the session's own project. When it names several, all SHALL be recorded in the order they
+case-insensitively and without diacritics. A registry name or an alias MAY be followed by a
+case suffix of one to four letters, joined directly to an alias or with a hyphen to either;
+where two registered names overlap, the longer one SHALL win. An alias shorter than four
+characters SHALL match nothing and SHALL be reported by `set-threads status`. A project named
+by a secondary registry name SHALL be recorded under its primary name. When the line names
+none, `about_project` SHALL be the session's own project. When it names several, all SHALL be recorded in the order they
 stand and the first SHALL be the one searched. An alias that names no registered project SHALL
 be reported by `set-threads status` and SHALL match nothing. No project SHALL be guessed from
 a part of a name.
@@ -30,6 +34,14 @@ a part of a name.
 #### Scenario: No project named
 - **WHEN** an instruction names no registered project and no alias
 - **THEN** `about_project` is the session's own project
+
+#### Scenario: A project named with a case suffix
+- **WHEN** an instruction names a registered project or a configured alias followed by a hyphen and a suffix of up to four letters
+- **THEN** that project is recorded
+
+#### Scenario: A short alias
+- **WHEN** `threads.links.aliases` holds an alias of three characters
+- **THEN** it matches nothing, and `set-threads status` names it as too short
 
 #### Scenario: A common word that is part of a project name
 - **WHEN** an instruction contains a word that is only a part of a registered project's name
@@ -54,13 +66,20 @@ The search SHALL NOT call a model and SHALL NOT rebuild an index during a find r
 ### Requirement: A project that could not be searched is reported, never shown as no links
 When `about_project` has no knowledge index, is not checked out on the machine, or its search
 fails or ends past its time limit, the candidate SHALL be stored with the links state
-`not-searched` and a reason word, and SHALL be searched again on a later run. The run summary
+`not-searched` and a reason word, and SHALL be searched again on a later run. A candidate whose
+quote cannot be found again in its session's digest, or whose ledger is busy, SHALL be left
+without a links state, counted under its own reason word, and tried again on a later run; it
+SHALL NOT be searched in the session's own project as a guess. The run summary
 SHALL count such candidates per reason. A failed search SHALL NOT make the session unread and
 SHALL NOT drop the candidate.
 
 #### Scenario: No index
 - **WHEN** the project an instruction is about has never been indexed
 - **THEN** the candidate is stored with the links state `not-searched` and the reason `no-index`, and the summary counts it
+
+#### Scenario: The quote cannot be found again
+- **WHEN** a stored candidate has no recorded project and its quote is not in the digest built for the link search
+- **THEN** no link field is written for it, the summary counts it, and the next run tries it again
 
 #### Scenario: The search is slow
 - **WHEN** a link search does not end within its time limit
