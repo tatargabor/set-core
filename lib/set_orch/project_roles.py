@@ -263,10 +263,23 @@ def _reaching(name: str, roles: dict, registry: dict, self_public: bool, vis: Vi
         lines.append("")
     lines += [
         f"To ask another project for something, run `{ASK_COMMAND} <project> \"<request>\"`. It finds",
-        "that project's desk — the one session that answers for it — or starts it, sends your request",
-        "over the bus, and records it so the answer can be tracked. Do not open a session in the other",
-        "project by hand, and do not address a bare project name on the bus: that wakes whichever",
-        "session happens to be open there.",
+        "that project's desk — the one session that answers for it — sends your request over the bus,",
+        "and records it so the answer can be tracked. Do not open a session in the other project by",
+        "hand, and do not address a bare project name on the bus: that wakes whichever session happens",
+        "to be open there.",
+        "",
+        # fleet-desk-autostart-bounds (2026-12-07): the text said "or starts it" with no limit, and
+        # one notice sent to many projects started a desk in each of them.
+        "When that project has no live desk, your request starts one, within a limit: 3 desk starts",
+        "an hour on this machine unless the owner set another number. So send a request to the one",
+        "project that has to act, never the same request to many projects. Two refusals mean that",
+        "nothing was started and the request was not delivered:",
+        "",
+        "- `autostart-cap`: the hour's desk starts are used up. Send the request with `--batch`, so",
+        "  it waits for a live desk, or tell the owner.",
+        "- `autostart-off`: the owner turned desk starts off. Tell the owner what you need.",
+        "",
+        "After either one, do not retry in a loop and do not start a session there yourself.",
         "",
         f"A report, a thank-you or a notice that asks for nothing goes as `{ASK_COMMAND} <project>",
         "\"<text>\" --fact` (add `--re <ts>` when it closes a request). It starts no session, waits",

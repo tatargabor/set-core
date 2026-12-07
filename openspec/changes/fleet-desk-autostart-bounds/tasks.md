@@ -12,5 +12,5 @@
 
 ## 3. What agents are told
 
-- [ ] 3.1 The generated project role rule ("Reaching other projects") says a request starts a desk only within the hourly cap and what the two refusals mean; rolled out with `set-project roles`
+- [x] 3.1 The generated project role rule ("Reaching other projects") says a request starts a desk only within the hourly cap and what the two refusals mean; rolled out with `set-project roles` (2026-12-07: 50 rules written, each differs from its copy taken before the run by the same 15 added and 4 removed lines; the new test fails without the generator change)
 - [x] 3.2 Capability guide row

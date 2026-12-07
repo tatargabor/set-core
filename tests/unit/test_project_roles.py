@@ -237,6 +237,19 @@ def test_a_project_with_no_flows_still_gets_the_command(fleet):
     assert "What others ask this project for" not in text
 
 
+def test_the_command_text_names_the_start_limit_and_both_refusals(fleet):
+    """fleet-desk-autostart-bounds 3.1: the rule said a request "starts" a desk with no limit."""
+    reg, roles, vis = fleet
+    pr.generate(reg, roles, vis=vis)
+    text = rule(reg, "pubdep")
+    assert "or starts it" not in text
+    assert "3 desk starts\nan hour" in text
+    assert "never the same request to many projects" in text
+    for refusal in ("`autostart-cap`", "`autostart-off`"):
+        assert refusal in text, refusal
+    assert "`--batch`" in text and "do not retry in a loop" in text
+
+
 def test_a_project_nobody_described_still_gets_the_command(fleet):
     reg, roles, vis = fleet
     del roles["pubdep"]
