@@ -443,7 +443,7 @@ def _transcript_path(root: Path, resolved: Path, session: str) -> Path:
 def _select_project(w: Any, conf: Settings, directory: Path, resolved: Path, name: str,
                     names: Sequence[str], pkey: str, cursor: Dict[str, Any], now: float
                     ) -> Tuple[List[SessionRead], List[Tuple[str, int]], int]:
-    """The eligible sessions of one project, oldest first, the sessions that read as
+    """The eligible sessions of one project, newest first, the sessions that read as
     finished by script alone (a digest that builds to None — an ``sdk``-only
     transcript), and how many transcripts could not be READ (an OSError from the
     digest builder skips that ONE session — never the whole project). Raises
@@ -499,12 +499,16 @@ def _select_project(w: Any, conf: Settings, directory: Path, resolved: Path, nam
             continue
         out.append(SessionRead(pkey=pkey, name=name, session=session, size=size,
                                reader=_reader_for(names, entry, w.get), digest=digest))
-    out.sort(key=lambda s: (s.digest.first_ts or "", s.session))
+    # Newest first: the session that ended last is read first, so a bounded run
+    # spends its calls on the freshest work and a backlog is read backwards in time.
+    # A session without a timestamp sorts last; the session id breaks a tie.
+    out.sort(key=lambda s: s.session)
+    out.sort(key=lambda s: s.digest.last_ts or "", reverse=True)
     return out, auto, unreadable
 
 
 def _batch(plan: List[SessionRead], batch_tokens: float) -> List[List[SessionRead]]:
-    """Digests of one project and one reader packed oldest first while the estimated
+    """Digests of one project and one reader packed in plan order while the estimated
     tokens (characters / 3, rounded up) stay within the budget; a digest that alone
     exceeds it goes alone."""
     batches: List[List[SessionRead]] = []

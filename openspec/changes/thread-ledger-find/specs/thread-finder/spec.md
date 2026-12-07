@@ -156,11 +156,17 @@ code. The cursor SHALL be saved after every call.
 after `threads.find.max_calls` calls. `set-threads setup --find` SHALL install a user timer that
 runs it once a night at `threads.find.hour`; without it no model SHALL be called. `find
 --dry-run` SHALL print, per project, how many sessions would be read and by which model, and
-SHALL call none.
+SHALL call none. Within a project the sessions SHALL be read newest first, by the time of the
+session's last entry, so a bounded run reads the freshest work and a backlog is read backwards
+in time; the calls SHALL go round the projects, one batch of each in turn.
 
 #### Scenario: The budget is reached
 - **WHEN** a run reaches `threads.find.max_calls` with sessions left
 - **THEN** it stops, reports the sessions left unread, and the next run continues with them
+
+#### Scenario: A backlog larger than the budget
+- **WHEN** a project has three unread sessions that ended one, four and nine days ago and the run may make two calls of one session each
+- **THEN** the sessions of one and four days ago are read, in that order, and the one of nine days ago is left for the next run without a miss
 
 #### Scenario: Dry run
 - **WHEN** the owner runs `set-threads find --dry-run`

@@ -508,6 +508,25 @@ def test_calls_are_round_robin_across_projects(tmp_path):
     assert owners == ["a", "b", "a", "a"]
 
 
+def test_a_project_is_read_newest_first(tmp_path):
+    """A bounded run spends its calls on the freshest sessions: the session that
+    ended last is in the first call, the oldest is the one left for the next run."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    for sid, days in (("sess-old", 9), ("sess-new", 1), ("sess-mid", 4)):
+        write_session(sessions, project, sid, [
+            r_user(f"ask {sid} first part", days), r_assistant_text("on it", days),
+            r_user(f"ask {sid} second part", days), r_assistant_text("done", days)])
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      get=Store({"threads.find.batch_tokens": "1"}), reader=stub)
+    assert tcli.main(["find", "--max-calls", "2"], w) == 0
+    assert [fences(p)[0] for _kind, p in stub.calls] == ["sess-new", "sess-mid"]
+    cursor = tfinder.load_cursor(w.state_dir)
+    assert f"{pkey_of(project)}/sess-old" not in cursor["sessions"]   # left, no miss
+
+
 # --------------------------------------------------------------------------- #
 # the admissibility gate (AC-8, AC-9, AC-10)
 # --------------------------------------------------------------------------- #
