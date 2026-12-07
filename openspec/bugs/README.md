@@ -69,7 +69,7 @@ consumer's name, path, or content.
 ## Open
 
 ### B-355 — 5 of 18 deployed copies of the model-routing rule still send hard fixes and the coordinating session to Opus, a day after the no-Opus decision
-- **state:** open.
+- **state:** closed 2026-12-07 14:03, with the owner's yes over the question relay. Every one of the 18 deployed copies matched some revision of the template byte for byte (sha256 against the template's git history), so the five stale files were replaced with the current template (`eee143f8`) and nothing else in those trees was touched: a full `set-project init` was NOT run, because all five trees had uncommitted work (2 to 82 files), one had a live session, and B-144 (the dry run is not dry) is open. After: the same grep prints 0 of 18; each tree shows exactly one more modified file. The five files are uncommitted there; committing is each project's own step.
 - **reported:** 2026-12-07 by a peer session over the bus, as "set-core's deployed rule still routes to opus and allows opus for verdicts". Checked before entering: the template is clean, the stale thing is the deployed copy.
 - **measured:** over the project registry, `grep -E '^\|.*\| *`opus`'` on each `.claude/rules/set-model-routing.md`: 18 projects have the file, 5 have a table row whose model is `opus` (in the reporter's tree: line 13, "a hard or cross-cutting fix, design, the session that coordinates"). The same pattern on `templates/core/rules/model-routing.md`: 0.
 - **fail direction:** act, against a stated decision: a session in one of the five trees that follows its own rule picks the one model the owner cannot reset.
