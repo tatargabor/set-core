@@ -68,13 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
-### B-354 — subagent transcripts run at 160 k to 400 k context per request: a subagent that inherits its parent's context costs as much per call as the parent
+### B-354 — long-running `general-purpose` subagents start at about 83 k tokens and grow to 400-500 k: 36 runs that grew past 200 k are 63 % of a day's subagent spend
 - **state:** open.
 - **reported:** 2026-12-07 by this session, while answering the owner's question about the 09:00 bar of the fleet's token chart („ez nagyon gáz").
-- **measured:** a script over the session records of the machine (main transcripts and `subagents/*.jsonl`), requests de-duplicated by message and request id. 08:45 to 09:00: three Fable subagent transcripts made 111 requests at 271 k average context (30.1 M raw tokens, 39 % of the quarter-hour's price-weighted spend), three Sonnet ones 76 requests at 258 k. 09:00 to 09:15: three Fable subagent transcripts averaged 407 k per request. Over 24 hours 179 subagent transcripts add 166 M price-weighted tokens to the 399 M of the main sessions.
-- **not measured:** which agent type or skill started them (a fork of the session, or a fresh agent that read a lot), and in which projects.
-- **fail direction:** cost, silently. Delegating to keep the parent's context small does the opposite when the child starts with the parent's whole context.
-- **fixed when:** the starter of these transcripts is named from the records, and after the change a subagent's first request in the same kind of task is measured below a stated bound.
+- **measured:** a script over 24 hours of `subagents/*.jsonl` with their `.meta.json` (agent type, model), requests de-duplicated by message and request id: 179 transcripts, 166.4 M price-weighted tokens on top of the 399 M of the main sessions. By type: `general-purpose` on Sonnet 74 runs, 3237 requests, 86.1 M (52 %); `general-purpose` on Fable 7 runs, 543 requests, 26.6 M (16 %); `fork` 2 runs, 9.2 M; `general-purpose` on Opus 4 runs, 9.1 M; reviewers and the rest below 8 M each. Median first request: `general-purpose` 83-88 k, `security-reviewer` 57 k, `code-reviewer` 39 k, `Explore` 18 k. The eight costliest runs made 105 to 172 requests each and peaked at 362-499 k.
+- **the pattern that was WRONG:** the first version of this entry said a subagent "inherits its parent's context". Measured: 0 of 179 runs made their first request above 150 k (the two `fork` runs started at 145 k). The cost is growth, not inheritance: 36 runs started small and grew past 200 k (104.0 M, 63 %); 143 runs stayed at or below 200 k (62.3 M, 37 %). The 271 k and 407 k averages of the quarter-hours came from such grown runs.
+- **also seen, not followed up:** 17 of the runs were on Opus (the general-purpose worker, a plugin's plan agents, two video agents, an adversarial reviewer) inside the 24 hours that include the day of the owner's no-Opus decision.
+- **fail direction:** cost, silently. A worker subagent of 150 requests re-reads its own growing context on every request, exactly as a main session does, and nothing clears or bounds it.
+- **fixed when:** it is known from the parents' transcripts which skills or briefs start the 100-request `general-purpose` workers; a rule or a hook bounds a worker (a request count or a context size after which it hands back); and the `general-purpose` start is measured against the 18-39 k of the narrow agent types for the same project.
 
 ### B-353 — a fleet desk's first request carries 53 k to 142 k tokens of context (median 90 k) before it has read its request
 - **state:** open.
