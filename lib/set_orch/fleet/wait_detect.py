@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -269,51 +270,63 @@ def dictation_live(hook_input: Dict[str, Any]) -> bool:
 #: auto-answer, and the session was woken in its 414 k context instead of being cleared.
 KEY_CLEAR_FLOOR = "question_relay.clear_floor_tokens"
 DEFAULT_CLEAR_FLOOR = 400000     # the handoff gate's default clear threshold
-HANDOFF_FRESH_S = 1800.0         # a handoff written this recently is this stretch of work's own
-
-
-def _handoff_dir(cwd: str) -> Optional[Path]:
-    """The `.set/handoff` folder of the tree `cwd` is in (a session's cwd may be a subfolder)."""
-    try:
-        here = Path(cwd).resolve()
-    except OSError:
-        return None
-    for folder in (here, *here.parents):
-        candidate = folder / ".set" / "handoff"
-        if candidate.is_dir():
-            return candidate
-    return None
+#: The windows are the handoff gate's own, so this rule never claims a clear the gate would
+#: refuse: a handoff that work trails by more than 600 s is stale to the gate, and a token count
+#: older than 300 s is not trusted by it.
+HANDOFF_FRESH_S = 600.0
+TOKENS_FRESH_S = 300.0
+WATCHER_ALIVE_S = 180.0          # three of the watcher's 60 s passes
+#: Files in the tree's `.set/handoff` that mean the watcher will NOT clear this session.
+OPT_OUTS = (".no-autoclear", ".no-autoclear-{sid}", ".excluded-{sid}")
 
 
 def awaiting_clear(hook_input: Dict[str, Any], get=local_config.get,
                    wall: Optional[Callable[[], float]] = None) -> Optional[str]:
     """Why this turn's next step is the automatic clear, or None.
 
-    Two files the handoff tooling keeps per session in the tree's `.set/handoff`, both read as
-    data: `.context-tokens-<session8>` (the statusline's last context size) and
-    `.written-<session8>` (touched when the session's handoff passes the gate). Anything
-    missing, unreadable or old is None: the turn is then judged as before.
+    True only when every one of these is measured, in the session's own tree
+    (`<cwd>/.set/handoff`, the folder the watcher itself matches; no parent is searched):
+
+    - the turn asks the owner nothing by its own declaration (no `NEED INPUT:` line);
+    - the statusline's context size (`.context-tokens-<session8>`) is fresh and at or above the floor;
+    - the session's handoff passed the gate within the gate's own freshness window (`.written-<session8>`);
+    - a watcher is alive in this tree (`.watcher-alive`) and nothing opts the session out.
+
+    Anything missing, unreadable, old or unexpected is None: the turn is then judged as before.
+    The fail direction is deliberate: a missed case costs one question on the relay, a wrong
+    claim would drop a question and leave the session with nobody to move it.
     """
-    raw = get(KEY_CLEAR_FLOOR)
     try:
-        floor = DEFAULT_CLEAR_FLOOR if raw is None else int(str(raw).strip())
-    except (TypeError, ValueError):
-        floor = DEFAULT_CLEAR_FLOOR
-    sid = qr._safe_id(str(hook_input.get("session_id") or ""))[:8]
-    cwd = str(hook_input.get("cwd") or "")
-    if floor <= 0 or not sid or not cwd:
+        raw = get(KEY_CLEAR_FLOOR)
+        try:
+            floor = DEFAULT_CLEAR_FLOOR if raw is None else int(str(raw).strip())
+        except (TypeError, ValueError):
+            floor = DEFAULT_CLEAR_FLOOR
+        sid = qr._safe_id(str(hook_input.get("session_id") or ""))[:8]
+        cwd = str(hook_input.get("cwd") or "")
+        if floor <= 0 or not sid or not cwd:
+            return None
+        message = hook_input.get("last_assistant_message")
+        if isinstance(message, str) and NEED_INPUT_LINE.search(message):
+            return None
+        folder = Path(cwd) / ".set" / "handoff"
+        if not folder.is_dir():
+            return None
+        if any((folder / name.format(sid=sid)).exists() for name in OPT_OUTS):
+            return None
+        now = (wall or time.time)()
+        if not (-60.0 <= now - (folder / ".watcher-alive").stat().st_mtime <= WATCHER_ALIVE_S):
+            return None
+        count = json.loads((folder / f".context-tokens-{sid}").read_text(encoding="utf-8"))
+        tokens = int(count["totalInputTokens"])
+        counted = datetime.fromisoformat(str(count["updatedAt"]).replace("Z", "+00:00")).timestamp()
+        age = now - (folder / f".written-{sid}").stat().st_mtime
+        if tokens < floor or not (-60.0 <= now - counted <= TOKENS_FRESH_S) or not (-60.0 <= age <= HANDOFF_FRESH_S):
+            return None
+        return f"context {tokens} >= {floor} and its handoff was written {max(0, int(age))} s ago"
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RuntimeError, AttributeError) as exc:
+        logger.debug("wait detect: the clear state could not be read (%s); judged as before", type(exc).__name__)
         return None
-    folder = _handoff_dir(cwd)
-    if folder is None:
-        return None
-    try:
-        tokens = int(json.loads((folder / f".context-tokens-{sid}").read_text(encoding="utf-8"))["totalInputTokens"])
-        age = (wall or time.time)() - (folder / f".written-{sid}").stat().st_mtime
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    if tokens < floor or not (-60.0 <= age <= HANDOFF_FRESH_S):
-        return None
-    return f"context {tokens} >= {floor} and its handoff was written {max(0, int(age))} s ago"
 
 
 def decide(hook_input: Dict[str, Any], *, get=local_config.get,
