@@ -538,3 +538,44 @@ written from this yet: the owner chooses the threshold from the curve.
 7. **What this means for B-330** (a `/compact` instead of a `/clear` for a session with running
    background work): its reason is correctness — the session keeps the work it is waiting for —
    and not the cost of the wake, which is about 1 %.
+
+## The size after a compact, measured (2026-12-07, late evening)
+
+Point 6 above named the assumed 40 000 tokens after a compact as the first thing to measure. It is
+measured now, and without compacting anybody's working sessions: the runtime records every
+compaction in the session transcript, as a `compact_boundary` entry whose `compactMetadata` holds
+`trigger`, `preTokens` and `postTokens`.
+
+`python3 docs/research/scripts/compact_size_scan.py` over every transcript on the machine:
+
+| size before | compactions | after: p10 | median | p90 | max |
+|---|---|---|---|---|---|
+| 150–200 k | 28 | 17 566 | 24 915 | 30 761 | 32 817 |
+| 200–300 k | 163 | 20 553 | 28 976 | 43 778 | 50 934 |
+| over 300 k | 527 | 24 507 | 45 609 | 65 877 | 109 624 |
+| all | 720 | | 40 408 | 62 495 | |
+
+720 compactions with both figures: 682 automatic, 38 by hand; 55 in October, 661 in November, 4 in
+December. 355 of the 720 ended at or under 40 000.
+
+One compaction was made for this measurement, with the owner's yes: a finished desk on Sonnet, typed
+`/compact` through the fleet's owner. The runtime recorded 281 261 before, 17 292 after, 45 seconds.
+
+What this says, and what it does not:
+
+1. **For a session compacted at 200–300 k, the replay's 40 000 was pessimistic**: the median is
+   about 29 000 and nine in ten end under 44 000. For a session left to grow past 300 k it was
+   optimistic: the median is about 46 000 and one in ten ends above 66 000. So the saving of the
+   wait-point policies at 160–250 k in the replay table stands or is slightly larger, and a larger
+   session compacts to a larger remainder.
+2. **The "515 k to about 180 k" figure in point 6 was a different quantity.** The same three
+   compactions of 2026-12-04 record 62 750, 61 029 and 22 506 after. The 180 k was read from the
+   next request, which also carries the system prompt, the tool list, the rule files and what the
+   session read again. `postTokens` is the compacted conversation only.
+3. **Not measured:** the size of the first request after a compact, per session; that is the figure
+   the next wake pays for. It can be read from the same transcripts (the usage of the first
+   assistant entry after each boundary) and is the next step before a rule. Also still not
+   measured: what a compact costs in lost thread.
+4. A side observation: after the compaction the fleet's agent list still showed 280 291 tokens for
+   that session, marked `unmeasured` and `cold`; its figure is the last request's until the session
+   takes a turn.
