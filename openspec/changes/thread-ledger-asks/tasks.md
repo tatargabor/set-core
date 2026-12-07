@@ -5,10 +5,14 @@
 
 ## 2. Who said it
 
-- [ ] 2.1 `digest.py`: return the start offset, label and time of every digest line next to the text [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
-- [ ] 2.2 `finder.py`: at store time locate the quote with the quote rule's own match, write `said_by` and `said_at`; never read them from the answer [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
-- [ ] 2.3 Backfill: a stored candidate without `said_by` gets it when its session's digest is built in a run; `unknown` while the transcript is gone [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
-- [ ] 2.4 Tests: typed, dictated, agent, header, a quote that starts in one line and ends in the next, an answer that names the wrong speaker, a missing transcript [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+- [x] 2.1 Read the label and time of the digest line a quote starts in [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+  - Done 2026-12-07 as `finder.said_by(quote, digest_text)`, from the digest text itself and not from offsets returned by the builder: the stored records to backfill have only a rebuilt text, and one function then serves both. The builder is unchanged.
+- [x] 2.2 `finder.py`: at store time locate the quote with the quote rule's own match, write `said_by` and `said_at`; never read them from the answer [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+- [x] 2.3 Backfill: a stored candidate without `said_by` gets it when its session's digest is built in a run; `unknown` while the transcript is gone [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+  - Done 2026-12-07 as a script pass at the start of every non-dry run, per project, under the scan lock; it makes no model call and does not need the session to be read again.
+- [x] 2.4 Tests: typed, dictated, agent, header, a quote that starts in one line and ends in the next, an answer that names the wrong speaker, a missing transcript [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
+  - 7 tests in `tests/unit/test_threads_finder.py`. Three mutations were tried (the answer's own `said_by` key trusted, the backfill removed, the `--asks` filter removed): the three tests that guard them fail, the restore was checked with `cmp`; 423 tests pass in the seven thread test files.
+  - After a `sonnet` review of the diff (0 critical, 2 warnings, 4 suggestions), fixed before the commit: `unknown` was final and the backfill used the size-capped digest, so a person's line in the left-out middle of a long session would have stayed out of `--asks` for good (fail direction: quiet) — the backfill now builds the digest without the cap and tries `unknown` again; one transcript the builder cannot reduce no longer ends the run; a line break in a file path or a commit subject no longer starts a digest line of its own; the speaker is located with the quote the gate admitted. Both new tests fail without their fix; 424 pass. Not changed: the backfill tries the lock once (cost only, the next run retries).
 
 ## 3. The person's instructions, one by one
 
@@ -35,6 +39,7 @@
 ## 6. Views
 
 - [ ] 6.1 `set-threads list --asks`: person-said candidates and threads, newest `said_at` first, by project, with `likely about`; `list` and `list --candidates` unchanged [REQ: the-persons-open-instructions-can-be-listed-apart]
+  - In since 2026-12-07: the `--asks` filter and order over candidates, with the `said:` line, and `said_by` / `said_at` in the `--json` rows. Still open: judged threads in the same list, and `likely about` (group 5).
 - [ ] 6.2 `set-threads list --about <project>[:<capability>]` over every project's ledger, grouped by first link, naming the project each was said in [REQ: what-was-asked-about-a-project-can-be-listed]
 - [ ] 6.3 `fleet_threads.py` and `view.py`: `said_by`, `said_at`, `about_project`, links and links state in the candidates data [REQ: the-persons-open-instructions-can-be-listed-apart]
 - [ ] 6.4 `web/`: the candidates block marks the person's instructions and shows what each is likely about; unit tests updated, `pnpm build`, and a look at the rendered panel [REQ: the-persons-open-instructions-can-be-listed-apart]

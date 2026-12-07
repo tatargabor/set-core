@@ -394,7 +394,10 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
     from the collected threads until judged. The default `list` prints none of them.
     Same registry and unreadable treatment as the default list: archived,
     skip-matched and unregistered projects are hidden, an unreadable ledger is
-    COUNTED and fails the command — an incomplete answer is never a complete one."""
+    COUNTED and fails the command — an incomplete answer is never a complete one.
+    With ``--asks`` only the candidates whose quote the PERSON said (typed or
+    dictated) are printed, the newest said first inside each project."""
+    asks = bool(getattr(args, "asks", False))
     directory = w.state_dir or th.state_dir()
     now = w.now()
     index = tview._registry_index(w)
@@ -418,8 +421,14 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
                 continue
             if args.project and record.get("project") != args.project:
                 continue
+            if asks and record.get("said_by") not in tfinder.PERSON_SAID:
+                continue
             rows.append(record)
     rows.sort(key=lambda r: (str(r.get("project")), float(r.get("first_seen") or 0)))
+    if asks:
+        # the person's instructions: newest said first inside each project
+        rows.sort(key=lambda r: str(r.get("said_at") or ""), reverse=True)
+        rows.sort(key=lambda r: str(r.get("project")))
     if args.json:
         payload = [{
             "id": str(r.get("id")),
@@ -433,6 +442,8 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
             else "not-checked",
             "model": str(r.get("model") or ""),
             "session": str(r.get("session") or ""),
+            "said_by": r["said_by"] if isinstance(r.get("said_by"), str) else "unknown",
+            "said_at": r["said_at"] if isinstance(r.get("said_at"), str) else None,
         } for r in rows]
         w.out(json.dumps(payload, indent=1, sort_keys=True))
         if unreadable:
@@ -451,11 +462,14 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
         w.out(f"  {record.get('id')}  {age_days}d  {record.get('title')} "
               f"[{record.get('state_word')}]")
         w.out(f"    quote: {record.get('quote')}")
+        if asks:
+            w.out(f"    said: {record.get('said_by')} · {record.get('said_at') or '(no time)'}")
         trace = str(record.get("trace") or "")
         trace_result = record.get("trace_result") if isinstance(
             record.get("trace_result"), str) else "not-checked"
         w.out(f"    trace: {trace or '(none)'} · {trace_result}")
-    w.out(f"{len(rows)} candidate(s)")
+    w.out(f"{len(rows)} candidate(s) that quote the person" if asks
+          else f"{len(rows)} candidate(s)")
     if unreadable:
         w.out(f"{unreadable} ledger file(s) unreadable")
         return 1
@@ -463,7 +477,7 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
 
 
 def list_threads(args: argparse.Namespace, w: World) -> int:
-    if getattr(args, "candidates", False):
+    if getattr(args, "candidates", False) or getattr(args, "asks", False):
         return _list_candidates(args, w)
     directory = w.state_dir or th.state_dir()
     now = w.now()
@@ -979,6 +993,9 @@ the flow:
                                     the open threads, grouped by project and source, oldest first
   set-threads list --candidates [--project P] [--json]
                                     the found candidates apart, with their quotes
+  set-threads list --asks [--project P] [--json]
+                                    only the candidates that quote the person's own
+                                    words (typed or dictated), newest first
   set-threads status                per project: counts per source, unreadable sources, last scan
   set-threads drop <id> --reason <text>
                                     close a thread with the owner's reason (never deleted)
@@ -1020,6 +1037,9 @@ def main(argv: Optional[List[str]] = None, w: Optional[World] = None) -> int:
     listing.add_argument("--all", action="store_true", help="closed and later threads included")
     listing.add_argument("--candidates", action="store_true",
                          help="the found candidates apart from the collected threads")
+    listing.add_argument("--asks", action="store_true",
+                         help="only the candidates that quote the person's own words "
+                              "(typed or dictated), newest first")
     listing.add_argument("--json", action="store_true", help="one JSON array")
     sub.add_parser("status", help="counts per source, unreadable sources, last scan")
     dropping = sub.add_parser("drop", help="close a thread with a reason")

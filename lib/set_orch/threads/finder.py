@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -618,6 +619,125 @@ def admit(cand: dict, digests: Dict[str, tdigest.Digest]) -> Optional[str]:
 
 
 # --------------------------------------------------------------------------- #
+# who said the quote — read from the digest's own line labels, never from the answer
+# --------------------------------------------------------------------------- #
+
+# The label the digest builder writes at the start of every item line, after an
+# optional `[time] ` (digest.py). A header or a left-out marker line has none.
+_LINE_LABEL = re.compile(r"^(?:\[([^\]]*)\] )?(PERSON \(dictated\)|PERSON|AGENT)(?=[ :(])")
+_SAID_BY = {"PERSON": "person", "PERSON (dictated)": "person-dictated", "AGENT": "agent"}
+SAID_UNKNOWN = "unknown"
+_UNCAPPED = 10 ** 9                     # a digest size no session reaches
+PERSON_SAID = ("person", "person-dictated")
+
+
+def said_by(quote: str, digest_text: str) -> Tuple[str, Optional[str]]:
+    """(who, when) for a quote: the label of the digest line the quote STARTS in —
+    ``person`` | ``person-dictated`` | ``agent`` | ``header`` — and, for a person's
+    line, the time that line carries. ``unknown`` when the quote is not in the
+    digest. The match is the quote rule's own (whitespace-normalised substring); a
+    quote that stands twice is read at its first place. The model's answer is never
+    consulted: a reader that names the wrong speaker cannot change this."""
+    target = _norm(quote)
+    position = _norm(digest_text).find(target) if target else -1
+    if position < 0:
+        return (SAID_UNKNOWN, None)
+    who: str = "header"
+    when: Optional[str] = None
+    offset = 0
+    for raw in str(digest_text).splitlines():
+        line = _norm(raw)
+        if not line:
+            continue
+        if offset > position:
+            break
+        match = _LINE_LABEL.match(line)
+        if match:
+            who = _SAID_BY[match.group(2)]
+            when = (match.group(1) or None) if who in PERSON_SAID else None
+        else:
+            who, when = "header", None
+        offset += len(line) + 1
+    return (who, when)
+
+
+def _backfill_said_by(w: Any, conf: Settings, directory: Path, resolved: Path,
+                      pkey: str) -> int:
+    """Found records stored before ``said_by`` existed get it: the digest of each such
+    record's session is built again (a script, no model) and the stored quote is
+    located in it. A session whose transcript is gone or builds no digest gives
+    ``unknown`` — never ``agent``. Returns how many records were written; a busy or
+    unreadable ledger writes none and is tried again on the next run."""
+    try:
+        ledger = th.load_ledger(directory, pkey)
+    except th.LedgerUnreadable:
+        return 0
+    wanted: Dict[str, List[str]] = {}
+    for tid, record in (ledger.get("threads") or {}).items():
+        if isinstance(record, dict) and record.get("source") == "found" \
+                and record.get("said_by") in (None, SAID_UNKNOWN):
+            wanted.setdefault(str(record.get("session") or ""), []).append(tid)
+    if not wanted:
+        return 0
+    root = Path(w.sessions_root) if w.sessions_root is not None else transcripts.default_root()
+    found: Dict[str, Tuple[str, Optional[str]]] = {}
+    for session, tids in wanted.items():
+        text: Optional[str] = None
+        if session:
+            try:
+                # Built WITHOUT the size cap: the capped digest leaves out the middle
+                # of a long session, and which lines fall there changes as the session
+                # grows — a person's line the reader saw could be missing today.
+                digest = tdigest.build_digest(_transcript_path(root, resolved, session),
+                                              conf.markers, _UNCAPPED)
+                text = digest.text if digest is not None else None
+            except OSError:
+                text = None                 # the transcript is gone: unknown
+            except Exception as exc:        # noqa: BLE001 - one bad transcript, not the run
+                logger.warning("threads find: a transcript could not be reduced (%s); "
+                               "said_by left unknown", type(exc).__name__)
+                text = None
+        for tid in tids:
+            quote = str(ledger["threads"][tid].get("quote") or "")
+            found[tid] = said_by(quote, text) if text is not None else (SAID_UNKNOWN, None)
+    try:
+        lock = th.ScanLock(directory)
+    except OSError as exc:
+        logger.warning("threads find: the scan lock cannot be opened (%s); "
+                       "said_by not written", type(exc).__name__)
+        return 0
+    with lock as mine:
+        if not mine:
+            return 0
+        try:
+            fresh = th.load_ledger(directory, pkey)
+        except th.LedgerUnreadable:
+            return 0
+        changed = 0
+        for tid, (who, when) in found.items():
+            record = (fresh.get("threads") or {}).get(tid)
+            if not isinstance(record, dict) or record.get("source") != "found":
+                continue
+            before = record.get("said_by")
+            # `unknown` is tried again on every run (a transcript may be readable
+            # again); it is written once, and never over a known speaker.
+            if before is None or (before == SAID_UNKNOWN and who != SAID_UNKNOWN):
+                record["said_by"] = who
+                record["said_at"] = when
+                changed += 1
+        if changed:
+            try:
+                th.save_ledger(directory, pkey, fresh)
+            except OSError as exc:
+                logger.warning("threads find: the ledger could not be saved (%s); "
+                               "said_by not written", type(exc).__name__)
+                return 0
+        logger.info("threads find: said_by written for %d record(s) of project %s",
+                    changed, pkey)
+        return changed
+
+
+# --------------------------------------------------------------------------- #
 # storing — per call, under the ledger's scan lock
 # --------------------------------------------------------------------------- #
 
@@ -627,7 +747,8 @@ def _source_key(session: str, quote: str) -> str:
 
 def _store(directory: Path, pkey: str, name: str, model: str, now: float,
            candidates: List[dict], sleep: Callable[[float], None] = time.sleep,
-           tries: int = 30, session_ends: Optional[Dict[str, Optional[float]]] = None) -> Tuple[str, int, int]:
+           tries: int = 30, session_ends: Optional[Dict[str, Optional[float]]] = None,
+           digests: Optional[Dict[str, tdigest.Digest]] = None) -> Tuple[str, int, int]:
     """Merge admissible candidates into the project's ledger under the existing
     ScanLock (tried up to ``tries`` times, one second apart). Returns
     (outcome, new, seen-again) with outcome ``ok`` | ``ledger-busy`` |
@@ -662,6 +783,12 @@ def _store(directory: Path, pkey: str, name: str, model: str, now: float,
                 key = _source_key(session, quote)
                 tid = th.thread_id("found", pkey, key)
                 record = threads.get(tid)
+                # who said it: from the digest line the quote starts in, by script
+                digest = (digests or {}).get(session)
+                # located with the quote the gate admitted, before control characters
+                # were cleaned out of the stored copy
+                who, when = said_by(str(cand.get("quote")), digest.text) \
+                    if digest is not None else (SAID_UNKNOWN, None)
                 if record is None:
                     threads[tid] = {
                         "id": tid,
@@ -684,6 +811,8 @@ def _store(directory: Path, pkey: str, name: str, model: str, now: float,
                         "closed": None,
                         # when the session ended: the trace check's reference time
                         "session_end": (session_ends or {}).get(session),
+                        "said_by": who,
+                        "said_at": when,
                     }
                     new += 1
                 elif record.get("source") == "found":
@@ -694,6 +823,9 @@ def _store(directory: Path, pkey: str, name: str, model: str, now: float,
                     record["project"] = name
                     if record.get("session_end") is None:
                         record["session_end"] = (session_ends or {}).get(session)
+                    if record.get("said_by") in (None, SAID_UNKNOWN) and who != SAID_UNKNOWN:
+                        record["said_by"] = who
+                        record["said_at"] = when
                     again += 1
             ledger["project"] = name
             try:
@@ -871,6 +1003,9 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             skipped_count += 1
             store_skipped += 1
             continue
+        if not dry:
+            # records from before `said_by` existed: a script pass, no model call
+            _backfill_said_by(w, conf, directory, resolved, pkey)
         by_reader: Dict[str, List[SessionRead]] = {}
         for session in project.plan:
             by_reader.setdefault(session.reader, []).append(session)
@@ -1031,7 +1166,8 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             outcome_store, new, again = _store(
                 directory, project.pkey, project.name, model, now, admissible, sleep=sleep,
                 session_ends={s.session: transcripts._epoch(s.digest.last_ts)
-                              for s in batch})
+                              for s in batch},
+                digests=digests)
             if outcome_store != "ok":
                 for session in batch:
                     miss(session, outcome_store)

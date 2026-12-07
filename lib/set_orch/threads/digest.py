@@ -319,9 +319,11 @@ def build_digest(path: Path, dictation_markers: Sequence[str] = DEFAULT_MARKERS,
     header = [
         f"SESSION {first} .. {last}   person prompts: {typed}   ended: {ended}",
         "FILES WRITTEN/EDITED: "
-        + (", ".join(f[:200] for f in sorted(set(files))[:60]) or "none"),
+        # collapsed: a path or a subject with a line break must not start a digest
+        # line of its own (a line that begins `PERSON:` would read as the person's)
+        + (", ".join(_collapse(f)[:200] for f in sorted(set(files))[:60]) or "none"),
         # a subject is already capped at 120 by _commit_subject — no second cut here
-        "COMMITS MADE: " + (" | ".join(commits[:40]) or "none"),
+        "COMMITS MADE: " + (" | ".join(_collapse(c) for c in commits[:40]) or "none"),
     ]
     body_budget = digest_chars - sum(len(h) + 1 for h in header) - 1
     if len("\n".join(items)) <= max(0, body_budget):
