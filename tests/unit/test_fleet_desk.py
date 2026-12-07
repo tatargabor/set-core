@@ -257,6 +257,92 @@ def test_autostart_is_on_unless_it_is_switched_off(monkeypatch, value):
     assert desk_mod.autostart_enabled() is True
 
 
+# -- the bounded mode (fleet-desk-autostart-bounds) --------------------------------------
+
+
+def _bounded(monkeypatch, cap=None):
+    monkeypatch.setenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART), "bounded")
+    if cap is not None:
+        monkeypatch.setenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART_MAX), str(cap))
+
+
+def _started_desks(world, n):
+    for i in range(n):
+        world.mandates.create(kind="desk", goal="Answer requests", project=f"p{i}", cwd=ROOT,
+                              label=f"p{i}-desk", source="start")
+
+
+@pytest.mark.parametrize("value, mode", [(None, "bounded"), ("", "bounded"), ("bounded", "bounded"),
+                                          ("onn", "bounded"), ("on", "on"), ("TRUE", "on"), ("off", "off"), ("0", "off")])
+def test_the_mode_is_bounded_unless_a_known_word_says_otherwise(monkeypatch, value, mode):
+    monkeypatch.delenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART), raising=False)
+    monkeypatch.setattr(desk_mod.local_config, "get", lambda k: value)
+    assert desk_mod.autostart_mode() == mode
+    assert desk_mod.takeover_may_start() is (mode == "on")
+    assert desk_mod.autostart_enabled() is (mode != "off")
+
+
+def test_bounded_a_request_made_now_starts_a_desk_below_the_cap(world, monkeypatch):
+    _bounded(monkeypatch)
+    _started_desks(world, 2)
+    found = world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert found.started is True and len(world.starts) == 1
+
+
+def test_bounded_at_the_cap_nothing_starts_and_the_refusal_says_what_to_do(world, monkeypatch):
+    """Measured 2026-12-07: one notice sent to many projects woke dozens of agents (the owner's count)."""
+    _bounded(monkeypatch)
+    _started_desks(world, 3)
+    with pytest.raises(DeskRefused) as err:
+        world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert err.value.reason == "autostart-cap" and err.value.reason in desk_mod.REFUSALS
+    assert "--batch" in err.value.detail and "3" in err.value.detail
+    assert world.starts == [] and len(world.mandates.all()) == 3
+
+
+def test_bounded_starts_older_than_an_hour_do_not_count(world, monkeypatch):
+    import time as _time
+    _bounded(monkeypatch)
+    _started_desks(world, 5)
+    found = world.resolver(wall=lambda: _time.time() + 3601).resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert found.started is True
+
+
+def test_bounded_work_agents_and_declared_mandates_do_not_count(world, monkeypatch):
+    _bounded(monkeypatch)
+    for i in range(5):
+        world.mandates.create(kind="work", goal="do work", project=f"w{i}", cwd=ROOT, label=f"w{i}-1")
+    assert world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa").started is True
+
+
+def test_bounded_the_cap_is_configurable_and_zero_starts_nothing(world, monkeypatch):
+    _bounded(monkeypatch, cap=0)
+    with pytest.raises(DeskRefused) as err:
+        world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert err.value.reason == "autostart-cap" and world.starts == []
+
+
+def test_bounded_a_live_desk_is_found_whatever_the_count(world, monkeypatch):
+    _bounded(monkeypatch)
+    _started_desks(world, 9)
+    world.add_agent(kind="desk", label="beta-desk", seat="beta#0000dddd", goal="Answer requests")
+    assert world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa").started is False
+
+
+def test_bounded_a_takeover_never_starts_a_desk_through_the_resolver(world, monkeypatch):
+    _bounded(monkeypatch)
+    with pytest.raises(DeskRefused) as err:
+        world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa", takeover={"engagement_id": "e-1"})
+    assert err.value.reason == "autostart-off" and world.starts == []
+
+
+def test_on_is_unbounded(world, monkeypatch):
+    monkeypatch.setenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART), "on")
+    _started_desks(world, 9)
+    assert world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa",
+                                    takeover={"engagement_id": "e-1"}).started is True
+
+
 def test_a_live_desk_is_used_even_if_the_prechecks_would_refuse_a_start(world):
     """Enrolment and trust gate a START. A desk that is already up and seated is the proof."""
     world.add_agent(kind="desk", label="beta-desk", seat="beta#0000dddd")

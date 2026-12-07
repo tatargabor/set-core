@@ -273,6 +273,17 @@ def test_with_autostart_off_no_desk_starts_after_the_grace(tmp_path, monkeypatch
     assert f.starts == [] and rec["desk_seat"] is None and rec["state"] == "open"
 
 
+def test_in_the_bounded_mode_the_takeover_starts_no_desk_for_an_unclaimed_request(tmp_path, monkeypatch):
+    """Measured 2026-12-07: 14 desks in three minutes for requests 13 to 17 hours old."""
+    monkeypatch.setenv(tk.local_config.env_key("fleet_desk_autostart"), "bounded")
+    f = Fakes(tmp_path)
+    f.now = NOW + 50_000
+    out = f.watch([]).run()
+    assert out[0] == {**out[0], "decision": tk.NONE, "why": "autostart-off"}
+    assert f.starts == [] and f.engagements.get(f.eid)["state"] == "open"
+    assert f.watch([desk_row()]).run()[0]["decision"] == tk.ASSIGN
+
+
 def test_with_autostart_off_a_live_desk_still_gets_the_request(tmp_path, monkeypatch):
     monkeypatch.setenv(tk.local_config.env_key("fleet_desk_autostart"), "off")
     f = Fakes(tmp_path)

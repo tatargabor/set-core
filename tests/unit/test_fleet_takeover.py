@@ -280,6 +280,14 @@ def test_with_autostart_off_a_gone_desk_is_not_replaced(tmp_path, monkeypatch):
     assert f.mandates.get(f.old_mandate).get("ended") is None
 
 
+def test_in_the_bounded_mode_a_gone_desk_is_not_replaced(tmp_path, monkeypatch):
+    monkeypatch.setenv(tk.local_config.env_key("fleet_desk_autostart"), "bounded")
+    f = Fakes(tmp_path)
+    out = f.watch([]).run()
+    assert (out[0]["decision"], out[0]["why"]) == (tk.NONE, "autostart-off")
+    assert f.stops == [] and f.starts == [] and f.engagements.get(f.eid)["handovers"] == 0
+
+
 def test_a_gone_desk_s_session_comes_from_its_mandate(tmp_path):
     """Measured live: a desk replaced because it was gone handed over with no session."""
     f = Fakes(tmp_path)

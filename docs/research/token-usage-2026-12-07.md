@@ -39,6 +39,7 @@ were 47 % of the weighted spend. The quarter-hour after the brake: 15 M raw.
 | two timers of another project that start headless agents by themselves, stopped (not disabled) | — | the owner's machine, until the next login |
 | a subagent whose own context reaches 200 k is told to finish its step and report | `eee143f8` | every project on a machine whose hook entry is set-core's |
 | the model-routing rule: one bounded piece per subagent, the narrowest agent type | `eee143f8` | set-core now; other projects at their next `set-project init` |
+| `fleet_desk_autostart bounded` replaces `off` and becomes the default: only a request made now starts a desk, the takeover watch starts and replaces none, at most 3 desk starts an hour | change `fleet-desk-autostart-bounds` | every machine; the owner's machine since 14:02 |
 
 ## What was deliberately NOT changed
 

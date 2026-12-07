@@ -64,10 +64,19 @@ DEFAULT_QUIET_MINUTES = 5.0
 #: started 14 desks in four minutes for requests that were 13 to 18 hours old.
 CONFIG_AUTOSTART = "fleet_desk_autostart"
 _AUTOSTART_OFF = ("off", "false", "0", "no")
+_AUTOSTART_ON = ("on", "true", "1", "yes")
+#: The three modes (change fleet-desk-autostart-bounds). `bounded` is the default and the careful one:
+#: only a request made NOW (`set-fleet-ask`) starts a desk, the takeover watch starts and replaces
+#: none, and at most `fleet_desk_autostart_max_per_hour` desks are started on the machine in an hour.
+#: `on` is the unbounded behaviour before 2026-12-07; `off` starts nothing.
+AUTOSTART_OFF, AUTOSTART_ON, AUTOSTART_BOUNDED = "off", "on", "bounded"
+CONFIG_AUTOSTART_MAX = "fleet_desk_autostart_max_per_hour"
+DEFAULT_AUTOSTART_MAX = 3
+AUTOSTART_WINDOW_SECONDS = 3600.0
 
 REFUSALS = (
     "unknown-project", "archived", "start-location", "not-on-bus", "not-trusted",
-    "unmeasured", "start-refused", "owner-unavailable", "desk-not-ready", "autostart-off",
+    "unmeasured", "start-refused", "owner-unavailable", "desk-not-ready", "autostart-off", "autostart-cap",
 )
 
 SAC = "sac"
@@ -75,7 +84,8 @@ SAC = "sac"
 __all__ = [
     "READY_TIMEOUT_SECONDS", "REFUSALS", "DeskRefused", "LabelHeld", "StartFailed", "Desk",
     "DeskResolver", "desk_goal", "enrolled_on_bus", "trusted_by_runtime", "quiet_seconds",
-    "sweep_decision", "KEEP", "STOP", "CONFIG_AUTOSTART", "autostart_enabled",
+    "sweep_decision", "KEEP", "STOP", "CONFIG_AUTOSTART", "autostart_enabled", "autostart_mode",
+    "takeover_may_start", "autostart_max_per_hour", "AUTOSTART_OFF", "AUTOSTART_ON", "AUTOSTART_BOUNDED",
 ]
 
 
@@ -118,10 +128,39 @@ def desk_goal(project: str) -> str:
     return f"Answer requests that other agents address to {project}"
 
 
-def autostart_enabled() -> bool:
-    """False when the owner turned automatic desk starts off in local config. Read every call."""
+def autostart_mode() -> str:
+    """`off`, `on` or `bounded`, from local config, read every call.
+
+    Unset is `bounded`, and so is a value that is none of the known words: a typo must not
+    restore the unbounded behaviour.
+    """
     raw = local_config.get(CONFIG_AUTOSTART)
-    return raw is None or str(raw).strip().lower() not in _AUTOSTART_OFF
+    word = "" if raw is None else str(raw).strip().lower()
+    if word in _AUTOSTART_OFF:
+        return AUTOSTART_OFF
+    if word in _AUTOSTART_ON:
+        return AUTOSTART_ON
+    return AUTOSTART_BOUNDED
+
+
+def autostart_enabled() -> bool:
+    """False only when the owner turned automatic desk starts off."""
+    return autostart_mode() != AUTOSTART_OFF
+
+
+def takeover_may_start() -> bool:
+    """The takeover watch starts or replaces a desk only in the unbounded mode."""
+    return autostart_mode() == AUTOSTART_ON
+
+
+def autostart_max_per_hour() -> int:
+    """The machine-wide cap of the bounded mode. Unreadable reads as the default; never negative."""
+    raw = local_config.get(CONFIG_AUTOSTART_MAX)
+    try:
+        value = DEFAULT_AUTOSTART_MAX if raw is None else int(str(raw).strip())
+    except (TypeError, ValueError):
+        value = DEFAULT_AUTOSTART_MAX
+    return max(0, value)
 
 
 def quiet_seconds() -> float:
@@ -215,6 +254,7 @@ class DeskResolver:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         ready_timeout: float = READY_TIMEOUT_SECONDS,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self.mandates = mandates
         self._live_agents = live_agents
@@ -226,6 +266,19 @@ class DeskResolver:
         self._clock = clock
         self._sleep = sleep
         self.ready_timeout = ready_timeout
+        #: Wall clock, the one a mandate's `declared_at` is written with (the cap's window).
+        self._wall = wall
+
+    def _recent_desk_starts(self) -> int:
+        """Desks the framework started in the last hour, ended ones included: a start is a start."""
+        since = self._wall() - AUTOSTART_WINDOW_SECONDS
+        count = 0
+        for record in self.mandates.all().values():
+            at = record.get("declared_at")
+            if (record.get("kind") == "desk" and record.get("source") == "start"
+                    and isinstance(at, (int, float)) and at >= since):
+                count += 1
+        return count
 
     # -- finding ----------------------------------------------------------------
 
@@ -303,12 +356,31 @@ class DeskResolver:
             logger.info("fleet desk: resolved to the live desk (started=False)")
             return self._wait_for_seat(project, started=False)
 
-        if not autostart_enabled():
+        mode = autostart_mode()
+        if mode == AUTOSTART_OFF:
             raise DeskRefused(
                 "autostart-off",
                 f"{project} has no live desk and the owner turned automatic desk starts off "
                 f"(`{CONFIG_AUTOSTART} off`). Nothing was started and the request was not delivered. "
                 "Do not retry and do not start a session there yourself: tell the owner what you need.")
+        if mode == AUTOSTART_BOUNDED:
+            if takeover is not None:
+                raise DeskRefused(
+                    "autostart-off",
+                    f"{project} has no live desk; in the bounded mode only a request made now starts one, "
+                    "the takeover watch starts none")
+            try:
+                recent = self._recent_desk_starts()
+            except Exception as exc:  # noqa: BLE001 — an unreadable count must not read as "room"
+                raise DeskRefused("unmeasured", "the desk starts of the last hour could not be counted") from exc
+            cap = autostart_max_per_hour()
+            if recent >= cap:
+                raise DeskRefused(
+                    "autostart-cap",
+                    f"{project} has no live desk, and {recent} desk(s) were started on this machine in the last "
+                    f"hour; the cap is {cap} (`{CONFIG_AUTOSTART_MAX}`). Nothing was started and the request was "
+                    "not delivered. Send it with `set-fleet-ask --batch` so it waits for a live desk, or tell "
+                    "the owner. Do not retry in a loop and do not send the same request to more projects.")
         if not self._start_location_ok(root):
             raise DeskRefused("start-location", f"{project}'s root is not a place an agent may be started")
         enrolled = self._enrolled(project)
