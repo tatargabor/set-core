@@ -25,7 +25,7 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +179,9 @@ class Digest:
     first_ts: Optional[str]
     last_ts: Optional[str]
     ended: str
+    #: How many PERSON lines carry less than the person wrote: cut by a per-line cap or
+    #: by the size budget, or left out whole when even the shortest cut cannot fit.
+    person_cut: int = 0
 
 
 def _collapse(text: str) -> str:
@@ -194,29 +197,126 @@ def _result_body(block: dict) -> str:
     return ""
 
 
-def _cap_items(items: List[str], budget: int) -> str:
-    """The item lines under a character budget: the header lines are kept whole (the
-    caller adds them), the first fifth and the last four fifths of the item budget of
-    the item list are kept, with one ``[... N items left out ...]`` line between."""
-    head_budget = max(0, (budget - 40) // 5)     # 40 reserved for the marker line
-    tail_budget = max(0, budget - 40 - head_budget)
-    head: List[str] = []
-    used = 0
-    i = 0
-    while i < len(items) and used + len(items[i]) + 1 <= head_budget:
-        head.append(items[i])
-        used += len(items[i]) + 1
-        i += 1
-    tail: List[str] = []
-    used = 0
-    j = len(items)
-    while j > i and used + len(items[j - 1]) + 1 <= tail_budget:
-        tail.insert(0, items[j - 1])
-        used += len(items[j - 1]) + 1
-        j -= 1
-    if j <= i:
-        return "\n".join(items)
-    return "\n".join(head + [f"[... {j - i} items left out ...]"] + tail)
+#: What a cut PERSON line carries at the place of the cut, and what a left-out run
+#: carries: the finder refuses a quote that includes either (finder.QUOTE_MARKER).
+CUT_MARKER = "[cut: {n} characters]"
+LEFT_OUT_MARKER = "[... {n} items left out ...]"
+AGENT_HEAD = "AGENT (closing text of the turn): "
+
+
+@dataclass
+class _Item:
+    """One item line before shortening: ``kind`` is ``P`` (the person's) or ``A``
+    (an agent closing text), ``head`` the label part, ``text`` the body and ``limit``
+    the per-line cap it is cut at."""
+    kind: str
+    head: str
+    text: str
+    limit: int
+
+
+def _item_line(item: _Item, limit: Optional[int] = None) -> Tuple[str, int]:
+    """(the line, characters left out of it). A cut line stays ONE line and keeps its
+    label; the marker stands where the cut is."""
+    cap = item.limit if limit is None else min(item.limit, limit)
+    if len(item.text) > cap:
+        gone = len(item.text) - cap
+        return (f"{item.head}{item.text[:cap]} {CUT_MARKER.format(n=gone)}", gone)
+    return (item.head + item.text, 0)
+
+
+def _render(items: List[_Item], dropped: Set[int], limit: Optional[int]) -> List[str]:
+    """The item lines with the ``dropped`` indexes left out (one marker line per run
+    of consecutive left-out items) and every person's line cut at ``limit``."""
+    out: List[str] = []
+    run = 0
+    for index, item in enumerate(items):
+        if index in dropped:
+            run += 1
+            continue
+        if run:
+            out.append(LEFT_OUT_MARKER.format(n=run))
+            run = 0
+        out.append(_item_line(item, limit)[0])
+    if run:
+        out.append(LEFT_OUT_MARKER.format(n=run))
+    return out
+
+
+#: A cut never takes a PERSON line below this many characters of its own text; a
+#: shorter line stays whole.
+PERSON_FLOOR = 200
+
+
+def _fit_items(items: List[_Item], budget: int) -> Tuple[str, int]:
+    """(the item text, PERSON lines cut or left out) under a character budget.
+
+    1. Agent closing texts are left out first, from the middle of the session outward.
+    2. Only when the person's lines alone are still too long is one cut, the longest
+       first (every line longer than a common length is cut to it), never below
+       ``PERSON_FLOOR`` characters of its own text.
+    3. When the lines at the floor still do not fit, whole PERSON lines are left out
+       from the middle outward, and NO agent line is kept.
+    The count comes from what the fit did to the items, never from the rendered text:
+    a person who typed the marker's words is not a cut."""
+    budget = max(0, budget)
+    persons = [i for i, it in enumerate(items) if it.kind == "P"]
+
+    def size(lines: List[str]) -> int:
+        return len("\n".join(lines))
+
+    def cut_count(dropped: Set[int], limit: Optional[int]) -> int:
+        return sum(1 for i in persons
+                   if i in dropped or _item_line(items[i], limit)[1] > 0)
+
+    def done(dropped: Set[int], limit: Optional[int]) -> Tuple[str, int]:
+        return "\n".join(_render(items, dropped, limit)), cut_count(dropped, limit)
+
+    if size(_render(items, set(), None)) <= budget:
+        return done(set(), None)
+    middle = (len(items) - 1) / 2.0
+
+    def from_middle(kind: str) -> List[int]:
+        return sorted((i for i, it in enumerate(items) if it.kind == kind),
+                      key=lambda i: (abs(i - middle), i))
+
+    def smallest(candidates: List[int], base: Set[int], limit: Optional[int]) -> int:
+        """The fewest of ``candidates`` (in order) that must be left out to fit; the
+        size is not strictly monotone, so the bisection is checked and walked on."""
+        def fits(k: int) -> bool:
+            return size(_render(items, base | set(candidates[:k]), limit)) <= budget
+        lo, hi = 0, len(candidates)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if fits(mid):
+                hi = mid
+            else:
+                lo = mid + 1
+        while lo < len(candidates) and not fits(lo):
+            lo += 1
+        return lo
+
+    agents = from_middle("A")
+    every_agent = set(agents)
+    if size(_render(items, every_agent, None)) <= budget:
+        return done(set(agents[:smallest(agents, set(), None)]), None)
+    longest = max((len(items[i].text) for i in persons), default=0)
+
+    def fits_at(limit: int) -> bool:
+        return size(_render(items, every_agent, limit)) <= budget
+
+    if fits_at(PERSON_FLOOR):
+        lo, hi = PERSON_FLOOR, max(PERSON_FLOOR, longest)   # the largest common length
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits_at(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return done(every_agent, lo)
+    order = from_middle("P")
+    k = smallest(order, every_agent, PERSON_FLOOR)
+    return done(every_agent | set(order[:k]), PERSON_FLOOR)
 
 
 def build_digest(path: Path, dictation_markers: Sequence[str] = DEFAULT_MARKERS,
@@ -226,7 +326,7 @@ def build_digest(path: Path, dictation_markers: Sequence[str] = DEFAULT_MARKERS,
     prompt and no dictation — an ``sdk``-only transcript builds no digest. Raises
     OSError when the file cannot be opened or read."""
     markers = tuple(m for m in (dictation_markers or DEFAULT_MARKERS) if m)
-    items: List[str] = []
+    items: List[_Item] = []
     files: List[str] = []
     commits: List[str] = []
     first: Optional[str] = None
@@ -240,7 +340,8 @@ def build_digest(path: Path, dictation_markers: Sequence[str] = DEFAULT_MARKERS,
     def flush() -> None:
         nonlocal turn_text
         if turn_text:
-            items.append("AGENT (closing text of the turn): " + turn_text[-900:])
+            tail = turn_text[-900:]
+            items.append(_Item("A", AGENT_HEAD, tail, len(tail)))
         turn_text = None
 
     with open(path, "r", errors="replace") as handle:
@@ -274,8 +375,9 @@ def build_digest(path: Path, dictation_markers: Sequence[str] = DEFAULT_MARKERS,
                             if said:
                                 flush()
                                 dictated += 1
-                                items.append(f"[{str(ts or '')[:16]}] PERSON (dictated): "
-                                             + said[:6000])
+                                items.append(_Item(
+                                    "P", f"[{str(ts or '')[:16]}] PERSON (dictated): ",
+                                    said, 6000))
                     continue
                 if record.get("promptSource") in ("typed", "queued"):
                     text = content if isinstance(content, str) else (
@@ -287,7 +389,8 @@ def build_digest(path: Path, dictation_markers: Sequence[str] = DEFAULT_MARKERS,
                         flush()
                         pending = None      # the person came back: the turn ended
                         typed += 1
-                        items.append(f"[{str(ts or '')[:16]}] PERSON: " + text[:2500])
+                        items.append(_Item("P", f"[{str(ts or '')[:16]}] PERSON: ",
+                                           text, 2500))
                 continue
             if isinstance(content, list):
                 for block in content:
@@ -326,9 +429,8 @@ def build_digest(path: Path, dictation_markers: Sequence[str] = DEFAULT_MARKERS,
         "COMMITS MADE: " + (" | ".join(_collapse(c) for c in commits[:40]) or "none"),
     ]
     body_budget = digest_chars - sum(len(h) + 1 for h in header) - 1
-    if len("\n".join(items)) <= max(0, body_budget):
-        text = "\n".join(header) + "\n" + "\n".join(items)
-    else:
-        text = "\n".join(header) + "\n" + _cap_items(items, max(0, body_budget))
+    shaped, person_cut = _fit_items(items, body_budget)
+    text = "\n".join(header) + "\n" + shaped
     return Digest(text=text, typed_prompts=typed, dictated=dictated,
-                  first_ts=first, last_ts=last, ended=ended)
+                  first_ts=first, last_ts=last, ended=ended,
+                  person_cut=person_cut)

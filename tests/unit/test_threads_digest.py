@@ -8,6 +8,7 @@ caps and the whole-digest cap.
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -441,3 +442,185 @@ def test_a_message_flag_of_a_later_command_is_not_the_commit_subject():
     assert _commit_of("git commit --amend --no-edit; grep -m 5 needle file") == "(no subject)"
     assert _commit_of('git commit -m "kept; with a separator inside" && echo done') \
         == "kept; with a separator inside"
+
+
+# --------------------------------------------------------------------------- #
+# a shortened digest keeps the person's words (thread-ledger-asks, group 4)
+# --------------------------------------------------------------------------- #
+
+def _long_session(n: int = 120, middle_prompt: str = "pay attention to the cellar door") -> list:
+    records = []
+    for i in range(n):
+        records.append(r_user(f"prompt {i} " + "x" * 100, 3))
+        records.append(r_assistant_text(f"turn {i} " + "y" * 600, 3))
+        if i == n // 2:
+            records.append(r_user(middle_prompt, 3))
+    return records
+
+
+def test_a_short_prompt_in_the_middle_of_a_long_session_is_kept_whole(tmp_path):
+    prompt = "pay attention to the cellar door\nand check the second lock"
+    d = dg.build_digest(write(tmp_path, "m1", _long_session(middle_prompt=prompt)),
+                        digest_chars=30000)
+    assert "PERSON: pay attention to the cellar door and check the second lock" in d.text
+    assert "items left out" in d.text            # agent texts were left out to make room
+    assert len(d.text) <= 30000
+    assert d.person_cut == 0
+    # every person's line is still there: only agent lines were left out
+    assert all(f"prompt {i} " in d.text for i in range(120))
+
+
+def test_the_agent_lines_nearest_the_middle_go_first(tmp_path):
+    d = dg.build_digest(write(tmp_path, "m2", _long_session()), digest_chars=60000)
+    assert "turn 0 " in d.text and "turn 119 " in d.text
+    assert "turn 60 " not in d.text
+
+
+def test_a_run_of_consecutive_left_out_lines_is_one_marker_and_two_runs_are_two():
+    def agent(n):
+        return dg._Item("A", dg.AGENT_HEAD, f"a{n} " + "z" * 200, 400)
+
+    def person(n):
+        return dg._Item("P", f"[t{n}] PERSON: ", f"p{n}", 2500)
+    # P A A A P A P  - the three agents in a row are one run, the last agent another
+    items = [person(0), agent(1), agent(2), agent(3), person(4), agent(5), person(6)]
+    def markers(text):
+        return [l for l in text.split("\n") if "items left out" in l]
+    # the three agents nearest the middle go first, and they are ONE run
+    three = len("\n".join(dg._render(items, {1, 2, 3}, None)))
+    text, cut = dg._fit_items(items, three)
+    assert cut == 0
+    assert markers(text) == ["[... 3 items left out ...]"]
+    # one more agent must go and it stands apart: two runs, two markers
+    four = len("\n".join(dg._render(items, {1, 2, 3, 5}, None)))
+    text, cut = dg._fit_items(items, four)
+    assert cut == 0
+    assert markers(text) == ["[... 3 items left out ...]", "[... 1 items left out ...]"]
+    assert all(f"[t{n}] PERSON: p{n}" in text.split("\n") for n in (0, 4, 6))
+    # a forced shape: drop the three in a row and the last one separately
+    forced = dg._render(items, {1, 2, 3, 5}, None)
+    assert [l for l in forced if "left out" in l] == [
+        "[... 3 items left out ...]", "[... 1 items left out ...]"]
+
+
+def test_a_dictation_longer_than_the_whole_digest_carries_its_beginning_and_a_marker(tmp_path):
+    said = " ".join(f"word{i}" for i in range(1200))        # ~ 9 700 characters
+    records = [r_user("start the job", 2), r_assistant_text("ok", 2),
+               r_tool_use("Bash", {"command": "set-copilot stop --print"}, 2, "d1"),
+               r_tool_result(said, 2, "d1"), r_assistant_text("noted", 2)]
+    d = dg.build_digest(write(tmp_path, "m3", records), digest_chars=1500)
+    assert len(d.text) <= 1500
+    line = next(l for l in d.text.split("\n") if "PERSON (dictated):" in l)
+    assert "word0 word1 word2" in line
+    marker = re.search(r"\[cut: (\d+) characters\]$", line)
+    assert marker is not None
+    kept = line.split("PERSON (dictated): ", 1)[1][:-len(marker.group(0)) - 1]
+    assert int(marker.group(1)) == len(said) - len(kept)
+    assert said.startswith(kept)
+    assert d.person_cut == 1
+    assert d.dictated == 1
+    assert "\n" not in line
+
+
+def test_a_typed_prompt_of_3000_characters_is_cut_at_2500_with_the_marker(tmp_path):
+    text = "q" * 3000
+    d = dg.build_digest(write(tmp_path, "m4", [r_user(text, 2), r_assistant_text("a", 2),
+                                               r_user("second", 2)]))
+    line = next(l for l in d.text.split("\n") if "PERSON: q" in l)
+    assert line.endswith("q" * 2500 + " [cut: 500 characters]")
+    assert d.person_cut == 1
+
+
+def test_a_digest_under_the_budget_is_what_it_always_was(tmp_path):
+    records = [r_user("please fix the login flow", 2), r_assistant_text("looking into it", 2),
+               r_user("and the logout too", 2), r_assistant_text("done", 2)]
+    d = dg.build_digest(write(tmp_path, "m5", records))
+    lines = d.text.split("\n")
+    assert lines[3:] == [
+        f"[{_ts(2)[:16]}] PERSON: please fix the login flow",
+        "AGENT (closing text of the turn): looking into it",
+        f"[{_ts(2)[:16]}] PERSON: and the logout too",
+        "AGENT (closing text of the turn): done"]
+    assert d.person_cut == 0
+
+
+def test_the_900_character_tail_of_an_agent_text_carries_no_marker(tmp_path):
+    records = [r_user("go on", 2), r_assistant_text("w" * 2000, 2), r_user("again", 2)]
+    d = dg.build_digest(write(tmp_path, "m6", records))
+    line = next(l for l in d.text.split("\n") if l.startswith("AGENT"))
+    assert line == "AGENT (closing text of the turn): " + "w" * 900
+    assert d.person_cut == 0
+
+
+def test_a_cut_person_line_keeps_its_label_and_stays_one_line(tmp_path):
+    records = []
+    for i in range(30):
+        records.append(r_user(f"p{i} " + "word " * 400, 3))
+        records.append(r_assistant_text("a" * 300, 3))
+    d = dg.build_digest(write(tmp_path, "m7", records), digest_chars=6000)
+    assert len(d.text) <= 6000
+    person = [l for l in d.text.split("\n") if "PERSON" in l]
+    assert person and all(re.match(r"^\[[^\]]*\] PERSON: p\d+ ", l) for l in person)
+    assert d.person_cut == 30                # every prompt is cut or left out
+    assert all("[cut: " in l for l in person)
+
+
+def _count_session(n, text_of, tmp_path, name):
+    records = []
+    for i in range(n):
+        records.append(r_user(text_of(i), 3))
+        records.append(r_assistant_text(f"agent turn {i}", 3))
+    return write(tmp_path, name, records)
+
+
+def test_when_the_floor_does_not_fit_whole_person_lines_go_and_no_agent_line_stays(tmp_path):
+    n = 40
+    path = _count_session(n, lambda i: f"long prompt {i} " + "w" * 500, tmp_path, "m8")
+    d = dg.build_digest(path, digest_chars=3000)
+    assert len(d.text) <= 3000
+    assert "AGENT" not in d.text
+    assert "items left out" in d.text
+    # every prompt is longer than the floor, so every one is cut or left out
+    assert d.person_cut == n
+    kept = [l for l in d.text.split("\n") if "PERSON:" in l]
+    assert kept and all(len(l.split("PERSON: ", 1)[1].split(" [cut:")[0]) == dg.PERSON_FLOOR
+                        for l in kept)
+    assert len(kept) < n
+
+
+def test_short_person_lines_stay_whole_and_the_left_out_ones_are_counted(tmp_path):
+    n = 300
+    path = _count_session(n, lambda i: f"prompt {i}", tmp_path, "m9")
+    d = dg.build_digest(path, digest_chars=3000)
+    assert "AGENT" not in d.text
+    whole = [l for l in d.text.split("\n") if "PERSON:" in l]
+    assert all("[cut:" not in l for l in whole)
+    assert d.person_cut == n - len(whole) > 0
+
+
+def test_a_budget_of_zero_or_smaller_than_the_header_does_not_crash(tmp_path):
+    path = _count_session(5, lambda i: f"prompt {i} " + "z" * 300, tmp_path, "m10")
+    for chars in (0, 10):
+        d = dg.build_digest(path, digest_chars=chars)
+        assert d.person_cut == 5
+        assert "AGENT" not in d.text and "PERSON" not in d.text
+    text, cut = dg._fit_items([dg._Item("P", "[t] PERSON: ", "abc", 2500)], 0)
+    assert cut == 1 and "left out" in text
+
+
+def test_both_caps_on_one_line_report_the_total_left_out(tmp_path):
+    text = "q" * 3000
+    records = [r_user(text, 3), r_assistant_text("a" * 800, 3), r_user("next prompt here", 3)]
+    d = dg.build_digest(write(tmp_path, "m11", records), digest_chars=700)
+    line = next(l for l in d.text.split("\n") if "PERSON: q" in l)
+    marker = re.search(r" \[cut: (\d+) characters\]$", line)
+    kept = line.split("PERSON: ", 1)[1][:marker.start() - len(line.split("PERSON: ", 1)[0]) - len("PERSON: ")]
+    assert len(kept) < 2500                       # the size budget cut further than the cap
+    assert int(marker.group(1)) == 3000 - len(kept)
+
+
+def test_a_person_who_typed_the_marker_is_not_counted_as_cut(tmp_path):
+    records = [r_user("first thing to do [cut: 5 characters]", 2), r_assistant_text("ok", 2),
+               r_user("second thing [cut: 9 characters]", 2)]
+    d = dg.build_digest(write(tmp_path, "m12", records))
+    assert d.person_cut == 0

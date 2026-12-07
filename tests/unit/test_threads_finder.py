@@ -2116,3 +2116,153 @@ def test_the_run_summary_and_the_cursor_carry_the_wall_time_per_reader(tmp_path)
     assert "glm wall time: 1 call(s)" in joined and "s allowed" in joined
     wall = tfinder.load_cursor(w.state_dir)["last_run"]["wall_s"]
     assert wall["glm"]["calls"] == 1 and wall["glm"]["longest"] >= 0
+
+
+# --------------------------------------------------------------------------- #
+# a shortened digest keeps the person's words (thread-ledger-asks, group 4)
+# --------------------------------------------------------------------------- #
+
+LONG_PROMPT = "repair the brass lantern " + "word " * 700          # cut at 2500 characters
+
+
+def _cut_world(tmp_path, quote_of, sid="sess-cut"):
+    """One session whose typed prompt is cut by the per-line cap; the reader's answer
+    is built from the digest the finder will see (``quote_of(digest_text)``)."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    path = write_session(sessions, project, sid,
+                         [r_user(LONG_PROMPT, 1), r_assistant_text("on it", 1),
+                          r_user(OTHER_QUOTE, 1), r_assistant_text("done for now", 1)])
+    digest = dg.build_digest(path)
+    stub = StubReader(handler=lambda _k, _p, _i: answer(cand(sid, quote_of(digest.text))))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}], reader=stub)
+    return w, outs, project, digest
+
+
+def _cut_marker(text: str) -> str:
+    return re.search(r"\[cut: \d+ characters\]", text).group(0)
+
+
+def test_a_quote_that_spans_a_cut_marker_is_dropped(tmp_path):
+    w, outs, project, digest = _cut_world(
+        tmp_path, lambda text: "word word word " + _cut_marker(text))
+    assert digest.person_cut == 1
+    assert tcli.main(["find"], w) == 0
+    assert candidates_of(w, project) == {}
+    assert "quote-across-a-cut" in "\n".join(outs)
+    total = tfinder.load_cursor(w.state_dir)["last_run"]["total"]
+    assert total["dropped"]["glm"] == {"quote-across-a-cut": 1}
+
+
+def test_a_quote_from_the_kept_part_of_a_cut_line_is_stored(tmp_path):
+    w, outs, project, _digest = _cut_world(
+        tmp_path, lambda text: "repair the brass lantern word word")
+    assert tcli.main(["find"], w) == 0
+    assert len(candidates_of(w, project)) == 1
+
+
+def test_a_quote_that_spans_a_left_out_marker_is_dropped():
+    digest = SimpleNamespace(text="\n".join([
+        "SESSION a .. b", "FILES WRITTEN/EDITED: none", "COMMITS MADE: none",
+        "[2026-12-01T10:00] PERSON: first thing to do soon",
+        "[... 3 items left out ...]",
+        "[2026-12-01T11:00] PERSON: second thing to do later"]))
+    spanning = cand("s", "first thing to do soon [... 3 items left out ...]")
+    assert tfinder.admit(spanning, {"s": digest}) == "quote-across-a-cut"
+    assert tfinder.admit(cand("s", "first thing to do soon"), {"s": digest}) is None
+
+
+CUT_FINISH_DIGEST = "\n".join([
+    "SESSION a .. b", "FILES WRITTEN/EDITED: none",
+    "COMMITS MADE: repaint the fence green",
+    "[2026-12-01T10:00] PERSON: repaint the garden fence word word [cut: 40 characters]",
+    "AGENT (closing text of the turn): the fence is painted now [cut: 7 characters]"])
+
+
+def test_a_finished_line_whose_ask_spans_a_cut_keeps_the_part_before_it_as_open():
+    digests = {"s": SimpleNamespace(text=CUT_FINISH_DIGEST)}
+    ask_across = {"session": "s", "ask": "garden fence word word [cut: 40 characters]",
+                  "done": "the fence is painted now"}
+    assert tfinder.judge_finished(ask_across, digests) == \
+        (tfinder.UNPROVEN, "quote-across-a-cut")
+    stored = tfinder.unproven_candidate(ask_across)
+    assert stored["quote"] == "garden fence word word"
+    assert "cut" not in stored["title"]
+    assert tfinder.admit(stored, digests) is None
+
+
+def test_an_ask_with_too_little_before_the_marker_or_in_an_agent_line_is_dropped():
+    digests = {"s": SimpleNamespace(text=CUT_FINISH_DIGEST)}
+    too_little = {"session": "s", "ask": "word word [cut: 40 characters]", "done": "x y z"}
+    assert tfinder.judge_finished(too_little, digests) == \
+        ("quote-across-a-cut", "quote-across-a-cut")
+    in_agent = {"session": "s", "ask": "painted now [cut: 7 characters]", "done": "x y z"}
+    assert tfinder.judge_finished(in_agent, digests) == \
+        ("ask-not-in-person-line", "ask-not-in-person-line")
+
+
+def test_the_old_ask_reason_words_come_before_the_marker_check():
+    digests = {"s": SimpleNamespace(text=CUT_FINISH_DIGEST)}
+    assert tfinder.judge_finished({"session": "s", "ask": "[cut: 5 characters]",
+                                   "done": "x"}, digests)[1] == "ask-too-short"
+    long_ask = "word " * 400 + "[cut: 5 characters]"
+    assert tfinder.judge_finished({"session": "s", "ask": long_ask, "done": "x"},
+                                  digests)[1] == "ask-too-long"
+
+
+def test_a_proof_across_a_cut_leaves_the_instruction_open():
+    digests = {"s": SimpleNamespace(text=CUT_FINISH_DIGEST)}
+    proof_across = {"session": "s", "ask": "repaint the garden fence word",
+                    "done": "word [cut: 40 characters]"}
+    assert tfinder.judge_finished(proof_across, digests) == \
+        (tfinder.UNPROVEN, "quote-across-a-cut")
+
+
+def test_a_stored_quote_that_ran_across_a_cut_is_located_but_never_admitted():
+    """A candidate stored before the markers existed ran from the end of a capped line
+    into the next one: it is found for `said_by`, and `admit` still refuses it."""
+    quote = "word word AGENT (closing text of the turn): the fence"
+    assert tfinder.said_by(quote, CUT_FINISH_DIGEST) == ("person", "2026-12-01T10:00")
+    assert tfinder.admit(cand("s", quote), {"s": SimpleNamespace(text=CUT_FINISH_DIGEST)}) \
+        == "quote-not-in-digest"
+    assert tfinder.said_by("nobody said this at all", CUT_FINISH_DIGEST) == ("unknown", None)
+
+
+def test_said_by_still_reads_the_label_of_a_cut_person_line(tmp_path):
+    said = " ".join(f"spoken{i}" for i in range(1200))
+    records = [r_user(LONG_PROMPT, 2), r_assistant_text("ok", 2),
+               {"type": "assistant", "timestamp": _ts(2), "message": {
+                   "role": "assistant", "content": [{"type": "tool_use", "id": "d1",
+                       "name": "Bash", "input": {"command": "set-copilot stop --print"}}]}},
+               r_tool_result(said, 2, "d1"), r_assistant_text("noted", 2)]
+    sessions = tmp_path / "sessions"
+    project = tmp_path / "acme-app"
+    path = write_session(sessions, project, "sess-sb", records)
+    digest = dg.build_digest(path, digest_chars=2500)
+    assert digest.person_cut == 2
+    assert tfinder.said_by("brass lantern word word", digest.text)[0] == "person"
+    who, when = tfinder.said_by("spoken0 spoken1 spoken2", digest.text)
+    assert who == "person-dictated" and when == _ts(2)[:16]
+
+
+def test_the_cursor_and_the_summary_count_a_session_with_a_cut_person_line(tmp_path):
+    w, outs, project, _digest = _cut_world(tmp_path, lambda text: "repair the brass lantern")
+    assert tcli.main(["find"], w) == 0
+    cursor = tfinder.load_cursor(w.state_dir)
+    assert cursor["sessions"][f"{pkey_of(project)}/sess-cut"]["person_cut"] == 1
+    assert cursor["last_run"]["total"]["person_line_cut"] == 1
+    assert "digests with a person's line cut: 1 of 1 session(s) read" in "\n".join(outs)
+
+
+def test_a_session_with_no_cut_is_counted_zero_and_prints_no_line(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    write_session(tmp_path / "sessions", project, "sess-ok", two_prompt_session())
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         reader=StubReader())
+    assert tcli.main(["find"], w) == 0
+    cursor = tfinder.load_cursor(w.state_dir)
+    assert cursor["sessions"][f"{pkey_of(project)}/sess-ok"]["person_cut"] == 0
+    assert cursor["last_run"]["total"]["person_line_cut"] == 0
+    assert "person's line cut" not in "\n".join(outs)

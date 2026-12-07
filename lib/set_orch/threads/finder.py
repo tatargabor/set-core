@@ -617,6 +617,24 @@ def _clean(text: str) -> str:
         for ch in str(text)).split())
 
 
+#: What the digest builder writes where it cut a person's line or left lines out. A
+#: quote that includes one is a sentence nobody said: the words on its two sides were
+#: not next to each other.
+_CUT_IN_QUOTE = re.compile(r"\[cut: \d+ characters\]|\[\.\.\. \d+ items left out \.\.\.\]")
+
+
+def crosses_a_cut(quote: str) -> bool:
+    """True when the quote includes a cut marker or a left-out marker."""
+    return _CUT_IN_QUOTE.search(_norm(quote)) is not None
+
+
+def _before_cut(text: str) -> str:
+    """The normalised text up to the first cut or left-out marker."""
+    norm = _norm(text)
+    found = _CUT_IN_QUOTE.search(norm)
+    return norm[:found.start()].strip() if found else norm
+
+
 def admit(cand: dict, digests: Dict[str, tdigest.Digest]) -> Optional[str]:
     """None when the candidate may be stored, else the drop reason. The quote rule is
     checked against the digest of the session the candidate NAMES — a quote found
@@ -637,6 +655,8 @@ def admit(cand: dict, digests: Dict[str, tdigest.Digest]) -> Optional[str]:
     digest = digests.get(str(cand.get("session")))
     if digest is None or _norm(quote) not in _norm(digest.text):
         return "quote-not-in-digest"
+    if crosses_a_cut(quote):
+        return "quote-across-a-cut"
     return None
 
 
@@ -664,13 +684,22 @@ def said_by(quote: str, digest_text: str) -> Tuple[str, Optional[str]]:
     return (who, when)
 
 
-def _locate(quote: str, digest_text: str) -> Tuple[str, Optional[str], int, str]:
+_CUT_STRIP = re.compile(r" \[cut: \d+ characters\]")
+
+
+def _locate(quote: str, digest_text: str, _stripped: bool = False
+            ) -> Tuple[str, Optional[str], int, str]:
     """(who, when, line number, line text) of the digest line a quote starts in; the
     line number counts the non-empty lines from 0. ``unknown`` with -1 when the quote
-    is not in the digest."""
+    is not in the digest. A quote not found as it stands is looked up once more in a
+    copy without the ``[cut: N characters]`` markers: a candidate stored before the
+    markers existed may run from the end of a capped line into the next one. That is
+    for LOCATING only — ``admit`` still refuses a quote across a cut."""
     target = _norm(quote)
     position = _norm(digest_text).find(target) if target else -1
     if position < 0:
+        if not _stripped and _CUT_STRIP.search(str(digest_text)):
+            return _locate(quote, _CUT_STRIP.sub("", str(digest_text)), True)
         return (SAID_UNKNOWN, None, -1, "")
     who: str = "header"
     when: Optional[str] = None
@@ -730,10 +759,23 @@ def judge_finished(line: dict, digests: Dict[str, tdigest.Digest]) -> Tuple[str,
     asker, _when, ask_line, _text = _locate(ask, digest.text)
     if asker not in PERSON_SAID:
         return ("ask-not-in-person-line", "ask-not-in-person-line")
+    if crosses_a_cut(ask):
+        # the instruction is the person's: what stands before the marker is kept as
+        # an open candidate (unproven_candidate trims it); too little of it, or not
+        # in a PERSON line, and the line is dropped
+        before = _before_cut(ask)
+        if len(before.split()) < 4 \
+                or _locate(before, digest.text)[0] not in PERSON_SAID:
+            return ("quote-across-a-cut", "quote-across-a-cut")
+        return (UNPROVEN, "quote-across-a-cut")
     done = line.get("done")
     if not isinstance(done, str) or len(_norm(done).split()) < 3 \
             or len(_norm(done)) > MAX_QUOTE_CHARS:
         return (UNPROVEN, "no-proof-quote")
+    if crosses_a_cut(done):
+        # a proof is not accepted across a cut, but the instruction is the person's and
+        # stays open: dropping it would hide open work
+        return (UNPROVEN, "quote-across-a-cut")
     proof, asked = _norm(done), _norm(ask)
     if proof in asked or asked in proof:
         return (UNPROVEN, "proof-is-the-ask")
@@ -764,7 +806,7 @@ def judge_finished(line: dict, digests: Dict[str, tdigest.Digest]) -> Tuple[str,
 def unproven_candidate(line: dict) -> dict:
     """The open candidate an unproven finish becomes: the person's own words as the
     quote, and as the title (its first twelve words — the reader gave none)."""
-    ask = _norm(str(line.get("ask")))
+    ask = _before_cut(str(line.get("ask")))
     return {"session": line.get("session"), "title": " ".join(ask.split()[:12]),
             "quote": ask, "state": "started-not-finished", "trace": ""}
 
@@ -1316,6 +1358,7 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
     asks_total: Dict[str, Dict[str, int]] = {}
     unread_total: Dict[str, int] = {}
     read_total = new_total = again_total = left_total = unreadable_total = 0
+    cut_sessions = 0                    # sessions read here with a PERSON line cut
 
     def bucket(pkey: str) -> Dict[str, Any]:
         return stats.setdefault(pkey, {"read": 0, "unread": {}, "new": 0, "again": 0,
@@ -1353,10 +1396,13 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                   dropped: int = 0) -> None:
         sessions[session.key] = {"size": session.size, "read_at": now, "model": model,
                                  "candidates": candidates, "misses": 0,
-                                 "dropped": dropped, "asks": conf.asks}
+                                 "dropped": dropped, "asks": conf.asks,
+                                 "person_cut": session.digest.person_cut}
         bucket(session.pkey)["read"] += 1
-        nonlocal read_total
+        nonlocal read_total, cut_sessions
         read_total += 1
+        if session.digest.person_cut:
+            cut_sessions += 1
 
     for project in projects:
         unreadable_total += project.unreadable
@@ -1517,6 +1563,7 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             "dropped": {k: v for k, v in dropped_total.items() if v},
             "left_by_budget": left_total,
             "unreadable": unreadable_total,
+            "person_line_cut": cut_sessions,
             "skipped_projects": store_skipped,
             "asks": {k: v for k, v in sorted(asks_total.items()) if conf.asks},
             "links": {"searched": link_tally["searched"], "linked": link_tally["linked"],
@@ -1555,6 +1602,8 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                   f" · finished {counts['finished']} · open {counts['open']}"
                   f" · unproven finishes {counts['unproven']}"
                   f" · dropped {counts['dropped']}")
+    if cut_sessions:
+        w.out(f"  digests with a person's line cut: {cut_sessions} of {read_total} session(s) read")
     if link_tally["searched"] or link_tally["reasons"]:
         w.out(f"  links: searched {link_tally['searched']} · linked {link_tally['linked']}"
               + (f" · not searched {_reasons_line(link_tally['reasons'])}"

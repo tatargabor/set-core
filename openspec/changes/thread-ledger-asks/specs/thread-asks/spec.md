@@ -108,8 +108,12 @@ never a quote or a title.
 
 ### Requirement: A shortened digest keeps the person's words
 When a digest is longer than `threads.find.digest_chars`, the builder SHALL leave out agent
-closing texts before it leaves out or cuts any line of the person. When a person's line is
-still cut, the digest SHALL carry, at the cut, a marker with the number of characters left out,
+closing texts before it leaves out or cuts any line of the person. A person's line SHALL NOT be
+cut below 200 characters of its own text; when the person's lines still do not fit, whole lines
+of the person SHALL be left out from the middle of the session outward, and no agent text SHALL
+be kept in that digest. An instruction whose quote runs across a cut marker SHALL be kept as an
+open candidate with the words before the marker, when at least four words remain. When a
+person's line is still cut, the digest SHALL carry, at the cut, a marker with the number of characters left out,
 and the session's read record SHALL count the cut lines. The run summary SHALL print how many
 sessions had a person's line cut. A candidate's quote SHALL NOT be accepted when it includes
 the marker.

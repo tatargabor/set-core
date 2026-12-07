@@ -3,7 +3,10 @@
 - [x] 1.1 After the first run over every project, count the stored candidates by where their quote stands (person, dictation, agent, header), per reader, with the script from the design's context; record the figures here as the baseline [REQ: who-said-a-quote-is-read-from-the-digest-by-script]
   - Measured 2026-12-07 after the first run over every project (40 calls, 343 sessions read, 224 left by the budget), with the backfill of 2.3 and the old prompt: 1 179 candidates in 28 projects — **agent 1 108, person 49, dictation 16, header 6, unknown 0**. So 65 of 1 179 (5.5 %) quote the person; their state words: never-started 32, started-not-finished 21, waiting-on-person 6, deferred-on-purpose 4, handed-to-another-agent 2. Nine projects have no person-said candidate at all. Not split per reader: the record keeps the model of the last run that saw it, so the split is taken in 3.5, where both readers read the same sessions.
   - This is the baseline group 3 has to move: the same sessions, read with the new prompt, should return more person-said lines, and the labelled sample (group 8) says how many there are to find.
-- [ ] 1.2 Over the sessions `find --dry-run` plans, count the digests that reach `threads.find.digest_chars`, and in them the person's lines left out or cut by the per-line caps; record the figures and say whether the default size changes [REQ: a-shortened-digest-keeps-the-persons-words]
+- [x] 1.2 Over the sessions `find --dry-run` plans, count the digests that reach `threads.find.digest_chars`, and in them the person's lines left out or cut by the per-line caps; record the figures and say whether the default size changes [REQ: a-shortened-digest-keeps-the-persons-words]
+  - Measured 2026-12-07 before group 4, by script, no model call, counts only: 600 sessions planned; **11 digests reach the 48 000-character size; in those 11, 592 of the person's lines were left out** (of 4 569 person lines in all, 13 %); 18 typed prompts are longer than 2 500 characters and 12 dictations longer than 6 000, cut without a mark.
+  - The default size does not change: 11 of 600 digests reach it. The order of leaving out was the defect, not the size — the few sessions it touches are the longest ones, and in them the reader never saw most of what the person asked.
+  - The same script after group 4: 11 digests still reach the size; the person's lines missing from them fell from 592 to 5, in 2 sessions.
 
 ## 2. Who said it
 
@@ -39,9 +42,11 @@
 
 ## 4. A shortened digest
 
-- [ ] 4.1 `digest.py`: leave out agent closing texts first, from the middle outward; cut a person's line only when the person's lines alone exceed the budget; the `[cut: N characters]` marker at every cut, the per-line caps included [REQ: a-shortened-digest-keeps-the-persons-words]
-- [ ] 4.2 The gate refuses a quote that includes a marker; the read record and the summary count sessions with a cut person line [REQ: a-shortened-digest-keeps-the-persons-words]
-- [ ] 4.3 Tests: a short prompt in the middle of a long session, a dictation longer than the digest, a quote across a marker [REQ: a-shortened-digest-keeps-the-persons-words]
+- [x] 4.1 `digest.py`: leave out agent closing texts first, from the middle outward; cut a person's line only when the person's lines alone exceed the budget; the `[cut: N characters]` marker at every cut, the per-line caps included [REQ: a-shortened-digest-keeps-the-persons-words]
+- [x] 4.2 The gate refuses a quote that includes a marker; the read record and the summary count sessions with a cut person line [REQ: a-shortened-digest-keeps-the-persons-words]
+- [x] 4.3 Tests: a short prompt in the middle of a long session, a dictation longer than the digest, a quote across a marker [REQ: a-shortened-digest-keeps-the-persons-words]
+  - Done 2026-12-07, written by a `sonnet` subagent from this change's spec and reviewed by a second `sonnet` read before the commit (0 critical, 2 warnings, 6 suggestions), fixed: the last-resort path fell back to the old cut and dropped the person's lines while agent lines stayed (now no agent line is kept there, and a person's line is never cut below 200 characters of its own text — below that whole lines are left out from the middle outward); an instruction quoted across a cut marker was dropped (now the part before the marker is kept as an open candidate); the cut count is taken from what the builder did, not from the text; a quote stored before this change that ran across a cap point is still located. 512 tests pass in the eight thread test files; six mutations tried by the subagent, restores checked with `cmp`.
+  - On the real sessions the counter this adds reads: 27 of 600 digests have a person's line cut or left out, 34 lines in all — almost all of them the per-line caps (a pasted document, a very long dictation), which now carry a visible `[cut: N characters]`.
 
 ## 5. What a thread is about
 
