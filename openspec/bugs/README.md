@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-368 — a session run in a scratch copy of a project overwrites that project's path in the bus registry, and `set-fleet-ask` then refuses the real project as `not-on-bus`
+- **state:** open — two sides: the bus keeps one `project` path per agent name and the last session to register wins (set-agent-comm), and set-core's `enrolled_on_bus` (`lib/set_orch/fleet/desk.py`) takes that answer as "no hooks there".
+- **reported:** 2026-12-07 by this session, when a request the owner had asked to be sent again (B-330, to the `set-claude-handoff` desk) was refused.
+- **measured:** `set-fleet-ask set-claude-handoff "<request>"` → `not sent — not-on-bus: set-claude-handoff is not enrolled on the bus`. `sac doctor --json --project set-claude-handoff` returns one row whose `path` is a directory under another session's scratch folder (`…/scratchpad/rwt/set-claude-handoff-<sha>`), with all four hook lists empty and `beat` 2026-12-06T12:35. That directory no longer exists. The project's real tree (from set-core's `projects.json`) has the `sac hook session-start` entry in `.claude/settings.json`; its hook command carries the seat name, so a session started in any copy of the tree registers as the project. In the bus registry, 68 of 228 agent rows name a `project` path that does not exist, 10 of them under `/tmp`, and 1 of those 10 is a registered project.
+- **fail direction:** false absence — a wired project reads as not enrolled, the request is refused, and the advice printed (`sac install` in the project) would be run on a project that is already installed. A `--batch` request is accepted and held, so it may meet the same refusal at the hand-over.
+- **fixed when:** with a registry row for a registered project pointing at a path that does not exist, `set-fleet-ask <project> "<request>"` is not refused as `not-on-bus` when the project's registered tree has the session-start hook (a test with such a row); and on the bus side a registration from a path that is not the agent's known tree does not replace it, or the doctor resolves a registered project from its tree.
+
 ### B-367 — the auto-clear watcher reads the project's worktree list once, at its start: a session in a worktree created later is never cleared, although the keep-going hook tells it "the auto-clear watcher clears this session"
 - **state:** open; the watcher belongs to the handoff package (`set-claude-handoff`), reported to it on 2026-12-07. Worked around on the owner's machine by restarting the one affected watcher service at 16:35.
 - **reported:** 2026-12-07 by the owner, with a screenshot of a lane session that had written its handoff and stopped: „auto handoff utan clear kellene megis dontesnek feldobta".
