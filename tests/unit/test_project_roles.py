@@ -248,6 +248,8 @@ def test_the_command_text_names_the_start_limit_and_both_refusals(fleet):
     for refusal in ("`autostart-cap`", "`autostart-off`"):
         assert refusal in text, refusal
     assert "`--batch`" in text and "do not retry in a loop" in text
+    # Review finding 2026-12-07: "once a day" read as "a desk is started for it once a day".
+    assert "once a day" not in text and "A batch starts\nno desk by itself" in text
 
 
 def test_a_project_nobody_described_still_gets_the_command(fleet):

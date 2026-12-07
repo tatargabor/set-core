@@ -312,7 +312,40 @@ def test_bounded_work_agents_and_declared_mandates_do_not_count(world, monkeypat
     _bounded(monkeypatch)
     for i in range(5):
         world.mandates.create(kind="work", goal="do work", project=f"w{i}", cwd=ROOT, label=f"w{i}-1")
+        # A desk the owner started by hand and declared: a desk, but not a start of the fleet's.
+        world.mandates.create(kind="desk", goal="Answer requests", project=f"d{i}", cwd=ROOT,
+                              label=f"d{i}-desk", source="declared")
     assert world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa").started is True
+
+
+def test_bounded_two_requests_at_once_cannot_both_pass_the_cap(world, monkeypatch):
+    """Review finding 2026-12-07: the count and the record that makes a start countable shared no
+    lock, and the slow prechecks ran between them, so requests sent at once all read the same count."""
+    import threading
+    _bounded(monkeypatch, cap=1)
+    world.projects.append({"name": "gamma", "root": ROOT, "archived": False})
+    both_counted = threading.Barrier(2, timeout=10)
+
+    def enrolled(project):
+        both_counted.wait()      # both requests are past the first count (0) before either records a start
+        return True
+
+    outcomes = {}
+
+    def ask(project):
+        try:
+            found = world.resolver(enrolled=enrolled).resolve(project, requested_by="alpha#aaaaaaaa")
+            outcomes[project] = "started" if found.started else "found"
+        except DeskRefused as exc:
+            outcomes[project] = exc.reason
+
+    threads = [threading.Thread(target=ask, args=(name,)) for name in ("beta", "gamma")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+    assert sorted(outcomes.values()) == ["autostart-cap", "started"], outcomes
+    assert len(world.starts) == 1
 
 
 def test_bounded_the_cap_is_configurable_and_zero_starts_nothing(world, monkeypatch):

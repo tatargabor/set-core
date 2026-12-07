@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,6 +123,14 @@ class Desk:
     def to_dict(self) -> Dict[str, Any]:
         return {"project": self.project, "label": self.label, "seat": self.seat,
                 "mandate_id": self.mandate_id, "started": self.started, "pid": self.pid}
+
+
+#: Held over "count the hour's starts" and "record this start". The slow prechecks (a bus
+#: doctor subprocess, the trust read) sit between the first count and the record, and the
+#: route runs in worker threads: without this, requests sent at once all read the same count
+#: and all start (review finding, 2026-12-07). One process holds the resolver (the dashboard
+#: service), so a thread lock is the whole of it.
+_START_LOCK = threading.Lock()
 
 
 def desk_goal(project: str) -> str:
@@ -280,6 +289,21 @@ class DeskResolver:
                 count += 1
         return count
 
+    def _refuse_past_cap(self, project: str) -> None:
+        """Raise `autostart-cap` when the hour's desk starts are used up (the bounded mode)."""
+        try:
+            recent = self._recent_desk_starts()
+        except Exception as exc:  # noqa: BLE001 — an unreadable count must not read as "room"
+            raise DeskRefused("unmeasured", "the desk starts of the last hour could not be counted") from exc
+        cap = autostart_max_per_hour()
+        if recent >= cap:
+            raise DeskRefused(
+                "autostart-cap",
+                f"{project} has no live desk, and {recent} desk(s) were started on this machine in the last "
+                f"hour; the cap is {cap} (`{CONFIG_AUTOSTART_MAX}`). Nothing was started and the request was "
+                "not delivered. Send it with `set-fleet-ask --batch` so it waits for a live desk, or tell "
+                "the owner. Do not retry in a loop and do not send the same request to more projects.")
+
     # -- finding ----------------------------------------------------------------
 
     def _live_desk_row(self, project: str) -> Optional[Dict[str, Any]]:
@@ -369,18 +393,7 @@ class DeskResolver:
                     "autostart-off",
                     f"{project} has no live desk; in the bounded mode only a request made now starts one, "
                     "the takeover watch starts none")
-            try:
-                recent = self._recent_desk_starts()
-            except Exception as exc:  # noqa: BLE001 — an unreadable count must not read as "room"
-                raise DeskRefused("unmeasured", "the desk starts of the last hour could not be counted") from exc
-            cap = autostart_max_per_hour()
-            if recent >= cap:
-                raise DeskRefused(
-                    "autostart-cap",
-                    f"{project} has no live desk, and {recent} desk(s) were started on this machine in the last "
-                    f"hour; the cap is {cap} (`{CONFIG_AUTOSTART_MAX}`). Nothing was started and the request was "
-                    "not delivered. Send it with `set-fleet-ask --batch` so it waits for a live desk, or tell "
-                    "the owner. Do not retry in a loop and do not send the same request to more projects.")
+            self._refuse_past_cap(project)  # early and cheap; decided again under the lock below
         if not self._start_location_ok(root):
             raise DeskRefused("start-location", f"{project}'s root is not a place an agent may be started")
         enrolled = self._enrolled(project)
@@ -397,10 +410,14 @@ class DeskResolver:
                               f"the runtime has never been trusted in {project}'s folder; open it once by hand")
 
         label = mandate.desk_label(project)
-        record = self.mandates.create(
-            kind="desk", goal=desk_goal(project), project=project, cwd=root, label=label,
-            requested_by=requested_by, source="start", carrier=True, takeover=takeover,
-        )
+        with _START_LOCK:
+            if mode == AUTOSTART_BOUNDED:
+                # The count that decides: nothing slow happens between it and the record.
+                self._refuse_past_cap(project)
+            record = self.mandates.create(
+                kind="desk", goal=desk_goal(project), project=project, cwd=root, label=label,
+                requested_by=requested_by, source="start", carrier=True, takeover=takeover,
+            )
         try:
             started = self._start(label=label, cwd=root, project=project, mandate_id=record["id"],
                                   mandate_kind="desk", requested_by=requested_by)

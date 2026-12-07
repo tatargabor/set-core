@@ -70,6 +70,9 @@ FANOUT_WINDOW_SECONDS = 300.0
 FAIL_CLASSES = (
     "unknown-project", "archived", "start-location", "not-on-bus", "not-trusted",
     "unmeasured", "desk-not-ready", "start-refused", "owner-unavailable", "send-failed",
+    # fleet-desk-autostart-bounds: stored as themselves, so the record tells a cap refusal
+    # from an owner's refusal (they were both written as `start-refused`).
+    "autostart-off", "autostart-cap",
 )
 
 #: What became of waking the asker when its request was answered (fleet-reply-wake). Every

@@ -68,6 +68,48 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-361 — "the main session never gets the hand-back notice" passes without the guard it names
+- **state:** open.
+- **reported:** 2026-12-07 by a `sonnet` review of `eee143f8` (`set-verdict code-reviewer`), read back here before entering.
+- **measured:** by reading, not by a mutation run: `lib/set_orch/read_run.py:733` calls the bound only `if agent and out is None`, but with `agent and` removed `agent_transcript()` still returns `None` for the event `tests/unit/test_read_run.py:582` fires, so the test stays green. The same review found no behaviour defect in the subagent bound.
+- **fail direction:** none today; a later change that makes a main-session event resolve to a transcript would pass this test and tell main sessions to hand back.
+- **fixed when:** the test's main-session event carries a path to a large transcript, and removing `agent and` makes it fail.
+
+### B-360 — the watchdog's dispatch holds back only `not-on-bus`, so an `autostart-cap` or `autostart-off` refusal is sent again on every tick
+- **state:** open, dormant: the dispatch runs only with `watchdog.remediation` on (`lib/set_orch/fleet_watchdog/dispatch.py:22`), and it is `off` on the owner's machine since 2026-12-07.
+- **reported:** 2026-12-07 by the same review; the two code spots re-read here.
+- **measured:** by reading: `STATIC_FAILURES = ("not-on-bus",)` (`dispatch.py:33`) is the only reason `holdback` keeps for six hours (`dispatch.py:133-136`); a failed send does not raise the daily counter. Not observed on a running timer.
+- **fail direction:** act, repeatedly: the B-266 loop again, one failed engagement per tick, and the watchdog competes with agents for each freed start of the hour.
+- **fixed when:** both reasons are held back (the cap for about an hour, the off switch until the mode changes), with a test that a second tick after either refusal sends nothing.
+
+### B-359 — a batched request that no desk takes counts against its asker's five open requests, and the cap refusal recommends `--batch`
+- **state:** open.
+- **reported:** 2026-12-07 by the same review; re-read here.
+- **measured:** by reading: a held engagement is outside `LIVE_STATES` (`lib/set_orch/fleet/engagement.py:51`), a released one is `open` and inside it; in the bounded and off modes the takeover starts no desk for it (`lib/set_orch/fleet/takeover.py:684-688`), so it stays `open` until that project's desk happens to be live. The asker's bound counts `LIVE_STATES` (`engagement.py:318-326`). Not reproduced end to end.
+- **fail direction:** refuse, far from the cause: after five such requests every `set-fleet-ask` of that agent answers `bound`, also to a project whose desk is live.
+- **fixed when:** an unclaimed released request does not count against the bound (or the hold is not released while no desk is live), with a test of six batched requests followed by one direct request to a live desk.
+
+### B-358 — a desk start the agent owner may have carried out is removed from the record when the client gives up, so it does not count toward the hourly cap
+- **state:** open, half measured.
+- **reported:** 2026-12-07 by the same review.
+- **measured:** by reading: `lib/set_orch/fleet/owner_client.py:104-115` raises `OwnerUnavailable` on a socket error after the request was sent and `OwnerClientError` on an unparseable answer; `lib/set_orch/fleet/desk.py` removes the mandate on `StartFailed` and on `LabelHeld`. NOT measured: whether the owner finishes a start after its client has gone.
+- **fail direction:** act: such a desk runs without a mandate and is invisible to the cap.
+- **fixed when:** it is measured what the owner does with a start whose client disconnected; if it completes, the record is removed only when the start certainly did not happen (a failed connect, an explicit refusal).
+
+### B-357 — a damaged machine config file reads as "unset", which turns `fleet_desk_autostart off` and a cap of `0` into the bounded default
+- **state:** open; the owner's call, because it changes the contract (the spec has no line for it).
+- **reported:** 2026-12-07 by the same review; re-read here.
+- **measured:** by reading: `local_config._read_value` returns `None` for an unreadable or invalid file (`lib/set_orch/local_config.py:74-81`), and `autostart_mode()` / `autostart_max_per_hour()` in `lib/set_orch/fleet/desk.py` read `None` as `bounded` and 3. `local_config.machine_file_state()` can tell `unreadable` from `absent`; neither function asks it.
+- **fail direction:** act, bounded: an owner who switched desk starts off gets up to 3 an hour from fresh requests until the file is repaired. Not the unbounded mode.
+- **fixed when:** the spec says what an unreadable file means, and a test with a damaged file and `off` written in it shows the chosen answer.
+
+### B-356 — the hourly desk-start cap could be passed by requests sent at the same moment: the count and the record of a start shared no lock
+- **state:** closed 2026-12-07, in the commit that adds this entry. The cap is decided again under a process-wide lock, immediately before the mandate is recorded (`_START_LOCK`, `_refuse_past_cap` in `lib/set_orch/fleet/desk.py`). Proof: `test_bounded_two_requests_at_once_cannot_both_pass_the_cap` holds two requests at the bus check until both have read a count of 0, cap 1; with the recount removed it fails (1 failed, 94 passed), with it 95 pass, on the heavy-run host. In the same commit: the two refusals are stored as themselves instead of `start-refused`, the unit tests no longer read the machine's cap, and the "declared mandates do not count" test now creates declared desks (it fails when the `source == "start"` filter is removed).
+- **reported:** 2026-12-07 by a `sonnet` review of `60e579e9` (`set-verdict code-reviewer`), as its one critical finding.
+- **measured:** by reading, then by the test above: between the count and `mandates.create` ran a bus doctor subprocess (up to 20 s) and the trust read, and the route is a sync handler run in worker threads (`lib/set_orch/api/fleet_mandate.py`).
+- **fail direction:** act: the spec scenario "at most three desks are started" did not hold for requests sent together, which is the shape of the storm the cap was built for.
+- **fixed when:** the two-thread test fails without the recount and passes with it (done).
+
 ### B-355 — 5 of 18 deployed copies of the model-routing rule still send hard fixes and the coordinating session to Opus, a day after the no-Opus decision
 - **state:** closed 2026-12-07 14:03, with the owner's yes over the question relay. Every one of the 18 deployed copies matched some revision of the template byte for byte (sha256 against the template's git history), so the five stale files were replaced with the current template (`eee143f8`) and nothing else in those trees was touched: a full `set-project init` was NOT run, because all five trees had uncommitted work (2 to 82 files), one had a live session, and B-144 (the dry run is not dry) is open. After: the same grep prints 0 of 18; each tree shows exactly one more modified file. The five files are uncommitted there; committing is each project's own step.
 - **reported:** 2026-12-07 by a peer session over the bus, as "set-core's deployed rule still routes to opus and allows opus for verdicts". Checked before entering: the template is clean, the stale thing is the deployed copy.

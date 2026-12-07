@@ -288,8 +288,10 @@ def _reaching(name: str, roles: dict, registry: dict, self_public: bool, vis: Vi
         "",
         "A request that can wait — an update of another project's page, registry or docs after your",
         f"change — goes with `--batch`: the fleet hands it to that project's desk together with the",
-        "others, once a day or as soon as its desk is live, instead of starting a session for each.",
-        f"`--batch release` waits for `{ASK_COMMAND} --flush <project>`, which you run at your release.",
+        "others as soon as that desk is live, instead of starting a session for each. A batch starts",
+        "no desk by itself: it waits until that project's desk is opened, by the owner or by a direct",
+        f"request. `--batch release` holds it until `{ASK_COMMAND} --flush <project>`, which you run at",
+        "your release; after the flush it waits for a live desk in the same way.",
         "",
         # B-276 (2026-11-29): a promised "tell X when …" sent as a broadcast FACT woke nobody, and
         # a two-hop wait chain slept six hours. set-agent-comm 6ee45c4 added the declared wait.

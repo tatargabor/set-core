@@ -268,7 +268,7 @@ def batch(project: str, text: str, *, seat: str, mode: str = "daily", kind: str 
     # it travels as a quiet FACT carrying a marker line; the engagement stays a REQUEST and the
     # desk it is released to is pointed at this entry.
     body_text = (f"[held {kind} for {project}'s desk — engagement {engagement_id}; the fleet hands "
-                 f"it over once a day or when the desk is live. Not for any other session.]\n{text}")
+                 f"it over when the desk is live. Not for any other session.]\n{text}")
     try:
         done = run([SAC, "send", "FACT", body_text, "--to", project, "--quiet"],
                    capture_output=True, text=True, timeout=60)
