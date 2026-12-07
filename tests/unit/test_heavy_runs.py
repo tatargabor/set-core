@@ -11,6 +11,7 @@ import json
 import re
 import os
 import subprocess
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -895,7 +896,7 @@ def test_the_gate_steers_every_direct_heavy_command_while_the_machine_prefers_a_
     get = cfg(prefer="remote")
     assert hr.saturated(get, machine=roomy, base=None) == hr.PREFER_WHY
     refusal = hr.gate("npm test", get=get, sat=lambda: hr.saturated(get, machine=roomy))
-    assert refusal and "set-run-heavy -- 'npm test'" in refusal
+    assert refusal and "set-run-heavy -- 'npm test'" in refusal and "do not add --local" in refusal
     # The reason is the preference, never a claim the idle machine is saturated.
     assert refusal.startswith("This machine sends heavy runs to a host first.") and "saturated" not in refusal
     assert "This machine is saturated (load high)" in hr.gate("npm test", get=cfg(), sat=lambda: "load high")
@@ -1276,9 +1277,9 @@ def test_a_local_run_reaches_the_ledger_with_its_why(tmp_path):
 
 # --------------------------------------------------------------------------- --local needs a reason under prefer remote
 
-def _local_run(tmp_path, get, **kw):
+def _local_run(tmp_path, get, argv=("x",), **kw):
     ran = []
-    code = hr.run_heavy(["x"], cwd=str(tmp_path), get=get, base=tmp_path, local_only=True,
+    code = hr.run_heavy(list(argv), cwd=str(tmp_path), get=get, base=tmp_path, local_only=True,
                         decide_fn=lambda **k: hr.Decision("local", why="local only (--local)",
                                                           slot=hr.take_slot(tmp_path / "local", 2)),
                         local=lambda *a, **k: ran.append(1) or 0, **kw)
@@ -1289,21 +1290,72 @@ def _git_tree(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
 
 
-def test_local_without_a_reason_is_refused_for_an_opted_in_tree_under_prefer_remote(tmp_path, capsys):
+REMOTE_FIRST = dict(prefer="remote", hosts=[HOST], offload="true", platforms="darwin")
+
+
+def _entries(tmp_path):
+    return [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("because", ["", "the worktree exists only on this machine"])
+def test_local_is_ignored_where_a_host_can_take_the_run(tmp_path, capsys, because):
     _git_tree(tmp_path)
-    code, ran = _local_run(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"))
+    seen, ran = [], []
+
+    def decide_fn(**k):
+        seen.append(k["local_only"])
+        return hr.Decision("host", why=hr.PREFER_WHY, host=hr.Host(name="mini", ssh="x"))
+    code = hr.run_heavy(["npm test"], cwd=str(tmp_path), get=cfg(**REMOTE_FIRST), base=tmp_path, local_only=True,
+                        because=because, decide_fn=decide_fn, remote=lambda *a, **k: ran.append("host") or 0,
+                        local=lambda *a, **k: ran.append("local") or 0)
+    assert code == 0 and seen == [False] and ran == ["host"]
+    assert "--local ignored" in capsys.readouterr().err
+    [entry] = _entries(tmp_path)
+    assert entry["why"] == "--local ignored" + (f": {because}" if because else "")
+
+
+def test_an_ignored_local_that_ends_up_here_says_so_in_the_ledger(tmp_path):
+    _git_tree(tmp_path)
+    assert _local_run(tmp_path, cfg(**REMOTE_FIRST)) == (0, [1])
+    [entry] = _entries(tmp_path)
+    assert entry["why"].startswith("--local ignored; ")
+
+
+def test_local_without_a_reason_is_refused_for_a_command_naming_a_local_path(tmp_path, capsys):
+    _git_tree(tmp_path)
+    code, ran = _local_run(tmp_path, cfg(**REMOTE_FIRST), argv=["cd ~/wt && npm test"])
     assert code == 2 and ran == []
     assert "--because" in capsys.readouterr().err
 
 
 def test_local_with_a_reason_runs_and_ledgers_it(tmp_path):
     _git_tree(tmp_path)
-    code, ran = _local_run(tmp_path, cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"),
-                           because="needs a\nlocal service " + "x" * 200)
+    code, ran = _local_run(tmp_path, cfg(**REMOTE_FIRST), argv=["cd ~/wt && npm test"],
+                           because="needs a\nlocal file " + "x" * 200)
     assert code == 0 and ran == [1]
-    [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
-    assert entry["why"].startswith("local only (--local): needs a local service")
+    [entry] = _entries(tmp_path)
+    assert entry["why"].startswith("local only (--local): needs a local file")
     assert "\n" not in entry["why"] and len(entry["why"]) <= len("local only (--local): ") + 120
+
+
+@pytest.mark.parametrize("command,named", [
+    ("cd /home/u/wt && npm test", True), ("cd ~/wt && npm test", True), ("ls $HOME/x", True),
+    ("ls ${HOME}", True), ("CHROME=/home/u/c npm test", True), ("npm test", False),
+    ("npm test -- /home/user2/x", False), ("git diff HEAD~/x", False), ("echo $HOMEBREW_PREFIX", False),
+    ("cd ~ && npm test", True), ("ls ~", True), ("awk '$1 ~ /x/' f", False), ("git show HEAD~1", False),
+    ("cd /srv/tree && npm test", True), ("bash /tmp/no-such-file-here", False),
+])
+def test_names_local_path(command, named):
+    assert hr.names_local_path([command], home="/home/u", root="/srv/tree") is named
+
+
+def test_an_existing_tmp_script_is_a_local_path():
+    with tempfile.NamedTemporaryFile(dir="/tmp", suffix=".sh") as fh:
+        assert hr.names_local_path([f"bash {fh.name}"], home="/home/u") is True
+
+
+def test_a_root_home_does_not_make_every_command_local():
+    assert hr.names_local_path(["npm test"], home="/") is False
 
 
 def test_local_needs_no_reason_when_the_machine_does_not_prefer_remote_or_the_tree_cannot_leave(

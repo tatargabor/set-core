@@ -235,6 +235,8 @@ or the host name), how long it waited, how long it ran, the exit code, and for a
 on this machine `why`: the short reason it did not leave. `why` MAY carry the caller's stated
 `--because` reason, cut to 120 characters with newlines removed, and nothing else free-form. The
 ledger SHALL NOT contain the command text, its output or the environment.
+An entry for a run whose `--local` was ignored SHALL carry a `why` beginning `--local ignored`,
+wherever it ran, a host included.
 
 #### Scenario: an offloaded run is recorded
 - **WHEN** a run finishes on a host with exit code 0 after 40 seconds
@@ -336,7 +338,7 @@ local slot meanwhile. When no host could take the run (none registered, unreacha
 platform mismatch, refused) or the wait has ended, it SHALL run on this machine, still bounded by
 `heavy_runs.local_slots` and the saturation limits; otherwise it SHALL wait. A project that has not
 opted in and a tree that cannot leave SHALL be decided exactly as with `local`; a `--local` run
-SHALL skip the hosts, and under `prefer remote` needs `--because` as its own requirement says.
+that is honoured SHALL skip the hosts (when it is honoured is its own requirement).
 The runner's notice SHALL say which rule sent the run out.
 
 #### Scenario: a free host is preferred
@@ -359,22 +361,32 @@ The runner's notice SHALL say which rule sent the run out.
 - **WHEN** `heavy_runs.prefer` is unset and this machine has room
 - **THEN** the run runs on this machine
 
-### Requirement: --local under prefer remote needs a stated reason
-Where `heavy_runs.prefer` is `remote`, the project opted in and the tree can leave, `--local`
-SHALL be refused with exit code 2 unless `--because "<reason>"` (or `--because=<reason>`) is
-given. The refusal SHALL run nothing and SHALL say on stderr to drop `--local` or state why the
-run must stay here. With a reason the run SHALL proceed as a local run and the ledger `why` SHALL
+### Requirement: --local under prefer remote is ignored where a host can take the run
+Where `heavy_runs.prefer` is `remote`, the tree can leave, the project opted in and at least one
+registered host qualifies for it, `--local` SHALL be ignored: the run SHALL be decided exactly as
+one without the flag, with no `--because` needed. The runner SHALL say on stderr that `--local` was
+ignored, and the ledger `why` SHALL begin `--local ignored`, followed by the `--because` reason when
+one was given. The one exception is a command whose text names a path only this machine has
+(its home directory as `~`, `$HOME` or in full, the tree's own absolute path, or an existing file
+under `/tmp`): it cannot work on a host, so `--local` is honoured for
+it. An honoured `--local` there SHALL be refused with exit code 2 unless `--because "<reason>"` (or
+`--because=<reason>`) is given; the refusal SHALL run nothing. With a reason the ledger `why` SHALL
 be `local only (--local): <reason>`, the reason with newlines removed and cut to 120 characters.
-Where the machine does not prefer remote, the project has not opted in, or the tree cannot leave,
-`--local` SHALL behave as before and need no reason. `--because` without `--local`, or with a reason that starts with `--`, SHALL exit 2. The refusal SHALL apply only when the project opted in and at least one registered host qualifies for it; with no such host, `--local` SHALL behave as before.
+Where the machine does not prefer remote, the project has not opted in, the tree cannot leave or no
+host qualifies, `--local` SHALL be honoured and need no reason. `--because` without `--local`, or
+with a reason that starts with `--`, SHALL exit 2. The gate's refusal SHALL say not to add `--local`.
+
+#### Scenario: --local is ignored where a host can take the run
+- **WHEN** the machine prefers remote, the project opted in with a qualifying host, and the run is `--local`
+- **THEN** it is decided as a run without the flag, stderr says `--local` was ignored, and the ledger `why` begins `--local ignored`
 
 #### Scenario: --local without a reason is refused
-- **WHEN** the machine prefers remote, the project opted in and is a git tree, and the run is `--local` with no `--because`
-- **THEN** it exits 2 without running and stderr says to drop `--local` or give `--because`
+- **WHEN** the same conditions hold, the command names a path only this machine has, and no `--because` is given
+- **THEN** it exits 2 without running
 
 #### Scenario: --local with a reason runs and is ledgered
-- **WHEN** the same run is given `--because "needs a local service"`
-- **THEN** it runs here and the ledger `why` is `local only (--local): needs a local service`
+- **WHEN** that run is given `--because "needs a local file"`
+- **THEN** it runs here and the ledger `why` is `local only (--local): needs a local file`
 
 #### Scenario: no reason needed elsewhere
 - **WHEN** the machine prefers local, or the project has not opted in, or the tree is not a git tree

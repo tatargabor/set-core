@@ -1136,6 +1136,20 @@ def _a_host_could_take(project: str, get: Getter, root: str) -> bool:
     return rules.offload and any(host_qualifies(h, rules) is None for h in hosts(get))
 
 
+def names_local_path(argv: Sequence[str], home: Optional[str] = None, root: Optional[str] = None) -> bool:
+    """The command names a path only this machine has: under its home (`~`, `$HOME`), the tree's
+    own absolute path, or an existing file under /tmp. No host has it (B-334: a run that `cd`s into a
+    local worktree path fails there with "No such file or directory")."""
+    text = shell_text(argv)
+    home = (home or str(Path.home())).rstrip("/")
+    # A bare `~` counts only where it ends a command word, so awk's `$1 ~ /x/` does not.
+    patterns_ = [r"(?<![\w.~-])~(?=/|\s*(?:$|[;&|)]))", r"\$\{?HOME\b"]
+    patterns_ += [re.escape(p) + r"(?![\w.-])" for p in (home, (root or "").rstrip("/")) if p]
+    if any(re.search(p, text) for p in patterns_):
+        return True
+    return any(os.path.exists(p) for p in re.findall(r"(?<![\w.-])/tmp/[^\s'\";|&()<>]+", text))
+
+
 def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: bool = False, no_wait: bool = False,
               get: Getter = local_config.get, base: Optional[Path] = None,
               decide_fn: Callable[..., Decision] = decide, sleep=time.sleep, clock=time.time,
@@ -1145,13 +1159,22 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
     root = repo_root(cwd)
     project = project_name(root or cwd)
     because = " ".join(because.split())[:120]
-    if local_only and not because and root is not None and prefers_remote(get) and _a_host_could_take(
-            project, get, root):
-        print("set-run-heavy: this machine sends this project's heavy runs to a host, and --local keeps "
-              "this one here.\nDrop --local so the run goes to a host, or say why it must stay here: "
-              "--local --because \"<reason>\" (e.g. it needs a service that only runs on this machine).",
-              file=sys.stderr)
-        return 2
+    ignored = ""  # the ledger's note when --local was given and is not honoured
+    if local_only and root is not None and prefers_remote(get) and _a_host_could_take(project, get, root):
+        if not names_local_path(argv, root=root):
+            # Owner, 2026-12-07: heavy runs go to the host and never wait in the local queue.
+            local_only = False
+            ignored = "--local ignored" + (f": {because}" if because else "")
+            print("set-run-heavy: --local ignored: a host can take this project, so the run is decided like any "
+                  "other. The tree you run from (a worktree too) is synced there; ignored files, your environment "
+                  "and local services are not, and nothing is copied back. Only a run that cannot work that way "
+                  "stays: name the tree by its full path (cd /…/tree && …) with --local --because.", file=sys.stderr)
+            logger.info("heavy runs: --local ignored for %s", project)
+        elif not because:
+            print("set-run-heavy: this command names a path only this machine has, so it cannot run on a "
+                  "host.\nRun it from inside the tree with relative paths and without --local, or say why it "
+                  "must stay here: --local --because \"<reason>\".", file=sys.stderr)
+            return 2
     rel = os.path.relpath(os.path.realpath(cwd), os.path.realpath(root)) if root else "."
     start = clock()
     told = False
@@ -1183,6 +1206,8 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
             finally:
                 d.slot.release()
             why = f"{d.why}: {because}" if local_only and because else d.why
+            if ignored:
+                why = f"{ignored}; {why}"
             record({"at": began, "project": project, "where": "local", "why": why,
                     "wait_s": round(began - start, 1), "run_s": round(clock() - began, 1), "exit": code}, base)
             return code
@@ -1204,7 +1229,7 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
                 if d.slot is not None:
                     d.slot.release()
             record({"at": began, "project": project, "where": d.host.name, "wait_s": round(began - start, 1),
-                    "run_s": round(clock() - began, 1), "exit": code}, base)
+                    "run_s": round(clock() - began, 1), "exit": code, **({"why": ignored} if ignored else {})}, base)
             return code
         if no_wait:
             print(f"set-run-heavy: no room ({d.why}); not waiting", file=sys.stderr)
@@ -1572,4 +1597,4 @@ def gate(command: str, get: Getter = local_config.get, sat: Callable[[], Optiona
     lead = "This machine sends heavy runs to a host first" if why == PREFER_WHY else f"This machine is saturated ({why})"
     bound = (f", up to {int(_num(get, 'max_wait_s'))} s when no host can take it" if why == BLIND_WHY else "")
     return (f"{lead}. Run the heavy command through the runner, which waits "
-            f"for a slot or offloads it to a free host{bound}:\n  set-run-heavy -- {shlex.quote(command)}")
+            f"for a slot or offloads it to a free host{bound} (do not add --local):\n  set-run-heavy -- {shlex.quote(command)}")

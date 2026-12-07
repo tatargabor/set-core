@@ -5,9 +5,10 @@
     set-run-heavy -- "npm test && npm run build"      # one argument = a shell command line
     set-run-heavy --status                            # slots, this machine, the hosts
 
---local keeps the run on this machine. Where the machine prefers a host (heavy_runs.prefer remote)
-and the project may leave, it needs --because "<reason>" (also --because=<reason>); without it
-the run is refused with exit 2. The reason goes into the ledger. --because needs --local.
+--local asks to keep the run on this machine. Where the machine prefers a host
+(heavy_runs.prefer remote) and a host can take the project, it is IGNORED and the run is decided
+like any other. Only a command naming a path only this machine has (home, the tree's full path, a /tmp file) stays, and it needs
+--because "<reason>" (also --because=<reason>), else exit 2. --because needs --local.
 
 With room here it runs in a local slot on its own CPU set. When this machine is saturated it
 offloads to a registered host the project opted into, or waits. Exit code = the command's;
