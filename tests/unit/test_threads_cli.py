@@ -988,6 +988,22 @@ def test_ac18_the_default_list_prints_no_candidate(tmp_path):
     assert "0 thread(s)" in "\n".join(outs)
 
 
+def test_default_list_prints_no_candidate_even_when_person_said_ones_are_stored(tmp_path):
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]))
+    assert tcli.main(["find"], w) == 0
+    path = w.state_dir / f"{th.project_key(repo.resolve())}.json"
+    ledger = th.load_ledger_file(path)
+    for record in ledger["threads"].values():
+        record.update(said_by="person-dictated", said_at="2026-12-01T10:00:00Z")
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+    outs.clear()
+    assert tcli.main(["list"], w) == 0
+    joined = "\n".join(outs)
+    assert "0 thread(s)" in joined and FIND_QUOTE not in joined and "copper kettle" not in joined
+
+
 def test_list_candidates_shows_quote_state_word_and_trace(tmp_path):
     repo = make_repo(tmp_path, "acme-app")
     _write_find_session(tmp_path, repo)

@@ -256,6 +256,52 @@ def test_candidates_are_listed_apart_with_their_own_fields(env, client):
     assert data["total_candidates"] == 1
 
 
+def test_a_candidate_carries_who_said_it_and_what_it_is_about(env, client):
+    many = [{"project": "proj-b", "kind": "capability", "path": f"openspec/specs/c{i}/spec.md",
+             "heading": f"Requirement {i}"} for i in range(5)]
+    seed(env, threads={CID: {
+        **candidate(CID), "said_by": "person-dictated", "said_at": "2026-12-01T10:00:00Z",
+        "about_project": "proj-b", "links": many, "links_state": "searched",
+        "links_reason": None}})
+    (cand,) = client.get("/api/fleet/threads").json()["projects"][0]["candidates"]
+    assert cand["said_by"] == "person-dictated" and cand["said_at"] == "2026-12-01T10:00:00Z"
+    assert cand["about_project"] == "proj-b"
+    assert cand["links_state"] == "searched" and cand["links_reason"] is None
+    assert len(cand["links"]) == 3
+    assert cand["links"][0] == {"project": "proj-b", "kind": "capability",
+                                "path": "openspec/specs/c0/spec.md", "heading": "Requirement 0"}
+
+
+def test_a_not_searched_candidate_keeps_its_reason_word(env, client):
+    seed(env, threads={CID: {**candidate(CID), "said_by": "person", "links": [],
+                             "links_state": "not-searched", "links_reason": "no-index"}})
+    (cand,) = client.get("/api/fleet/threads").json()["projects"][0]["candidates"]
+    assert (cand["links_state"], cand["links_reason"], cand["links"]) == \
+        ("not-searched", "no-index", [])
+
+
+def test_links_left_beside_a_not_searched_state_are_not_served(env, client):
+    """A record update can leave an earlier run's links beside a later `not-searched`;
+    served together they would read as found and not searched at once."""
+    stale = [{"project": "proj-b", "kind": "capability", "path": "openspec/specs/c0/spec.md",
+              "heading": "Requirement 0"}]
+    seed(env, threads={CID: {**candidate(CID), "said_by": "person", "about_project": "proj-b",
+                             "links": stale, "links_state": "not-searched",
+                             "links_reason": "timeout"}})
+    (cand,) = client.get("/api/fleet/threads").json()["projects"][0]["candidates"]
+    assert (cand["links_state"], cand["links_reason"], cand["links"]) == \
+        ("not-searched", "timeout", [])
+    assert cand["about_project"] == "proj-b"            # named by script, not by the search
+
+
+def test_a_candidate_from_before_these_fields_reads_unknown_and_never_searched(env, client):
+    seed(env, threads={CID: candidate(CID)})            # no said_by, no links, no state
+    (cand,) = client.get("/api/fleet/threads").json()["projects"][0]["candidates"]
+    assert cand["said_by"] == "unknown" and cand["said_at"] is None
+    assert cand["about_project"] is None and cand["links"] == []
+    assert cand["links_state"] == "not-searched" and cand["links_reason"] == "never-searched"
+
+
 def test_twelve_candidates_change_no_existing_count(env, client):
     """The spec's own scenario: 12 candidates stored, the fleet header count is
     unchanged — `total_open`, every project's counts and its `threads` list are

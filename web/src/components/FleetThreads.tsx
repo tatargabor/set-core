@@ -54,7 +54,28 @@ export interface CandidateRow {
   trace_result: string
   trace_observation: string
   model: string
+  /** Who said the quote: `person`, `person-dictated`, an agent kind, or `unknown`
+   *  (a record from before the field existed). */
+  said_by: string
+  said_at: string | null
+  /** The project the instruction names, when the ledger holds one. */
+  about_project: string | null
+  /** At most three places in that project's index, best first. */
+  links: CandidateLink[]
+  /** `searched`, or `not-searched` with `links_reason` — never "searched, no links"
+   *  for a record that was not searched. */
+  links_state: string
+  links_reason: string | null
 }
+
+export interface CandidateLink {
+  project: string
+  kind: string
+  path: string
+  heading: string
+}
+
+const PERSON_SAID = ['person', 'person-dictated']
 
 export interface ProjectThreads {
   project: string
@@ -114,6 +135,20 @@ export function parseThreads(d: any): ThreadsState | null {
           title: String(c.title ?? ''), state_word: String(c.state_word ?? ''),
           quote: String(c.quote ?? ''), trace_result: String(c.trace_result ?? 'not-checked'),
           trace_observation: String(c.trace_observation ?? ''), model: String(c.model ?? ''),
+          said_by: typeof c.said_by === 'string' && c.said_by ? c.said_by : 'unknown',
+          said_at: typeof c.said_at === 'string' && c.said_at ? c.said_at : null,
+          about_project: typeof c.about_project === 'string' && c.about_project ? c.about_project : null,
+          // links beside a state other than `searched` are stale: found and not searched at once
+          links: (c.links_state === 'searched' && Array.isArray(c.links) ? c.links : [])
+            .filter((l: any) => l && typeof l === 'object')
+            .slice(0, 3)
+            .map((l: any) => ({
+              project: String(l.project ?? ''), kind: String(l.kind ?? ''),
+              path: String(l.path ?? ''), heading: String(l.heading ?? ''),
+            })),
+          links_state: c.links_state === 'searched' ? 'searched' : 'not-searched',
+          links_reason: c.links_state === 'searched' ? null
+            : (typeof c.links_reason === 'string' && c.links_reason ? c.links_reason : 'never-searched'),
         })),
     }))
   return {
@@ -260,8 +295,9 @@ function Row({ t, root, projectName, busy, onDrop, onLater, onOpenFile }: {
  *  no pointer, no Later. What it rests on is the QUOTE, shown quoted; the state
  *  word is the model's own vocabulary, and the trace result is what the script
  *  check read. Drop asks for a reason exactly like a thread's drop. */
-function CandidateItem({ c, busy, onDrop }: {
+function CandidateItem({ c, project, busy, onDrop }: {
   c: CandidateRow
+  project: string
   busy: boolean
   onDrop: (id: string, reason: string) => Promise<boolean>
 }) {
@@ -269,6 +305,12 @@ function CandidateItem({ c, busy, onDrop }: {
   const [reason, setReason] = useState('')
   const [refused, setRefused] = useState(false)
   const [quoteOpen, setQuoteOpen] = useState(false)
+  const personSaid = PERSON_SAID.includes(c.said_by)
+  const first = c.links[0]
+  const place = first
+    ? `${first.kind} ${first.heading || first.path}`.trim()
+    : ''
+  const other = c.about_project && c.about_project !== project ? c.about_project : ''
   return (
     <li className="px-3 py-1.5 border-b border-surface-line last:border-b-0 bg-surface-raised/20"
         data-fleet-threads-candidate-row={c.id}>
@@ -276,6 +318,13 @@ function CandidateItem({ c, busy, onDrop }: {
         <span className="shrink-0 text-fg-ghost tabular-nums" title="age of the candidate">
           {c.age_days}d
         </span>
+        {personSaid && (
+          <span className="shrink-0 px-1 rounded border border-sky-500/60 text-sky-300"
+                data-fleet-threads-candidate-said={c.said_by}
+                title={c.said_at ? `said by the person, ${c.said_at}` : 'said by the person'}>
+            {c.said_by === 'person-dictated' ? 'you · dictated' : 'you'}
+          </span>
+        )}
         <span className="min-w-0 truncate text-fg-normal" title={c.title}>{c.title}</span>
         <span className="ml-auto shrink-0 px-1 rounded border border-surface-line text-fg-ghost"
               data-fleet-threads-candidate-state={c.id} title="the state word the finding model used">
@@ -296,6 +345,20 @@ function CandidateItem({ c, busy, onDrop }: {
                   data-fleet-threads-candidate-quote-open={quoteOpen ? 'yes' : 'no'}>
         “{c.quote}”
       </blockquote>
+      {(other || place) && (
+        <div className="mt-1 min-w-0 truncate text-fg-ghost" title={`${other} ${place}`.trim()}
+             data-fleet-threads-candidate-about={c.id}>
+          likely about {[other, place].filter(Boolean).join(' · ')}
+        </div>
+      )}
+      {/* a search is due only for what the person said: the finder never searches an
+          agent-said candidate, so "not searched" under it would name a skip that is none */}
+      {personSaid && c.links_state === 'not-searched' && (
+        <div className="mt-1 text-fg-ghost" data-fleet-threads-candidate-links-state={c.id}
+             title="the project's index was not searched for this candidate">
+          not searched: {c.links_reason}
+        </div>
+      )}
       <div className="mt-1 flex items-center gap-2 min-w-0">
         <span className="shrink-0 px-1 rounded border border-surface-line text-fg-ghost"
               data-fleet-threads-candidate-trace={c.id}
@@ -470,8 +533,11 @@ export function FleetThreadsPanel({ state, busy, error, actionError, onDrop, onL
                           {p.project}
                         </div>
                         <ul>
-                          {p.candidates.map(c => (
-                            <CandidateItem key={c.id} c={c} busy={busy} onDrop={onDrop} />
+                          {[...p.candidates]
+                            .sort((a, b) => Number(PERSON_SAID.includes(b.said_by))
+                              - Number(PERSON_SAID.includes(a.said_by)))
+                            .map(c => (
+                            <CandidateItem key={c.id} c={c} project={p.project} busy={busy} onDrop={onDrop} />
                           ))}
                         </ul>
                       </div>

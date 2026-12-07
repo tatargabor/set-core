@@ -206,6 +206,44 @@ def _first_seen(record: Dict[str, Any], now: float) -> float:
     return float(value) if math.isfinite(value) else now
 
 
+def _candidate_asks(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The who-said-it and what-is-it-about fields of a candidate, copied from the
+    ledger under the names the ledger and ``set-threads list --candidates --json``
+    use. A record from before these fields existed reads as said by ``unknown``, no
+    time, no links, and a links state ``not-searched`` with the reason
+    ``never-searched`` — never as "searched, no links". At most three links, each a
+    dict of ``project``, ``kind``, ``path`` and ``heading`` (text only)."""
+    said_by = record.get("said_by")
+    said_at = record.get("said_at")
+    about = record.get("about_project")
+    links: List[Dict[str, str]] = []
+    raw = record.get("links")
+    if isinstance(raw, list):
+        for link in raw:
+            if isinstance(link, dict):
+                links.append({k: str(link.get(k) or "")
+                              for k in ("project", "kind", "path", "heading")})
+            if len(links) >= 3:
+                break
+    state = record.get("links_state")
+    reason = record.get("links_reason")
+    if state == "searched":
+        reason = None
+    elif state == "not-searched":
+        # links left by an earlier run would read as "found and not searched" at once
+        reason, links = (reason if isinstance(reason, str) and reason else "unknown"), []
+    else:
+        state, reason, links = "not-searched", "never-searched", []
+    return {
+        "said_by": said_by if isinstance(said_by, str) and said_by else "unknown",
+        "said_at": said_at if isinstance(said_at, str) and said_at else None,
+        "about_project": about if isinstance(about, str) and about else None,
+        "links": links,
+        "links_state": state,
+        "links_reason": reason,
+    }
+
+
 def summary(w: Any) -> Dict[str, Any]:
     """The open threads, grouped by project then source, oldest first, with the
     read state of every source and the age of each project's own last scan.
@@ -268,6 +306,7 @@ def summary(w: Any) -> Dict[str, Any]:
                     and trace_result else "not-checked",
                     "trace_observation": str(record.get("trace_observation") or ""),
                     "model": str(record.get("model") or ""),
+                    **_candidate_asks(record),
                 }))
                 continue
             if not th.open_for_display(record, now):

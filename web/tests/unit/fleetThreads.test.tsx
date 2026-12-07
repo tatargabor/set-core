@@ -321,6 +321,134 @@ describe('FleetThreads panel', () => {
   })
 })
 
+describe('FleetThreads candidate asks (thread-ledger-asks 6.4)', () => {
+  const BASE = {
+    age_days: 2, title: 't', state_word: 'started-not-finished', quote: 'q',
+    trace_result: 'not-checked', trace_observation: '', model: 'glm-5.3',
+  }
+  const LINK = { project: 'proj-b', kind: 'capability', path: 'openspec/specs/x/spec.md', heading: 'Fast login' }
+  async function show(cands: Array<Record<string, unknown>>) {
+    stubFetch(state({
+      total_open: 0, total_candidates: cands.length,
+      projects: [{ project: 'proj-a', root: '/repos/a', last_scan: NOW - 600, stale: false,
+                   counts: {}, threads: [], candidates: cands }],
+    }))
+    const { container } = render(<FleetThreads />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-threads-count]')).not.toBeNull())
+    fireEvent.click(container.querySelector('[data-fleet-threads-badge]')!)
+    fireEvent.click(container.querySelector('[data-fleet-threads-candidates-toggle]')!)
+    return container
+  }
+
+  it('marks a person-said candidate, marks a dictated one as dictated, leaves an agent-said one bare', async () => {
+    const c = await show([
+      { ...BASE, id: 'aaaa00000001', said_by: 'person', links: [], links_state: 'searched' },
+      { ...BASE, id: 'aaaa00000002', said_by: 'person-dictated', links: [], links_state: 'searched' },
+      { ...BASE, id: 'aaaa00000003', said_by: 'agent', links: [], links_state: 'searched' },
+    ])
+    const row = (id: string) => c.querySelector(`[data-fleet-threads-candidate-row="${id}"]`)!
+    expect(row('aaaa00000001').querySelector('[data-fleet-threads-candidate-said="person"]')!.textContent).toBe('you')
+    expect(row('aaaa00000002').querySelector('[data-fleet-threads-candidate-said="person-dictated"]')!
+      .textContent).toContain('dictated')
+    expect(row('aaaa00000003').querySelector('[data-fleet-threads-candidate-said]')).toBeNull()
+  })
+
+  it('lists person-said rows before agent-said ones', async () => {
+    const c = await show([
+      { ...BASE, id: 'aaaa0000000a', said_by: 'agent', links: [], links_state: 'searched' },
+      { ...BASE, id: 'aaaa0000000b', said_by: 'person', links: [], links_state: 'searched' },
+    ])
+    const ids = Array.from(c.querySelectorAll('[data-fleet-threads-candidate-row]'))
+      .map(e => e.getAttribute('data-fleet-threads-candidate-row'))
+    expect(ids).toEqual(['aaaa0000000b', 'aaaa0000000a'])
+  })
+
+  it('shows likely about: another project, and the first link', async () => {
+    const c = await show([
+      { ...BASE, id: 'aaaa00000010', said_by: 'person', about_project: 'proj-b',
+        links: [LINK], links_state: 'searched' },
+    ])
+    const text = c.querySelector('[data-fleet-threads-candidate-about="aaaa00000010"]')!.textContent!
+    expect(text).toContain('likely about')
+    expect(text).toContain('proj-b')
+    expect(text).toContain('capability Fast login')
+  })
+
+  it('does not name the project when it is the row\'s own', async () => {
+    const c = await show([
+      { ...BASE, id: 'aaaa00000011', said_by: 'person', about_project: 'proj-a',
+        links: [{ ...LINK, project: 'proj-a' }], links_state: 'searched' },
+    ])
+    const text = c.querySelector('[data-fleet-threads-candidate-about="aaaa00000011"]')!.textContent!
+    expect(text).not.toContain('proj-a')
+    expect(text).toContain('Fast login')
+  })
+
+  it('shows the reason of a not-searched state, apart from "no links"', async () => {
+    const c = await show([
+      { ...BASE, id: 'aaaa00000020', said_by: 'person', links: [],
+        links_state: 'not-searched', links_reason: 'no-index' },
+      { ...BASE, id: 'aaaa00000021', said_by: 'person', links: [], links_state: 'searched' },
+    ])
+    expect(c.querySelector('[data-fleet-threads-candidate-links-state="aaaa00000020"]')!.textContent)
+      .toContain('no-index')
+    expect(c.querySelector('[data-fleet-threads-candidate-links-state="aaaa00000021"]')).toBeNull()
+  })
+
+  it('renders an answer without the new fields unmarked, with no line about a search', async () => {
+    const c = await show([{ ...BASE, id: 'aaaa00000030' }])
+    const row = c.querySelector('[data-fleet-threads-candidate-row="aaaa00000030"]')!
+    expect(row.querySelector('[data-fleet-threads-candidate-said]')).toBeNull()
+    expect(row.querySelector('[data-fleet-threads-candidate-about]')).toBeNull()
+    expect(row.querySelector('[data-fleet-threads-candidate-links-state]')).toBeNull()
+  })
+
+  it('says "not searched" only under what the person said: no search is due for an agent-said row', async () => {
+    // the shapes the server sends: an agent-said, a header and an unknown record never get a links state
+    const c = await show([
+      { ...BASE, id: 'aaaa00000040', said_by: 'agent', links: [],
+        links_state: 'not-searched', links_reason: 'never-searched' },
+      { ...BASE, id: 'aaaa00000041', said_by: 'header', links: [],
+        links_state: 'not-searched', links_reason: 'never-searched' },
+      { ...BASE, id: 'aaaa00000042', said_by: 'unknown', links: [],
+        links_state: 'not-searched', links_reason: 'never-searched' },
+      { ...BASE, id: 'aaaa00000043', said_by: 'person-dictated', links: [],
+        links_state: 'not-searched', links_reason: 'never-searched' },
+    ])
+    for (const id of ['aaaa00000040', 'aaaa00000041', 'aaaa00000042']) {
+      expect(c.querySelector(`[data-fleet-threads-candidate-links-state="${id}"]`)).toBeNull()
+      expect(c.querySelector(`[data-fleet-threads-candidate-row="${id}"] [data-fleet-threads-candidate-said]`))
+        .toBeNull()
+    }
+    expect(c.querySelector('[data-fleet-threads-candidate-links-state="aaaa00000043"]')!.textContent)
+      .toContain('never-searched')
+  })
+
+  it('shows no place from links left beside a not-searched state', async () => {
+    const c = await show([
+      { ...BASE, id: 'aaaa00000050', said_by: 'person', about_project: 'proj-b',
+        links: [LINK], links_state: 'not-searched', links_reason: 'timeout' },
+    ])
+    const about = c.querySelector('[data-fleet-threads-candidate-about="aaaa00000050"]')!.textContent!
+    expect(about).toContain('proj-b')                 // the project is named by script, not by the search
+    expect(about).not.toContain('Fast login')
+    expect(c.querySelector('[data-fleet-threads-candidate-links-state="aaaa00000050"]')!.textContent)
+      .toContain('timeout')
+  })
+
+  it('keeps the order the server sent inside the person-said and the agent-said rows', async () => {
+    const c = await show([
+      { ...BASE, id: 'aaaa00000061', said_by: 'agent', links: [], links_state: 'searched' },
+      { ...BASE, id: 'aaaa00000062', said_by: 'person', links: [], links_state: 'searched' },
+      { ...BASE, id: 'aaaa00000063', said_by: 'agent', links: [], links_state: 'searched' },
+      { ...BASE, id: 'aaaa00000064', said_by: 'person-dictated', links: [], links_state: 'searched' },
+    ])
+    const ids = Array.from(c.querySelectorAll('[data-fleet-threads-candidate-row]'))
+      .map(e => e.getAttribute('data-fleet-threads-candidate-row'))
+    expect(ids).toEqual(['aaaa00000062', 'aaaa00000064', 'aaaa00000061', 'aaaa00000063'])
+  })
+})
+
 describe('FleetThreads candidates group (thread-ledger-find)', () => {
   const CANDIDATE = {
     id: 'dddd00000000', age_days: 3,
