@@ -268,6 +268,18 @@ def test_watch_replaces_a_gone_desk_without_stopping_anything(tmp_path):
     assert f.starts[0][2]["from_session"] is None      # the mandate never saw a session
 
 
+def test_with_autostart_off_a_gone_desk_is_not_replaced(tmp_path, monkeypatch):
+    """The owner's brake: a replacement is a stop and a start, and neither happens."""
+    monkeypatch.setenv(tk.local_config.env_key("fleet_desk_autostart"), "off")
+    f = Fakes(tmp_path)
+    out = f.watch([]).run()
+    assert (out[0]["decision"], out[0]["why"]) == (tk.NONE, "autostart-off")
+    assert f.stops == [] and f.starts == []
+    rec = f.engagements.get(f.eid)
+    assert rec["handovers"] == 0 and rec["state"] == "open"
+    assert f.mandates.get(f.old_mandate).get("ended") is None
+
+
 def test_a_gone_desk_s_session_comes_from_its_mandate(tmp_path):
     """Measured live: a desk replaced because it was gone handed over with no session."""
     f = Fakes(tmp_path)

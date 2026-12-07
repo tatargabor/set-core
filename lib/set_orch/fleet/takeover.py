@@ -48,7 +48,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import local_config
 from . import engagement as engagement_mod
-from .desk import DeskRefused
+from .desk import DeskRefused, autostart_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -661,6 +661,10 @@ class TakeoverWatch:
             self.interrupt(row["terminal_label"], interrupt_line(record, why, now=now))
             self.engagements.mark_nudged(record["id"])
         elif decision == REPLACE:
+            if not autostart_enabled():
+                # The owner's brake: a replacement is a stop AND a start, so neither happens.
+                logger.info("fleet takeover: %s not replaced (automatic desk starts are off)", record["id"])
+                return {**result, "decision": NONE, "why": "autostart-off"}
             result["new_desk"] = self._replace(record, row)
         return result
 
@@ -677,6 +681,10 @@ class TakeoverWatch:
                                          seat=row.get("seat"), mandate_id=held.get("id"))
             logger.info("fleet takeover: %s -> assign (live desk %s)", record["id"], row.get("terminal_label"))
             return {**result, "decision": ASSIGN, "why": "live-desk", "desk": row.get("terminal_label")}
+        if not autostart_enabled():
+            # The owner's brake: the request stays open and visible, and no desk is started for it.
+            logger.debug("fleet takeover: %s unclaimed; automatic desk starts are off", record["id"])
+            return {**result, "decision": NONE, "why": "autostart-off"}
         now = self.clock()
         started = _number(record.get("sent_at")) or _number(record.get("opened_at")) or now
         # A request released from a hold has waited already (fleet-ask-batch): no second grace.

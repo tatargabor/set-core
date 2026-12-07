@@ -228,6 +228,35 @@ def test_a_request_that_cannot_have_a_desk_is_refused_and_nothing_is_started(wor
     assert world.starts == [] and world.mandates.all() == {}
 
 
+# -- the owner's brake: automatic desk starts off ---------------------------------------
+
+
+@pytest.mark.parametrize("value", ["off", "OFF", "false", "0", "no"])
+def test_with_autostart_off_no_desk_is_started_and_the_refusal_says_why(world, monkeypatch, value):
+    """Measured 2026-12-07: 14 desks started in four minutes for requests 13 to 18 hours old."""
+    monkeypatch.setenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART), value)
+    with pytest.raises(DeskRefused) as err:
+        world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert err.value.reason == "autostart-off" and err.value.reason in desk_mod.REFUSALS
+    assert "fleet_desk_autostart" in err.value.detail and "owner" in err.value.detail
+    assert world.starts == [] and world.mandates.all() == {}
+
+
+def test_with_autostart_off_a_live_desk_is_still_found(world, monkeypatch):
+    monkeypatch.setenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART), "off")
+    world.add_agent(kind="desk", label="beta-desk", seat="beta#0000dddd", goal="Answer requests")
+    found = world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert found.seat == "beta#0000dddd" and found.started is False and world.starts == []
+
+
+@pytest.mark.parametrize("value", [None, "on", "true", ""])
+def test_autostart_is_on_unless_it_is_switched_off(monkeypatch, value):
+    key = desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART)
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(desk_mod.local_config, "get", lambda k: value)
+    assert desk_mod.autostart_enabled() is True
+
+
 def test_a_live_desk_is_used_even_if_the_prechecks_would_refuse_a_start(world):
     """Enrolment and trust gate a START. A desk that is already up and seated is the proof."""
     world.add_agent(kind="desk", label="beta-desk", seat="beta#0000dddd")

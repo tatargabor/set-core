@@ -262,6 +262,24 @@ def test_without_a_desk_one_starts_after_the_grace(tmp_path):
     assert rec["desk_seat"] == "beta#0000eeee" and rec["handovers"] == 0 and rec["state"] == "open"
 
 
+def test_with_autostart_off_no_desk_starts_after_the_grace(tmp_path, monkeypatch):
+    """The owner's brake: the request stays open and unclaimed, however old it is."""
+    monkeypatch.setenv(tk.local_config.env_key("fleet_desk_autostart"), "off")
+    f = Fakes(tmp_path)
+    f.now = NOW + 50_000
+    out = f.watch([]).run()
+    assert out[0] == {**out[0], "decision": tk.NONE, "why": "autostart-off"}
+    rec = f.engagements.get(f.eid)
+    assert f.starts == [] and rec["desk_seat"] is None and rec["state"] == "open"
+
+
+def test_with_autostart_off_a_live_desk_still_gets_the_request(tmp_path, monkeypatch):
+    monkeypatch.setenv(tk.local_config.env_key("fleet_desk_autostart"), "off")
+    f = Fakes(tmp_path)
+    out = f.watch([desk_row()]).run()
+    assert out[0]["decision"] == tk.ASSIGN and f.starts == []
+
+
 def test_once_claimed_the_ordinary_ladder_applies(tmp_path):
     f = Fakes(tmp_path)
     f.watch([desk_row()]).run()

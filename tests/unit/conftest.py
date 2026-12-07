@@ -54,6 +54,19 @@ def _no_real_agent_slice(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _desk_autostart_not_read_from_the_machine(monkeypatch):
+    """No unit test reads the machine's `fleet_desk_autostart` switch.
+
+    The switch is the owner's brake and is `off` on a machine where he set it; without this
+    every test that expects a desk start would fail there and pass on a host with no config.
+    Tests of the switch set the variable themselves.
+    """
+    from set_orch import local_config
+    monkeypatch.setenv(local_config.env_key("fleet_desk_autostart"), "on")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_real_relay_backfill(monkeypatch):
     """No unit test may pull in, or type into, the machine's real open questions.
 

@@ -58,9 +58,16 @@ CONFIG_QUIET_MINUTES = "fleet_desk_quiet_minutes"
 #: the same session, and the listing's close forecast shows the countdown meanwhile.
 DEFAULT_QUIET_MINUTES = 5.0
 
+#: The owner's brake on every desk the fleet starts by itself (a request from another agent,
+#: the takeover watch, a released hold). `off` means: a live desk is still found and used, and
+#: no desk is started. Measured 2026-12-07: after a restart of the services the takeover watch
+#: started 14 desks in four minutes for requests that were 13 to 18 hours old.
+CONFIG_AUTOSTART = "fleet_desk_autostart"
+_AUTOSTART_OFF = ("off", "false", "0", "no")
+
 REFUSALS = (
     "unknown-project", "archived", "start-location", "not-on-bus", "not-trusted",
-    "unmeasured", "start-refused", "owner-unavailable", "desk-not-ready",
+    "unmeasured", "start-refused", "owner-unavailable", "desk-not-ready", "autostart-off",
 )
 
 SAC = "sac"
@@ -68,7 +75,7 @@ SAC = "sac"
 __all__ = [
     "READY_TIMEOUT_SECONDS", "REFUSALS", "DeskRefused", "LabelHeld", "StartFailed", "Desk",
     "DeskResolver", "desk_goal", "enrolled_on_bus", "trusted_by_runtime", "quiet_seconds",
-    "sweep_decision", "KEEP", "STOP",
+    "sweep_decision", "KEEP", "STOP", "CONFIG_AUTOSTART", "autostart_enabled",
 ]
 
 
@@ -109,6 +116,12 @@ class Desk:
 
 def desk_goal(project: str) -> str:
     return f"Answer requests that other agents address to {project}"
+
+
+def autostart_enabled() -> bool:
+    """False when the owner turned automatic desk starts off in local config. Read every call."""
+    raw = local_config.get(CONFIG_AUTOSTART)
+    return raw is None or str(raw).strip().lower() not in _AUTOSTART_OFF
 
 
 def quiet_seconds() -> float:
@@ -290,6 +303,12 @@ class DeskResolver:
             logger.info("fleet desk: resolved to the live desk (started=False)")
             return self._wait_for_seat(project, started=False)
 
+        if not autostart_enabled():
+            raise DeskRefused(
+                "autostart-off",
+                f"{project} has no live desk and the owner turned automatic desk starts off "
+                f"(`{CONFIG_AUTOSTART} off`). Nothing was started and the request was not delivered. "
+                "Do not retry and do not start a session there yourself: tell the owner what you need.")
         if not self._start_location_ok(root):
             raise DeskRefused("start-location", f"{project}'s root is not a place an agent may be started")
         enrolled = self._enrolled(project)
