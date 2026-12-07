@@ -68,6 +68,22 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-354 — subagent transcripts run at 160 k to 400 k context per request: a subagent that inherits its parent's context costs as much per call as the parent
+- **state:** open.
+- **reported:** 2026-12-07 by this session, while answering the owner's question about the 09:00 bar of the fleet's token chart („ez nagyon gáz").
+- **measured:** a script over the session records of the machine (main transcripts and `subagents/*.jsonl`), requests de-duplicated by message and request id. 08:45 to 09:00: three Fable subagent transcripts made 111 requests at 271 k average context (30.1 M raw tokens, 39 % of the quarter-hour's price-weighted spend), three Sonnet ones 76 requests at 258 k. 09:00 to 09:15: three Fable subagent transcripts averaged 407 k per request. Over 24 hours 179 subagent transcripts add 166 M price-weighted tokens to the 399 M of the main sessions.
+- **not measured:** which agent type or skill started them (a fork of the session, or a fresh agent that read a lot), and in which projects.
+- **fail direction:** cost, silently. Delegating to keep the parent's context small does the opposite when the child starts with the parent's whole context.
+- **fixed when:** the starter of these transcripts is named from the records, and after the change a subagent's first request in the same kind of task is measured below a stated bound.
+
+### B-353 — a fleet desk's first request carries 53 k to 142 k tokens of context (median 90 k) before it has read its request
+- **state:** open.
+- **reported:** 2026-12-07 by this session, same measurement as B-354.
+- **measured:** the first request of each of the 25 desk sessions started after 09:00 on 2026-12-07, input + cache write + cache read: minimum 53 k, median 90 k, maximum 142 k tokens. All were lean starts (4 or 5 plugins disabled, 4 MCP servers denied, per the agent owner's log). In the quarter-hour 09:00 to 09:15 thirty desk sessions made 255 requests at 120 k average context: 30.5 M raw tokens, 47 % of that quarter-hour's price-weighted spend.
+- **not measured:** what the 90 k is made of per project (instruction files, tool and skill listings, the mandate text, the bus history a desk reads first).
+- **fail direction:** cost. Every later request of the session re-reads the same start.
+- **fixed when:** the parts of one desk's first request are measured, and a desk's first request is below a stated bound in the heaviest project; `set-doctor`'s start-load line counts characters of instruction files and does not see this number.
+
 ### B-352 — the fleet starts one desk per waiting request by itself, with no age bound and no switch: a restart of the services re-started 14 desks in four minutes for requests 13 to 18 hours old
 - **state:** open, braked. The brake is in the commit that adds this entry: local config `fleet_desk_autostart off` makes `DeskResolver.resolve` refuse a start (`autostart-off`) and makes the takeover watch start and replace nothing; a live desk is still found and still gets the request. It is `off` on the owner's machine since 2026-12-07 09:15. The default is still `on`, and the defect below is not repaired by the switch.
 - **reported:** 2026-12-07 by the owner, after an agent he told to notify the other projects woke about fifty agents and he reset every session („fölkeltett … 50 agentet, megevett 30%-ot … a heti keretemből, és ki kellett resetelni mindent"), with the instruction that nothing unneeded is started again („most se indítod újra … azt ami nem kell"). The fifty and the 30 % are his numbers and were not measured here.
