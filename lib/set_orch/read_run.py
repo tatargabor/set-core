@@ -17,7 +17,11 @@ read-only and at worst gives one unneeded reminder; a read that is missed breaks
 gives none. Any other tool breaks the run.
 
 An agent is told apart by `agent_id` in the hook input, or, when that is absent, by a `/subagents/`
-path in `transcript_path`; both get their own state and never fire (the snapshot describes the parent).
+path in `transcript_path`; both get their own state and never get the read-run reminder (the snapshot
+describes the parent). A subagent gets a different notice, the SUBAGENT BOUND: every
+`read_run.agent_bound_every_calls` (5) tool calls its own transcript's tail is read, and once its context
+is at or above `read_run.agent_bound_tokens` (200000; 0 or `off` disables) it is told to finish the step in
+hand and return its report; told again 25 tool calls later if it is still running.
 
 "Came alone" is APPROXIMATED. The hook cannot see how many tool calls an assistant message carried,
 so two PostToolUse events of one session less than `read_run.batch_seconds` (BATCH_SECONDS, 1.5 s) apart are treated as one
@@ -76,7 +80,10 @@ LOCK_ATTEMPTS = 16
 LOCK_STEP_SECONDS = 0.002  # 15 sleeps of 2 ms: about 30 ms before an event is dropped
 KILL_KEY = "read_run"
 OFF_WORDS = ("off", "0", "false", "no")
-DEFAULTS = {"min_run": 3, "min_context_tokens": 150000, "cooldown_calls": 12, "batch_seconds": BATCH_SECONDS}
+DEFAULTS = {"min_run": 3, "min_context_tokens": 150000, "cooldown_calls": 12, "batch_seconds": BATCH_SECONDS,
+            "agent_bound_tokens": 200000, "agent_bound_every_calls": 5}
+#: After a hand-back notice a subagent is told again only this many tool calls later.
+AGENT_REPEAT_CALLS = 25
 READ_TOOLS = ("Read", "Grep", "Glob")
 
 # ── what counts as read-only: an ALLOWLIST at command position; unknown is work ───────────────────
@@ -407,7 +414,10 @@ def _write_private(path: str, data: str) -> None:
 def _fresh_state() -> dict:
     # calls_since: tool calls since the last reminder (huge = never); skip: calls to skip a lookup;
     # window/singles: the follow-up window after a reminder.
-    return {"run": 0, "last_at": 0.0, "calls_since": 10 ** 9, "skip": 0, "window": 0, "singles": 0}
+    # agent_calls / agent_next / agent_fired: a subagent's tool calls, the call at which its context is
+    # looked up next, and how many hand-back notices it has had (the subagent bound).
+    return {"run": 0, "last_at": 0.0, "calls_since": 10 ** 9, "skip": 0, "window": 0, "singles": 0,
+            "agent_calls": 0, "agent_next": 0, "agent_fired": 0}
 
 
 def load_state(path: str) -> dict:
@@ -516,7 +526,10 @@ def settings(project: str, env=None) -> Optional[dict]:
         try:
             if raw is None:
                 continue
-            values[key] = max(0.0, float(raw)) if key == "batch_seconds" else max(1, int(raw))
+            if key == "agent_bound_tokens":  # 0 or an off word switches the subagent bound off
+                values[key] = 0 if is_off(raw) else max(0, int(raw))
+            else:
+                values[key] = max(0.0, float(raw)) if key == "batch_seconds" else max(1, int(raw))
         except (TypeError, ValueError, OverflowError):
             values[key] = default
     return values
@@ -613,6 +626,52 @@ def reminder_text(run: int, tokens: int, project: str, which=None) -> str:
     return REMINDER.format(n=run, k=round(tokens / 1000), agent=agent, glm=GLM_LINE if which("set-glm-read") else "")
 
 
+# ── the subagent bound ────────────────────────────────────────────────────────────────────────
+#
+# Measured 2026-12-07 over 24 h of subagent transcripts: none started above 150k tokens, and the 36 that
+# grew past 200k were 63 % of the subagent spend; the costliest made 105-172 requests and peaked at
+# 362-499k. Nothing told them. This notice does, once the subagent's OWN context passes the bound.
+
+AGENT_NOTICE = (
+    "Automatic notice from the read-run hook: you are a subagent and your context is now about {k}k tokens; "
+    "every further call re-reads all of it. Finish the step you are in the middle of, then return your report "
+    "now: what is done (file paths, commands run and their results), what remains, and what the next agent "
+    "needs to know to continue. Do not begin another piece of work: the parent session continues it with a "
+    "fresh agent."
+)
+
+
+def agent_transcript(event: dict) -> Optional[str]:
+    """The subagent's own transcript: named by the hook input, else derived from the parent's path."""
+    transcript = event.get("agent_transcript_path") or event.get("transcript_path")
+    if not isinstance(transcript, str) or not transcript:
+        return None
+    if "/subagents/" in transcript.replace("\\", "/"):
+        return transcript
+    agent = event.get("agent_id")
+    if not agent or _safe(str(agent)) != str(agent):
+        return None
+    base = transcript[:-6] if transcript.endswith(".jsonl") else transcript
+    return os.path.join(base, "subagents", f"agent-{agent}.jsonl")
+
+
+def _agent_bound(event, st, cfg, project, now, records):
+    bound = cfg["agent_bound_tokens"]
+    if bound <= 0:
+        return None
+    st["agent_calls"] = min(st["agent_calls"] + 1, 10 ** 9)
+    if st["agent_calls"] < st["agent_next"]:
+        return None
+    tokens = _tokens_from_transcript(agent_transcript(event))
+    if tokens is None or tokens < bound:
+        st["agent_next"] = st["agent_calls"] + cfg["agent_bound_every_calls"]
+        return None
+    st["agent_fired"] += 1
+    st["agent_next"] = st["agent_calls"] + AGENT_REPEAT_CALLS
+    records.append({"at": int(now), "project": project_name(project), "agent_bound": tokens, "notice": st["agent_fired"]})
+    return _output(AGENT_NOTICE.format(k=round(tokens / 1000)))
+
+
 def _output(text: str) -> dict:
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
 
@@ -671,6 +730,8 @@ def handle(event: dict, env: Optional[dict] = None, directory=None, now: Optiona
         st = load_state(path)
         records: list = []
         out = _step(event, st, cfg, project, agent, now, which, records)
+        if agent and out is None:
+            out = _agent_bound(event, st, cfg, project, now, records)
         _write_private(path, json.dumps(st))  # the state first: a failing ledger must not repeat its line
         for record in records:
             try:

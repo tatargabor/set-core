@@ -76,12 +76,27 @@ The hook SHALL be disabled by `read_run` set to `off`, `0`, `false` or `no` (cas
 - **WHEN** the machine config file holds invalid JSON
 - **THEN** the hook is disabled and prints nothing
 
-### Requirement: A subagent never gets a notice, and how it is recognised is stated
-The hook SHALL rely on the `agent_id` field of the PostToolUse input to recognise a subagent's event, because without it a subagent shares the parent's session id, state and transcript and would be judged by the parent's context size. An event with no `agent_id` whose `transcript_path` contains `/subagents/` SHALL also be treated as a subagent event, with its own state named from the transcript file. A subagent event SHALL reach neither the context lookup nor a notice. A non-string `agent_id` SHALL be handled as its string form. The measured shape of a real subagent payload is recorded in the change's design.
+### Requirement: A subagent never gets the read-run reminder, and how it is recognised is stated
+The hook SHALL rely on the `agent_id` field of the PostToolUse input to recognise a subagent's event, because without it a subagent shares the parent's session id, state and transcript and would be judged by the parent's context size. An event with no `agent_id` whose `transcript_path` contains `/subagents/` SHALL also be treated as a subagent event, with its own state named from the transcript file. A subagent event SHALL reach neither the parent's context lookup nor the read-run reminder. A non-string `agent_id` SHALL be handled as its string form. The measured shape of a real subagent payload is recorded in the change's design.
 
-#### Scenario: a subagent with a large context
-- **WHEN** six single reads arrive carrying an `agent_id` and the context is above the floor
-- **THEN** nothing is printed and the context size is never looked up
+#### Scenario: a subagent with a large parent context
+- **WHEN** six single reads arrive carrying an `agent_id` and the parent's context is above the floor
+- **THEN** no read-run reminder is printed and the parent's context size is never looked up
+
+### Requirement: A subagent whose own context passes a bound is told to hand back
+The hook SHALL read the tail of the subagent's OWN transcript every `read_run.agent_bound_every_calls` (default 5) tool calls of that subagent. The transcript SHALL be the path the hook input names when it contains `/subagents/`, else `<parent transcript without .jsonl>/subagents/agent-<agent_id>.jsonl`; an `agent_id` that is not a plain file name SHALL derive no path. When the last recorded request of that transcript carried at least `read_run.agent_bound_tokens` (default 200000) input tokens, the hook SHALL print one notice that states the size, tells the subagent to finish the step in hand and return a report of what is done, what remains and what the next agent needs, and tells it not to begin another piece of work. The notice SHALL be repeated only after 25 further tool calls. A value of `0` or an off word SHALL disable the bound. An unknown size SHALL give no notice. The main session SHALL never get this notice. Each notice SHALL write a ledger line `{at, project, agent_bound, notice}`.
+
+#### Scenario: a worker that grew
+- **WHEN** a subagent's transcript shows 250000 tokens of context at one of its looked-at tool calls
+- **THEN** the notice is printed once, names about 250k, and the ledger holds `agent_bound: 250000, notice: 1`
+
+#### Scenario: a small subagent under a huge parent
+- **WHEN** the parent's transcript shows 900000 tokens and the subagent's own shows 50000
+- **THEN** nothing is printed
+
+#### Scenario: the bound is switched off
+- **WHEN** `read_run.agent_bound_tokens` is `0` or `off` and the subagent's context is 400000
+- **THEN** nothing is printed
 
 ### Requirement: State housekeeping, volume and privacy are stated
 State files of a session SHALL be pruned after 14 days and those of an agent after 24 hours, by modification time, when a new state file is first created; the ledger SHALL never be pruned. A lock file is never rewritten, so a lock SHALL be pruned only when its own state file is stale, or missing and the lock itself stale, by the same limit; a lock whose state file is fresh SHALL be kept. The hook SHALL NOT cap the number of notices per session: a session that ignores a notice receives it again after the cooldown (12 calls), and each notice is about 150 tokens that stay in context. Privacy: state files hold counters only; the ledger holds the project DIRECTORY NAME and no session id or command text and is local, mode 0600; the state and lock FILE NAMES contain the sanitised session id and agent id, so the state directory itself is private (mode 0700) and is never to be copied to a shared place.

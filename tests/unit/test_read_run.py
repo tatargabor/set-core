@@ -534,6 +534,62 @@ def test_state_is_separate_per_agent_id_and_agents_never_fire(world):
     assert rr.load_state(rr.state_path("s1", "a1", world.state))["run"] == 5
 
 
+# -- the subagent bound ------------------------------------------------------------------------
+
+def _agent_context(world, agent, n):
+    path = world.tmp / "t" / "subagents" / f"agent-{agent}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"message": {"usage": {"input_tokens": 1, "cache_creation_input_tokens": 2,
+                                                      "cache_read_input_tokens": n - 3}}}) + "\n")
+
+
+def test_a_subagent_past_the_bound_is_told_to_hand_back(world):
+    """Measured 2026-12-07: 36 subagent runs that grew past 200k were 63 % of a day's subagent spend."""
+    _agent_context(world, "a1", 250_000)
+    text = ctx(world.fire("Edit", agent="a1"))
+    assert "subagent" in text and "250k" in text and "return your report" in text
+    assert world.ledger()[-1] == {"at": int(world.clock[0]), "project": "proj", "agent_bound": 250_000, "notice": 1}
+
+
+def test_a_subagent_below_the_bound_is_told_nothing_and_is_looked_at_again_later(world):
+    _agent_context(world, "a1", 120_000)
+    assert [world.fire("Edit", agent="a1") for _ in range(5)] == [None] * 5
+    _agent_context(world, "a1", 210_000)          # it grew; the next lookup is the 6th call
+    assert world.fire("Edit", agent="a1") is not None
+
+
+def test_the_subagent_s_own_context_decides_not_the_parent_s(world):
+    world.set_context(900_000)                    # the parent is huge
+    _agent_context(world, "a1", 50_000)
+    assert world.fire("Edit", agent="a1") is None
+    assert world.fire("Edit", agent="a2") is None  # no transcript for a2: unknown is no notice
+
+
+def test_the_hand_back_notice_repeats_only_after_25_more_calls(world):
+    _agent_context(world, "a1", 300_000)
+    got = [world.fire("Edit", agent="a1") is not None for _ in range(27)]
+    assert got == [True] + [False] * 24 + [True, False]
+    assert [r["notice"] for r in world.ledger() if "agent_bound" in r] == [1, 2]
+
+
+@pytest.mark.parametrize("value", ["0", "off"])
+def test_the_subagent_bound_can_be_switched_off(world, monkeypatch, value):
+    monkeypatch.setenv("SETCORE_READ_RUN_AGENT_BOUND_TOKENS", value)
+    _agent_context(world, "a1", 400_000)
+    assert [world.fire("Edit", agent="a1") for _ in range(3)] == [None] * 3
+
+
+def test_the_main_session_never_gets_the_hand_back_notice(world):
+    world.set_context(400_000)
+    assert [world.fire("Edit") for _ in range(8)] == [None] * 8
+
+
+def test_an_agent_id_that_is_not_a_plain_name_derives_no_path(world):
+    assert rr.agent_transcript({"transcript_path": "/x/t.jsonl", "agent_id": "../../etc"}) is None
+    assert rr.agent_transcript({"transcript_path": "/x/t.jsonl", "agent_id": "a1"}) == "/x/t/subagents/agent-a1.jsonl"
+    assert rr.agent_transcript({"transcript_path": "/x/s/subagents/agent-a9.jsonl"}) == "/x/s/subagents/agent-a9.jsonl"
+
+
 def test_an_agent_event_never_reaches_the_context_lookup(world, monkeypatch):
     calls = []
     monkeypatch.setattr(rr, "context_tokens", lambda *a: calls.append(1) or BIG)

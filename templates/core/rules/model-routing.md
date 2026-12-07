@@ -36,5 +36,12 @@ choose the model for the WORK, not by habit:
   headless on `sonnet`, with the GLM endpoint, token and alias keys removed.
 - **GLM out of credit** (`[1113]`, `[1302]`) → use `sonnet`; do not wait for it to come back.
 - **A project whose own rules forbid GLM on its customer data** — those rules win, always.
+- **A subagent is for one bounded piece of work, and the narrowest agent type that can do it.**
+  Measured 2026-12-07 over 24 hours: a `general-purpose` subagent's first request carried 83-88k tokens,
+  an `Explore` 18k, a `code-reviewer` 39k; the 36 runs that grew past 200k were 63 % of the day's
+  subagent spend, and the costliest made 105-172 requests. Read-only search → `Explore`; a review → the
+  reviewer agent. Say in a worker's brief where it stops and what its report must hold. A subagent whose
+  context passes 200k is told by the read-run hook to finish its step and report: start a fresh one from
+  that report, do not send the old one on.
 - Without `model`, a subagent takes its definition's model or inherits yours; an agent
   definition with its own `model:` already decides, so leave it.

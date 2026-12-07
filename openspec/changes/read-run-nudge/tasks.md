@@ -28,3 +28,14 @@
 - [x] 4.5 Tests for the busy lock, machine-level switch, subagent lookup, transcripts, non-dict input, clock skew, redeploy placement
 - [x] 4.6 State before ledger, `math.isfinite`, entry point mode 755
 - [x] 4.7 Spec states the `agent_id` reliance, the dropped event, pruning, switch cost, no cap, privacy
+
+## 5. The subagent bound (2026-12-07)
+
+Why: measured over 24 hours of subagent transcripts, none started above 150k tokens; the 36 runs that grew
+past 200k were 63 % of the subagent spend (bug register B-354).
+
+- [x] 5.1 `_agent_bound` in `lib/set_orch/read_run.py`: the subagent's own transcript tail every 5 tool calls, a hand-back notice at `read_run.agent_bound_tokens` (200000), repeated after 25 calls, `0`/`off` disables, ledger line
+- [x] 5.2 Eight tests in `tests/unit/test_read_run.py`; with the call in `handle` disabled 3 fail; the file: 311 passed on the heavy-run host
+- [x] 5.3 Live: with the bound at 15000 and a lookup on every call for this project only, an `Explore` subagent making three Read calls quoted the notice after its second call ("about 16k tokens") and none after the third. The first call's lookup finds no usage line yet, so the notice lags one request. The two test values were removed afterwards
+- [x] 5.4 `model-routing.md` (rule and template): a subagent is one bounded piece on the narrowest agent type; capability guide row
+- [ ] 5.5 Measure after a working day: ledger lines with `agent_bound`, and whether subagent runs above 200k fell against the 2026-12-07 baseline (36 of 179 runs, 104.0 M of 166.4 M price-weighted tokens)
