@@ -38,6 +38,14 @@ class Store(dict):
         return dict.get(self, key, default)
 
 
+@pytest.fixture(autouse=True)
+def _instruction_pass_off_by_default(monkeypatch):
+    """The tests of `thread-ledger-find` describe the finder WITHOUT the instruction
+    pass (`threads.find.asks off`, still a supported setting). The tests of
+    `thread-ledger-asks` switch it on in their own Store."""
+    monkeypatch.setattr(tfinder, "DEFAULT_ASKS", "off")
+
+
 def _ts(days: float = 1.0) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(NOW - days * 86400))
 
@@ -680,6 +688,191 @@ def test_a_line_break_in_a_commit_subject_does_not_start_a_digest_line(tmp_path)
         r_user("second ask of the session", 1), r_assistant_text("done", 1)])
     digest = dg.build_digest(path)
     assert tfinder.said_by("wire the money abroad today", digest.text) == ("header", None)
+
+
+# --------------------------------------------------------------------------- #
+# the person's instructions one by one (thread-ledger-asks, group 3)
+# --------------------------------------------------------------------------- #
+
+THREE_ASKS = ("please paint the red fence today, then fix the squeaky garden door "
+              "hinge, and also order new brass screws online")
+COMMIT_SUBJECT = "the red fence has two coats now"
+
+
+def r_commit(subject: str, days: float = 1.0) -> dict:
+    return {"type": "assistant", "timestamp": _ts(days), "message": {
+        "role": "assistant", "content": [
+            {"type": "tool_use", "id": "c1", "name": "Bash",
+             "input": {"command": f'git commit -m "{subject}"'}}]}}
+
+
+def instructions_world(tmp_path, lines, asks="on"):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-i", [
+        r_user(THREE_ASKS, 2), r_commit(COMMIT_SUBJECT, 2),
+        r_assistant_text("The fence is painted and committed.", 2),
+        r_user("good, thank you for today", 2), r_assistant_text("noted", 2)])
+    stub = StubReader(handler=lambda _kind, _prompt, _i: answer(*lines))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         get=Store({"threads.find.asks": asks,
+                                    "threads.find.asks_reader": "project"}), reader=stub)
+    return w, outs, project, stub
+
+
+def test_the_shipped_default_is_the_instruction_pass_read_by_sonnet(tmp_path, monkeypatch):
+    """Decided on the measurement of task 3.5: on, and Sonnet reads it — also in a
+    project whose own rules would allow GLM."""
+    monkeypatch.undo()                                   # the real defaults
+    conf = tfinder.settings(Store())
+    assert conf.asks is True and conf.asks_reader == "sonnet"
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    write_session(tmp_path / "sessions", project, "sess-d", two_prompt_session())
+    stub = StubReader()
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}], reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert [kind for kind, _p in stub.calls] == ["sonnet"]
+    assert "FIRST, the person's own instructions" in stub.calls[0][1]
+
+
+def test_a_session_read_by_the_older_prompt_is_read_once_more(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    write_session(tmp_path / "sessions", project, "sess-r", two_prompt_session())
+    stub = StubReader()
+    store = Store({"threads.find.asks": "off"})
+    w, _ = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                      get=store, reader=stub)
+    assert tcli.main(["find"], w) == 0 and len(stub.calls) == 1
+    assert tcli.main(["find"], w) == 0 and len(stub.calls) == 1     # read, not grown
+    store["threads.find.asks"] = "on"
+    assert tcli.main(["find"], w) == 0 and len(stub.calls) == 2     # once more
+    assert stub.calls[1][0] == "sonnet"
+    assert tcli.main(["find"], w) == 0 and len(stub.calls) == 2     # and not again
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-r"]
+    assert entry["asks"] is True
+
+
+FINISHED_FENCE = {"session": "sess-i", "ask": "please paint the red fence today",
+                  "done": COMMIT_SUBJECT}
+
+
+def test_three_instructions_one_of_them_finished(tmp_path):
+    """AC-6 and AC-10 of thread-asks: one prompt, three pieces of work, a commit for
+    one — two threads are stored, the finished one is counted and not stored."""
+    w, outs, project, stub = instructions_world(tmp_path, [
+        FINISHED_FENCE,
+        cand("sess-i", "fix the squeaky garden door hinge", title="door hinge"),
+        cand("sess-i", "order new brass screws online", title="brass screws")])
+    assert tcli.main(["find"], w) == 0
+    records = list(candidates_of(w, project).values())
+    assert sorted(r["title"] for r in records) == ["brass screws", "door hinge"]
+    assert {r["said_by"] for r in records} == {"person"}
+    joined = "\n".join(outs)
+    assert ("instructions of the person (glm): listed 3 · finished 1 · open 2"
+            " · unproven finishes 0 · dropped 0") in joined
+    assert "One PERSON line can hold several" in stub.calls[0][1]      # the new prompt
+    counts = tfinder.load_cursor(w.state_dir)["last_run"]["total"]["asks"]["glm"]
+    assert counts == {"listed": 3, "finished": 1, "open": 2, "unproven": 0, "dropped": 0}
+
+
+def test_a_session_with_only_a_finished_line_is_read(tmp_path):
+    w, outs, project, _ = instructions_world(tmp_path, [FINISHED_FENCE])
+    assert tcli.main(["find"], w) == 0
+    assert candidates_of(w, project) == {}
+    entry = tfinder.load_cursor(w.state_dir)["sessions"][f"{pkey_of(project)}/sess-i"]
+    assert entry.get("read_at") is not None                 # answered, not a miss
+
+
+def test_a_finish_with_a_paraphrased_proof_is_stored_as_open(tmp_path):
+    """AC-8: the proof differs from the digest by one word — the instruction is the
+    person's, so it is kept, as started-not-finished, and counted as unproven."""
+    w, outs, project, _ = instructions_world(tmp_path, [
+        dict(FINISHED_FENCE, done="the red fence has three coats now")])
+    assert tcli.main(["find"], w) == 0
+    (record,) = candidates_of(w, project).values()
+    assert record["state_word"] == "started-not-finished"
+    assert record["quote"] == "please paint the red fence today"
+    assert record["said_by"] == "person"
+    assert "listed 1 · finished 0 · open 1 · unproven finishes 1" in "\n".join(outs)
+
+
+def test_a_finish_whose_proof_is_the_instruction_itself_is_unproven(tmp_path):
+    w, _outs, project, _ = instructions_world(tmp_path, [
+        dict(FINISHED_FENCE, done="paint the red fence today")])
+    assert tcli.main(["find"], w) == 0
+    (record,) = candidates_of(w, project).values()
+    assert record["state_word"] == "started-not-finished"
+
+
+@pytest.mark.parametrize("proof, why", [
+    ("fix the squeaky garden door hinge", "another piece of the person's own line"),
+    ("good, thank you for today", "a later line of the person"),
+    ("COMMITS MADE: the red fence", "the header label quoted with the subject"),
+    ("FILES WRITTEN/EDITED: none", "the edited-files line"),
+    ("SESSION 2", "too short and a header line"),
+])
+def test_a_proof_that_is_not_a_result_does_not_finish_an_instruction(tmp_path, proof, why):
+    """That the proof quote exists in the digest shows nothing: only a commit subject
+    or the agent's text AFTER the instruction can show a finish. Anything else keeps
+    the instruction open — the quiet direction would hide it."""
+    w, _outs, project, _ = instructions_world(tmp_path, [dict(FINISHED_FENCE, done=proof)])
+    assert tcli.main(["find"], w) == 0
+    (record,) = candidates_of(w, project).values()
+    assert record["state_word"] == "started-not-finished", why
+
+
+def test_agent_text_from_before_the_instruction_is_no_proof(tmp_path):
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-b", [
+        r_user("tell me what the state of the garden is", 2),
+        r_assistant_text("The red fence was painted last week already.", 2),
+        r_user("please paint the red fence today once more", 2),
+        r_assistant_text("noted", 2)])
+    stub = StubReader(handler=lambda _k, _p, _i: answer(
+        {"session": "sess-b", "ask": "please paint the red fence today",
+         "done": "The red fence was painted last week"}))
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}],
+                         get=Store({"threads.find.asks": "on"}), reader=stub)
+    assert tcli.main(["find"], w) == 0
+    (record,) = candidates_of(w, project).values()
+    assert record["state_word"] == "started-not-finished"
+    assert "unproven finishes 1" in "\n".join(outs)
+
+
+def test_the_agents_later_text_finishes_an_instruction(tmp_path):
+    w, outs, project, _ = instructions_world(tmp_path, [
+        dict(FINISHED_FENCE, done="The fence is painted and committed.")])
+    assert tcli.main(["find"], w) == 0
+    assert candidates_of(w, project) == {}
+    assert "listed 1 · finished 1 · open 0" in "\n".join(outs)
+
+
+def test_a_finish_for_words_the_person_did_not_say_is_dropped(tmp_path):
+    """AC-9: the reader cannot make an instruction out of the agent's own text."""
+    w, outs, project, _ = instructions_world(tmp_path, [
+        {"session": "sess-i", "ask": "The fence is painted and committed.",
+         "done": COMMIT_SUBJECT}])
+    assert tcli.main(["find"], w) == 0
+    assert candidates_of(w, project) == {}
+    joined = "\n".join(outs)
+    assert "ask-not-in-person-line: 1" in joined
+    assert "listed 0 · finished 0 · open 0 · unproven finishes 0 · dropped 1" in joined
+
+
+def test_with_asks_off_the_old_prompt_and_answer_handling_hold(tmp_path):
+    w, outs, project, stub = instructions_world(tmp_path, [
+        FINISHED_FENCE, cand("sess-i", "order new brass screws online")], asks="off")
+    assert tcli.main(["find"], w) == 0
+    assert len(candidates_of(w, project)) == 1
+    joined = "\n".join(outs)
+    assert "instructions of the person" not in joined and "no-title: 1" in joined
+    assert "FIRST, the person's own instructions" not in stub.calls[0][1]
+    assert tfinder.load_cursor(w.state_dir)["last_run"]["total"]["asks"] == {}
 
 
 # --------------------------------------------------------------------------- #

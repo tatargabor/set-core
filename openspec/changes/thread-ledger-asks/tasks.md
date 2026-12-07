@@ -18,11 +18,24 @@
 
 ## 3. The person's instructions, one by one
 
-- [ ] 3.1 `finder_prompt.txt`: start from the person's lines, one line per separate instruction, the finished line with its two quotes; keep the candidate keys as they are [REQ: every-separate-instruction-of-the-person-gets-an-answer]
-- [ ] 3.2 `parse_answer` and the gate: accept a finished line only with the instruction quote in a person's line and the proof quote in the digest; an unproven finish becomes a `started-not-finished` candidate; a finish for words the person did not say is dropped and counted [REQ: a-finished-claim-needs-a-quote-that-shows-it]
-- [ ] 3.3 The run summary and the run record: instructions listed, finished, open, unproven finishes, dropped, in all and per reader; counts only [REQ: the-run-summary-counts-instructions]
-- [ ] 3.4 Tests with a stubbed reader: a dictation with three instructions and one commit, an instruction never mentioned again, a paraphrased proof, a finish quoting agent text, the summary counts [REQ: every-separate-instruction-of-the-person-gets-an-answer]
-- [ ] 3.5 Read the same real sessions with the old and the new prompt on both readers (GLM at low effort, Sonnet); record candidates stored, dropped, lines that were no object and wall time for each; set the default of `threads.find.asks` from it [REQ: every-separate-instruction-of-the-person-gets-an-answer]
+- [x] 3.1 `finder_prompt_asks.txt` (a second prompt file; the old one stays for `threads.find.asks off`): start from the person's lines, one line per separate instruction, the finished line with its two quotes; keep the candidate keys as they are [REQ: every-separate-instruction-of-the-person-gets-an-answer]
+- [x] 3.2 `parse_answer` and the gate: accept a finished line only with the instruction quote in a person's line and the proof quote in the digest; an unproven finish becomes a `started-not-finished` candidate; a finish for words the person did not say is dropped and counted [REQ: a-finished-claim-needs-a-quote-that-shows-it]
+- [x] 3.3 The run summary and the run record: instructions listed, finished, open, unproven finishes, dropped, in all and per reader; counts only [REQ: the-run-summary-counts-instructions]
+- [x] 3.4 Tests with a stubbed reader: a dictation with three instructions and one commit, an instruction never mentioned again, a paraphrased proof, a finish quoting agent text, the summary counts [REQ: every-separate-instruction-of-the-person-gets-an-answer]
+- [x] 3.5 Read the same real sessions with the old and the new prompt on both readers (GLM at low effort, Sonnet); record candidates stored, dropped, lines that were no object and wall time for each; set the default of `threads.find.asks` from it [REQ: every-separate-instruction-of-the-person-gets-an-answer]
+  - Measured 2026-12-07 on this repository's 27 newest settled sessions, two calls per arm, into a scratch state directory (removed after; the real ledger untouched):
+
+    | reader · prompt | stored | of them person-said | agent-said | dropped | unread | wall time |
+    |---|---|---|---|---|---|---|
+    | Sonnet · old | 95 | 1 | 91 | 0 | 0 | 94 s |
+    | Sonnet · new | 94 | 16 | 78 | 0 | 0 | 177 s |
+    | GLM · old | 65 | 2 | 62 | 18 | 0 | 226 s |
+    | GLM · new | 18 | 7 | 11 | 25 (15 `no-title`) | 1 | 185 s |
+
+    Instructions, new prompt: Sonnet listed 87, finished 71, open 16, unproven 0, dropped 0; GLM listed 46, finished 39, open 7, unproven 2, dropped 2. The GLM · new row is the run with the final gate and prompt; an earlier run of the same arm stored 43 (10 person-said, 33 agent-said) with one session unanswered, so the GLM reader is also unstable from run to run.
+  - Decided from it, by the rule the design wrote down before the figure (D2's risk): the instruction pass is **on** by default and read by **Sonnet**, also in a project whose rules allow GLM (`threads.find.asks_reader project` gives it back to the project's rules). On Sonnet the person-said candidates rose from 1 to 16 and nothing was dropped; on GLM the stored candidates fell from 65 to 18.
+  - A session read by the older prompt is read once more with the new one, inside the call budget, newest first. The dry run after the change: 600 sessions in 83 calls, all on Sonnet, so the backlog takes three nights at 40 calls.
+  - After a `sonnet` review (0 critical, 1 warning, 4 suggestions): the proof gate accepted any quote that stood somewhere in the digest — the line that says no commit was made, another piece of the person's own line, agent text from before the instruction — which would have counted open work as finished, quietly. A proof is now only a commit subject or agent text after the instruction. Counts are added to the run's totals only after the batch is stored. Seven tests were added for it; 439 pass. Four mutations of the gate and of the `off` switch were tried and the tests that guard them failed; restore checked with `cmp`.
 
 ## 4. A shortened digest
 
@@ -90,3 +103,7 @@
 - [ ] AC-25: WHEN nothing is about the named project THEN the command says so and exits zero [REQ: what-was-asked-about-a-project-can-be-listed, scenario: a-project-nobody-asked-about]
 - [ ] AC-26: WHEN the sample has ten dictated and ten typed instructions with a place THEN `eval --links` prints both counts for each group [REQ: link-quality-is-measured-before-a-technology-is-added, scenario: dictated-and-typed-apart]
 - [ ] AC-27: WHEN a labelled instruction's candidate is `not-searched` THEN it is counted as not searched and in neither hit count [REQ: link-quality-is-measured-before-a-technology-is-added, scenario: a-labelled-instruction-that-was-not-searched]
+- [x] AC-28: WHEN a session was read before the instruction pass was on and has not grown THEN it is read once more with it, and not a third time [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: a-session-read-by-the-older-prompt]
+- [x] AC-29: WHEN the instruction pass is on and `threads.find.asks_reader` is not set THEN a project whose rules allow GLM is read by the Sonnet reader [REQ: every-separate-instruction-of-the-person-gets-an-answer, scenario: a-project-whose-rules-allow-glm]
+- [x] AC-30: WHEN a finished line's proof stands in agent text from before the instruction THEN the instruction is stored as `started-not-finished` [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-proof-from-before-the-instruction]
+- [x] AC-31: WHEN a finished line's proof is the header line that says no commit was made THEN the instruction is stored as `started-not-finished` [REQ: a-finished-claim-needs-a-quote-that-shows-it, scenario: a-proof-that-says-nothing-was-committed]

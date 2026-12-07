@@ -91,6 +91,16 @@ _READER_FLAGS = ["--restricted", "--strict-mcp-config", "--tools", "",
                  "--permission-mode", "dontAsk", "--permission-prompts", "none"]
 
 PROMPT_FILE = Path(__file__).with_name("finder_prompt.txt")
+# thread-ledger-asks: the prompt that starts from the person's own lines and answers
+# every separate instruction, finished or open. Used when `threads.find.asks` is on.
+ASKS_PROMPT_FILE = Path(__file__).with_name("finder_prompt_asks.txt")
+# Measured (thread-ledger-asks 3.5, the same 27 sessions): the new prompt raised the
+# candidates that quote the person from 1 to 16 on the Sonnet reader and from 2 to 10
+# on the GLM reader, where it also halved the agent-said candidates, left a session
+# unanswered and doubled the wall time. So the instruction pass is on, and read by
+# Sonnet unless `threads.find.asks_reader` says `project`.
+DEFAULT_ASKS = "on"
+DEFAULT_ASKS_READER = "sonnet"          # or "project": the project's rules choose
 
 Getter = Callable[..., Any]
 
@@ -171,6 +181,8 @@ class Settings:
     digest_chars: int
     markers: Tuple[str, ...]
     glm_effort: str = DEFAULT_GLM_EFFORT
+    asks: bool = False
+    asks_reader: str = DEFAULT_ASKS_READER
 
 
 def settings(get: Getter) -> Settings:
@@ -185,6 +197,10 @@ def settings(get: Getter) -> Settings:
         digest_chars=int(_num(get, "threads.find.digest_chars", DEFAULT_DIGEST_CHARS)),
         markers=_markers(get),
         glm_effort=_effort(get),
+        asks=_str(get, "threads.find.asks", DEFAULT_ASKS).strip().lower() == "on",
+        asks_reader=("project" if _str(get, "threads.find.asks_reader",
+                                       DEFAULT_ASKS_READER).strip().lower() == "project"
+                     else "sonnet"),
     )
 
 
@@ -484,8 +500,11 @@ def _select_project(w: Any, conf: Settings, directory: Path, resolved: Path, nam
         raw_entry = cursor["sessions"].get(f"{pkey}/{session}")
         # a malformed (non-dict) cursor entry counts as no entry, never a traceback
         entry = raw_entry if isinstance(raw_entry, dict) else {}
-        if entry.get("read_at") is not None and size <= _int(entry.get("size")):
-            continue                        # read before and has not grown
+        if entry.get("read_at") is not None and size <= _int(entry.get("size")) \
+                and not (conf.asks and entry.get("asks") is not True):
+            # read before and has not grown — and, with the instruction pass on, read
+            # WITH it: a session read by the older prompt is read once more
+            continue
         try:
             digest = tdigest.build_digest(path, conf.markers, conf.digest_chars)
         except OSError as exc:
@@ -498,8 +517,10 @@ def _select_project(w: Any, conf: Settings, directory: Path, resolved: Path, nam
         if digest is None:
             auto.append((f"{pkey}/{session}", size))
             continue
+        reader = READER_SONNET if conf.asks and conf.asks_reader != "project" \
+            else _reader_for(names, entry, w.get)
         out.append(SessionRead(pkey=pkey, name=name, session=session, size=size,
-                               reader=_reader_for(names, entry, w.get), digest=digest))
+                               reader=reader, digest=digest))
     # Newest first: the session that ended last is read first, so a bounded run
     # spends its calls on the freshest work and a backlog is read backwards in time.
     # A session without a timestamp sorts last; the session id breaks a tie.
@@ -638,19 +659,31 @@ def said_by(quote: str, digest_text: str) -> Tuple[str, Optional[str]]:
     digest. The match is the quote rule's own (whitespace-normalised substring); a
     quote that stands twice is read at its first place. The model's answer is never
     consulted: a reader that names the wrong speaker cannot change this."""
+    who, when, _index, _line = _locate(quote, digest_text)
+    return (who, when)
+
+
+def _locate(quote: str, digest_text: str) -> Tuple[str, Optional[str], int, str]:
+    """(who, when, line number, line text) of the digest line a quote starts in; the
+    line number counts the non-empty lines from 0. ``unknown`` with -1 when the quote
+    is not in the digest."""
     target = _norm(quote)
     position = _norm(digest_text).find(target) if target else -1
     if position < 0:
-        return (SAID_UNKNOWN, None)
+        return (SAID_UNKNOWN, None, -1, "")
     who: str = "header"
     when: Optional[str] = None
     offset = 0
+    index = -1
+    text = ""
     for raw in str(digest_text).splitlines():
         line = _norm(raw)
         if not line:
             continue
         if offset > position:
             break
+        index += 1
+        text = line
         match = _LINE_LABEL.match(line)
         if match:
             who = _SAID_BY[match.group(2)]
@@ -658,7 +691,81 @@ def said_by(quote: str, digest_text: str) -> Tuple[str, Optional[str]]:
         else:
             who, when = "header", None
         offset += len(line) + 1
-    return (who, when)
+    return (who, when, index, text)
+
+
+# --------------------------------------------------------------------------- #
+# finished lines — the person's instructions the reader says the session finished
+# --------------------------------------------------------------------------- #
+
+FINISHED = "finished"
+_COMMITS_LABEL = "COMMITS MADE:"        # the digest builder's header line (digest.py)
+UNPROVEN = "unproven"
+ASK_COUNTS = ("listed", "finished", "open", "unproven", "dropped")
+
+
+def is_finished_line(obj: dict) -> bool:
+    """A finished line carries ``ask`` and ``done`` and is not a candidate (it has no
+    ``quote``): {"session": …, "ask": …, "done": …}."""
+    return "ask" in obj and "done" in obj and "quote" not in obj
+
+
+def judge_finished(line: dict, digests: Dict[str, tdigest.Digest]) -> Tuple[str, str]:
+    """(verdict, reason) for a finished line. ``finished``: the instruction quote
+    stands in a PERSON line of the named session's digest and the proof quote stands
+    elsewhere in the same digest. ``unproven``: the instruction is the person's, the
+    proof is not in the digest (or is the instruction itself) — the caller stores it
+    as an open candidate, because an accepted finish without proof would hide open
+    work quietly. Any other verdict is the drop reason: the reader may not create an
+    instruction from words the person did not say."""
+    digest = digests.get(str(line.get("session")))
+    ask = line.get("ask")
+    if not isinstance(ask, str) or len(_norm(ask).split()) < 4:
+        return ("ask-too-short", "ask-too-short")
+    if len(_norm(ask)) > MAX_QUOTE_CHARS:
+        return ("ask-too-long", "ask-too-long")
+    if digest is None:
+        return ("ask-not-in-person-line", "ask-not-in-person-line")
+    asker, _when, ask_line, _text = _locate(ask, digest.text)
+    if asker not in PERSON_SAID:
+        return ("ask-not-in-person-line", "ask-not-in-person-line")
+    done = line.get("done")
+    if not isinstance(done, str) or len(_norm(done).split()) < 3 \
+            or len(_norm(done)) > MAX_QUOTE_CHARS:
+        return (UNPROVEN, "no-proof-quote")
+    proof, asked = _norm(done), _norm(ask)
+    if proof in asked or asked in proof:
+        return (UNPROVEN, "proof-is-the-ask")
+    prover, _when, proof_line, proof_text = _locate(done, digest.text)
+    if prover == SAID_UNKNOWN:
+        return (UNPROVEN, "proof-not-in-digest")
+    # WHERE the proof stands decides whether it can be one. That a quote exists
+    # somewhere in the digest shows nothing: "COMMITS MADE: none", the left-out
+    # marker, another piece of the person's own line and a line from before the
+    # instruction all exist too.
+    if prover == "agent":
+        if proof_line <= ask_line:
+            return (UNPROVEN, "proof-before-the-ask")
+        return (FINISHED, "")
+    if prover == "header":
+        # only the subject of a commit: never the label, never "none", never the
+        # edited-files line (an edited file is not a finished instruction)
+        if not proof_text.startswith(_COMMITS_LABEL) \
+                or proof_text == _COMMITS_LABEL + " none" \
+                or proof not in proof_text[len(_COMMITS_LABEL):]:
+            return (UNPROVEN, "proof-not-a-result")
+        return (FINISHED, "")
+    # the person's own words — the same line, a later repeat of the instruction —
+    # are not accepted: a repeat reads the same as a confirmation to a script
+    return (UNPROVEN, "proof-not-a-result")
+
+
+def unproven_candidate(line: dict) -> dict:
+    """The open candidate an unproven finish becomes: the person's own words as the
+    quote, and as the title (its first twelve words — the reader gave none)."""
+    ask = _norm(str(line.get("ask")))
+    return {"session": line.get("session"), "title": " ".join(ask.split()[:12]),
+            "quote": ask, "state": "started-not-finished", "trace": ""}
 
 
 def _backfill_said_by(w: Any, conf: Settings, directory: Path, resolved: Path,
@@ -919,7 +1026,8 @@ def find(args: Any, w: Any) -> int:
         w.out("✗ the find cursor cannot be read; nothing was changed")
         return 1
     try:
-        prompt_header = PROMPT_FILE.read_text(encoding="utf-8")
+        prompt_header = (ASKS_PROMPT_FILE if conf.asks else PROMPT_FILE).read_text(
+            encoding="utf-8")
     except OSError as exc:
         logger.error("threads find: the finder prompt cannot be read (%s)",
                      type(exc).__name__)
@@ -1043,6 +1151,8 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
     # per project key: counts only (the logging rule)
     stats: Dict[str, Dict[str, Any]] = {}
     dropped_total: Dict[str, Dict[str, int]] = {READER_GLM: {}, READER_SONNET: {}}
+    # thread-ledger-asks: the person's instructions per reader — counts only
+    asks_total: Dict[str, Dict[str, int]] = {}
     unread_total: Dict[str, int] = {}
     read_total = new_total = again_total = left_total = unreadable_total = 0
 
@@ -1082,7 +1192,7 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                   dropped: int = 0) -> None:
         sessions[session.key] = {"size": session.size, "read_at": now, "model": model,
                                  "candidates": candidates, "misses": 0,
-                                 "dropped": dropped}
+                                 "dropped": dropped, "asks": conf.asks}
         bucket(session.pkey)["read"] += 1
         nonlocal read_total
         read_total += 1
@@ -1154,11 +1264,33 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             dropped_total[kind][reason] = dropped_total[kind].get(reason, 0) + count
         admissible: List[dict] = []
         dropped_per_session: Dict[str, int] = {}
+        # counted per answer line, and added to the run's totals only once the batch
+        # is stored: a batch that is left unread and read again must not count twice
+        asks_now = {name: 0 for name in ASK_COUNTS}
         for sid, cands in candidates_by_session.items():
             for cand in cands:
+                if conf.asks and is_finished_line(cand):
+                    # an instruction the reader says the session finished
+                    verdict, why = judge_finished(cand, digests)
+                    if verdict == FINISHED:
+                        asks_now["listed"] += 1
+                        asks_now["finished"] += 1
+                        continue
+                    if verdict != UNPROVEN:
+                        asks_now["dropped"] += 1
+                        dropped_per_session[sid] = dropped_per_session.get(sid, 0) + 1
+                        dropped_total[kind][why] = dropped_total[kind].get(why, 0) + 1
+                        continue
+                    asks_now["unproven"] += 1
+                    cand = unproven_candidate(cand)
                 reason = admit(cand, digests)
                 if reason is None:
                     admissible.append(cand)
+                    if conf.asks and said_by(str(cand.get("quote")),
+                                             digests[str(cand.get("session"))].text
+                                             )[0] in PERSON_SAID:
+                        asks_now["listed"] += 1
+                        asks_now["open"] += 1
                 else:
                     dropped_per_session[sid] = dropped_per_session.get(sid, 0) + 1
                     dropped_total[kind][reason] = dropped_total[kind].get(reason, 0) + 1
@@ -1177,6 +1309,10 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             again_total += again
             bucket(project.pkey)["new"] += new
             bucket(project.pkey)["again"] += again
+        if conf.asks:
+            totals = asks_total.setdefault(kind, {name: 0 for name in ASK_COUNTS})
+            for name in ASK_COUNTS:
+                totals[name] += asks_now[name]
         stored_per_session: Dict[str, int] = {}
         for cand in admissible:
             stored_per_session[str(cand.get("session"))] = \
@@ -1193,7 +1329,8 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
     for project in projects:
         for key, _size in project.auto:
             sessions[key] = {"size": _size, "read_at": now, "model": "none",
-                             "candidates": 0, "misses": 0, "dropped": 0}
+                             "candidates": 0, "misses": 0, "dropped": 0,
+                             "asks": conf.asks}
             bucket(project.pkey)["read"] += 1
             read_total += 1
     checkpoint()
@@ -1210,6 +1347,7 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             "left_by_budget": left_total,
             "unreadable": unreadable_total,
             "skipped_projects": store_skipped,
+            "asks": {k: v for k, v in sorted(asks_total.items()) if conf.asks},
         },
         "projects": {pkey: data for pkey, data in sorted(stats.items())},
         "wall_s": {kind: {"calls": len(times), "total": round(sum(times)),
@@ -1238,6 +1376,12 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
     for kind in (READER_GLM, READER_SONNET):
         if dropped_total[kind]:
             w.out(f"  dropped by {kind}: {_reasons_line(dropped_total[kind])}")
+    if conf.asks:
+        for kind, counts in sorted(asks_total.items()):
+            w.out(f"  instructions of the person ({kind}): listed {counts['listed']}"
+                  f" · finished {counts['finished']} · open {counts['open']}"
+                  f" · unproven finishes {counts['unproven']}"
+                  f" · dropped {counts['dropped']}")
     for kind, times in sorted(call_s.items()):
         w.out(f"  {kind} wall time: {len(times)} call(s) · {round(sum(times))} s in all"
               f" · longest {round(max(times))} s of {round(conf.timeout_s)} s allowed")

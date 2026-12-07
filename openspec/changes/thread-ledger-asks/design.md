@@ -75,6 +75,18 @@ shown as open costs the owner one glance, and the hourly trace check can still c
 instruction quote must stand in a `PERSON` line either way, so the reader cannot create an
 instruction from its own words.
 
+Where the proof may stand (added after the review of the first implementation): only in the
+subject of a commit, or in an agent's closing text that comes after the instruction. That a
+quote exists somewhere in the digest shows nothing — the header line that says no commit was
+made exists too, and so does the rest of the person's own line. The person's later words are
+not accepted either: to a script a repeated instruction reads the same as a confirmation.
+
+Which reader (decided on task 3.5's figures): Sonnet. On the same sessions the new prompt
+raised the person-said candidates from 1 to 16 on Sonnet with nothing dropped, and on GLM at
+low effort the stored candidates fell from 65 to 18. `threads.find.asks_reader project` hands
+the choice back to the project's rules. A session already read by the older prompt is read
+once more, inside the nightly budget: the backlog is the place the dropped instructions are.
+
 Alternative: a second call that reads only the person's lines. Rejected: it doubles the calls
 of a run whose budget is the bound the owner set, and the state of an instruction cannot be
 read without the rest of the digest.

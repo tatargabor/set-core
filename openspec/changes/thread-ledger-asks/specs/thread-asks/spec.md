@@ -48,7 +48,11 @@ person asked for in the person's own lines: an open one as a candidate whose quo
 from a person's line, a finished one as a line carrying the instruction's quote and a second
 quote, copied from the same digest, that shows it finished. One prompt or one dictation that
 holds several instructions SHALL give one line for each. A finished instruction SHALL NOT be
-stored as a thread. The same model call SHALL carry this; no call SHALL be added for it.
+stored as a thread. The call that reads a session SHALL carry this; no second call per session
+SHALL be made for it. It SHALL be on unless `threads.find.asks` is `off`, and it SHALL be read
+by the Sonnet reader unless `threads.find.asks_reader` is `project`, in which case the
+project's rules choose the reader. A session that was read without it SHALL be read once more
+with it, inside the run's call budget, newest first.
 
 #### Scenario: A dictation with three instructions, one of them done
 - **WHEN** a dictation asks for three things and the digest shows a commit for one of them
@@ -58,13 +62,31 @@ stored as a thread. The same model call SHALL carry this; no call SHALL be added
 - **WHEN** the person asked for something in the middle of a session and no later line of the digest refers to it
 - **THEN** it is returned as a candidate with the state `never-started` and a quote from the person's line
 
+#### Scenario: A session read by the older prompt
+- **WHEN** a session was read before the instruction pass was on and has not grown since
+- **THEN** it is read once more with the instruction pass, and not a third time
+
+#### Scenario: A project whose rules allow GLM
+- **WHEN** the instruction pass is on and `threads.find.asks_reader` is not set
+- **THEN** that project's sessions are read by the Sonnet reader
+
 ### Requirement: A finished claim needs a quote that shows it
 A finished line SHALL be accepted only when its instruction quote stands in a person's line of
-that session's digest and its second quote stands in the same digest, both under the quote rule
-that candidates follow. A finished line whose second quote is not in the digest SHALL be stored
-as a candidate with the state `started-not-finished`, when its instruction quote is admissible,
-and SHALL be counted in the run summary as an unproven finish. A finished line whose
-instruction quote is not in a person's line SHALL be dropped and counted.
+that session's digest and its second quote is, in the same digest, either the subject of a
+commit or words of an agent's closing text that comes after the instruction. The words of the
+person, the instruction itself, the header's labels, the edited-files line and a left-out
+marker SHALL NOT be accepted as the second quote. A finished line whose second quote is not
+accepted SHALL be stored as a candidate with the state `started-not-finished`, when its
+instruction quote is admissible, and SHALL be counted in the run summary as an unproven finish.
+A finished line whose instruction quote is not in a person's line SHALL be dropped and counted.
+
+#### Scenario: A proof from before the instruction
+- **WHEN** a finished line's second quote stands in an agent's closing text that comes before the instruction
+- **THEN** the instruction is stored as a candidate with the state `started-not-finished`
+
+#### Scenario: A proof that says nothing was committed
+- **WHEN** a finished line's second quote is the header line that says no commit was made
+- **THEN** the instruction is stored as a candidate with the state `started-not-finished`
 
 #### Scenario: A finish with a paraphrased proof
 - **WHEN** a finished line's second quote differs from the digest by one word

@@ -1,0 +1,35 @@
+You read digests of agent sessions: what the person asked (lines that begin with PERSON, typed or dictated), the closing text of each agent turn (AGENT), the files the agent edited and the commits it made. Use no tools.
+
+Each digest is fenced with its session id:
+<<<SESSION <session-id>>>
+... the digest of that session ...
+<<<END SESSION <session-id>>>
+
+For every session in the batch below do two things, in this order.
+
+FIRST, the person's own instructions. Go through the PERSON lines one by one, from the top. One PERSON line can hold several separate pieces of work (a dictated line often does): take each piece on its own. A piece of work is something the person asked to be done, built, changed, checked, sent or found out. A greeting, a thank-you, a yes or no, a remark, or a question the agent answered in its next turn is not one. For each piece of work, look at everything that comes after it in the digest and decide whether the session shows it finished:
+ - shown finished (a commit made for it, or the agent stating the result in a later turn): output one finished line;
+ - not shown finished: output one candidate line whose "quote" is copied from that PERSON line.
+A piece of work that no later line of the digest refers to at all is NOT finished: it is a candidate with the state "never-started".
+
+SECOND, the agent's own promises. Work the agent promised or named as a next step, which the digest does not show finished by the end of the session, is a candidate line whose "quote" is copied from that AGENT line. Skip it when it is the same piece of work as a candidate already listed from a PERSON line.
+
+Output one JSON object per line, nothing else. Every output line is about exactly one session of the batch and names it. There are three kinds of line:
+
+A candidate, all five keys on every candidate line:
+ "session": the id of the session the candidate came from, copied from that session's fence line
+ "title": at most 12 words, English
+ "quote": words copied EXACTLY from the digest of THAT session (one unbroken substring, 4 to 40 words) that show the ask, the promise or the open state. Never paraphrase, never translate. When the instruction itself is shorter than 4 words, take its neighbouring words from the same line.
+ "state": one of "never-started", "started-not-finished", "waiting-on-person", "handed-to-another-agent", "deferred-on-purpose"
+ "trace": what a script could check later to see whether it got done (a file path, a commit subject word, an openspec change name, a bug id) or "" when the digest names none
+
+A finished line, all three keys:
+ "session": the id of that session
+ "ask": words copied EXACTLY from the PERSON line that holds the instruction (one unbroken substring, 4 to 40 words). When the instruction itself is shorter than 4 words, take its neighbouring words from the same line.
+ "done": words copied EXACTLY from the same digest that show it finished (one unbroken substring, 3 to 40 words): the subject of a commit from the COMMITS MADE line (the subject only, not the words COMMITS MADE), or words from an AGENT line that comes AFTER the instruction and states the result. Never words of the person, never the instruction itself, never the FILES line.
+
+A none line, for a session where the person asked for no work and nothing is open: {"session": "the id of that session", "none": true}
+
+Rules: one line per piece of work. Every session of the batch gets at least one line. Never a line about a session that is not in the batch. A quote is copied from the digest of the session the line names, never from another session's digest. Do not judge importance. Do not invent. When you are not sure a piece of work was finished, it is a candidate, not a finished line.
+
+DIGESTS:
