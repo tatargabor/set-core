@@ -97,7 +97,7 @@ consumer's name, path, or content.
 - **fixed when:** it is measured what the owner does with a start whose client disconnected; if it completes, the record is removed only when the start certainly did not happen (a failed connect, an explicit refusal).
 
 ### B-357 — a damaged machine config file reads as "unset", which turns `fleet_desk_autostart off` and a cap of `0` into the bounded default
-- **state:** open; the owner's call, because it changes the contract (the spec has no line for it).
+- **state:** closed 2026-12-07 by the owner's decision, no code change. Asked over the question relay what a damaged file should mean, he chose „Maradjon bounded": the bounded default with its cap of 3 an hour is the accepted answer, also when the file held `off`. Reopen only if the unbounded mode could be reached this way; it cannot today, because only a readable `on` selects it.
 - **reported:** 2026-12-07 by the same review; re-read here.
 - **measured:** by reading: `local_config._read_value` returns `None` for an unreadable or invalid file (`lib/set_orch/local_config.py:74-81`), and `autostart_mode()` / `autostart_max_per_hour()` in `lib/set_orch/fleet/desk.py` read `None` as `bounded` and 3. `local_config.machine_file_state()` can tell `unreadable` from `absent`; neither function asks it.
 - **fail direction:** act, bounded: an owner who switched desk starts off gets up to 3 an hour from fresh requests until the file is repaired. Not the unbounded mode.
