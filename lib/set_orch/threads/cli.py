@@ -34,6 +34,7 @@ from ..fleet.relay_discord import unit_dir
 from ..project_registry import load_projects
 from . import finder as tfinder
 from . import ledger as th
+from . import trace as ttrace
 from . import transcripts
 from . import view as tview
 from .sources import STORE_UNREADABLE, Ctx, unreadable
@@ -119,6 +120,16 @@ def enabled_sources(get: Getter) -> Optional[Set[str]]:
     return (set(items) & known) or None
 
 
+def _trace_summary(label: str, counts: Dict[str, int]) -> str:
+    """One trace-counts line of the scan summary — an empty label is the total."""
+    head = f"  trace {label}:" if label else "  trace:"
+    return (f"{head} checked {counts.get('checked', 0)}"
+            f" · closed {counts.get('closed', 0)} · reopened {counts.get('reopened', 0)}"
+            f" · still-open {counts.get('still-open', 0)} · hint {counts.get('hint', 0)}"
+            f" · no-trace {counts.get('no-trace', 0)}"
+            f" · unreadable {counts.get('unreadable', 0)}")
+
+
 # --------------------------------------------------------------------------- #
 # the world — every outside seam injectable
 # --------------------------------------------------------------------------- #
@@ -180,7 +191,7 @@ def _load_mandates(w: World) -> Any:
 
 def _scan_project(w: World, directory: Path, resolved: Path, name: str, only: Optional[Set[str]],
                   close_data: Any, engagements: Any, mandates: Any,
-                  per_source: Dict[str, Dict[str, int]]) -> None:
+                  per_source: Dict[str, Dict[str, int]]) -> Dict[str, int]:
     pkey = th.project_key(resolved)
     ledger = th.load_ledger(directory, pkey)
     ledger["project"] = name
@@ -221,8 +232,31 @@ def _scan_project(w: World, directory: Path, resolved: Path, name: str, only: Op
         else:
             stats["unreadable"] += 1
             logger.warning("threads: source %s is %s", source, result.state)
+    # The trace check (change thread-ledger-find, task 3.5): after the sources
+    # and before the save, on every scan — also when every source is off. An
+    # exception inside it must not lose the sources' results: the class name is
+    # logged, the project's checked records count as unreadable in the summary,
+    # and no record is changed (the check itself analyses every record before
+    # it touches the first one).
+    try:
+        trace_counts = ttrace.check(ledger, resolved, name, w.get, w.git, w.now())
+    except Exception as exc:                    # noqa: BLE001 — the check must not sink the scan
+        logger.warning("threads: the trace check could not run (%s)", type(exc).__name__)
+        trace_counts = ttrace.empty_counts()
+        try:
+            checked = len(ttrace.checked_records(ledger))
+        except Exception as exc2:               # noqa: BLE001 — counting must not raise either
+            # The ledger shape that crashed the check can crash the counting
+            # too: fall back to zero rather than let the exception escape here
+            # and lose the sources' results after all.
+            logger.warning("threads: the checked records could not be counted (%s)",
+                           type(exc2).__name__)
+            checked = 0
+        trace_counts["checked"] = checked
+        trace_counts["unreadable"] = checked
     ledger["last_scan"] = now
     th.save_ledger(directory, pkey, ledger)
+    return trace_counts
 
 
 def scan(args: argparse.Namespace, w: World) -> int:
@@ -280,6 +314,7 @@ def _scan_body(w: World, directory: Path) -> int:
                  "read": 0, "unreadable": 0, "off": 0} for source, _fn in SOURCES}
     projects_read, skipped_count = 0, 0
     seen_paths: Set[Path] = set()
+    trace_rows: List[Tuple[str, Dict[str, int]]] = []
     for entry in registry:
         name = _text(entry.get("name"))
         path_text = _text(entry.get("path"))
@@ -295,8 +330,9 @@ def _scan_body(w: World, directory: Path) -> int:
             continue                                # one path, two names: read once
         seen_paths.add(resolved)
         try:
-            _scan_project(w, directory, resolved, name, only, close_data, engagements,
-                          mandates, per_source)
+            trace_rows.append((th.project_key(resolved),
+                               _scan_project(w, directory, resolved, name, only, close_data,
+                                             engagements, mandates, per_source)))
             projects_read += 1
         except th.LedgerUnreadable as exc:
             if exc.kind == "os":
@@ -319,10 +355,23 @@ def _scan_body(w: World, directory: Path) -> int:
               f"closed {stats['closed']} · reopened {stats['reopened']} · "
               f"kept {stats['kept']} · "
               f"read {stats['read']} · unreadable {stats['unreadable']} · off {stats['off']}")
-    logger.info("threads: scan projects=%d skipped=%d %s", projects_read, skipped_count,
+    # the trace check's counts — counts and project keys only (the logging rule):
+    # one line per project that had records to check, and one total line.
+    trace_total = ttrace.empty_counts()
+    for pkey, counts in trace_rows:
+        for key in ttrace.COUNT_KEYS:
+            trace_total[key] += counts.get(key, 0)
+        if counts.get("checked"):
+            w.out(_trace_summary(pkey, counts))
+    w.out(_trace_summary("", trace_total))
+    logger.info("threads: scan projects=%d skipped=%d %s trace=%d/%d/%d/%d/%d/%d/%d",
+                projects_read, skipped_count,
                 " ".join(f"{source}={per_source[source]['found']}/{per_source[source]['read']}"
                          f"/{per_source[source]['unreadable']}/{per_source[source]['off']}"
-                         for source, _fn in SOURCES))
+                         for source, _fn in SOURCES),
+                trace_total["checked"], trace_total["closed"], trace_total["reopened"],
+                trace_total["still-open"], trace_total["hint"], trace_total["no-trace"],
+                trace_total["unreadable"])
     return 0
 
 
@@ -944,7 +993,8 @@ the flow:
 
 filters: set-config keys threads.skip (registry name patterns), threads.sources
 (change,handoff,close,mandate,request,session), threads.stale_days (14),
-threads.handoff_days (3), threads.request_days (30), threads.mandate_hours (1);
+threads.handoff_days (3), threads.request_days (30), threads.mandate_hours (1),
+threads.bug_register (openspec/bugs/README.md, per project);
 threads.find.skip, threads.find.settle_hours (2), threads.find.window_days (30),
 threads.find.batch_tokens (24000), threads.find.max_calls (40),
 threads.find.dictation_markers, glm_read.deny (reader choice per project).

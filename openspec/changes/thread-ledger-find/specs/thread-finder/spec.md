@@ -112,7 +112,7 @@ candidate SHALL be dropped and counted. The count of dropped candidates SHALL be
 
 ### Requirement: The finder returns candidates and never a verdict
 A stored candidate SHALL have origin `found`, state `candidate`, the model that found it, the
-quote, the model's state word and the trace text. The same session and quote on a later run
+quote, the model's state word, the trace text and the time the session it came from ended. The same session and quote on a later run
 SHALL be the same record. A candidate SHALL NOT be counted on the fleet header and SHALL NOT be
 sent to any channel. The finder SHALL NOT close, drop or reorder any thread.
 

@@ -104,6 +104,19 @@ usable `first_seen` gets no commit reading, since every commit in history is "af
 check reads only records the finder stored: a thread a source collects carries no trace text
 today, and two writers closing and reopening the same record would flap.
 
+**D9c — The reference time is the session's end, not the night it was read (2026-12-07).** A
+session is read hours or weeks after it ended, and the work it left open is often finished in
+between. Measured against `first_seen` — the night the finder ran — that finishing commit or
+archive is "before" and closes nothing, and the candidate list fills with work that is done.
+The finder therefore stores the end of the session on the candidate, and the trace check
+measures from it. An archive closes only when dated a later DAY than that reference: an archive
+of the same day may be one the session already knew of when it left the work open. A real scan
+into a sandbox copy of the ledger with ten planted candidates read as designed: archived change
+closed, ticked task closed, closed register entry closed, open register entry and its
+lower-case spelling still open, a task list ending in a dot still open, `utf-8` no trace.
+Seen there and left for the owner's week: the "a commit mentions a word of the trace" hint
+fires on ordinary words (2 of 10), so `hint` says little; it closes nothing.
+
 **D10 — The bug register is read through a declared shape.** Default: a Markdown file with one
 `### <ID> —` heading per entry and a `- **state:**` line below it, at the path in
 `threads.bug_register` (per project), falling back to `openspec/bugs/README.md`. A file that

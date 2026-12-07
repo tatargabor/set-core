@@ -16,12 +16,13 @@
 
 ## 3. Trace check
 
-- [ ] 3.1 `lib/set_orch/threads/trace.py`: parse change name, task number, bug id and file path out of trace text against the project's own changes and register [REQ: a-trace-is-read-by-a-script]
-- [ ] 3.2 Read the observations: archived, tasks ticked, register state line (`threads.bug_register`, default `openspec/bugs/README.md`), commit subject with the name as a whole word after `first_seen`, file exists [REQ: a-trace-is-read-by-a-script]
-- [ ] 3.3 Closing rule: the five closing observations close `by-trace` with the observation; file and free-word matches are hints [REQ: only-a-specific-trace-closes-a-thread]
-- [ ] 3.4 Unreadable results and reopening [REQ: a-trace-that-cannot-be-read-leaves-the-thread-open]
-- [ ] 3.5 Hook the check into `set-threads scan` with the per-project summary [REQ: the-check-runs-on-every-scan]
-- [ ] 3.6 Tests: each closing observation, each hint, each unreadable reason, a common-word commit that must not close [REQ: only-a-specific-trace-closes-a-thread]
+- [x] 3.1 `lib/set_orch/threads/trace.py`: parse change name, task number, bug id and file path out of trace text against the project's own changes and register [REQ: a-trace-is-read-by-a-script]
+- [x] 3.2 Read the observations: archived, tasks ticked, register state line (`threads.bug_register`, default `openspec/bugs/README.md`), commit subject with the name as a whole word after `first_seen`, file exists [REQ: a-trace-is-read-by-a-script]
+- [x] 3.3 Closing rule: the five closing observations close `by-trace` with the observation; file and free-word matches are hints [REQ: only-a-specific-trace-closes-a-thread]
+- [x] 3.4 Unreadable results and reopening [REQ: a-trace-that-cannot-be-read-leaves-the-thread-open]
+- [x] 3.5 Hook the check into `set-threads scan` with the per-project summary [REQ: the-check-runs-on-every-scan]
+- [x] 3.6 Tests: each closing observation, each hint, each unreadable reason, a common-word commit that must not close [REQ: only-a-specific-trace-closes-a-thread]
+  - Two GLM-5.3 rounds, two Sonnet reviews (17 and 16 findings; two critical in each, every one a path that closed open work), the rest fixed by hand with twelve tests that all fail on the code before the fixes. The spec was narrowed twice on the way (D9b, D9c). 390 tests of the package pass. A real scan into a sandbox copy of the ledger with ten planted candidates gave the readings D9c lists; the real ledger was not written (0 found-records in it afterwards).
 
 ## 4. Command and screen
 

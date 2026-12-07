@@ -1320,3 +1320,163 @@ def test_list_json_keeps_stdout_one_json_value_when_a_ledger_is_unreadable(tmp_p
     outs.clear()
     assert tcli.main(["list", "--json"], w) == 1
     assert isinstance(_json.loads("\n".join(outs)), list)
+
+
+# --------------------------------------------------------------------------- #
+# the trace check through the scan (change thread-ledger-find, task 3.5)
+# --------------------------------------------------------------------------- #
+
+from set_orch.threads import trace as ttrace  # noqa: E402
+
+
+def test_ac28_a_candidate_whose_change_was_archived_closes_on_the_next_scan(tmp_path):
+    """A candidate stored at night whose named change is archived the next
+    morning: the next hourly scan closes it `by-trace` with the archived
+    observation, and the summary carries the trace counts."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]))
+    assert tcli.main(["find"], w) == 0
+    pkey = th.project_key(repo.resolve())
+    ledger = th.load_ledger_file(w.state_dir / f"{pkey}.json")
+    (tid, cand) = next(iter(ledger["threads"].items()))
+    assert cand["state"] == "candidate"
+    # the next morning: the change was archived under its dated name
+    archive = repo / "openspec" / "changes" / "archive"
+    dated = archive / "2026-12-07-copper-kettle"
+    dated.mkdir(parents=True)
+    (dated / "tasks.md").write_text("- [x] 1.1 done\n", encoding="utf-8")
+    g(repo, "add", "-A")
+    g(repo, "commit", "-m", "archive copper-kettle")
+    outs.clear()
+    assert tcli.main(["scan"], w) == 0
+    joined = "\n".join(outs)
+    assert "trace: checked 1 · closed 1 · reopened 0 · still-open 0 · hint 0" in joined
+    assert f"trace {pkey}: checked 1 · closed 1" in joined
+    assert "copper" not in joined                     # counts and project keys only
+    record = th.load_ledger_file(w.state_dir / f"{pkey}.json")["threads"][tid]
+    assert record["state"] == "closed"
+    assert record["closed"]["kind"] == "by-trace"
+    assert record["closed"]["by"] == "trace-check"
+    assert record["closed"]["evidence"] == "change copper-kettle archived"
+    assert record["closed"]["was"] == "candidate"
+    assert record["trace_result"] == "closed"
+
+
+def test_a_crashing_trace_check_does_not_lose_the_scan_results(tmp_path, caplog,
+                                                               monkeypatch):
+    """The wrong pattern this guards: an exception inside the trace check
+    escaping to the project loop would skip the project and the ledger would
+    not be saved — the sources' results of that scan lost for the sake of the
+    check. The class name is logged, the checked records count as unreadable,
+    and no record is changed."""
+    repo = make_repo(tmp_path, "acme-app")
+    add_stale_change(repo, "fast-login")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(
+        lines=[dict(_candidate(), trace="fix Q-47")]))
+    assert tcli.main(["find"], w) == 0
+
+    def boom(ledger, root, name, get, git, now):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ttrace, "check", boom)
+    with caplog.at_level(logging.WARNING, logger="set_orch.threads"):
+        assert tcli.main(["scan"], w) == 0
+    joined = "\n".join(outs)
+    assert "1 project(s) read · 0 skipped" in joined   # the project was not skipped
+    assert "trace: checked 1 · closed 0 · reopened 0 · still-open 0 · hint 0" \
+           " · no-trace 0 · unreadable 1" in joined
+    assert "Q-47" not in joined                        # the logging rule holds here too
+    pkey = th.project_key(repo.resolve())
+    threads = th.load_ledger_file(w.state_dir / f"{pkey}.json")["threads"]
+    change_threads = [r for r in threads.values() if r["source"] == "change"]
+    assert len(change_threads) == 1 and change_threads[0]["state"] == "open"
+    cand = [r for r in threads.values() if r["source"] == "found"][0]
+    assert cand["state"] == "candidate"                # nothing was changed
+    assert "trace_result" not in cand
+    assert "RuntimeError" in caplog.text               # the class name only
+    assert "boom" not in caplog.text
+
+
+def test_a_scan_runs_the_trace_check_with_every_source_off(tmp_path, monkeypatch):
+    """The check runs on every scan, also when every source is switched off —
+    a candidate with a trace is still checked and still closes."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]))
+    assert tcli.main(["find"], w) == 0
+    change = repo / "openspec" / "changes" / "copper-kettle"
+    change.mkdir(parents=True)
+    (change / "tasks.md").write_text("- [x] 1.1 done\n", encoding="utf-8")
+    monkeypatch.setattr(tcli, "SOURCES", ())           # every source off
+    assert tcli.main(["scan"], w) == 0
+    joined = "\n".join(outs)
+    assert "trace: checked 1 · closed 1" in joined
+    pkey = th.project_key(repo.resolve())
+    (record,) = [r for r in th.load_ledger_file(
+        w.state_dir / f"{pkey}.json")["threads"].values() if r["source"] == "found"]
+    assert record["state"] == "closed"
+    assert record["closed"]["evidence"] == "every task of copper-kettle ticked"
+
+
+def test_a_crashing_trace_check_with_an_uncountable_ledger_still_saves(tmp_path,
+                                                                       caplog,
+                                                                       monkeypatch):
+    """The wrong pattern this guards: the fallback that counts the checked
+    records after a crash calling ``checked_records`` on the same broken shape
+    and raising AGAIN — the exception then escapes ``_scan_project``, the
+    ledger is never saved and the project is skipped, losing the sources'
+    results after all. The counting is wrapped: it falls back to zero."""
+    repo = make_repo(tmp_path, "acme-app")
+    add_stale_change(repo, "fast-login")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(
+        lines=[dict(_candidate(), trace="fix Q-47")]))
+    assert tcli.main(["find"], w) == 0
+
+    def boom(ledger, root, name, get, git, now):
+        raise RuntimeError("boom")
+
+    def uncountable(ledger):
+        raise TypeError("threads is not a dict")
+
+    monkeypatch.setattr(ttrace, "check", boom)
+    monkeypatch.setattr(ttrace, "checked_records", uncountable)
+    with caplog.at_level(logging.WARNING, logger="set_orch.threads"):
+        assert tcli.main(["scan"], w) == 0
+    joined = "\n".join(outs)
+    assert "1 project(s) read · 0 skipped" in joined   # the project was not skipped
+    assert "trace: checked 0 · closed 0 · reopened 0 · still-open 0 · hint 0" \
+           " · no-trace 0 · unreadable 0" in joined
+    pkey = th.project_key(repo.resolve())
+    threads = th.load_ledger_file(w.state_dir / f"{pkey}.json")["threads"]
+    change_threads = [r for r in threads.values() if r["source"] == "change"]
+    assert len(change_threads) == 1 and change_threads[0]["state"] == "open"
+    cand = [r for r in threads.values() if r["source"] == "found"][0]
+    assert cand["state"] == "candidate"                # nothing was changed
+    assert "TypeError" in caplog.text                  # the second class name too
+
+
+def test_the_trace_check_runs_with_threads_sources_limiting_to_one_source(tmp_path):
+    """The real ``threads.sources`` route (not a monkeypatched SOURCES): with
+    only one source enabled the rest read off, and the trace check still runs
+    after the loop — a candidate with a trace is still checked."""
+    repo = make_repo(tmp_path, "acme-app")
+    _write_find_session(tmp_path, repo)
+    w, outs = _find_world(tmp_path, repo, StubReader(lines=[_candidate()]),
+                          get=Store({"threads.sources": "session"}))
+    assert tcli.main(["find"], w) == 0
+    change = repo / "openspec" / "changes" / "copper-kettle"
+    change.mkdir(parents=True)
+    (change / "tasks.md").write_text("- [x] 1.1 done\n", encoding="utf-8")
+    assert tcli.main(["scan"], w) == 0
+    joined = "\n".join(outs)
+    assert "change: found 0 · new 0 · closed 0 · reopened 0 · kept 0 · read 0" \
+           " · unreadable 0 · off 1" in joined
+    assert "trace: checked 1 · closed 1" in joined
+    pkey = th.project_key(repo.resolve())
+    (record,) = [r for r in th.load_ledger_file(
+        w.state_dir / f"{pkey}.json")["threads"].values() if r["source"] == "found"]
+    assert record["state"] == "closed"
+    assert record["closed"]["evidence"] == "every task of copper-kettle ticked"

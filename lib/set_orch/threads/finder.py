@@ -594,7 +594,7 @@ def _source_key(session: str, quote: str) -> str:
 
 def _store(directory: Path, pkey: str, name: str, model: str, now: float,
            candidates: List[dict], sleep: Callable[[float], None] = time.sleep,
-           tries: int = 30) -> Tuple[str, int, int]:
+           tries: int = 30, session_ends: Optional[Dict[str, Optional[float]]] = None) -> Tuple[str, int, int]:
     """Merge admissible candidates into the project's ledger under the existing
     ScanLock (tried up to ``tries`` times, one second apart). Returns
     (outcome, new, seen-again) with outcome ``ok`` | ``ledger-busy`` |
@@ -649,6 +649,8 @@ def _store(directory: Path, pkey: str, name: str, model: str, now: float,
                         "last_seen": now,
                         "later_until": None,
                         "closed": None,
+                        # when the session ended: the trace check's reference time
+                        "session_end": (session_ends or {}).get(session),
                     }
                     new += 1
                 elif record.get("source") == "found":
@@ -657,6 +659,8 @@ def _store(directory: Path, pkey: str, name: str, model: str, now: float,
                     record["last_seen"] = now
                     record["model"] = model
                     record["project"] = name
+                    if record.get("session_end") is None:
+                        record["session_end"] = (session_ends or {}).get(session)
                     again += 1
             ledger["project"] = name
             try:
@@ -985,8 +989,10 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                     dropped_per_session[sid] = dropped_per_session.get(sid, 0) + 1
                     dropped_total[kind][reason] = dropped_total[kind].get(reason, 0) + 1
         if admissible:
-            outcome_store, new, again = _store(directory, project.pkey, project.name,
-                                               model, now, admissible, sleep=sleep)
+            outcome_store, new, again = _store(
+                directory, project.pkey, project.name, model, now, admissible, sleep=sleep,
+                session_ends={s.session: transcripts._epoch(s.digest.last_ts)
+                              for s in batch})
             if outcome_store != "ok":
                 for session in batch:
                     miss(session, outcome_store)
