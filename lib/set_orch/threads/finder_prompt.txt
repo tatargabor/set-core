@@ -7,9 +7,10 @@ Each digest is fenced with its session id:
 
 Output one JSON object per line, nothing else. Every output line is about exactly one session of the batch and names it:
  - a candidate, with the keys below, carrying the session id of the session it came from;
- - or, for a session that leaves nothing open, exactly one line carrying that session id and a true "none" key.
+ - or, for a session that leaves nothing open, exactly one line of the form {"session": "the id of that session", "none": true}.
 
-The keys of a candidate:
+The keys of a candidate, all five on every candidate line:
+ "session": the id of the session the candidate came from, copied from that session's fence line
  "title": at most 12 words, English
  "quote": words copied EXACTLY from the digest of THAT session (one unbroken substring, 8 to 40 words) that show the ask, the promise or the open state. Never paraphrase, never translate.
  "state": one of "never-started", "started-not-finished", "waiting-on-person", "handed-to-another-agent", "deferred-on-purpose"

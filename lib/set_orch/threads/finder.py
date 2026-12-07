@@ -61,6 +61,16 @@ DEFAULT_MAX_CALLS = 40
 DEFAULT_TIMEOUT_S = 900.0
 DEFAULT_GLM_MODEL = "glm-5.3"
 DEFAULT_SONNET_MODEL = "sonnet"
+#: The effort levels the CLI accepts for ``--effort``. The GLM reader's wall time is
+#: its reasoning: measured, one 12 000-character prompt took 125 s at the CLI's
+#: default (9 342 output tokens for a 1 900-character answer), 107 s at ``medium``
+#: and 9 s at ``low``. On four labelled sessions ``low`` found 24 of 50 items (10 of
+#: the 13 marked sure) in 64 s; the CLI's default found 34 (the same 10) in 1 156 s,
+#: and with the default batch its first real call timed out. So the default is
+#: ``low``: a night that ends. The word ``default`` passes no ``--effort`` at all.
+GLM_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+GLM_EFFORT_CLI_DEFAULT = "default"
+DEFAULT_GLM_EFFORT = "low"
 DEFAULT_HOUR = 2
 DEFAULT_DIGEST_CHARS = tdigest.DEFAULT_DIGEST_CHARS
 
@@ -127,6 +137,21 @@ def _markers(get: Getter) -> Tuple[str, ...]:
     return tuple(items) or tuple(tdigest.DEFAULT_MARKERS)
 
 
+def _effort(get: Getter) -> str:
+    """``threads.find.glm_effort`` as a level the CLI accepts; empty for the word
+    ``default`` (pass no ``--effort``). An unknown word must not reach argv, where
+    the CLI would refuse the whole call and every session of the night would read as
+    failed — it falls back to the built-in default, with a warning."""
+    value = _str(get, "threads.find.glm_effort", DEFAULT_GLM_EFFORT).strip().lower()
+    if value == GLM_EFFORT_CLI_DEFAULT:
+        return ""
+    if value not in GLM_EFFORTS:
+        logger.warning("threads find: threads.find.glm_effort is not a known level; "
+                       "the built-in default is used")
+        return DEFAULT_GLM_EFFORT
+    return value
+
+
 def find_skipped(name: str, get: Getter) -> bool:
     """``threads.find.skip``: fnmatch patterns on the registry name."""
     return any(fnmatch.fnmatchcase(name, pattern)
@@ -144,6 +169,7 @@ class Settings:
     sonnet_model: str
     digest_chars: int
     markers: Tuple[str, ...]
+    glm_effort: str = DEFAULT_GLM_EFFORT
 
 
 def settings(get: Getter) -> Settings:
@@ -157,6 +183,7 @@ def settings(get: Getter) -> Settings:
         sonnet_model=_str(get, "threads.find.sonnet_model", DEFAULT_SONNET_MODEL),
         digest_chars=int(_num(get, "threads.find.digest_chars", DEFAULT_DIGEST_CHARS)),
         markers=_markers(get),
+        glm_effort=_effort(get),
     )
 
 
@@ -224,6 +251,8 @@ def default_reader(get: Getter, directory: Path,
         if kind == READER_GLM:
             model = conf.glm_model
             argv = ["set-glm", "-p", "--model", model, *_READER_FLAGS]
+            if conf.glm_effort:
+                argv += ["--effort", conf.glm_effort]
         else:
             model = conf.sonnet_model
             try:
@@ -934,6 +963,10 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             if i < len(project.batches):
                 order.append((project, project.batches[i]))
 
+    # Wall time per reader kind, per call: a reader that slows down shows here
+    # before it shows as a night of timeouts.
+    call_s: Dict[str, List[float]] = {}
+
     for project, batch in order:
         kind = batch[0].reader
         model = conf.glm_model if kind == READER_GLM else conf.sonnet_model
@@ -950,11 +983,13 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                 note_unread(session, "reader-missing")
             continue
         prompt = build_prompt(batch, prompt_header)
+        started = time.monotonic()
         try:
             outcome = _as_outcome(reader(kind, prompt))
         except Exception as exc:                        # noqa: BLE001 — a reader crash is a failed read
             logger.warning("threads find: the reader raised (%s)", type(exc).__name__)
             outcome = ReadOutcome("failed", "")
+        call_s.setdefault(kind, []).append(time.monotonic() - started)
         calls_made += 1
         bucket(project.pkey)["calls"] += 1
         if outcome.status == "reader-missing":
@@ -1037,6 +1072,9 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             "skipped_projects": store_skipped,
         },
         "projects": {pkey: data for pkey, data in sorted(stats.items())},
+        "wall_s": {kind: {"calls": len(times), "total": round(sum(times)),
+                          "longest": round(max(times))}
+                   for kind, times in sorted(call_s.items())},
     }
     cursor["last_run"] = last_run
     try:
@@ -1060,6 +1098,9 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
     for kind in (READER_GLM, READER_SONNET):
         if dropped_total[kind]:
             w.out(f"  dropped by {kind}: {_reasons_line(dropped_total[kind])}")
+    for kind, times in sorted(call_s.items()):
+        w.out(f"  {kind} wall time: {len(times)} call(s) · {round(sum(times))} s in all"
+              f" · longest {round(max(times))} s of {round(conf.timeout_s)} s allowed")
     if store_skipped:
         w.out(f"skipped projects {store_skipped} (session store unreadable)")
     for kind in sorted(dead_readers):

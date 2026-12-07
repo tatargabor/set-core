@@ -182,6 +182,33 @@ changed in the design, each because of a measured or read defect:
 - A candidate cannot be postponed with `later` (it would reach the header after its date); it
   can only be dropped.
 
+**D15 — The GLM reader runs at low effort, and a candidate line names its session by key (2026-12-07).**
+Decided from the first real calls, not from the plan:
+
+- The first real call with the default batch (four sessions) timed out after 15 minutes and read
+  nothing. Measured on one 12 000-character prompt with the usage the CLI reports: 125 s and
+  9 342 output tokens for a 1 900-character answer at the CLI's default effort — the wall time is
+  reasoning, at about 75 tokens a second. `MAX_THINKING_TOKENS=0` does not switch it off (181 s).
+  `--effort medium` took 107 s, `--effort low` 9 s.
+- At `medium` and `low` every candidate came back without a `session` key and was dropped as
+  `unknown-session`: the prompt's key list named title, quote, state and trace, and said only in
+  prose that a line names its session. The key list now starts with `"session"`, and the none
+  line is given as a JSON shape.
+- With the corrected prompt, on this repository's four labelled sessions (50 labels, 13 marked
+  sure): `low` found 24 (10 sure) in 64 s, `medium` 26 (9 sure) in 269 s, the CLI default 34
+  (10 sure) in 1 156 s with the old prompt; Sonnet 36 (11 sure) in 53 s. One run each, so the
+  differences between `low` and `medium` are inside the noise; the gap to the default is not.
+- So `threads.find.glm_effort` defaults to `low`: the items marked sure are found as often, and
+  the night ends. The price is stated: about a third fewer of the doubtful items, and more
+  candidates lost to the quote rule (20 of 123 in the first real three-call run at `low`,
+  against 2 of 134 in the measurement at the default). The setting takes any level the CLI
+  knows; the word `default` passes no `--effort`; an unknown word falls back to `low` with a
+  warning rather than reaching argv, where the CLI would refuse every call of the night.
+- The Sonnet reader is never given the setting.
+- The run summary prints, per reader, the calls, the wall time in all and the longest call
+  against the timeout, and `last_run.wall_s` keeps them: a reader that slows down shows there
+  before it shows as a night of timeouts.
+
 ## Risks / Trade-offs
 
 - [GLM invents an item] → the quote rule; the item is dropped and counted.

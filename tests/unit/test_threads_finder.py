@@ -1688,3 +1688,64 @@ def test_a_skip_list_stored_as_json_text_still_skips():
     assert _view.skipped("old-thing", get) is True and _view.skipped("acme-app", get) is False
     broken = lambda key, default=None, **_kw: '["secret-*"'             # noqa: E731
     assert _finder.find_skipped("acme-app", broken) is True             # unreadable: read nothing
+
+
+# --------------------------------------------------------------------------- #
+# task 5.6 — the session key in the prompt, the GLM effort, the wall time
+# --------------------------------------------------------------------------- #
+
+def test_the_prompt_names_the_session_key_among_the_candidate_keys():
+    """WRONG before: the key list named title, quote, state and trace, and said only
+    in prose that a line "names" its session. At the CLI's default effort GLM added
+    the key anyway; at `medium` and `low` it returned 7 and 4 well-formed candidates
+    with NO session key, and the parser dropped every one as `unknown-session`."""
+    text = tfinder.PROMPT_FILE.read_text(encoding="utf-8")
+    keys = text.split("The keys of a candidate", 1)[1].split("Rules:", 1)[0]
+    assert keys.index('"session"') < keys.index('"title"')
+    assert '{"session": ' in text and '"none": true}' in text
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("high", ["--effort", "high"]), (" Medium ", ["--effort", "medium"]),
+    ("", ["--effort", "low"]), (None, ["--effort", "low"]),
+    ("turbo", ["--effort", "low"]), ("default", None)])
+def test_the_glm_reader_passes_a_known_effort_and_nothing_else(tmp_path, value, expected):
+    """Unset means the built-in default, `low`. An unknown word never reaches argv —
+    the CLI would refuse the call and every session of the night would read as
+    failed; it falls back to the default. Only the word `default` passes nothing."""
+    fake = FakeRun()
+    reader = tfinder.default_reader(Store({"threads.find.glm_effort": value}), tmp_path, run=fake)
+    assert reader("glm", "x").status == "ok"
+    argv, _kwargs = fake.seen[0]
+    if expected is None:
+        assert "--effort" not in argv
+    else:
+        at = argv.index("--effort")
+        assert argv[at:at + 2] == expected
+
+
+def test_the_sonnet_reader_never_gets_the_glm_effort(tmp_path):
+    plan = SimpleNamespace(env={}, unset=(), args=(), launch_args=lambda caller=(): ())
+    fake = FakeRun()
+    reader = tfinder.default_reader(Store({"threads.find.glm_effort": "low"}), tmp_path,
+                                    run=fake, resolve=lambda m: plan)
+    assert reader("sonnet", "x").status == "ok"
+    assert "--effort" not in fake.seen[0][0]
+
+
+def test_the_run_summary_and_the_cursor_carry_the_wall_time_per_reader(tmp_path):
+    """The first real call on a real ledger timed out after 15 minutes and the
+    summary said only `timeout: 4`. How long the calls took is printed per reader,
+    against the timeout, and kept in `last_run`."""
+    project = tmp_path / "acme-app"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    write_session(sessions, project, "sess-w0", two_prompt_session("wall ask", "and the rest"))
+    stub = StubReader()
+    w, outs = make_world(tmp_path, [{"name": "acme-app", "path": str(project)}], reader=stub)
+    assert tcli.main(["find"], w) == 0
+    assert len(stub.calls) == 1
+    joined = "\n".join(outs)
+    assert "glm wall time: 1 call(s)" in joined and "s allowed" in joined
+    wall = tfinder.load_cursor(w.state_dir)["last_run"]["wall_s"]
+    assert wall["glm"]["calls"] == 1 and wall["glm"]["longest"] >= 0
