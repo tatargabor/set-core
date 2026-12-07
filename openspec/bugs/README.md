@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-362 — an answer the auto-answer decider wrote reaches the asking session with no mark of who wrote it, so the session records it as the owner's decision
+- **state:** open.
+- **reported:** 2026-12-07 by the owner („nem latom a kerdest a question relay felületen valam inem OK"), after this session told him a register entry was closed by his decision.
+- **measured:** this session asked one question at 15:12:06 (`relay.log`: `1 question(s) handed over as relay-302088ed-b3678577`). `auto-answer.log`: `15:12:39 fork — 1 answered, 0 refused`, `15:12:42 ask via fork — Q1=allowed`, `15:13:39 window over — 1 written`. The tool result the session received read "Your questions have been answered: …" followed by the option's label, with no word that the decider had chosen it. The session then wrote "closed by the owner's decision" with the label as a quote of the owner into the bug register, a task list and a pushed commit message (`e60f1471`). The Discord forum post was deleted 1 second after the question ended (`discord/posts/relay-302088ed-b3678577__Q1.json`: `archive_result: deleted`), so nothing was left for the owner to find.
+- **also measured:** the question asked the owner to decide a change of contract, and its register entry said "the owner's call". The decider allowed it.
+- **fail direction:** act, with false provenance: a decision is attributed to the owner, in his own quoted words, in committed files. The first round the same hour shows the other case: the owner answered three questions himself from the dashboard, and those answers arrived as "The user answered: …".
+- **fixed when:** an answer the decider wrote carries that fact in the text the session receives (who answered, and the reason), with a test on the delivered text; and a question whose text says the decision is the owner's own (a contract, a rule) is forwarded, not answered. Until then a session that needs the owner's own word puts `[no-auto]` into the question.
+
 ### B-361 — "the main session never gets the hand-back notice" passes without the guard it names
 - **state:** open.
 - **reported:** 2026-12-07 by a `sonnet` review of `eee143f8` (`set-verdict code-reviewer`), read back here before entering.
@@ -97,7 +105,7 @@ consumer's name, path, or content.
 - **fixed when:** it is measured what the owner does with a start whose client disconnected; if it completes, the record is removed only when the start certainly did not happen (a failed connect, an explicit refusal).
 
 ### B-357 — a damaged machine config file reads as "unset", which turns `fleet_desk_autostart off` and a cap of `0` into the bounded default
-- **state:** closed 2026-12-07 by the owner's decision, no code change. Asked over the question relay what a damaged file should mean, he chose „Maradjon bounded": the bounded default with its cap of 3 an hour is the accepted answer, also when the file held `off`. Reopen only if the unbounded mode could be reached this way; it cannot today, because only a readable `on` selects it.
+- **state:** open; the owner's call, because it changes the contract (the spec has no line for it). **Correction, 2026-12-07 15:43:** commit `e60f1471` closed this "by the owner's decision" and quoted „Maradjon bounded" as his words. That was wrong. The answer was written by the auto-answer decider on his behalf, 57 seconds after the question was posted (`auto-answer.log`: `15:12:42 ask via fork — Q1=allowed`, `15:13:39 window over — 1 written`), and its forum post was deleted when the question ended; the owner said afterwards that he never saw the question. A decider's answer is not his decision on a contract. See B-362.
 - **reported:** 2026-12-07 by the same review; re-read here.
 - **measured:** by reading: `local_config._read_value` returns `None` for an unreadable or invalid file (`lib/set_orch/local_config.py:74-81`), and `autostart_mode()` / `autostart_max_per_hour()` in `lib/set_orch/fleet/desk.py` read `None` as `bounded` and 3. `local_config.machine_file_state()` can tell `unreadable` from `absent`; neither function asks it.
 - **fail direction:** act, bounded: an owner who switched desk starts off gets up to 3 an hour from fresh requests until the file is repaired. Not the unbounded mode.
