@@ -172,6 +172,55 @@ capability.
 - **WHEN** an answer file holds `Deny` and rules
 - **THEN** the decision is Deny and carries no `updatedPermissions`
 
+### Requirement: A rule is derived when the prompt carries no suggestion
+When the prompt's payload carries no kept rule, the hook SHALL work out a rule from the call and
+keep it beside the waiting record, marked as derived, as the panel's prefill. A derived rule SHALL
+NOT be used when the prompt has a suggestion, and SHALL NOT have any privilege a suggestion has:
+the answer route and the hook check it like a rule the operator typed. The derivation SHALL fail
+toward deriving nothing. For `Bash` it SHALL split the command into simple commands on `;`, `&&`,
+`||`, `|`, a background `&` and newlines with a quote-aware splitter, skip the navigation and
+read-only filter programs, and give each remaining command the rule `<program> <subcommand>:*`
+when its second word looks like a subcommand, else `<program>:*`. It SHALL derive no rule for the
+whole prompt when the command holds a backtick, `$(`, a here-document, a grouping bracket, a
+control character or an unbalanced quote, when any program is a wrapper, interpreter, `rm`, a
+shell keyword or `git push`, or when a program whose bare name covers every subcommand has none.
+For `WebFetch` it SHALL derive the URL's host as a `domain:` rule. For every other tool it SHALL
+derive nothing. It SHALL keep at most 4 distinct rules, each within the shape limits, and SHALL
+NOT raise on any input. The detail SHALL say whether the rules are derived. The panel SHALL show
+a derived rule in the input with a one-line note that it was worked out from the command because
+Claude Code suggested none and should be checked before sending. When there is no rule at all,
+the panel SHALL say so and show the format: one rule per line as `Tool(specifier)`, with an
+example. A refusal of a malformed rule, and the panel's own parse error, SHALL end with that
+format and example.
+
+#### Scenario: The measured compound command
+- **WHEN** a Bash prompt without a suggestion asks for `cd ~/.cache/q298; ./dt.sh act 'click: {x}' 'pause: 5' 2>&1 | tail -3; ./shot.sh 14-publish`
+- **THEN** the derived rules are `Bash(./dt.sh act:*)` and `Bash(./shot.sh 14-publish:*)`, and the input holds them
+
+#### Scenario: A wrapper or interpreter derives nothing
+- **WHEN** a command holds `python3 scripts/x.py`, `sudo`, `xargs`, `rm` or `git push origin main`, alone or beside other commands
+- **THEN** no rule is derived
+
+#### Scenario: An unparseable command derives nothing
+- **WHEN** a command holds a backtick, `$(`, a here-document or an unbalanced quote
+- **THEN** no rule is derived
+
+#### Scenario: A suggestion is present
+- **WHEN** the payload carries a suggestion
+- **THEN** the kept rules are the suggestion's, `derive_rules` is not used, and the detail says the rules are not derived
+
+#### Scenario: The panel marks a derived rule
+- **WHEN** the detail says the rules are derived
+- **THEN** the input holds them and a note says they were worked out from the command and should be checked before sending
+
+#### Scenario: A derived rule is checked like a typed one
+- **WHEN** the operator sends a derived rule unchanged, or a too-broad rule beside it
+- **THEN** the unchanged rule is written with the answer and the too-broad one is refused with 422
+
+#### Scenario: No rule at all
+- **WHEN** there is no suggestion and nothing could be derived
+- **THEN** the panel's note says no rule could be worked out and shows the format `Tool(specifier)`, one rule per line, with the example `Bash(npm test:*)`
+
 ### Requirement: The effect is measured on a live session
 Before this capability is called done, it SHALL be measured on a real interactive Claude Code
 session: after Allow + remember, the asking project's local settings hold the rule, and a second

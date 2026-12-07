@@ -755,16 +755,22 @@ def remember_path(call_id: str, base: Optional[Path] = None) -> Path:
 
 
 def write_remember(call_id: str, tool: str, rules: List[Dict[str, str]],
-                   base: Optional[Path] = None) -> None:
+                   base: Optional[Path] = None, derived: bool = False) -> None:
     """Keep a permission prompt's rules beside its waiting record.
 
     Written for every permission prompt, kept rules or not: the route that checks an
     operator-sent rule needs the prompt's own tool name, and the record must not carry it
     (it names a tool, the sidecar is the per-call folder's business). Removed with the
     waiting record, on every path. Never raises over bookkeeping.
+
+    `derived` marks rules that `derive_rules` worked out because Claude Code suggested none;
+    they are only a prefill and get no privilege a suggestion has.
     """
     try:
-        _write_json_private(remember_path(call_id, base), {"tool": str(tool or ""), "rules": rules})
+        data: Dict[str, Any] = {"tool": str(tool or ""), "rules": rules}
+        if derived:
+            data["derived"] = True
+        _write_json_private(remember_path(call_id, base), data)
     except OSError as exc:
         logger.warning("question relay [%s]: could not keep the suggested rules (%s)",
                        _safe_id(call_id)[-12:], type(exc).__name__)
@@ -797,7 +803,227 @@ def read_remember(call_id: str, base: Optional[Path] = None) -> Optional[Dict[st
                 rules.append({"toolName": r["toolName"], "ruleContent": r["ruleContent"]})
                 if len(rules) >= RULES_MAX:
                     break
-    return {"tool": tool if isinstance(tool, str) else "", "rules": rules}
+    return {"tool": tool if isinstance(tool, str) else "", "rules": rules,
+            "derived": data.get("derived") is True}
+
+
+#: Programs a derived rule never covers: navigation and read-only filters need no rule.
+_DERIVE_SKIP = frozenset("cd pwd echo true tail head wc sort uniq cut tr cat grep".split())
+#: Wrappers, interpreters and destructive programs: a prefix rule would allow anything, so a
+#: prompt holding one gets no derived rule at all. Shell keywords are in for the same reason.
+_DERIVE_REFUSE = frozenset((
+    "sudo su doas env xargs parallel bash sh zsh dash ksh fish eval exec nohup setsid timeout time nice ionice "
+    "stdbuf flock watch script strace chroot busybox tmux screen at crontab "
+    "python python3 node deno bun perl ruby php lua awk gawk find npx uvx ssh docker kubectl "
+    "rm rmdir dd shred mkfs truncate "
+    "if for while until case select function ! { } [[ source . command builtin").split())
+#: Subcommands that run whatever follows them: `uv run`, `pnpm exec`, `yarn dlx`.
+_DERIVE_WRAPPER_SUBS = frozenset("exec dlx run".split())
+_SCRIPT_RUNNERS = frozenset("npm pnpm yarn".split())
+#: Programs whose bare name covers every subcommand, push and delete ones included.
+_DERIVE_NEEDS_SUBCOMMAND = frozenset("git gh npm pnpm yarn cargo uv pip make".split())
+_SUBCOMMAND_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*\Z")
+_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_REDIR_DUP_RE = re.compile(r"(?:\d*|&)(?:>>?|<)(?:&\d+|-)\Z")
+_REDIR_BARE_RE = re.compile(r"(?:\d*|&)(?:>>?|<)\Z")
+_REDIR_ATTACHED_RE = re.compile(r"(?:\d*|&)(?:>>?|<).+\Z")
+DERIVE_MAX_RULES = 4
+_DERIVE_COMMAND_MAX = 5000
+_DERIVE_BAD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]|`|\$\(|<<|<\(|>\(")
+_HOST_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
+
+
+def _split_shell(command: str) -> Optional[List[List[tuple]]]:
+    """Simple commands of a shell line as lists of `(text, quoted)` words; None when unsure.
+
+    Quote-aware, on `;`, `&&`, `||`, `|`, a background `&` and newlines. A grouping bracket
+    or brace, an unbalanced quote, or a trailing backslash is None.
+    """
+    segments: List[List[tuple]] = []
+    words: List[tuple] = []
+    cur: List[str] = []
+    quoted = False
+    has = False
+
+    def end_word() -> None:
+        nonlocal cur, quoted, has
+        if has:
+            words.append(("".join(cur), quoted))
+        cur, quoted, has = [], False, False
+
+    def end_segment() -> None:
+        nonlocal words
+        end_word()
+        if words:
+            segments.append(words)
+        words = []
+
+    n = len(command)
+    i = 0
+    while i < n:
+        c = command[i]
+        if c in " \t":
+            end_word()
+        elif c in "\n;|":
+            end_segment()
+        elif c == "&":
+            nxt = command[i + 1] if i + 1 < n else ""
+            if nxt == "&":
+                end_segment()
+                i += 1
+            elif (cur and cur[-1] in "<>") or nxt == ">":
+                cur.append(c)
+                has = True
+            else:
+                end_segment()
+        elif c in "(){}":
+            return None
+        elif c == "#" and not has:
+            return None  # a comment: what follows it never runs, so it must not earn a rule
+        elif c == "\\":
+            if i + 1 >= n:
+                return None
+            cur.append(command[i + 1])
+            quoted = has = True
+            i += 1
+        elif c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return None
+            cur.append(command[i + 1:j])
+            quoted = has = True
+            i = j
+        elif c == '"':
+            j = i + 1
+            buf: List[str] = []
+            while True:
+                if j >= n:
+                    return None
+                d = command[j]
+                if d == "\\" and j + 1 < n:
+                    buf.append(command[j + 1])
+                    j += 2
+                    continue
+                if d == '"':
+                    break
+                buf.append(d)
+                j += 1
+            cur.append("".join(buf))
+            quoted = has = True
+            i = j
+        else:
+            cur.append(c)
+            has = True
+        i += 1
+    end_segment()
+    return segments
+
+
+def _strip_words(words: List[tuple]) -> List[tuple]:
+    """Leading `VAR=value` words and every unquoted redirection (with its target) removed."""
+    out: List[tuple] = []
+    skip_next = False
+    for text, q in words:
+        if skip_next:
+            skip_next = False
+            continue
+        if not q and not out and _ASSIGN_RE.match(text):
+            continue
+        if not q:
+            if _REDIR_DUP_RE.match(text):
+                continue
+            if _REDIR_BARE_RE.match(text):
+                skip_next = True
+                continue
+            if _REDIR_ATTACHED_RE.match(text):
+                continue
+        out.append((text, q))
+    return out
+
+
+def _derive_bash(command: Any) -> List[str]:
+    if not isinstance(command, str) or not command.strip() or len(command) > _DERIVE_COMMAND_MAX:
+        return []
+    if _DERIVE_BAD.search(command):
+        return []
+    segments = _split_shell(command)
+    if segments is None:
+        return []
+    specs: List[str] = []
+    for words in segments:
+        words = _strip_words(words)
+        if not words:
+            continue
+        program, pq = words[0]
+        if pq or not program or any(ch in program for ch in "$*?~"):
+            return []
+        base = program.rsplit("/", 1)[-1]
+        if program in _DERIVE_SKIP:
+            continue
+        if base in _DERIVE_REFUSE or re.match(r"(python|pip)[0-9.]*\Z", base) and base not in ("pip", "pip3"):
+            return []
+        second = words[1] if len(words) > 1 else None
+        sub = second[0] if second and not second[1] and _SUBCOMMAND_RE.match(second[0]) else None
+        if base == "git" and any(t == "push" for t, _ in words[1:]):
+            return []
+        if sub is None and base in _DERIVE_NEEDS_SUBCOMMAND:
+            return []
+        if sub in _DERIVE_WRAPPER_SUBS:
+            # `npm run <script>` names a script of the project; every other "run" runs anything.
+            third = words[2] if len(words) > 2 else None
+            if (base in _SCRIPT_RUNNERS and sub == "run" and third and not third[1]
+                    and _SUBCOMMAND_RE.match(third[0])):
+                sub = f"run {third[0]}"
+            else:
+                return []
+        spec = f"{program} {sub}:*" if sub else f"{program}:*"
+        if spec not in specs:
+            specs.append(spec)
+    return specs
+
+
+def derive_rules(tool: Any, tool_input: Any) -> List[Dict[str, str]]:
+    """Rules worked out from a call when Claude Code suggested none (relay-permission-remember).
+
+    Used ONLY for a prompt with no suggestion, as the panel's prefill. The fail direction
+    is the whole design: a derived rule never covers more than the operator can read in the
+    call, and when in doubt it derives NOTHING. Bash: the simple commands of the line, each
+    as `program subcommand:*` (or `program:*`), navigation and read-only filters skipped;
+    a backtick, `$(`, a here-document, an unbalanced quote, a wrapper or interpreter, `rm`
+    or a `git push` anywhere empties the whole list. WebFetch: the URL's host. Any other
+    tool: nothing. At most `DERIVE_MAX_RULES`, deduplicated, each within the shape limits.
+    Never raises.
+    """
+    try:
+        if not isinstance(tool, str) or not isinstance(tool_input, dict):
+            return []
+        specs: List[str] = []
+        name = ""
+        if tool == "Bash":
+            name = "Bash"
+            specs = _derive_bash(tool_input.get("command"))
+        elif tool == "WebFetch":
+            name = "WebFetch"
+            url = tool_input.get("url")
+            if isinstance(url, str) and len(url) <= 2000:
+                from urllib.parse import urlparse
+                parsed = urlparse(url.strip())
+                host = parsed.hostname
+                if parsed.scheme in ("http", "https") and host and _HOST_RE.match(host):
+                    specs = [f"domain:{host}"]
+        out: List[Dict[str, str]] = []
+        for spec in specs:
+            if (not RULE_TOOL_RE.match(name) or len(spec) > RULE_SPEC_MAX or _CONTROL_RE.search(spec)
+                    or not spec.strip("*: ")):
+                continue
+            rule = {"toolName": name, "ruleContent": spec}
+            if rule not in out:
+                out.append(rule)
+            if len(out) >= DERIVE_MAX_RULES:
+                break
+        return out
+    except Exception:
+        return []
 
 
 def kept_rules(hook_input: Any) -> List[Dict[str, str]]:
@@ -1931,7 +2157,10 @@ def permission(hook_input: Dict[str, Any], *,
             # the record (the record itself stays free of command text). Bookkeeping only:
             # whatever fails here, the prompt is relayed exactly as before.
             kept = kept_rules(hook_input)
-            write_remember(str(record.get("id")), str(tool), kept, base)
+            # No suggestion: a rule worked out from the call is only the panel's prefill. It is
+            # NOT put in `kept`, so the check of an answer gives it no suggestion's privilege.
+            shown = kept or derive_rules(str(tool), tool_input)
+            write_remember(str(record.get("id")), str(tool), shown, base, derived=not kept and bool(shown))
         except Exception as exc:
             kept = []
             logger.warning("question relay permission [%s]: kept rules unavailable (%s)",

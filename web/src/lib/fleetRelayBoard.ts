@@ -80,12 +80,16 @@ export function ruleText(rules: readonly RememberRule[]): string {
 function parseRuleLine(line: string, n: number): RememberRule | string {
   const t = line.trim()
   const first = t.indexOf('(')
-  if (first === -1) return { toolName: t, ruleContent: '' }
+  if (first === -1) {
+    // A bare word is a tool name; prose ("always allow similar") is not one.
+    return /^[A-Za-z0-9_-]{1,200}$/.test(t) ? { toolName: t, ruleContent: '' }
+      : `Line ${n}: "${t.length > 40 ? t.slice(0, 40) + '…' : t}" is not a rule. ${RULE_FORMAT_HINT}`
+  }
   const last = t.lastIndexOf(')')
   const name = t.slice(0, first).trim()
-  if (!name) return `Line ${n}: no tool name before "("`
-  if (last < first) return `Line ${n}: "(" without a closing ")"`
-  if (t.slice(last + 1)) return `Line ${n}: text after the closing ")"`
+  if (!name) return `Line ${n}: no tool name before "(". ${RULE_FORMAT_HINT}`
+  if (last < first) return `Line ${n}: "(" without a closing ")". ${RULE_FORMAT_HINT}`
+  if (t.slice(last + 1)) return `Line ${n}: text after the closing ")". ${RULE_FORMAT_HINT}`
   return { toolName: name, ruleContent: t.slice(first + 1, last) }
 }
 
@@ -124,12 +128,31 @@ export function rememberDisabled(text: string): boolean {
 /** What a 422 reason word of the answer route means, as a sentence on the row. */
 export const REMEMBER_REFUSALS: Record<string, string> = {
   'rule-count': 'No rule arrived, or more than eight — send one to eight rules.',
-  'rule-shape': 'A rule is malformed: a tool name of letters, digits, "_" and "-" (at most 200 characters), a specifier of at most 2000 characters.',
+  'rule-shape': 'A rule is malformed: a tool name of letters, digits, "_" and "-" (at most 200 characters), a specifier of at most 2000 characters. Write one rule per line as Tool(specifier), for example Bash(npm test:*).',
   'rule-tool': 'A rule that is not the kept suggestion must name the tool this prompt asks for.',
   'rule-unavailable': 'No rule can be stored for this prompt: what its hook kept is missing or unreadable. Plain Allow still works.',
   'rule-too-broad': 'A rule must say what it allows — a bare tool name, "Tool()" or "Tool(*)" would allow every call of that tool.',
   'rule-not-allow': 'A rule can only be sent together with Allow.',
   'rule-not-permission': 'A rule can only be sent on a permission prompt.',
+}
+
+/** The format, with an example, shown wherever a rule is asked for or refused. */
+export const RULE_FORMAT_HINT = 'Write one rule per line as Tool(specifier), for example Bash(npm test:*).'
+
+/** Whether the detail's rules were worked out from the command (Claude Code suggested none). */
+export function rulesDerived(detail: { remember_derived?: unknown }): boolean {
+  return detail.remember_derived === true
+}
+
+/** The one-line note under the rule input: derived, suggested, or nothing could be worked out. */
+export function rememberNote(detail: { remember_rules?: unknown; remember_derived?: unknown }): string {
+  if (keptRules(detail).length === 0) {
+    return `No rule could be worked out for this call. ${RULE_FORMAT_HINT}`
+  }
+  if (rulesDerived(detail)) {
+    return 'Worked out from the command because Claude Code suggested no rule — check it before sending.'
+  }
+  return ''
 }
 
 /** The sentence for a refusal word; an unknown word shows as it came. */

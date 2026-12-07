@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   answerable, boardChoices, composeAnswer, composeMulti, keptRules, oneClick, parseRules, PERMISSION_ANSWERS,
-  permissionButtons, readyToSend, rememberDisabled, rememberRefusal, rowStatus, ruleText, rulesReadOnly, statusCounts,
+  permissionButtons, readyToSend, rememberDisabled, rememberNote, rememberRefusal, rowStatus, rulesDerived, ruleText, rulesReadOnly, statusCounts,
   taughtLine, verdictSentence,
 } from '../../src/lib/fleetRelayBoard'
 import type { WaitingQuestion } from '../../src/lib/fleetRelay'
@@ -207,6 +207,7 @@ describe('fleet-relay-board: a multi-select question is collected, not sent by t
 })
 
 describe('relay-permission-remember: the rule text and its checks', () => {
+  const HINT = ' Write one rule per line as Tool(specifier), for example Bash(npm test:*).'
   const pair = (toolName: string, ruleContent: string): RememberRule => ({ toolName, ruleContent })
 
   it('ruleText writes Tool(specifier), a bare Tool for an empty specifier, one rule per line', () => {
@@ -235,11 +236,31 @@ describe('relay-permission-remember: the rule text and its checks', () => {
   })
 
   it('each malformed line is an error naming its line number', () => {
-    expect(parseRules('Bash(npm test) extra')).toEqual({ rules: [], error: 'Line 1: text after the closing ")"' })
-    expect(parseRules('(npm test)')).toEqual({ rules: [], error: 'Line 1: no tool name before "("' })
-    expect(parseRules('Bash(npm test')).toEqual({ rules: [], error: 'Line 1: "(" without a closing ")"' })
+    expect(parseRules('Bash(npm test) extra')).toEqual({ rules: [], error: 'Line 1: text after the closing ")".'+HINT })
+    expect(parseRules('(npm test)')).toEqual({ rules: [], error: 'Line 1: no tool name before "(".'+HINT })
+    expect(parseRules('Bash(npm test')).toEqual({ rules: [], error: 'Line 1: "(" without a closing ")".'+HINT })
     expect(parseRules('Bash(npm test)\n\nWrite(/tmp/*)\nBash(echo "("'))
-      .toEqual({ rules: [], error: 'Line 4: "(" without a closing ")"' })
+      .toEqual({ rules: [], error: 'Line 4: "(" without a closing ")".'+HINT })
+  })
+
+  it('prose is not a rule: the error names the format and an example', () => {
+    const r = parseRules('always allow similar')
+    expect(r.rules).toEqual([])
+    expect(r.error).toBe('Line 1: "always allow similar" is not a rule.'+HINT)
+    expect(parseRules('Bash').error).toBe('')
+  })
+
+  it('rememberNote: derived, suggested, and nothing worked out', () => {
+    const base = { kind: 'permission', decider: null }
+    const derived = detail([], { ...base, remember_rules: [pair('Bash', './dt.sh act:*')], remember_derived: true })
+    expect(rulesDerived(derived)).toBe(true)
+    expect(rememberNote(derived)).toContain('Worked out from the command because Claude Code suggested no rule')
+    const suggested = detail([], { ...base, remember_rules: [pair('Bash', 'npm test')] })
+    expect(rulesDerived(suggested)).toBe(false)
+    expect(rememberNote(suggested)).toBe('')
+    const none = detail([], base)
+    expect(rememberNote(none)).toBe('No rule could be worked out for this call.'+HINT)
+    expect(rulesDerived({})).toBe(false)
   })
 
   it('a kept specifier with a line break makes the input read-only', () => {
@@ -281,6 +302,7 @@ describe('relay-permission-remember: the rule text and its checks', () => {
       expect(s).not.toBe(w)
       expect(s.trim().length).toBeGreaterThan(10)
     }
+    expect(rememberRefusal('rule-shape')).toContain('Write one rule per line as Tool(specifier), for example Bash(npm test:*).')
     expect(rememberRefusal('rule-not-permission')).toContain('permission prompt')
     expect(rememberRefusal('rule-not-allow')).toContain('Allow')
     expect(rememberRefusal('something-new')).toBe('something-new')

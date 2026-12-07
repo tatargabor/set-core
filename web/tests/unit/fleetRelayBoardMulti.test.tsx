@@ -321,7 +321,7 @@ describe('FleetRelayBoard permission remember (relay-permission-remember)', () =
     const view = await row()
     fireEvent.change(view.getByLabelText('Permission rule to remember'), { target: { value: 'Bash(npm test) oops' } })
     fireEvent.click(view.getByRole('button', { name: 'Allow + remember' }))
-    await waitFor(() => expect(view.getByText('Line 1: text after the closing ")"')).toBeTruthy())
+    await waitFor(() => expect(view.getByText('Line 1: text after the closing ")". Write one rule per line as Tool(specifier), for example Bash(npm test:*).')).toBeTruthy())
     expect(posts).toEqual([])
     expect(view.getByRole('button', { name: 'Allow' })).toBeTruthy()
   })

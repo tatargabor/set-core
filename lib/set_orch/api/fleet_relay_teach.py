@@ -114,6 +114,7 @@ def _detail(call_id: str) -> Dict[str, Any]:
         rec = qr.read_remember(call_id)
         rules = rec.get("rules") if isinstance(rec, dict) else None
         out["remember_rules"] = rules if isinstance(rules, list) else []
+        out["remember_derived"] = bool(isinstance(rec, dict) and rec.get("derived"))
     return out
 
 
@@ -171,7 +172,8 @@ def question_relay_answer(call_id: str, body: AnswerBody) -> Dict[str, Any]:
             # word: "names another tool" would be a false reason for a missing sidecar (a
             # hook started before this capability shipped keeps none).
             raise HTTPException(status_code=422, detail="rule-unavailable")
-        reason = qr.check_rules(body.remember.rules, rec["tool"], rec.get("rules") or [])
+        reason = qr.check_rules(body.remember.rules, rec["tool"],
+                                [] if rec.get("derived") else (rec.get("rules") or []))
         if reason is not None:
             raise HTTPException(status_code=422, detail=reason)
         remember_payload = {"rules": [{"toolName": r["toolName"], "ruleContent": r.get("ruleContent", "")}

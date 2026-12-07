@@ -74,6 +74,8 @@ export interface RelayDetail {
   teach: { allowed: boolean; reason: string; prefill: string }
   /** relay-permission-remember: the kept rules of a waiting permission prompt (absent = none). */
   remember_rules?: RememberRule[]
+  /** The rules were worked out from the command: Claude Code suggested none. */
+  remember_derived?: boolean
 }
 
 export interface TeachResult {
@@ -144,6 +146,7 @@ export function parseDetail(d: unknown): RelayDetail | null {
     } : null,
     teach: { allowed: t.allowed === true, reason: str(t.reason), prefill: str(t.prefill) },
     remember_rules: parseRememberRules(o.remember_rules),
+    remember_derived: o.remember_derived === true,
   }
 }
 

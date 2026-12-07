@@ -29,9 +29,9 @@ import FleetCitation from './FleetCitation'
 import { age } from '../lib/fleetAge'
 import { agentName, kindLabel } from '../lib/fleetAutoAnswer'
 import {
-  answerable, boardChoices, byPrecedence, citationLabel, composeAnswer, composeMulti, keptRules, oneClick, parseRules,
+  answerable, boardChoices, byPrecedence, citationLabel, composeAnswer, composeMulti, keptRules, oneClick, parseRules, rememberNote,
   PERMISSION_ANSWERS, permissionButtons, projectFileOf, readyToSend, rememberDisabled, rememberRefusal, rowStatus,
-  ruleText, rulesReadOnly, taughtLine, verdictSentence, type RowStatus, type TaughtResult,
+  ruleText, rulesDerived, rulesReadOnly, taughtLine, verdictSentence, type RowStatus, type TaughtResult,
 } from '../lib/fleetRelayBoard'
 import type { WaitingQuestion } from '../lib/fleetRelay'
 import { parseDetail, type RelayDetail, type RememberRule } from '../lib/fleetRelayTeach'
@@ -249,6 +249,11 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
                     Allow + remember
                   </button>
                 </div>
+                {rememberNote(d) && (
+                  <p className="mt-1 text-xs text-amber-400" data-fleet-relay-remember-derived={rulesDerived(d) ? 'yes' : 'none'}>
+                    {rememberNote(d)}
+                  </p>
+                )}
                 <p className="mt-1 text-xs text-fg-muted" data-fleet-relay-remember-note>
                   Claude Code is asked to store the rule in the project's local settings; later prompts of this project that the rule covers then do not ask.
                 </p>

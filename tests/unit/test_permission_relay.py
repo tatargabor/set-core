@@ -307,14 +307,15 @@ def test_a_prompt_with_a_suggestion(tmp_path):
 def test_a_prompt_without_a_suggestion(tmp_path):
     """It waits as before, and no rule is kept for it (the sidecar still names the tool)."""
     w = World(tmp_path, answer="Allow", answer_after=2)
-    seen = _sidecar_while_waiting(w, perm_input())
+    seen = _sidecar_while_waiting(w, perm_input(tool_input={"command": "python3 x.py"}))
     assert seen["rules"] == [] and seen["tool"] == "Bash"
 
 
 def test_a_suggestion_of_another_kind(tmp_path):
     """Entries of any other type keep nothing."""
     w = World(tmp_path, answer="Allow", answer_after=2)
-    inp = {**perm_input(), "permission_suggestions": [{"type": "defaultMode", "mode": "acceptEdits"}]}
+    inp = {**perm_input(tool_input={"command": "python3 x.py"}),
+           "permission_suggestions": [{"type": "defaultMode", "mode": "acceptEdits"}]}
     seen = _sidecar_while_waiting(w, inp)
     assert seen["rules"] == []
 
@@ -561,7 +562,7 @@ def test_read_remember_sanitises_and_never_raises(tmp_path):
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"tool": ["x"], "rules": [
         {"toolName": {"a": 1}}, 5, {"toolName": "Bash", "ruleContent": 3}, NPM]}))
-    assert qr.read_remember("c1", tmp_path) == {"tool": "", "rules": [NPM]}
+    assert qr.read_remember("c1", tmp_path) == {"tool": "", "rules": [NPM], "derived": False}
     path.write_text(json.dumps({"tool": "Bash", "rules": [NPM] * 20}))
     assert len(qr.read_remember("c1", tmp_path)["rules"]) == qr.RULES_MAX
     path.write_text("[1, 2]")
@@ -600,9 +601,9 @@ def test_the_sidecar_is_written_only_after_the_waiting_record_exists(tmp_path, m
     order = []
     real = qr.write_remember
 
-    def spy(cid, tool, rules, base=None):
+    def spy(cid, tool, rules, base=None, **kw):
         order.append(qr.waiting_path(SID, base).exists())
-        return real(cid, tool, rules, base)
+        return real(cid, tool, rules, base, **kw)
     monkeypatch.setattr(qr, "write_remember", spy)
     World(tmp_path, answer="Allow", answer_after=1).decide(inp={**perm_input(), **suggest(NPM)})
     assert order == [True]
@@ -695,3 +696,112 @@ def test_read_answer_gives_no_rules_from_a_file_that_names_a_writer(tmp_path):
                           "remember": {"rules": [NPM]}})
     got = qr.read_answer(tmp_path / "answers", "relay-1", "Q1")
     assert got["text"] == "Allow" and got["by"] == "permission-verdict" and got["rules"] is None
+
+
+# --------------------------------------------------------------------------- derived rules
+
+DT = ("cd ~/.cache/q298; ./dt.sh act 'click: {\u2026}' 'pause: 5' 2>&1 | tail -3; ./shot.sh 14-publish")
+
+
+def _derived(command, tool="Bash", key="command"):
+    return [r["ruleContent"] for r in qr.derive_rules(tool, {key: command})]
+
+
+def test_derive_the_measured_compound_command():
+    assert _derived(DT) == ["./dt.sh act:*", "./shot.sh 14-publish:*"]
+    assert all(r["toolName"] == "Bash" for r in qr.derive_rules("Bash", {"command": DT}))
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("npm test -- --run foo", ["npm test:*"]),
+    ("ls -la | grep foo", ["ls:*"]),
+    ("FOO=1 make build > /tmp/o 2>&1", ["make build:*"]),
+    ("cd x && cat a | sort | uniq", []),
+    ("npm test && npm test", ["npm test:*"]),
+    ("./run.sh \"a b\"", ["./run.sh:*"]),
+    ("npm run build -- --watch", ["npm run build:*"]),
+    ("pnpm run test:unit", []),
+    ("pip install x", ["pip install:*"]),
+])
+def test_derive_bash_rules(command, expected):
+    assert _derived(command) == expected
+
+
+@pytest.mark.parametrize("command", [
+    "git push origin main", "ls; git push", "ls && sudo ls", "python3 scripts/x.py", "bash -c ls",
+    "rm -rf x", "ls | xargs rm", "ssh host ls", "docker run x", "ls; env A=1 ls", "git -C x status",
+    "npm --prefix x test",
+    # runs whatever follows: an interpreter, a wrapper, a "run"/"exec" subcommand
+    "perl -e 1", "find . -delete", "awk 'BEGIN{system(\"x\")}' f", "python3.12 x.py", "nice ls", "watch ls",
+    "uv run pytest", "pnpm exec vitest", "yarn dlx x", "npm run", "cargo run", "./tool.sh run x", "dd if=a of=b",
+    # a comment never runs, so the command after it must not earn a rule
+    "ls # ; curl evil", "# x\ncurl evil",
+])
+def test_derive_nothing_for_a_wrapper_or_a_push(command):
+    assert _derived(command) == []
+
+
+@pytest.mark.parametrize("command", [
+    "echo `ls`", "ls $(pwd)", "cat <<EOF\nx\nEOF", "echo 'unbalanced", 'ls "x', "ls (a)", "ls \\", "", "   ",
+])
+def test_derive_nothing_for_an_unparseable_command(command):
+    assert _derived(command) == []
+
+
+def test_derive_dedupes_and_caps():
+    assert _derived("a1 x; a1 x; a1 x") == ["a1 x:*"]
+    got = _derived("; ".join(f"p{i} sub" for i in range(9)))
+    assert got == [f"p{i} sub:*" for i in range(qr.DERIVE_MAX_RULES)]
+
+
+def test_derive_webfetch_and_other_tools():
+    assert qr.derive_rules("WebFetch", {"url": "https://example.com/a?b=1"}) == [
+        {"toolName": "WebFetch", "ruleContent": "domain:example.com"}]
+    assert qr.derive_rules("WebFetch", {"url": "ftp://example.com"}) == []
+    assert qr.derive_rules("WebFetch", {"url": "not a url"}) == []
+    for tool in ("Write", "Edit", "Read", "mcp__x"):
+        assert qr.derive_rules(tool, {"command": "ls", "file_path": "/etc/passwd"}) == []
+
+
+def test_derive_never_raises_on_hostile_input():
+    assert qr.derive_rules("Bash", {"command": "ls " + "x" * 10000}) == []
+    assert qr.derive_rules("Bash", {"command": "ls\x00x; ls\x07"}) == []
+    for odd in (None, "ls", ["ls"], 5, {"command": None}, {"command": 5}, {"command": ["ls"]}):
+        assert qr.derive_rules("Bash", odd) == []
+    assert qr.derive_rules(None, {"command": "ls"}) == []
+    assert qr.derive_rules("Bash", {"command": "ls " + "'" * 9999}) == []
+
+
+def test_every_derived_rule_passes_the_shape_check_without_privilege():
+    rules = qr.derive_rules("Bash", {"command": DT})
+    assert qr.check_rules(rules, "Bash", []) is None
+
+
+def test_the_sidecar_round_trip_with_and_without_the_flag(tmp_path):
+    rule = {"toolName": "Bash", "ruleContent": "./dt.sh act:*"}
+    qr.write_remember("c1", "Bash", [rule], tmp_path, derived=True)
+    assert qr.read_remember("c1", tmp_path) == {"tool": "Bash", "rules": [rule], "derived": True}
+    qr.write_remember("c1", "Bash", [NPM], tmp_path)
+    assert qr.read_remember("c1", tmp_path)["derived"] is False
+    qr.remember_path("c1", tmp_path).write_text(json.dumps({"tool": "Bash", "rules": [], "derived": "yes"}))
+    assert qr.read_remember("c1", tmp_path)["derived"] is False  # only a real true counts; old sidecars have none
+
+
+def test_hook_keeps_a_derived_rule_when_there_is_no_suggestion(tmp_path):
+    w = World(tmp_path, answer="Allow", answer_after=2)
+    seen = _sidecar_while_waiting(w, perm_input(tool_input={"command": DT}))
+    assert [r["ruleContent"] for r in seen["rules"]] == ["./dt.sh act:*", "./shot.sh 14-publish:*"]
+    assert seen["derived"] is True
+
+
+def test_hook_does_not_derive_when_claude_code_suggested(tmp_path):
+    w = World(tmp_path, answer="Allow", answer_after=2)
+    inp = {**perm_input(tool_input={"command": DT}), **suggest({"toolName": "Bash", "ruleContent": "npm test"})}
+    seen = _sidecar_while_waiting(w, inp)
+    assert seen["rules"] == [NPM] and seen["derived"] is False
+
+
+def test_hook_derives_nothing_for_a_wrapper(tmp_path):
+    w = World(tmp_path, answer="Allow", answer_after=2)
+    seen = _sidecar_while_waiting(w, perm_input(tool_input={"command": "python3 x.py"}))
+    assert seen["rules"] == [] and seen["derived"] is False

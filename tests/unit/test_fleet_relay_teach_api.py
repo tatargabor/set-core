@@ -538,3 +538,59 @@ def test_a_plain_allow_does_not_land_on_another_prompt_either(world, monkeypatch
         api.question_relay_answer(CID, api.AnswerBody(answers=["Allow"]))
     assert refused.value.status_code == 409
     assert not qr.answer_file(world / "state" / "answers", other, "Q1").exists()
+
+
+# --------------------------------------------------------------------------- remember: derived rules
+
+DERIVED = {"toolName": "Bash", "ruleContent": "./dt.sh act:*"}
+
+
+def remember_derived(world, tool="Bash", rules=None):
+    qr.write_remember(CID, tool, [DERIVED] if rules is None else rules, world / "state", derived=True)
+
+
+def test_detail_marks_derived_rules(world):
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember_derived(world)
+    detail = api.question_relay_detail(CID)
+    assert detail["remember_rules"] == [DERIVED] and detail["remember_derived"] is True
+    remember(world)
+    assert api.question_relay_detail(CID)["remember_derived"] is False
+
+
+def test_an_unedited_derived_rule_is_accepted(world):
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember_derived(world)
+    api.question_relay_answer(CID, allow([DERIVED]))
+    assert answer_written(world)["remember"] == {"rules": [DERIVED]}
+
+
+@pytest.mark.parametrize("rule,word", [
+    ({"toolName": "Bash", "ruleContent": "*"}, "rule-too-broad"),
+    ({"toolName": "Bash", "ruleContent": ""}, "rule-too-broad"),
+    ({"toolName": "Write", "ruleContent": "/etc/*"}, "rule-tool"),
+])
+def test_a_too_broad_rule_is_still_refused_beside_a_derived_one(world, rule, word):
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    remember_derived(world)
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow([rule]))
+    assert refused.value.status_code == 422 and refused.value.detail == word
+    assert answer_written(world) is None
+
+
+def test_a_derived_rule_has_no_suggestions_privilege(world):
+    """A derived entry that is too broad (only a tampered sidecar holds one) is NOT waved through
+    as a kept suggestion would be: derived rules get the full check."""
+    from set_orch.api import fleet_relay_teach as api
+    wait(world, kind="permission")
+    broad = {"toolName": "Bash", "ruleContent": "*"}
+    remember_derived(world, rules=[broad])
+    with pytest.raises(HTTPException) as refused:
+        api.question_relay_answer(CID, allow([broad]))
+    assert refused.value.detail == "rule-too-broad"
+    remember(world, rules=[broad])  # a Claude Code suggestion: as before, passes as it came
+    assert api.question_relay_answer(CID, allow([broad]))["answered"] is True

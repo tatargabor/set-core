@@ -31,6 +31,12 @@
     - or in a scratch repository whose `.claude/settings.local.json` sets `permissions.defaultMode` to `default` and wires `bin/set-hook-permission-relay` on `PermissionRequest`: start `claude`, ask it to run `ssh -V` (the pattern check leaves it to a person), click **Allow + remember**, read the file, ask for `ssh -V` again — no row may appear.
 - [x] 4.5 The capability guide's relay rows say that a permission row can store a rule [REQ: the-panel-offers-the-rule-beside-allow]
 
+## 5. Derived rules (the prompt carries no suggestion)
+
+- [x] 5.1 `derive_rules(tool, tool_input)` in `question_relay.py`; the hook keeps its result, marked `derived`, only when the payload has no kept rule; the answer route checks a derived rule like a typed one [REQ: a-rule-is-derived-when-the-prompt-carries-no-suggestion]
+- [x] 5.2 The detail carries `remember_derived`; the panel notes a derived rule, or says none could be worked out and shows the format; the refusal text and the panel's parse error end with the format and an example [REQ: a-rule-is-derived-when-the-prompt-carries-no-suggestion]
+- [x] 5.3 Tests in `tests/unit/test_permission_relay.py`, `tests/unit/test_fleet_relay_teach_api.py` and `web/tests/unit/fleetRelayBoard.test.ts`; the derive tests and the route's no-privilege test were each shown to fail without their code [REQ: a-rule-is-derived-when-the-prompt-carries-no-suggestion]
+
 ## Acceptance Criteria (from spec scenarios)
 
 - [x] AC-1: WHEN a Bash permission prompt whose payload suggests the allow rule `npm test` is relayed THEN the rule `Bash` / `npm test` is readable for that call while it waits [REQ: the-hook-keeps-the-suggested-rule-while-the-prompt-waits, scenario: a-prompt-with-a-suggestion]
@@ -60,3 +66,10 @@
 - [x] AC-25: WHEN the answer is `Allow` with a rule whose tool name holds a space THEN the decision is Allow with no `updatedPermissions`, and a warning is logged that does not contain the rule [REQ: the-hook-returns-allow-with-the-rule, scenario: a-rule-that-fails-the-hook-s-check]
 - [x] AC-26: WHEN an answer file holds `Deny` and rules THEN the decision is Deny and carries no `updatedPermissions` [REQ: the-hook-returns-allow-with-the-rule, scenario: deny-with-a-rule-in-the-file]
 - [ ] AC-27: WHEN a call was allowed with a rule from the panel and the session makes a second call the rule covers THEN no permission prompt is relayed for the second call [REQ: the-effect-is-measured-on-a-live-session, scenario: the-second-call]
+- [x] AC-28: WHEN a Bash prompt without a suggestion asks for the measured compound command THEN the kept rules are `Bash` / `./dt.sh act:*` and `Bash` / `./shot.sh 14-publish:*`, marked derived [REQ: a-rule-is-derived-when-the-prompt-carries-no-suggestion, scenario: the-measured-compound-command]
+- [x] AC-29: WHEN a command holds a wrapper, an interpreter, `rm` or `git push` THEN no rule is derived [REQ: a-rule-is-derived-when-the-prompt-carries-no-suggestion, scenario: a-wrapper-or-interpreter-derives-nothing]
+- [x] AC-30: WHEN a command holds a backtick, `$(`, a here-document or an unbalanced quote THEN no rule is derived [REQ: a-rule-is-derived-when-the-prompt-carries-no-suggestion, scenario: an-unparseable-command-derives-nothing]
+- [x] AC-31: WHEN the payload carries a suggestion THEN the kept rules are the suggestion's and are not marked derived [REQ: a-rule-is-derived-when-the-prompt-carries-no-suggestion, scenario: a-suggestion-is-present]
+- [x] AC-32: WHEN the detail says the rules are derived THEN the panel note says they were worked out from the command [REQ: a-rule-is-derived-when-the-prompt-carries-no-suggestion, scenario: the-panel-marks-a-derived-rule]
+- [x] AC-33: WHEN a derived rule is sent unchanged THEN it is written with the answer, and a too-broad rule beside it is refused with 422 [REQ: a-rule-is-derived-when-the-prompt-carries-no-suggestion, scenario: a-derived-rule-is-checked-like-a-typed-one]
+- [x] AC-34: WHEN there is no suggestion and nothing could be derived THEN the panel note shows the format and the example `Bash(npm test:*)` [REQ: a-rule-is-derived-when-the-prompt-carries-no-suggestion, scenario: no-rule-at-all]
