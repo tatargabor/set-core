@@ -38,7 +38,8 @@
 - [ ] 5.2 Run the finder on the same ten; record found, missed, dropped-by-quote and wrong per model in this file [REQ: a-candidate-without-an-exact-quote-is-dropped]
 - [ ] 5.3 Run one real night on GLM-allowed projects; record calls, tokens, wall time, unread and dropped counts in this file [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time]
 - [ ] 5.4 The owner reads the candidates for a week on the panel; record his verdict on whether they are worth pushing before `thread-ledger-judge-act` is applied [REQ: candidates-are-shown-apart-until-judged]
-- [ ] 5.5 Add `set-threads find` to `.claude/rules/capability-guide.md` and the new settings to the config reference [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time]
+- [x] 5.5 Add `set-threads find` to `.claude/rules/capability-guide.md` and the new settings to the config reference [REQ: the-night-run-is-bounded-and-makes-one-call-at-a-time]
+  - The guide row is added. There is no separate config reference file in this repository; the `threads.find.*` keys and their defaults are in `set-threads --help`.
 
 ## Acceptance Criteria (from spec scenarios)
 
