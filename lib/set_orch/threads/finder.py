@@ -41,6 +41,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .. import glm_read
 from . import digest as tdigest
+from . import evalsample
 from . import ledger as th
 from . import links
 from . import transcripts
@@ -459,7 +460,8 @@ def _transcript_path(root: Path, resolved: Path, session: str) -> Path:
 
 
 def _select_project(w: Any, conf: Settings, directory: Path, resolved: Path, name: str,
-                    names: Sequence[str], pkey: str, cursor: Dict[str, Any], now: float
+                    names: Sequence[str], pkey: str, cursor: Dict[str, Any], now: float,
+                    only_keys: Optional[Set[str]] = None
                     ) -> Tuple[List[SessionRead], List[Tuple[str, int]], int]:
     """The eligible sessions of one project, newest first, the sessions that read as
     finished by script alone (a digest that builds to None — an ``sdk``-only
@@ -498,10 +500,13 @@ def _select_project(w: Any, conf: Settings, directory: Path, resolved: Path, nam
             size = path.stat().st_size
         except OSError:
             continue
+        if only_keys is not None and f"{pkey}/{session}" not in only_keys:
+            continue                        # `eval --read`: exactly the sample's sessions
         raw_entry = cursor["sessions"].get(f"{pkey}/{session}")
         # a malformed (non-dict) cursor entry counts as no entry, never a traceback
         entry = raw_entry if isinstance(raw_entry, dict) else {}
-        if entry.get("read_at") is not None and size <= _int(entry.get("size")) \
+        if only_keys is None and entry.get("read_at") is not None \
+                and size <= _int(entry.get("size")) \
                 and not (conf.asks and entry.get("asks") is not True):
             # read before and has not grown — and, with the instruction pass on, read
             # WITH it: a session read by the older prompt is read once more
@@ -1273,6 +1278,23 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
     all_registry = registry
     if only:
         registry = [(n, p, names) for n, p, names in registry if n == only]
+    # `set-threads eval --read` names exactly the sessions to read again; every other
+    # session and project is left alone, and the ordinary eligibility test is waived
+    # for the named ones only.
+    only_keys = getattr(args, "only_sessions", None)
+    # `eval --read` stamps every cursor entry this run writes, so that eval can tell a
+    # session re-read now from one that only carries an earlier read's entry
+    run_token = getattr(args, "run_token", None)
+    if only_keys is not None:
+        wanted = {k.split("/", 1)[0] for k in only_keys}
+        registry = [(n, p, names) for n, p, names in registry
+                    if th.project_key(p) in wanted]
+    try:
+        sample_set = evalsample.sample_keys(
+            directory, [(n, p) for n, p, _names in all_registry]) if not dry else set()
+    except Exception as exc:                            # noqa: BLE001 - never the run
+        logger.warning("threads find: the sample could not be read (%s)", type(exc).__name__)
+        sample_set = set()
     try:
         lconf = links.link_settings(w.get)
     except Exception as exc:                            # noqa: BLE001 - never the run
@@ -1301,7 +1323,7 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
         project = _Project(pkey=pkey, name=name, names=all_names)
         try:
             project.plan, project.auto, project.unreadable = _select_project(
-                w, conf, directory, resolved, name, all_names, pkey, cursor, now)
+                w, conf, directory, resolved, name, all_names, pkey, cursor, now, only_keys)
         except transcripts.FactsUnreadable:
             logger.warning("threads find: the session store could not be read; "
                            "project skipped")
@@ -1381,6 +1403,8 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             sessions[session.key] = entry
         entry["misses"] = _int(entry.get("misses")) + 1
         entry["last_reason"] = reason
+        if run_token:
+            entry["miss_run"] = run_token
         b = bucket(session.pkey)
         b["unread"][reason] = b["unread"].get(reason, 0) + 1
         unread_total[reason] = unread_total.get(reason, 0) + 1
@@ -1398,6 +1422,8 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                                  "candidates": candidates, "misses": 0,
                                  "dropped": dropped, "asks": conf.asks,
                                  "person_cut": session.digest.person_cut}
+        if run_token:
+            sessions[session.key]["run"] = run_token
         bucket(session.pkey)["read"] += 1
         nonlocal read_total, cut_sessions
         read_total += 1
@@ -1474,6 +1500,7 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
         # counted per answer line, and added to the run's totals only once the batch
         # is stored: a batch that is left unread and read again must not count twice
         asks_now = {name: 0 for name in ASK_COUNTS}
+        finished_now: Dict[str, List[str]] = {}
         for sid, cands in candidates_by_session.items():
             for cand in cands:
                 if conf.asks and is_finished_line(cand):
@@ -1482,6 +1509,7 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                     if verdict == FINISHED:
                         asks_now["listed"] += 1
                         asks_now["finished"] += 1
+                        finished_now.setdefault(sid, []).append(_norm(str(cand.get("ask"))))
                         continue
                     if verdict != UNPROVEN:
                         asks_now["dropped"] += 1
@@ -1520,6 +1548,13 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             totals = asks_total.setdefault(kind, {name: 0 for name in ASK_COUNTS})
             for name in ASK_COUNTS:
                 totals[name] += asks_now[name]
+        # the sample's sessions keep their finished instructions (eval): nothing is
+        # kept for any other session, and the helper never raises
+        for session in batch:
+            if session.key in sample_set and (session.session in nones
+                                              or session.session in candidates_by_session):
+                evalsample.keep_finished(directory, session.key,
+                                         finished_now.get(session.session, []), now)
         stored_per_session: Dict[str, int] = {}
         for cand in admissible:
             stored_per_session[str(cand.get("session"))] = \
@@ -1548,6 +1583,8 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
             sessions[key] = {"size": _size, "read_at": now, "model": "none",
                              "candidates": 0, "misses": 0, "dropped": 0,
                              "asks": conf.asks}
+            if run_token:
+                sessions[key]["run"] = run_token
             bucket(project.pkey)["read"] += 1
             read_total += 1
     checkpoint()
@@ -1574,7 +1611,13 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
                           "longest": round(max(times))}
                    for kind, times in sorted(call_s.items())},
     }
-    cursor["last_run"] = last_run
+    if only_keys is not None:
+        # `eval --read` is not the night: the night's record stays what `status` shows.
+        # (The backfill and link passes above also ran over the named projects' other
+        # ledger records; they are idempotent script passes and may stay.)
+        cursor["last_eval_run"] = last_run
+    else:
+        cursor["last_run"] = last_run
     try:
         save_cursor(directory, cursor)
     except OSError as exc:

@@ -32,6 +32,7 @@ from ..fleet.engagement import EngagementStore, EngagementStoreUnreadable
 from ..fleet.mandate import MandateStore, MandateStoreUnreadable
 from ..fleet.relay_discord import unit_dir
 from ..project_registry import load_projects
+from . import evalsample
 from . import finder as tfinder
 from . import ledger as th
 from . import links as tlinks
@@ -1102,6 +1103,9 @@ the flow:
                                     words (typed or dictated), newest first
   set-threads list --about PROJECT[:CAPABILITY] [--json]
                                     what was asked about a project, grouped by its first link
+  set-threads eval [--links] [--read] [--json]
+                                    recall (or link quality) against the labelled sample in
+                                    <state dir>/eval/sample.json; --read reads its sessions again
   set-threads status                per project: counts per source, unreadable sources, last scan
   set-threads drop <id> --reason <text>
                                     close a thread with the owner's reason (never deleted)
@@ -1150,6 +1154,11 @@ def main(argv: Optional[List[str]] = None, w: Optional[World] = None) -> int:
                          help="what was asked about this project (or capability), from "
                               "every project's ledger, newest said first")
     listing.add_argument("--json", action="store_true", help="one JSON array")
+    ev = sub.add_parser("eval", help="measure recall (or --links quality) on the labelled sample")
+    ev.add_argument("--links", action="store_true", help="link quality instead of recall")
+    ev.add_argument("--read", action="store_true",
+                    help="read the sample's sessions again with the instruction pass first (calls a model)")
+    ev.add_argument("--json", action="store_true", help="one JSON object")
     sub.add_parser("status", help="counts per source, unreadable sources, last scan")
     dropping = sub.add_parser("drop", help="close a thread with a reason")
     dropping.add_argument("id", nargs="?", help="the thread id")
@@ -1173,6 +1182,8 @@ def main(argv: Optional[List[str]] = None, w: Optional[World] = None) -> int:
         return find(args, w)
     if args.cmd == "list":
         return list_threads(args, w)
+    if args.cmd == "eval":
+        return evalsample.run(args, w)
     if args.cmd == "status":
         return status(w)
     if args.cmd == "drop":

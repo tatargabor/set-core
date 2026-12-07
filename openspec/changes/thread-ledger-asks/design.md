@@ -143,8 +143,16 @@ returned line to a label when the label's words stand in the returned quote or t
 round. Without `--read` it uses the ledger and the last run's finished lines for those
 sessions, so measuring costs nothing; `--read` reads exactly the sample's sessions again.
 
-The finished lines of a run are kept for the sample's sessions only, as the instruction quote's
-hash and the state — enough to count, and nothing to read.
+The finished lines of a run are kept for the sample's sessions only, as the instruction's quote
+with the time it was kept. (First written as "the quote's hash"; changed while building: a hash
+cannot be matched to a label by its words, and the sample that sits beside it already holds the
+person's words for the same sessions.) A session with no such entry was read before it joined
+the sample and is reported as `not-kept`, in neither count, until `eval --read` reads it again.
+
+Matching is one to one and by word sequence: a returned instruction satisfies at most one label,
+punctuation and case are folded, and a label needs at least three words. The link figures keep
+every labelled instruction with a place in their group — also the ones the finder never
+returned — so a link share cannot look better because recall was worse.
 
 The sample is not in the repository because its words come from sessions of projects whose
 content must not be persisted here.

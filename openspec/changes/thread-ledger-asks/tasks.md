@@ -70,11 +70,14 @@
 
 ## 7. The sample and `eval`
 
-- [ ] 7.1 The sample file's shape and its reader in the machine's state directory; a missing or malformed file is reported, never read as empty [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
-- [ ] 7.2 `set-threads eval`: labelled, found, missed, returned but not labelled, per session and in all, apart for typed and dictated; from the ledger and the kept finished-line hashes; `--read` reads the sample's sessions again [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
-- [ ] 7.3 `set-threads eval --links`: first-link and among-three counts, apart for dictated and typed, with the not-searched count [REQ: link-quality-is-measured-before-a-technology-is-added]
-- [ ] 7.4 Tests with a fixture sample: one missed instruction, no sample, dictated and typed apart, a not-searched instruction [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
-- [ ] 7.5 `set-threads --help`, the capability guide row and the `threads.find.asks` / `threads.links.*` keys [REQ: the-persons-open-instructions-can-be-listed-apart]
+- [x] 7.1 The sample file's shape and its reader in the machine's state directory; a missing or malformed file is reported, never read as empty [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
+- [x] 7.2 `set-threads eval`: labelled, found, missed, returned but not labelled, per session and in all, apart for typed and dictated; from the ledger and the kept finished-line hashes; `--read` reads the sample's sessions again [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
+- [x] 7.3 `set-threads eval --links`: first-link and among-three counts, apart for dictated and typed, with the not-searched count [REQ: link-quality-is-measured-before-a-technology-is-added]
+- [x] 7.4 Tests with a fixture sample: one missed instruction, no sample, dictated and typed apart, a not-searched instruction [REQ: recall-is-measured-on-a-labelled-sample-kept-on-the-machine]
+  - Done 2026-12-07, written by a `sonnet` subagent from this change's spec and reviewed by a second `sonnet` read before the commit (0 critical, 7 warnings), all fixed. Most of them made the figure better than the truth: one returned quote satisfied several labels (now one to one, longest overlap first); the match was a raw substring test (now word sequences, punctuation folded, a label under three words is refused); the link share left the instructions the finder never returned out of its denominator (now a class of its own, `not-found`, inside it); `--read` printed an older read as a new one (now named as earlier, and a run that re-read nothing fails); a file of kept quotes that could not be read was replaced by an empty one (now moved aside). 33 tests in `tests/unit/test_threads_eval.py`; 545 pass in the nine thread test files; six of the fixes were broken one at a time by the subagent and the tests failed, restores checked with `cmp`.
+  - The sample is read from `eval/sample.json` under the ledger's state directory (a subdirectory, so the ledger listing never sees it). On the real state, with no sample yet, `set-threads eval` says the sample is missing and names where it is read from.
+  - A deviation from design D6, now written there: for the sample's sessions the finder keeps the quote of a finished instruction, not its hash — a hash cannot be matched to a label by its words. Each session's entry carries a marker of when it was kept, so a session read before it joined the sample is `not-kept` and in neither count.
+- [x] 7.5 `set-threads --help`, the capability guide row and the `threads.find.asks` / `threads.links.*` keys [REQ: the-persons-open-instructions-can-be-listed-apart]
 
 ## 8. The real figures
 
