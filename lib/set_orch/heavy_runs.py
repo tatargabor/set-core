@@ -787,10 +787,20 @@ def remote_dir(host: Host, project: str, root: Optional[str] = None) -> str:
 
 def ignored_list(root: str, run=subprocess.run) -> List[str]:
     res = run(["git", "-C", root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
-              capture_output=True, text=True, timeout=60)
+              capture_output=True, timeout=60)  # bytes: text mode would fold a name's CR LF into one
     if res.returncode != 0:
         raise TransportError("git could not list the ignored files")
-    return ["/" + p for p in res.stdout.split("\0") if p]
+    return [_exclude_pattern(os.fsdecode(p)) for p in os.fsencode(res.stdout).split(b"\0") if p]
+
+
+def _exclude_pattern(path: str) -> str:
+    """A file name as an rsync exclude line that matches THAT file. rsync reads each line as a
+    pattern, so an ignored `.env[prod]` excluded `.envp` and was itself copied to the host
+    (measured 2026-12-08). A backslash escapes only in a pattern that has a wildcard, so a plain
+    name stays as it is. A line break cannot be written in the list: `?` stands for it."""
+    if not any(c in path for c in "*?[\n\r"):
+        return "/" + path
+    return "/" + re.sub(r"([*?\[\\])", r"\\\1", path).replace("\n", "?").replace("\r", "?")
 
 
 def _home_path(path: str) -> str:
@@ -858,7 +868,8 @@ def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
     if made.returncode != 0:
         raise TransportError(f"could not create {rdir} on {host.name} (exit {made.returncode})")
     ssh_e = ["-e", "ssh " + " ".join(SSH_OPTS)]
-    with tempfile.NamedTemporaryFile("w", prefix="set-heavy-ignored-", suffix=".txt", delete=False) as fh:
+    with tempfile.NamedTemporaryFile("w", prefix="set-heavy-ignored-", suffix=".txt", delete=False,
+                                     encoding="utf-8", errors="surrogateescape") as fh:
         fh.write("\n".join(ignored_list(root, run=run)) + "\n")
         excludes = fh.name
     try:

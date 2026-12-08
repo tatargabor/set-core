@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import os
 import subprocess
 import tempfile
@@ -1778,3 +1779,23 @@ def test_the_gate_refusal_states_the_wait_a_blind_table_costs(tmp_path):
     assert "up to 600 s when no host can take it" in text
     other = hr.gate("npm test", get=cfg(), sat=lambda: "all 2 local slots are held")
     assert "up to" not in other
+
+
+@pytest.mark.skipif(not shutil.which("rsync"), reason="rsync not installed")
+def test_an_ignored_name_with_pattern_characters_is_not_copied(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    subprocess.run(["git", "init", "-q", str(src)], check=True)
+    (src / ".gitignore").write_text("secret*\n")
+    names = ["secret[prod]", "secret*", "secret?", "secret[a]\\b", "secret\\plain", "secret\nline",
+             "secret\rcr", "secret\r\ncrlf", "secret trailing ", "secret[open"]
+    for name in names:
+        (src / name).write_text("x")
+    (src / "secretdir[1]").mkdir()
+    (src / "secretdir[1]" / "k").write_text("x")
+    (src / "kept[1]").write_text("x")
+    excludes = tmp_path / "ex.txt"
+    excludes.write_text("\n".join(hr.ignored_list(str(src))) + "\n", newline="")
+    subprocess.run(["rsync", "-a", "--exclude=/.git", f"--exclude-from={excludes}", f"{src}/", f"{dst}/"],
+                   check=True)
+    assert sorted(p.name for p in dst.iterdir()) == [".gitignore", "kept[1]"]

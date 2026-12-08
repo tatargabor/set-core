@@ -68,6 +68,31 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-373 — the commit gate blocks the owner's own dictation in a private repository on env-marker, where the family rule is to commit it as it is
+- **state:** open, waiting for the owner's decision (it loosens a leak gate and changes `openspec/specs/env-leak-gate`).
+- **reported:** 2026-12-07 by a consumer project's session over the bus.
+- **measured:** by the reporter: 9 env-marker findings on a dictation saved under `docs/inputs/copilot/`, every remote private; not re-run here. Read in `bin/set-leakscan`: in staged mode only the public-only categories (the `inputs-dir` class among them) stop blocking for a private remote; env-marker still blocks.
+- **recommendation:** in a repository whose remotes are private, env-marker findings in a file of a private-material class (`private_path_kind` is not None) are reported and do not block. Secrets, and every file outside those classes, block as now. No path-specific exception.
+- **fixed when:** a test stages such a file with an env token in a private-remote repo and the commit passes, the same file blocks with a public remote, and a source file with the token still blocks.
+
+### B-372 — a heavy run's failure cannot be traced to a tree afterwards: the run ledger records no tree or host directory
+- **state:** open.
+- **reported:** 2026-12-07 by a consumer project's session: one lane's check came back with failing tests belonging to another lane's tree.
+- **measured:** `ledger.jsonl` entries carry `at, project, where, wait_s, run_s, exit` only. The reported cross-over itself is **not reproduced**: `tree_name()` gives every worktree and clone its own host directory, and the host lists them separately. What runs of different trees do share there is the network and `/tmp` (untested as the cause). The same report: screen tests time out when several full checks share the host, so one slot may be too little weight for a suite that starts several browsers (not measured, not built).
+- **fixed when:** a ledger entry names the tree and the host directory, so a reported failure can be matched to the run that produced it.
+
+### B-371 — a heavy run's sync copies ignored files that live inside a submodule or a nested repository
+- **state:** open.
+- **reported:** 2026-12-08 by the code review of B-370.
+- **measured:** a scratch repo with a submodule and a nested repo, each ignoring its own `.env`: `git ls-files --others --ignored --exclude-standard --directory` in the outer repo prints nothing, and that output is the whole exclude list of `sync()` (`lib/set_orch/heavy_runs.py`).
+- **fail direction:** open — a file the project ignores reaches the host.
+- **fixed when:** a test with both shapes ends with neither `.env` on the destination.
+
+### B-370 — a heavy run's sync copied an ignored file whose name holds a pattern character
+- **state:** fixed 2026-12-08 (this commit). A name with `* ? [` or a line break is escaped; the list is read as bytes, so CR LF in a name is not folded.
+- **reported:** 2026-12-07 by a consumer project's security review (code reading).
+- **measured:** `.env[prod]` ignored by `.env*`, then `rsync --exclude-from=<git's list>`: the file arrived. After the fix the real-rsync test in `tests/unit/test_heavy_runs.py` copies none of the ignored names (163 passed), and a push to the macOS host's `openrsync` agreed. The only affected names in registered trees on 2026-12-08 were tool-state `.set/` folders under a `[locale]` route.
+
 ### B-369 — `set-run-heavy` trusts its prepare mark without the prepared files being there: a copy that lost `node_modules` is never prepared again
 - **state:** open. The one affected copy was repaired by hand on 2026-12-08 (its mark removed, one prepare run).
 - **reported:** 2026-12-08 by a consumer worktree's session over the bus: an unattended lane blocked on `ERR_MODULE_NOT_FOUND` and a missing `tsc` on the host.
