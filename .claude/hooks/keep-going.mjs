@@ -16,7 +16,9 @@
  *   1. kill switch (.no-keepgoing / .no-keepgoing-<session8>)          → allow the stop
  *   2. background tasks running (their notification wakes the session) → allow;
  *      the standing `sac … wait` inbox watch does not count (B-294)
- *   3. the last message has a line `NEED INPUT:`, `ALL DONE:` or `WAITING ON:` → allow
+ *   3. the last message has a line `NEED INPUT:`, `ALL DONE:` or `WAITING ON:` → allow;
+ *      a `WAITING ON:` whose named fleet engagement (`e-` + 12 hex) or `pid N` is measured over
+ *      is pushed back once per human prompt (B-311; unmeasured fails open)
  *   4. context ≥ threshold:
  *        a fresh arm marker for this session (≤ 30 min)  → allow: the watcher clears it now
  *        otherwise → BLOCK: "write the handoff now"      (at most 3 times, then allow + log)
@@ -33,7 +35,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { readTokens, session8, markerFreshness, tailLines, DEFAULT_THRESHOLD } from "./clear-gate.mjs"
+import { readTokens, session8, markerFreshness, tailLines, isFleetWorker, DEFAULT_THRESHOLD } from "./clear-gate.mjs"
 
 // threshold: the clear-gate's own default (400k, owner decision 2026-11-23) — keep the two equal.
 // threshold: the gate's own constant, imported, so the two cannot drift apart (they did: consumer
@@ -44,7 +46,71 @@ export const DEFAULTS = { threshold: DEFAULT_THRESHOLD, max: 40, markerFreshMs: 
 // `WAITING ON:` line — a real external wait, not a reason to keep working. Without it here the
 // hook would block that stop and the parked session would be told to "continue with the next
 // step" of work nobody asked for.
-const STOP_MARK = /^[\s>*_`-]*(NEED INPUT|ALL DONE|WAITING ON)\s*:/im
+// WAITING ON is case-SENSITIVE (review 2026-11-29): prose like "Waiting on: the agent" ended
+// keep-going. It also never skips the handoff demand below.
+const STOP_MARK = /^[\s>*_`-]*([Nn][Ee][Ee][Dd] [Ii][Nn][Pp][Uu][Tt]|[Aa][Ll][Ll] [Dd][Oo][Nn][Ee]|WAITING ON)\s*:/m
+
+// B-311 (set-core register; measured 2026-12-05 in a consumer, ported from its vendored copy): a
+// `WAITING ON:` that names a fleet engagement id or a pid is checked before the stop goes through.
+// A seat reloaded by the warm-idle clear wrote "WAITING ON: <agent>'s answer to e-56c1183c9393" and
+// idled ~2 h, while the engagement had been `answered` for 1 h 50 min and the answer was already
+// read (so the unread inbox showed nothing). A wait that is over (engagement answered / failed /
+// withdrawn, pid gone) pushes the turn back ONCE per human prompt, naming where the answer is;
+// anything unmeasured (dashboard down, id unknown) lets the stop through: the check fails open.
+export const ENGAGEMENT_ID = /\be-[0-9a-f]{12}\b/g
+export const PID_REF = /\bpid[\s:=#]*(\d{2,7})\b/gi
+export const ENGAGEMENT_OVER = new Set(["answered", "failed", "withdrawn"])
+// The dashboard's answer is foreign text that lands in the block reason: only a closed state set and
+// plain names pass; any other row is unmeasured. And the call stays on this machine: a SET_WEB_URL
+// that is not loopback skips the check, and a redirect is an error, so a WAITING ON stop never
+// becomes egress.
+export const ENGAGEMENT_STATES = new Set(["resolving", "open", "held", "answered", "failed", "withdrawn"])
+export const PLAIN_NAME = /^[A-Za-z0-9._-]{1,64}$/
+export function loopbackBase(base) {
+  try { return ["127.0.0.1", "localhost", "[::1]", "::1"].includes(new URL(base).hostname) } catch { return false }
+}
+export function namedWaits(text) {
+  const t = text ?? ""
+  return {
+    engagements: [...new Set(t.match(ENGAGEMENT_ID) ?? [])].slice(0, 10),
+    pids: [...new Set([...t.matchAll(PID_REF)].map((m) => Number(m[1])))].slice(0, 10),
+  }
+}
+// The relation room between two projects, as the bus names it: `dm-<a>--<b>`, the two names sorted.
+export function relationRoom(asker, project) {
+  const a = String(asker ?? "").split("#")[0]
+  if (!a || !project) return null
+  return `dm-${[a, project].sort().join("--")}`
+}
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true } catch (e) { return e.code === "EPERM" }
+}
+/** Measures the waits a WAITING ON line names. Returns only measured rows; never throws. */
+export async function measureWaits(named, { fetchImpl = globalThis.fetch, alive = pidAlive, base = process.env.SET_WEB_URL || "http://127.0.0.1:7400", timeoutMs = 3000 } = {}) {
+  const out = []
+  for (const pid of named.pids ?? []) {
+    const up = alive(pid)
+    out.push({ what: `pid ${pid}`, over: !up, detail: up ? "still running" : "no longer running (checked with kill -0)" })
+  }
+  if (named.engagements?.length && typeof fetchImpl === "function" && loopbackBase(base)) {
+    try {
+      const res = await fetchImpl(`${String(base).replace(/\/+$/, "")}/api/fleet/engagements`, { signal: AbortSignal.timeout(timeoutMs), redirect: "error" })
+      const body = res?.ok ? await res.json() : null
+      const rows = Array.isArray(body?.engagements) ? body.engagements : []
+      for (const id of named.engagements) {
+        const row = rows.find((r) => r?.id === id)
+        // unknown id, or a row whose fields are not plain: unmeasured, never a push-back
+        if (!row || !ENGAGEMENT_STATES.has(row.state) || !PLAIN_NAME.test(String(row.project ?? ""))) continue
+        if (row.asker != null && !PLAIN_NAME.test(String(row.asker).split("#")[0])) continue
+        const room = relationRoom(row.asker, row.project)
+        out.push({ what: `engagement ${id}`, over: ENGAGEMENT_OVER.has(row.state),
+          detail: `${row.state} (fleet dashboard /api/fleet/engagements, project ${row.project})` +
+            (row.state === "answered" ? `; read it with \`set-fleet-ask --show ${id}\`` + (room ? ` or \`sac history ${room} 10\`` : "") : "") })
+      }
+    } catch { /* dashboard down or slow: unmeasured, the stop goes through */ }
+  }
+  return out
+}
 
 // B-294 (set-core register, measured 2026-12-01): a bus-enrolled session runs the inbox watch
 // (`sac … wait --once`, armed by the SessionStart hook) for its whole life. It wakes the session
@@ -92,7 +158,7 @@ function readState(path) { try { return JSON.parse(readFileSync(path, "utf8")) }
  * The Stop decision as a pure function of what the hook can see — the tests drive this directly.
  * Returns { block: boolean, reason?: string, why: string, state }.
  */
-export function decideStop({ message, backgroundTasks = [], tokens, markerAgeMs, markerFresh, killed, human, state = {}, opts = {}, autoClear = true }) {
+export function decideStop({ message, backgroundTasks = [], tokens, markerAgeMs, markerFresh, killed, human, state = {}, opts = {}, autoClear = true, waits = [] }) {
   const o = { ...DEFAULTS, ...opts }
   // `?? null` on both sides so an empty state and "no human prompt found" compare equal; the
   // stored state carries `human` forward, so a budget with no human prompt still runs out (tested).
@@ -101,7 +167,26 @@ export function decideStop({ message, backgroundTasks = [], tokens, markerAgeMs,
   const own = ownBackgroundWork(backgroundTasks)
   if (own.length) return { block: false, why: `${own.length} background task(s) running — their notification wakes the session`, state: st }
   const mark = STOP_MARK.exec(message ?? "")
-  if (mark) return { block: false, why: `the message says ${mark[1].toUpperCase()}`, state: st }
+  if (mark) {
+    // B-311: a WAITING ON whose named wait is measured over is pushed back once per human prompt.
+    const waiting = /WAITING ON/i.test(mark[1]) && !/^[\s>*_`-]*NEED INPUT\s*:/im.test(message ?? "")
+    const over = waiting && !st.waitPushed ? (waits ?? []).filter((w) => w?.over) : []
+    if (over.length) {
+      st.waitPushed = true
+      const still = (waits ?? []).filter((w) => w && !w.over)
+      return {
+        block: true, state: st, why: `WAITING ON names a wait that is over (${over.map((w) => w.what).join(", ")}) — pushed back once`,
+        reason: `[keep-going] Your WAITING ON names a wait that is already over: ${over.map((w) => `${w.what} is ${w.detail}`).join("; ")}. ` +
+          (still.length ? `Still open: ${still.map((w) => `${w.what} (${w.detail})`).join("; ")}. ` : "") +
+          "Read the answer, fold it into the work (and the handoff), and go on with the next step. " +
+          "A wait is declared only after a command in this turn showed it still open; name that command. " +
+          "If the wait really is still open, end again with `WAITING ON:` (this is asked once).",
+      }
+    }
+    const unarmedOverLimit = waiting && autoClear && tokens != null && tokens >= o.threshold &&
+      !(markerFresh ?? (markerAgeMs != null && markerAgeMs <= o.markerFreshMs))
+    if (!unarmedOverLimit) return { block: false, why: `the message says ${mark[1].toUpperCase()}`, state: st }
+  }
   // The handoff demand exists for the auto-clear watcher to act on. Without one, it would keep a
   // session writing handoffs nobody clears (consumer review 2026-11-08, M5), so only the continue rule runs.
   if (autoClear && tokens != null && tokens >= o.threshold) {
@@ -149,6 +234,10 @@ export const HEARTBEAT_MAX_MS = 10 * 60_000
 export function heartbeatFresh(dir, now = Date.now()) {
   try { return now - statSync(join(dir, ".watcher-alive")).mtimeMs <= HEARTBEAT_MAX_MS } catch { return false }
 }
+/** The watcher's --interactive-threshold, read from its heartbeat; null when it set none. */
+export function heartbeatInteractive(dir) {
+  try { return Number(/interactive-threshold=(\d+)/.exec(readFileSync(join(dir, ".watcher-alive"), "utf8"))?.[1]) || null } catch { return null }
+}
 function handoffDir(ev) { return join(projectDir(ev), ".set", "handoff") }
 
 function context(ev) {
@@ -176,7 +265,9 @@ function context(ev) {
     if (cmd.startsWith("claude ")) excludedResume = cmd
   } catch { /* not excluded */ }
   const excluded = existsSync(excludedPath) ? excludedPath : null
-  return { dir, s8, lines, tokens: tok.tokens, markerAgeMs, markerFresh, killed, autoClear, excluded, excludedResume, statePath: join(dir, `.keepgoing-${s8}.json`) }
+  const interactive = heartbeatInteractive(dir)
+  const threshold = interactive && !isFleetWorker(ev.transcript_path) ? interactive : null
+  return { dir, s8, lines, threshold, tokens: tok.tokens, markerAgeMs, markerFresh, killed, autoClear, excluded, excludedResume, statePath: join(dir, `.keepgoing-${s8}.json`) }
 }
 
 function log(dir, line) {
@@ -201,6 +292,7 @@ async function main(argv) {
     return 0
   }
   const c = context(ev)
+  if (c.threshold) opts.threshold = c.threshold // the watcher's number for this session's class
 
   if (mode === "post") {
     // The exclusion notice FIRST, whatever the context size: the watcher will never act on this
@@ -234,13 +326,19 @@ async function main(argv) {
 
   if (mode !== "stop") return 0
   const message = ev.last_assistant_message ?? lastAssistantText(c.lines)
+  // B-311: measure the waits a WAITING ON names (fails open; at most one 3 s dashboard call).
+  // Only when the decision can use it: no kill switch, and not already pushed back for this human prompt.
+  const wm = STOP_MARK.exec(message ?? "")
+  const pre = readState(c.statePath)
+  const pushed = pre.waitPushed && (pre.human ?? null) === (lastHumanPrompt(c.lines) ?? null)
+  const waits = wm && /WAITING ON/i.test(wm[1]) && !c.killed && !pushed ? await measureWaits(namedWaits((message ?? "").slice(wm.index))) : []
   // An excluded session never gets a clear: the watcher skips it by the start filter, so "the
   // handoff is armed — waiting for the auto-clear" would wait for ever. The exclusion acts like
   // no watcher here (the post hook already early-returns on it).
   const d = decideStop({
     message, backgroundTasks: Array.isArray(ev.background_tasks) ? ev.background_tasks : [],
     tokens: c.tokens, markerAgeMs: c.markerAgeMs, markerFresh: c.markerFresh, killed: c.killed, human: lastHumanPrompt(c.lines),
-    state: readState(c.statePath), opts, autoClear: !c.excluded && c.autoClear,
+    state: readState(c.statePath), opts, autoClear: !c.excluded && c.autoClear, waits,
   })
   if (d.block) {
     // The budget lives in the state file. If it cannot be written, every Stop starts at 1/40 again,

@@ -65,6 +65,11 @@
 #     [--background-work-blocks true|false] [--started-after ISO] [--gate PATH] [--dry-run]
 #     [--auto-continue PROMPT] [--continue-delay SEC] [--continue-wait SEC] [--autopilot]
 #     [--compact-on-background true|false] [--compact-threshold N] [--log-max-kb KB] [--helper-timeout SEC]
+#     [--interactive-threshold N]
+#
+#   --interactive-threshold N   the size trigger of every session that is NOT a fleet worker (owner
+#                 threads, desks); --threshold stays the workers'. Off when omitted. keep-going reads it
+#                 from the watcher's heartbeat, so the two use the same number.
 #
 #   --started-after ISO|wired   drop sessions whose process started before this moment. Omitted:
 #                 no filter (the default since 2026-11-24, see above). `wired` = the tree's wiring
@@ -85,8 +90,8 @@
 #                 waited out (no Escape for a nudge).
 #
 #   --idle-minutes M / --idle-floor N / --armed-idle-floor P   the WARM-IDLE trigger (change
-#                 warm-idle-rotation), defaults 48, 200000 and 200000 in the gate, 0 disables.
-#                 A session with a FRESH handoff is judged against P, not N: its handoff cost is
+#                 warm-idle-rotation), defaults 48, 200000 and 250000 (capped at N) in the gate, 0 disables.
+#                 A session with a FRESH handoff is judged against the lower of P and N: its handoff cost is
 #                 already paid, so a raised N (pricing the ask) must not hold its clear (B-270).
 #                 The runtime compacts an idle 200k+ session by itself at
 #                 ~53.8 min after its last request, a race no size threshold can win. A session idle for M
@@ -124,7 +129,7 @@ ARM_NUDGE="true"; NUDGE_RATIO=""; IDLE_MINUTES=""; IDLE_FLOOR=""; ARMED_IDLE_FLO
 WARM_MISSED=" "   # sessions whose missed warm window was logged (a string set: macOS bash 3.2 has no -A)
 DIR=""; INTERVAL=60; THRESHOLD=""; FRESHNESS=""; BG="false"; AFTER=""; AFTER_GIVEN=0; STAMP_MODE=0; WIRED_MS=""; GATE=""; DRY=0; LOG_MAX_KB=""
 HELPER_TIMEOUT=30
-CONTINUE_PROMPT=""; CONTINUE_DELAY=20; CONTINUE_WAIT=120; AUTOPILOT=0; COMPACT_BG="false"; COMPACT_THRESHOLD=""
+CONTINUE_PROMPT=""; CONTINUE_DELAY=20; CONTINUE_WAIT=120; AUTOPILOT=0; COMPACT_BG="false"; COMPACT_THRESHOLD=""; INTERACTIVE=""
 COMPACT_CONTINUE="Continue after an automatic /compact (compact-on-background): your background agents are still running and will notify you. Re-read your own handoff file in full, then continue its CURRENT next step - a later UPDATE section supersedes earlier next steps, and a step marked done is never redone. Write a fresh handoff before the context fills again."
 DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): read the reloaded handoff file in full - it is THIS session's own thread. Continue with its CURRENT next step - a later UPDATE section supersedes the original next-steps list, and a step marked done is never redone. A project-level goal or plan file is context, not a work queue: never take over a step or lane another session owns. A wait the handoff records is a lead, not a fact: before re-arming it, check in THIS turn that it is still open (a fleet engagement with set-fleet-ask --show <id>, a bus answer in the room's history - an answer read before the clear no longer shows as unread -, a pid with ps -p); a background task the cleared session started never notifies this one, so read its output or re-run it. Stop and wait only at a decision that the thread's recorded human direction does not already answer - ask it on its own line starting with NEED INPUT: so the keep-going hook lets the stop through."
 # After a WARM-IDLE clear the session was not working: its turn had ended in a wait. Continuing
@@ -143,6 +148,7 @@ while [ $# -gt 0 ]; do
     --dir) DIR="$2"; shift 2;;
     --interval) INTERVAL="$2"; shift 2;;
     --threshold) THRESHOLD="$2"; shift 2;;
+    --interactive-threshold) INTERACTIVE="$2"; shift 2;;
     --freshness) FRESHNESS="$2"; shift 2;;
     --background-work-blocks) BG="$2"; shift 2;;
     --started-after) if [ "$2" = "wired" ]; then STAMP_MODE=1; else AFTER="$2"; AFTER_GIVEN=1; fi; shift 2;;
@@ -944,7 +950,7 @@ is_descendant() {
 if [ "$AFTER_GIVEN" = "1" ]; then AFTER_LABEL="$AFTER"
 elif [ "$STAMP_MODE" = "1" ]; then AFTER_LABEL="wired${WIRED_MS:+ $(ms_to_iso "$WIRED_MS")}"
 else AFTER_LABEL="any"; fi
-log "watcher started dir=$DIR interval=${INTERVAL}s threshold=${THRESHOLD:-default} bg-blocks=$BG started-after=$AFTER_LABEL dry-run=$DRY auto-continue=$([ -n "$CONTINUE_PROMPT" ] && echo on || echo off) autopilot=$([ "$AUTOPILOT" = "1" ] && echo on || echo off) compact-on-background=$([ "$COMPACT_BG" = "true" ] && echo "on (≥ ${COMPACT_THRESHOLD:-default})" || echo off) arm-nudge=$([ "$ARM_NUDGE" = "true" ] && echo "on (ratio ${NUDGE_RATIO:-default})" || echo off) warm-idle=$([ "${IDLE_MINUTES:-48}" = "0" ] || [ "${IDLE_FLOOR:-200000}" = "0" ] && echo off || echo "on (${IDLE_MINUTES:-48} min, floor ${IDLE_FLOOR:-200000}, armed floor ${ARMED_IDLE_FLOOR:-200000})") helper-timeout=$([ "$HELPER_TIMEOUT" = "0" ] && echo "OFF (unbounded)" || echo "${HELPER_TIMEOUT}s via ${TIMEOUT_BIN:-watchdog}")"
+log "watcher started dir=$DIR interval=${INTERVAL}s threshold=${THRESHOLD:-default}${INTERACTIVE:+ interactive-threshold=$INTERACTIVE} bg-blocks=$BG started-after=$AFTER_LABEL dry-run=$DRY auto-continue=$([ -n "$CONTINUE_PROMPT" ] && echo on || echo off) autopilot=$([ "$AUTOPILOT" = "1" ] && echo on || echo off) compact-on-background=$([ "$COMPACT_BG" = "true" ] && echo "on (≥ ${COMPACT_THRESHOLD:-default})" || echo off) arm-nudge=$([ "$ARM_NUDGE" = "true" ] && echo "on (ratio ${NUDGE_RATIO:-default})" || echo off) warm-idle=$([ "${IDLE_MINUTES:-48}" = "0" ] || [ "${IDLE_FLOOR:-200000}" = "0" ] && echo off || echo "on (${IDLE_MINUTES:-48} min, floor ${IDLE_FLOOR:-200000}, armed floor ${ARMED_IDLE_FLOOR:-250000}, never above floor)") helper-timeout=$([ "$HELPER_TIMEOUT" = "0" ] && echo "OFF (unbounded)" || echo "${HELPER_TIMEOUT}s via ${TIMEOUT_BIN:-watchdog}")"
 # Heartbeat, every pass, in every watched tree that has a handoff dir (the main tree always). keep-going
 # reads it to know a watcher acts on its handoff demand when no per-repo watcher file exists. Only the
 # mtime counts; the body names who wrote it.
@@ -952,7 +958,7 @@ heartbeat() {
   local t
   mkdir -p "$DIR/.set/handoff" 2>/dev/null
   while IFS= read -r t; do
-    [ -d "$t/.set/handoff" ] && printf '%s %ss %s\n' "$$" "$INTERVAL" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t/.set/handoff/.watcher-alive" 2>/dev/null
+    [ -d "$t/.set/handoff" ] && printf '%s %ss %s%s\n' "$$" "$INTERVAL" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${INTERACTIVE:+ interactive-threshold=$INTERACTIVE}" > "$t/.set/handoff/.watcher-alive" 2>/dev/null
   done <<< "$WORKTREES"
   return 0
 }
@@ -998,6 +1004,7 @@ while :; do
     transcript="$HOME/.claude/projects/$slug/$sid.jsonl"
     gate_args=(--session "$sid" --transcript "$transcript" --dir "$tree/.set/handoff" --json --background-work-blocks "$BG")
     [ -n "$THRESHOLD" ] && gate_args+=(--threshold "$THRESHOLD")
+    [ -n "$INTERACTIVE" ] && gate_args+=(--interactive-threshold "$INTERACTIVE")
     [ -n "$FRESHNESS" ] && gate_args+=(--freshness "$FRESHNESS")
     [ "$COMPACT_BG" = "true" ] && gate_args+=(--compact-on-background true)
     [ -n "$COMPACT_THRESHOLD" ] && gate_args+=(--compact-threshold "$COMPACT_THRESHOLD")

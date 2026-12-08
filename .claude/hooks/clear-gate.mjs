@@ -72,7 +72,7 @@
  *                   · its turn has ended;
  *                   · it is at ≥ --idle-floor tokens (default 200 000, the runtime's own floor) — or,
  *                     when its marker is FRESH (the handoff is already written and paid for), at
- *                     ≥ --armed-idle-floor tokens (default 200 000; 0 falls back to --idle-floor);
+ *                     ≥ min(--armed-idle-floor, --idle-floor) (default 250 000; 0 falls back to --idle-floor);
  *                   · it is not opted out;
  *                   · either it has been idle for ≥ --idle-minutes (default 48) but < 54, or it
  *                     answered a warm-idle nudge (its marker is newer than the record).
@@ -88,7 +88,7 @@
  *                   cannot disable the watcher, a marker file can.
  *
  * Usage:
- *   node clear-gate.mjs [--session <id>] [--threshold N] [--freshness SEC]
+ *   node clear-gate.mjs [--session <id>] [--threshold N] [--interactive-threshold N] [--freshness SEC]
  *        [--dir <handoffDir>] [--transcript <path>] [--tokens-file <path>] [--json] [--dry-run]
  *        [--compact-on-background true|false] [--compact-threshold N]
  *        [--request-ttl SEC] [--request-window SEC] [--nudge-ratio R]
@@ -217,7 +217,10 @@ export const DEFAULT_IDLE_FLOOR = 200_000
 // ×2 ≈ 534k) where a clear + idle-continue costs about 2 × (baseline + handoff) ≈ 160k. The armed
 // path keeps its own floor — the runtime's own idle-compaction floor, under which even a cleared
 // session is not worth reloading. 0 or absent falls back to --idle-floor, so old callers are safe.
-export const DEFAULT_ARMED_IDLE_FLOOR = 200_000
+// 250k since 2026-12-08 (set-core's replay of 24 h of sessions, 2026-12-06: an idle-triggered reset
+// does not pay below 250k). It only ever LOWERS --idle-floor: a floor set under it is never raised, so
+// an armed session cannot need a bigger context than an unarmed one.
+export const DEFAULT_ARMED_IDLE_FLOOR = 250_000
 export const IDLE_STOP_MINUTES = 54
 // The nudge record's trigger word: a handoff written after a warm-idle nudge is cleared at once,
 // not another 48 minutes later (the nudge's own turn restarts the idle clock).
@@ -243,6 +246,21 @@ export function idleCompactionSetting({ projectDir, home = process.env.HOME ?? "
     if (typeof v === "boolean") { on = v; source = f }
   }
   return { on, source }
+}
+
+/**
+ * Was this session started by the fleet as a WORKER? Its SessionStart context carries the mandate,
+ * "Mandate: m-<id> (kind: work)". Only the head's attachment records count, so a file or a bus message
+ * quoting a mandate later on does not. Owner threads and desks (`kind: desk`) are not workers.
+ */
+export function isFleetWorker(path, bytes = 512 << 10) {
+  let fd
+  try {
+    fd = openSync(path, "r")
+    const buf = Buffer.alloc(bytes)
+    const lines = buf.subarray(0, readSync(fd, buf, 0, bytes, 0)).toString("utf8").split("\n").slice(0, 40)
+    return lines.some((l) => l.includes('"type":"attachment"') && /Mandate: m-[0-9a-f]+ \(kind: work\)/.test(l))
+  } catch { return false } finally { if (fd != null) closeSync(fd) }
 }
 
 export function session8(sessionId) {
@@ -433,7 +451,7 @@ export function warmIdleVerdict({ minutesOpt, floor, armedFloor, tokens, turnIdl
   // handoff is written, its cost is paid, so the clear does not have to wait for the bigger
   // --idle-floor that prices the nudge ask. 0 or missing armedFloor falls back to --idle-floor.
   const armed = markerMtime != null
-  const effFloor = armed && armedFloor > 0 ? armedFloor : floor
+  const effFloor = armed && armedFloor > 0 ? Math.min(armedFloor, floor) : floor
   const base = { due: false, minutes: null, floor: effFloor, late: false }
   if (!(minutesOpt > 0) || !(floor > 0)) return { ...base, reason: "off" }
   const minutes = lastAt == null ? null : Math.round(((now - lastAt) / 60_000) * 10) / 10
@@ -520,7 +538,12 @@ function markerHandoffBody(dir, markerPath) {
 }
 
 export function evaluate(opts = {}) {
-  const threshold = Number(opts.threshold ?? DEFAULT_THRESHOLD)
+  // Per-class size trigger (set-core replay 2026-12-06), off unless asked: --interactive-threshold
+  // applies to every session that is not a fleet worker; --threshold stays the workers' number.
+  const interactive = Number(opts.interactiveThreshold ?? 0)
+  const threshold = interactive > 0 && !isFleetWorker(opts.transcriptPath)
+    ? interactive
+    : Number(opts.threshold ?? DEFAULT_THRESHOLD)
   const freshnessSec = Number(opts.freshnessSec ?? DEFAULT_FRESHNESS_SEC)
   const dir = resolve(opts.dir ?? ".set/handoff")
   const sessionId = opts.sessionId ?? ""
@@ -693,6 +716,7 @@ function main(argv) {
     if (a === "--json" || a === "--dry-run") o.json = a === "--json"
     else if (a === "--session") o.sessionId = argv[++i]
     else if (a === "--threshold") o.threshold = argv[++i]
+    else if (a === "--interactive-threshold") o.interactiveThreshold = argv[++i]
     else if (a === "--freshness") o.freshnessSec = argv[++i]
     else if (a === "--dir") o.dir = argv[++i]
     else if (a === "--transcript") o.transcriptPath = argv[++i]
