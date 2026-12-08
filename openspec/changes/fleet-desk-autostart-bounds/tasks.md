@@ -11,7 +11,7 @@
 
 - [x] 2.1 `fleet_desk_autostart bounded`, the dashboard service restarted, the first takeover round read: no start
 - [x] 2.2 After a working day: desk starts per hour from the agent owner's log never above the cap; no start with an `unclaimed for` line
-  - Measured 2026-12-08 20:10 from the mandate store (`fleet-mandates.json`: `kind == desk`, `source == start`, `declared_at` since 2026-12-07 20:00): 15 desk starts in 24 hours; the most in any rolling 60 minutes is 3 for the projects the cap counts (from 11:30:42), 4 with the one exempt project. Cap 3 (default), mode `bounded`. In the dashboard service's journal: 0 `unclaimed for` lines, 0 `autostart-cap`, 0 `autostart-off`.
+  - Measured 2026-12-08 19:52 from the mandate store (`fleet-mandates.json`: `kind == desk`, `source == start`, `declared_at` since 2026-12-07 20:00): 15 desk starts in 24 hours; the most in any rolling 60 minutes is 3 for the projects the cap counts (from 11:30:42), 4 with the one exempt project. Cap 3 (default), mode `bounded`. In the dashboard service's journal: 0 `unclaimed for` lines, 0 `autostart-cap`, 0 `autostart-off`.
   - Limits of the measurement: the start line is written by the dashboard service, not by the agent owner, and its journal begins at that service's restart at 12:19 on 2026-12-08, so the three zero counts cover 7.5 of the 24 hours (5 of the 15 starts). A refusal leaves no mandate, so the store cannot show one for the earlier hours.
 
 ## 3. What agents are told
