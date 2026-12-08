@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-375 — `set-threads` is in `bin/` and in the capability guide but not in `install.sh`, so it is not on PATH and its own `setup` timers cannot be installed from a normal shell
+- **state:** open. Same family as B-322/B-374, but one step earlier: the command was never added to `install.sh`'s `scripts=(…)` list, so even a fresh `install.sh` run leaves it unlinked. `set-glm-review` had the same defect and was fixed while archiving `glm-commit-reviewer` (2026-12-08).
+- **reported:** 2026-12-08 by this session, while verifying the six finished changes before archiving them.
+- **measured:** `for f in bin/set-*; do grep -qw "$(basename $f)" install.sh || echo …; done` lists `set-threads` (and `set-glm-review` before its fix) as absent from `install.sh` and absent from `~/.local/bin`; `command -v set-threads` returns nothing; `.claude/rules/capability-guide.md` advertises `set-threads scan/list/find/setup/eval` by bare name. The same scan also lists `set-cleanup`, `set-compare`, `set-context-report`, `set-fleet-roster`, `set-harvest`, `set-recovery`, `set-restart-services`, `set-router`, `set-sentinel-*`, `set-supervisor` — those belong to the retired engine or are run by path, and were NOT judged here.
+- **fail direction:** quiet: a person or agent following the capability guide gets `command not found`, and nothing ever re-checks that a command the guide names is installable.
+- **fix direction:** add `set-threads` to `install.sh`'s list (and link it); a doctor or unit check that every command named in `capability-guide.md`'s table is in `install.sh` would close the class.
+- **fixed when:** `command -v set-threads` resolves after `install.sh`, and the check above lists no command that the capability guide names.
+
 ### B-374 — B-322 again: six commands added on 2026-12-06 were never linked into `~/.local/bin`, so in every consumer tree the rule-refresh and read-run hooks were silently skipped
 - **state:** machine fixed 2026-12-07 13:1x by linking the six exactly as `install_scripts` does (`ln -sf <checkout>/bin/<name> ~/.local/bin/<name>`); `set-doctor --offline` → `install/commands` is `warn` (the 4 pip console scripts of B-229), not `fail`. **The structural hole B-322 left open for consumers is still open**, and this is its second instance in two days.
 - **reported:** 2026-12-07 by set-watchdog (finding `877dcf55a8c2a5b7`, doctor-delta `install/commands` fail — the same fingerprint as B-322).

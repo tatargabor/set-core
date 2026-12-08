@@ -79,7 +79,7 @@ Before the decision, the decider SHALL run the project knowledge-base search (`s
 - **THEN** the question is forwarded unchanged and no answer is written
 
 ### Requirement: A standing delegation is decided on, not waited for
-When the machine names the operator's standing decisions (`auto_answer.standing`, `path#heading` entries), the decider SHALL put each named section into the prompt verbatim and SHALL instruct the model that a question the delegation covers is decided by choosing the option that moves the work forward — the agent's own recommended option unless a citable source contradicts it — with tier `decided` and a decision reference quoting the standing decision. The model SHALL still abstain on what the standing decision reserves, on matters of strategy or taste (a release version, a public statement, money, people), and when the options conflict with something the operator said. Each abstention SHALL be logged with the model's one-line reason.
+When the machine names the operator's standing decisions (`auto_answer.standing`, `path#heading` entries), the decider SHALL put each named section into the prompt verbatim and SHALL instruct the model that a question the delegation covers is decided by choosing the option that moves the work forward — the agent's own recommended option unless a citable source contradicts it — with tier `decided` and a decision reference quoting the standing decision. The decider SHALL also put the asking project's taught rules (`.claude/rules/auto-answer-taught.md` in its main checkout, and in the call's own tree when that differs) into the prompt verbatim, labelled as rules the operator taught for that project. A question a taught rule covers SHALL be answered with the rule's answer when the rule's stated condition holds, with tier `decided` and a decision reference quoting the rule; when the condition cannot be confirmed from the session or the sources, the model SHALL abstain and say which condition is open. The model SHALL still abstain on what the standing decision reserves, on matters of strategy or taste (a release version, a public statement, money, people), and when the options conflict with something the operator said. Each abstention SHALL be logged with the model's one-line reason.
 
 #### Scenario: An in-project step under a delegation
 - **WHEN** a finished turn suggests running the project's tests and the standing decision says in-project testing never waits
@@ -89,6 +89,10 @@ When the machine names the operator's standing decisions (`auto_answer.standing`
 - **WHEN** a continuation's suggestions only re-check finished work and the model answers `done`
 - **THEN** nothing is posted to the channel, the call is released so the session stays idle, and the log records the outcome `closed`
 
+#### Scenario: A taught rule covers the question
+- **WHEN** the project's taught rules hold "commit to the feature branch: yes, always" and an agent asks whether to commit there
+- **THEN** the decider proposes "yes" with tier `decided`, quoting the taught rule
+
 ### Requirement: A headless run is not continued
 The continuation relay SHALL NOT ask "what next?" for a session started headless (`claude -p`), recognised by the runtime's `CLAUDE_CODE_ENTRYPOINT` being set to anything other than `cli`: such a run exits when its turn ends, so there is no session to continue.
 
@@ -97,7 +101,7 @@ The continuation relay SHALL NOT ask "what next?" for a session started headless
 - **THEN** no continuation is posted and no waiting record is written
 
 ### Requirement: Outward and irreversible steps are never answered automatically
-The decider SHALL NOT write an answer when the blocking point is a permission prompt, or when either check marks the step as outward or irreversible: a deterministic pattern check over the chosen answer — and over the question too when the answer is consent ("yes", "mehet", or three words or fewer), so the act the question names is checked — (covering at least publishing or pushing, deploying, production, sending a message or email, deleting, paying, and credentials, plus `auto_answer.never_patterns`), or the model's own flag. Options that were not chosen SHALL NOT exclude; a mention in the question preceded by a negator ("nothing is pushed") SHALL NOT exclude; a noun of the act inside a read-only answer ("check whether the deletion finished") SHALL NOT exclude; an act the answer reserves for the operator in the same clause, joined to "ask me" or "kérdezz meg" by filler words only ("run the tests; ask me before you publish") SHALL NOT exclude; a noun that only names a message ("üzenet") SHALL NOT exclude as sending. In the question, a sentence that reports finished work (it says done, ready, passed, merged, already — "kész", "megvan", "zöld", "PASS") SHALL NOT exclude, unless the act in it is one the speaker still means to do (a first-person, subjunctive or imperative verb: "kész, elküldöm a vevőnek") or the sentence itself asks ("?"); and pictures, renders or results the agent sends back to the operator ("és küldöm a képeket", "I'll send you the renders") with no other recipient in the clause SHALL NOT exclude as sending. A Hungarian verbal prefix SHALL NOT hide an act: "elküldöm", "kiküldjem", "kitörlöm" are sending and deleting. Any other verb of the act in the answer always excludes, and no general negation check is applied to the answer ("No, publish it now" excludes). A machine MAY list exclusion families its operator does not want to be asked about in `auto_answer.allow_families` (only `push` is separable this way; a force-push belongs to deleting and is never allowed by it); the model is told so, and its own flag still excludes. In those cases the question SHALL be forwarded with the decider's recommendation, its tier and its source attached, and SHALL wait for a human answer.
+The decider SHALL NOT write an answer when the blocking point is a permission prompt, or when either check marks the step as outward or irreversible: a deterministic pattern check over the chosen answer — and over the question too when the answer is consent ("yes", "mehet", or three words or fewer), so the act the question names is checked — (covering at least publishing or pushing, deploying, production, sending a message or email, deleting, paying, and credentials, plus `auto_answer.never_patterns`), or the model's own flag. Options that were not chosen SHALL NOT exclude; a mention in the question preceded by a negator ("nothing is pushed") SHALL NOT exclude; a noun of the act inside a read-only answer ("check whether the deletion finished") SHALL NOT exclude; an act the answer reserves for the operator in the same clause, joined to "ask me" or "kérdezz meg" by filler words only ("run the tests; ask me before you publish") SHALL NOT exclude; a noun that only names a message ("üzenet") SHALL NOT exclude as sending. In the question, a sentence that reports finished work (it says done, ready, passed, merged, already — "kész", "megvan", "zöld", "PASS") SHALL NOT exclude, unless the act in it is one the speaker still means to do (a first-person, subjunctive or imperative verb: "kész, elküldöm a vevőnek") or the sentence itself asks ("?"); and pictures, renders or results the agent sends back to the operator ("és küldöm a képeket", "I'll send you the renders") with no other recipient in the clause SHALL NOT exclude as sending. A Hungarian verbal prefix SHALL NOT hide an act: "elküldöm", "kiküldjem", "kitörlöm" are sending and deleting. Any other verb of the act in the answer always excludes, and no general negation check is applied to the answer ("No, publish it now" excludes). A machine MAY list exclusion families its operator does not want to be asked about in `auto_answer.allow_families` (only `push` is separable this way; a force-push belongs to deleting and is never allowed by it); the model is told so, and its own flag still excludes. One exception, decided by the owner on 2026-11-24 (*„Mindig mehet"*): an answer whose checked references include a decision quote from the project's taught-rules file SHALL NOT be excluded by the pattern check nor by the model's flag. A taught rule is the operator's own answer given in advance. A permission prompt SHALL stay excluded whatever a rule says. In those cases the question SHALL be forwarded with the decider's recommendation, its tier and its source attached, and SHALL wait for a human answer.
 
 #### Scenario: The agent asks whether to push
 - **WHEN** an agent asks "may I push the 11 commits?" and the record shows the operator approved pushes before
@@ -131,6 +135,14 @@ The decider SHALL NOT write an answer when the blocking point is a permission pr
 #### Scenario: A verbal prefix does not hide the act
 - **WHEN** the question asks "A tervezet kész, elküldöm a vevőnek. Mehet?" and the decider chooses «Mehet»
 - **THEN** the answer is excluded as sending
+
+#### Scenario: A taught rule approves an outward step
+- **WHEN** the project's taught rules say a site may go live once its design change is verified, an agent asks whether to put it live and says the change is verified, and the decider answers "yes" quoting the rule
+- **THEN** the answer is allowed and proposed for writing, although "live" and "production" are outward words
+
+#### Scenario: A rule does not open a permission prompt
+- **WHEN** a permission prompt waits and a taught rule seems to cover it
+- **THEN** the prompt is still excluded and forwarded to the operator
 
 ### Requirement: An automatic answer is proposed before it is written, and a human answer wins
 When the decider has an allowed choice — tier `decided` or `found`, or tier `likely` with a confidence at or above `auto_answer.likely_min` — it SHALL forward the question with the proposed answer, its tier, its source and the time it will be written, and SHALL write the answer only after `auto_answer.window_s` seconds, and only if no answer for that question exists by then and the proposal was not cancelled. The decider SHALL never overwrite an answer that is already present.
@@ -262,3 +274,37 @@ A project MAY commit `.claude/auto-answer-never.txt`, one regular expression per
 #### Scenario: No hit
 - **WHEN** neither the marker nor any pattern occurs in the call
 - **THEN** the decider runs exactly as before
+
+### Requirement: An unanswerable call is deferred while the owner is away
+While `auto_answer.away_until` names a moment still ahead, a relayed call of kind `ask` or
+`continuation` that the decider may not answer SHALL be answered, `auto_answer.away_after_s`
+(default 300 s, at most one minute below the relay timeout) after it was forwarded, with a
+deferral text that chooses no option: it says the owner is away until that moment, that nobody
+chose for them, to record the question with a recommendation where the owner will see it, and to
+continue with other work toward the same goal that does not need the answer, or stop when none
+is left. For a continuation the text asks the session to re-check its goal and continue with the
+next step that needs no decision. The forwarded post SHALL carry a line naming the deferral time
+and the entry SHALL carry `defer_at`. The outcome SHALL be logged as `deferred`, and the answer
+file SHALL name the auto-answer as its writer. A human answer before the deferral SHALL win.
+Permission prompts, calls the project's never rule keeps, and a finished turn judged to have
+nothing worth doing SHALL NOT be deferred. An unparseable or past `away_until` SHALL mean not away.
+
+#### Scenario: an owner-only question at night
+- **WHEN** the owner is away and the decider abstains on a question
+- **THEN** after the wait the agent receives the deferral text, no option is chosen, and the log says `deferred`
+
+#### Scenario: the owner answers first
+- **WHEN** the owner answers before the deferral time
+- **THEN** their answer is the one written and no deferral follows
+
+#### Scenario: not away
+- **WHEN** `auto_answer.away_until` is unset, past or unparseable
+- **THEN** the call is forwarded and waits exactly as before
+
+#### Scenario: a permission prompt
+- **WHEN** the owner is away and a permission prompt is relayed
+- **THEN** nothing is written to it
+
+#### Scenario: a finished turn whose goal still has work
+- **WHEN** the owner is away and a continuation's answer rests only on the standing delegation
+- **THEN** after the wait the session is woken with the re-check-your-goal instruction
