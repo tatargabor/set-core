@@ -482,3 +482,18 @@ def test_from_keeps_an_identity_already_set(monkeypatch, capsys):
     monkeypatch.setenv("SET_AGENT_NAME", "explicit")
     ask_cli.main(["beta", "please", "--from", "watcher#aaaaaaaa"], http=Api(), run=Bus())
     assert os.environ["SET_AGENT_NAME"] == "explicit"
+
+
+def test_a_project_room_without_the_desk_s_seat_falls_back_to_a_room_of_two():
+    """B-380: measured 2026-12-08, three asks in a row were refused and the desk got nothing."""
+    class EmptyRoomBus(SharedRoomsBus):
+        def __call__(self, cmd, **kw):
+            done = super().__call__(cmd, **kw)
+            if done.returncode != 0:
+                done.stderr = f'send: nobody in "dm-x--alpha" is called \'{DESK["seat"]}\' — the room has: (nobody yet)'
+            return done
+
+    api, bus = Api(), EmptyRoomBus()
+    code, out, err = _ask(api, bus)
+    assert code == 0, err
+    assert bus.calls[1][1] == "dm" and bus.calls[2][-2:] == ["--to", DESK["seat"]]

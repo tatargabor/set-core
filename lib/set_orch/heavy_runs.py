@@ -63,8 +63,21 @@ EXECUTORS = ("native", "docker")
 LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock", "poetry.lock",
              "requirements.txt", "requirements-dev.txt", "Pipfile.lock")
 #: Heavy commands the agent gate recognises; `heavy_runs.patterns` replaces the list.
+#: A package manager's call up to the script's name: flags may stand before and after `run`, and the
+#: ones that name a directory or a workspace take a value (B-379: `npm run -s check` passed the gate).
+_PM_FLAGS = r"(?:(?:(?:--prefix|--dir|--filter|--workspace|-C|-w)\s+[^-\s]\S*|-\S+)\s+)*"
+_PM = r"(^|[\s;&|(])(npm|pnpm|yarn|bun)\s+" + _PM_FLAGS + r"(run(-script)?\s+)?" + _PM_FLAGS
+#: The forms whose product is files in the tree: the refusal says they are not copied back.
+BUILD_PATTERNS = (
+    _PM + r"build\b",
+    r"(^|[\s;&|(/])next\s+build\b",
+)
 DEFAULT_PATTERNS = (
-    r"(^|[\s;&|(])(npm|pnpm|yarn|bun)\s+(run\s+)?(test|check|coverage)\b",
+    # `check:<name>` is one sub-check and stays light; every `test:<name>` is a suite.
+    _PM + r"(test|coverage|lint|typecheck|type-check|check(?![:\w]))\b",
+    *BUILD_PATTERNS,
+    # `tsc` only where it is the command (also behind npx/exec/timeout), never as an argument.
+    r"(^|[;&|(]\s*|\b(npx|exec|timeout\s+\S+)\s+)(\S*/)?tsc(?![\w./-])(?!\s+(--version|-v|--help|-h|--init)\b)",
     r"(^|[\s;&|(])node\b[^;&|]*\s--test\b",
     r"--test-coverage\b",
     r"(^|[\s;&|(])(npx\s+)?(vitest|jest|playwright\s+test)\b",
@@ -216,6 +229,8 @@ def project_rules(project: str, get: Getter = local_config.get, root: Optional[s
     platforms = [p.lower() for p in _list(get(K + "platforms", project=project, default=None))]
     wanted = str(get(K + "dockerfile", project=project, default="") or "").strip() or DEFAULT_DOCKERFILE
     dockerfile = wanted if root and (Path(root) / wanted).is_file() else ""
+    if dockerfile and derived_from(root) is not None:
+        dockerfile = ""  # an image and its build cache would keep a built tree's content on the host
     return ProjectRules(
         offload=_truthy(get(K + "offload", project=project, default=None)),
         platforms=platforms or [this_platform()],
@@ -406,9 +421,49 @@ def main_checkout(root: str, run=subprocess.run) -> Optional[str]:
     return os.path.dirname(common.rstrip("/")) if common else None
 
 
+#: Set by the script that BUILDS a tree out of a project (a release extract, a generated site):
+#: `git config set-core.heavy-project <registered name>`. Only the tree's own `.git/config` is read,
+#: which no clone carries, so a repository cannot name a project for itself.
+DECLARE_KEY = "set-core.heavy-project"
+
+
+def _declared(root: str, registry: Optional[Path] = None, run=subprocess.run) -> Optional[str]:
+    """The registered project this tree declares it was built from, else None."""
+    try:
+        res = run(["git", "-C", root, "config", "--local", "--get", DECLARE_KEY],
+                  capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    name = res.stdout.strip() if res.returncode == 0 else ""
+    if not name:
+        return None
+    registry = registry or Path.home() / ".config" / "set-core" / "projects.json"
+    try:
+        data = json.loads(registry.read_text())
+        projects = data.get("projects", data) if isinstance(data, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        projects = {}
+    if name in (projects or {}):
+        return name
+    logger.warning("heavy runs: %s names an unregistered project; ignored", DECLARE_KEY)
+    return None
+
+
+def derived_from(root: str, registry: Optional[Path] = None, run=subprocess.run) -> Optional[str]:
+    """The project a BUILT tree declares, else None — always None for a registered checkout and its
+    worktrees, whose copies on a host are kept."""
+    if _registered(root, registry):
+        return None
+    main = main_checkout(root, run=run)
+    if main and os.path.realpath(main) != os.path.realpath(root) and _registered(main, registry):
+        return None
+    return _declared(root, registry, run=run)
+
+
 def project_name(root: str, registry: Optional[Path] = None, run=subprocess.run) -> str:
     """The registered name of the project at `root` — or of the main checkout a worktree of it
-    belongs to, wherever the worktree lives — else the directory name.
+    belongs to, wherever the worktree lives — else the project the tree declares (DECLARE_KEY), else
+    the one with the same origin, else the directory name.
 
     Measured 2026-12-05: worktrees kept outside the checkout (a cache directory) ran under their
     own directory name, so the project's opt-in, platforms and prepare never applied and every
@@ -421,6 +476,9 @@ def project_name(root: str, registry: Optional[Path] = None, run=subprocess.run)
         name = _registered(main, registry)
         if name:
             return name
+    name = derived_from(root, registry, run=run)
+    if name:
+        return name
     # A separate clone of a registered project (measured 2026-12-05: a consumer's clone in a cache
     # directory ran as "<dir>-clone", locally, its project's opt-in ignored) is that project.
     name = _registered_by_origin(root, registry, run=run)
@@ -803,6 +861,30 @@ def _exclude_pattern(path: str) -> str:
     return "/" + re.sub(r"([*?\[\\])", r"\\\1", path).replace("\n", "?").replace("\r", "?")
 
 
+#: What a prepare installs. Only these are the host's own: any other ignored path there may be a file
+#: that once travelled (then got ignored and deleted here) or stale build output.
+INSTALL_DIRS = frozenset({"node_modules", ".venv"})
+
+
+def host_only_ignored(host: Host, rdir: str, root: str, run=subprocess.run) -> List[str]:
+    """Exclude lines for the install directories the HOST's copy ignores and this tree does not hold:
+    what a prepare made there. Without this
+    `--delete` removed the `.venv` or `node_modules` of every tree that has none here, while the
+    prepare mark stayed and no later run reinstalled it (B-369, reproduced 2026-12-08)."""
+    q = shlex.quote(rdir)
+    res = run(_ssh(host, f"cd {q} 2>/dev/null && [ -f .git/HEAD ] || exit 0; "
+                         "git ls-files --others --ignored --exclude-standard --directory -z"),
+              capture_output=True, timeout=60)
+    if res.returncode != 0:
+        logger.warning("heavy runs: %s could not list its own ignored files (exit %s)", host.name, res.returncode)
+        return []
+    names = [os.fsdecode(p) for p in os.fsencode(res.stdout or b"").split(b"\0") if p]
+    # A path this tree does hold is sent or excluded by this tree's own rules, never by the host's.
+    return [_exclude_pattern(n) for n in names
+            if os.path.basename(n.rstrip("/")) in INSTALL_DIRS
+            and not os.path.lexists(os.path.join(root, n.rstrip("/")))]
+
+
 def _home_path(path: str) -> str:
     """A host path for a double-quoted shell word: relative paths are under $HOME (as ssh and rsync
     read them), an absolute one is itself — `$HOME//srv/x` would mount an empty directory."""
@@ -868,9 +950,10 @@ def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
     if made.returncode != 0:
         raise TransportError(f"could not create {rdir} on {host.name} (exit {made.returncode})")
     ssh_e = ["-e", "ssh " + " ".join(SSH_OPTS)]
+    ignored = ignored_list(root, run=run) + host_only_ignored(host, rdir, root, run=run)
     with tempfile.NamedTemporaryFile("w", prefix="set-heavy-ignored-", suffix=".txt", delete=False,
                                      encoding="utf-8", errors="surrogateescape") as fh:
-        fh.write("\n".join(ignored_list(root, run=run)) + "\n")
+        fh.write("\n".join(ignored) + "\n")
         excludes = fh.name
     try:
         # .git travels too (measured 2026-12-05: without it 12 of 2428 tests of a consumer failed
@@ -1108,8 +1191,83 @@ def host_hook(host: Host, which: str, run=subprocess.run) -> None:
         raise TransportError(f"the {which} hook on {host.name} did not succeed ({code})")
 
 
+@contextmanager
+def passing_copy(host: Host, project: str, root: str, run=subprocess.run, base: Optional[Path] = None):
+    """Around a run of a BUILT tree (`derived_from`): its copy leaves the host when the run ends.
+    Owner, 2026-12-08: a customer site's clone is on the host "a futás idejére" — for the run only.
+    Runs of one tree share the copy (this machine is the only sender, so a local lock is enough);
+    the last one out removes it. The lock file names the copy until it is gone, so a killed runner
+    or an unreachable host leaves a record the next run to that host acts on (`sweep_copies`)."""
+    if derived_from(root) is None:  # local git: `run` is the host runner
+        yield
+        return
+    rdir = remote_dir(host, project, root)
+    lock = (base or state_dir()) / "copies" / f"{host.name}--{os.path.basename(rdir)}"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(lock, os.O_RDWR | os.O_CREAT, 0o600), "r+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_SH)
+        # Overwritten in place, never appended: two sharing runs write the same bytes.
+        fh.write(json.dumps({"project": project, "rdir": rdir}))
+        fh.truncate()
+        fh.flush()
+        try:
+            yield
+        finally:
+            with shielded():
+                _remove_if_unused(host, fh, project, rdir, run)
+
+
+def _remove_if_unused(host: Host, fh, project: str, rdir: str, run) -> None:
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        logger.debug("heavy runs: a run still uses %s; it removes the copy", os.path.basename(rdir))
+        return
+    if _remove_copy(host, project, rdir, run):
+        fh.truncate(0)
+
+
+def sweep_copies(host: Host, run=subprocess.run, base: Optional[Path] = None) -> None:
+    """Remove the built trees' copies an earlier run could not (nobody holds their lock)."""
+    for lock in sorted(((base or state_dir()) / "copies").glob(f"{host.name}--*")):
+        try:
+            entry = json.loads(lock.read_text() or "null")
+            if not entry:
+                continue
+            with open(lock, "a+") as fh:
+                _remove_if_unused(host, fh, str(entry["project"]), str(entry["rdir"]), run)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("heavy runs: a pending copy record is unreadable (%s)", type(exc).__name__)
+
+
+def _remove_copy(host: Host, project: str, rdir: str, run=subprocess.run) -> bool:
+    name = os.path.basename(rdir)
+    if name == project or not name.startswith(f"{project}-"):  # never a project's own copy
+        logger.warning("heavy runs: %s is not a built tree's copy; left on %s", name, host.name)
+        return False
+    mark = f"{host.root.rstrip('/')}/{PREPARE_MARKS}/{name}"
+    try:
+        res = run(_ssh(host, f"rm -rf -- {shlex.quote(rdir)} {shlex.quote(mark)}"),
+                  capture_output=True, text=True, timeout=300)
+        failed = res.returncode != 0
+    except (OSError, subprocess.TimeoutExpired):
+        failed = True
+    if failed:
+        print(f"set-run-heavy: the copy {rdir} could not be removed from {host.name} yet; "
+              "the next run there tries again", file=sys.stderr)
+        logger.warning("heavy runs: could not remove a built tree's copy from %s", host.name)
+    return not failed
+
+
 def _run_remote_inner(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
                       run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
+    sweep_copies(host, run=run)
+    with passing_copy(host, project, root, run=run):
+        return _run_on_copy(host, project, root, rel, argv, rules, run=run, popen=popen, limit=limit)
+
+
+def _run_on_copy(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
+                 run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
     sync(host, project, root, run=run)
     try:
         image = ensure_image(host, project, root, rules, run=run, popen=popen) if host.executor == "docker" else None
@@ -1317,16 +1475,57 @@ INERT_HEADS = frozenset({
     "set-fleet-ask", "set-config", "set-kb",
     "ssh",  # runs its command on another machine: no load here, and the runner would ship the ssh itself
 })
+#: The word after one of these is a file. `<<<` is absent: its word can be a script (`bash <<<`).
+_REDIRECTS = frozenset({">", ">>", ">&", "&>", "&>>", "<", ">|", "<>"})
 _SEPARATORS = {";", "&&", "||", "|", "&", "\n", "(", ")", "|&", ";;"}
+
+
+_TEST_FILE = re.compile(r"(\.(test|spec)\.[cm]?[jt]sx?|(^|/)tests?/[^/]+\.[cm]?[jt]sx?)$")
+#: node options whose NEXT word is their value, not a test file.
+_NODE_VALUE_FLAGS = frozenset({
+    "--import", "--require", "-r", "--loader", "--experimental-loader", "--env-file", "--conditions",
+    "--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern",
+    "--test-concurrency", "--test-timeout", "--test-global-setup",
+})
+LIGHT_NODE_TEST_FILES = 3
+
+
+def _light_node_test(body: Sequence[str]) -> bool:
+    """`node --test` naming one to three test files: a light one-off, not a suite (B-379). Anything
+    unclear — a glob, a directory, a variable, an unknown word, coverage — stays heavy."""
+    words = list(body)
+    if len(words) > 2 and os.path.basename(words[0]) == "timeout" and re.fullmatch(r"\d+[smh]?", words[1]):
+        words = words[2:]
+    if not words or os.path.basename(words[0]) != "node" or "--test" not in words:
+        return False
+    files = 0
+    value = False
+    for w in words[1:]:
+        if "coverage" in w:
+            return False
+        if value:
+            value = False
+        elif w.startswith("-"):
+            value = w in _NODE_VALUE_FLAGS
+        elif w.isdigit():
+            continue  # the `2` of `2>&1`
+        elif any(c in w for c in "*?[{") or not _TEST_FILE.search(w):
+            return False
+        else:
+            files += 1
+    return 1 <= files <= LIGHT_NODE_TEST_FILES
 
 
 def executed_text(code: str) -> str:
     """The parts of a shell command that may RUN a heavy command: every simple command whose head
     is not in INERT_HEADS, its quotes removed. Unparseable text (an unbalanced quote) is returned
     whole, so the gate judges it as before — an unclear command is never waved through."""
+    # bash joins a continued line before it reads it; split, the first half could pass as light.
+    code = re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", code)
     lex = shlex.shlex(code, posix=True, punctuation_chars=True)
     lex.whitespace = " \t\r"   # a newline separates commands, as `;` does
     lex.commenters = ""        # `#` mid-word is not a comment in bash; a merged line could hide a run
+    lex.wordchars += ":@+,%$[]{}!^"   # part of a word in bash: split, `check:board` read as `check`
     try:
         tokens = list(lex)
     except ValueError:
@@ -1340,12 +1539,19 @@ def executed_text(code: str) -> str:
         inert = head in INERT_HEADS and not (head == "git" and "bisect" in body)
         if head == "command" and len(body) > 1 and body[1] in ("-v", "-V"):
             inert = True
-        if words and not inert:
+        if words and not inert and not _light_node_test(body):
             kept.append(" ".join(words))
         words.clear()
 
+    target = False
     for tok in tokens:
-        if tok in _SEPARATORS or set(tok) <= set("();<>|&\n"):
+        if target:
+            target = False
+            if not set(tok) <= set("();<>|&\n"):
+                continue
+        if tok in _REDIRECTS:
+            target = True
+        elif tok in _SEPARATORS or set(tok) <= set("();<>|&\n"):
             flush()
         else:
             words.append(tok)
@@ -1606,6 +1812,11 @@ def gate(command: str, get: Getter = local_config.get, sat: Callable[[], Optiona
         return None
     # Under `prefer remote` the machine may be idle: "saturated" would state a false reason.
     lead = "This machine sends heavy runs to a host first" if why == PREFER_WHY else f"This machine is saturated ({why})"
+    # A build's product stays in the host's copy: an agent that needs it here must be told, or it
+    # reads exit 0 as "built" and serves the old files.
+    output = ("\nBuilt files are not copied back. If you need them on this machine:\n  set-run-heavy --local "
+              "--because \"the built files are needed here\" -- 'cd <full path of the tree> && <command>'"
+              if any(re.search(p, code) for p in BUILD_PATTERNS) else "")
     bound = (f", up to {int(_num(get, 'max_wait_s'))} s when no host can take it" if why == BLIND_WHY else "")
     return (f"{lead}. Run the heavy command through the runner, which waits "
-            f"for a slot or offloads it to a free host{bound} (do not add --local):\n  set-run-heavy -- {shlex.quote(command)}")
+            f"for a slot or offloads it to a free host{bound} (do not add --local):\n  set-run-heavy -- {shlex.quote(command)}{output}")

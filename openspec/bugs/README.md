@@ -68,6 +68,27 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-380 — `set-fleet-ask` could not reach a desk whose new seat is not in the pair's project room
+- **state:** fixed 2026-12-08 (this commit): the send falls back to a room of two, as it did for `room` is required. Open on set-agent-comm's side: why the pair's room holds no member by that name.
+- **reported:** 2026-12-08 by a consumer's session over the bus: three asks refused.
+- **measured:** the refusal `send: nobody in "dm-…" is called 'set-core#…' — the room has: (nobody yet)`; the desk was started and its engagement closed as `send-failed`.
+- **fail direction:** loud to the asker, but the started desk gets no request.
+- **fixed when:** `tests/unit/test_fleet_ask_cli.py` sends in a room of two after that refusal.
+
+### B-379 — the heavy-run gate let builds and type checks through and refused a single check
+- **state:** fixed 2026-12-08 (this commit). A wrapper script that starts a suite inside is still not seen.
+- **reported:** 2026-12-08 by a consumer's session over the bus.
+- **measured:** `gate()` allowed `npm run -s check`, `npm run build`, `npx tsc --noEmit`, `npm run lint`, `npx next build`; it refused `node --test <one file>` and `npm run check:<name>` (the tokenizer split the name at `:`).
+- **fail direction:** open — heavy work ran on this machine past the gate.
+- **fixed when:** the cases above are held in `tests/unit/test_heavy_runs.py`.
+
+### B-378 — a tree a script builds out of a project ran on this machine, as a project nobody opted in
+- **state:** fixed in set-core 2026-12-08 (this commit); each building script still has to declare `git config set-core.heavy-project <name>`.
+- **reported:** 2026-12-08 by two consumer sessions over the bus.
+- **measured:** 87 local ledger entries in 24 h as `not opted in` or `not a git tree`; the sampled trees were repositories with an unregistered origin, so the origin lookup could not match.
+- **fail direction:** safe for data (nothing left the machine), costly: the runs took the local slots.
+- **fixed when:** a declared tree's run is recorded in the ledger under the source project on a host.
+
 ### B-377 — nothing removes a lane's worktree when the lane is merged, and files that exist only in that worktree keep the cleanup from removing it later
 - **state:** open, narrowed 2026-12-08. The project that runs the lanes fixed its own side the same evening (fleet engagement `e-575fc3d5c50a`, answered 19:47): its item-close command now moves the recordings and the handoff folder to a permanent place outside the worktree, compares checksums, links each recording back into the main checkout and removes the lane worktree; it keeps a lane that is not on the default branch, is dirty, has a process inside or holds an unknown ignored file. Its reason for the old state, in its own words: the coordinating session's rule was "No worktree with a take is removed", and internal recordings had no permanent place. Measured here after it ran: 20 lane worktrees gone, free space on `/` 11 G → 22 G (`df -h /`), 11 lane worktrees left (live, unmerged or newer). **Still open:** that close runs when a session closes its item, not at merge, so it depends on a session remembering it; the project asked whether the fleet can call a project's close step when a lane's mandate is done. And no tool of this machine closes a merged worktree, so every project that runs lanes writes the step itself; the second project (41 worktrees) has none.
 - **reported:** 2026-12-08 by the owner, with the disk at 99 %: „túl sok a worktree ami nem szabdul fel?”, then „javitsuk meg a folyamatot hogy a merge utan torlódjenek a wt-k. miért nem törlődnek? meg hogy a wt-be biztos nem marad semmi hasznos”.
@@ -123,7 +144,7 @@ consumer's name, path, or content.
 - **measured:** `.env[prod]` ignored by `.env*`, then `rsync --exclude-from=<git's list>`: the file arrived. After the fix the real-rsync test in `tests/unit/test_heavy_runs.py` copies none of the ignored names (163 passed), and a push to the macOS host's `openrsync` agreed. The only affected names in registered trees on 2026-12-08 were tool-state `.set/` folders under a `[locale]` route.
 
 ### B-369 — `set-run-heavy` trusts its prepare mark without the prepared files being there: a copy that lost `node_modules` is never prepared again
-- **state:** open. The one affected copy was repaired by hand on 2026-12-08 (its mark removed, one prepare run).
+- **state:** open — cause (2) below reproduced 2026-12-08 (a worktree's second run found no `.venv` on the host) and fixed that day: a sync keeps the host's ignored paths. Still open: the mark is trusted without looking at the copy, and nothing locks two prepares of one copy.
 - **reported:** 2026-12-08 by a consumer worktree's session over the bus: an unattended lane blocked on `ERR_MODULE_NOT_FOUND` and a missing `tsc` on the host.
 - **measured:** on the host the copy had no `node_modules` directory while `.set-heavy-prepared/<copy>` existed (mtime 05:03). `prepare()` (`lib/set_orch/heavy_runs.py`) returns early when the mark equals the key of lockfiles, prepare command and image; nothing looks at the copy. After `rm` of the mark the next run prepared and `node_modules/.bin/tsc` existed. The reporter says its `npm ci` died with a bus error (exit 135) around 05:03; why the files vanished is **not proven**. Two possible causes read from the code, neither reproduced end to end: (1) slots are per host and nothing locks a copy, so two runs from one tree can run `npm ci` in the same directory at once; (2) `sync()` runs `rsync --delete` and excludes only the ignored paths that exist locally (`ignored_list()`), so a tree with no local `node_modules` would delete the host's prepared one.
 - **fail direction:** the runner reports the project's own command as failing; every later run from that tree fails the same way until the mark is removed by hand.

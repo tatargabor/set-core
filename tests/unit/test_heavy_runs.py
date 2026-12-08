@@ -314,6 +314,73 @@ def test_a_run_behind_a_wrapper_a_shell_or_a_separator_is_still_a_run():
         assert hr.gate(text, get=cfg(), sat=sat), text
 
 
+def test_the_gate_knows_the_forms_that_passed_it_directly():
+    """B-379: measured 2026-12-08 against the live gate."""
+    sat = lambda: "busy"  # noqa: E731
+    for text in ["npm run -s check", "npm run build", "npm --prefix web run build", "pnpm -C web build",
+                 "pnpm -w test", "npm run lint", "npm run typecheck", "npx tsc --noEmit", "tsc -p tsconfig.json",
+                 "cd web && node_modules/.bin/tsc --noEmit", "npx next build", "npm run test:e2e:studio",
+                 "npm run check", "npm run check 2>&1 | tail -5"]:
+        assert hr.gate(text, get=cfg(), sat=sat), text
+    for text in ["npm run check:board", "tsc --version", "npm install typescript", "npm view lint",
+                 "npm run dev", "ls node_modules/.bin/tsc", "git commit -m 'npm run build'"]:
+        assert hr.gate(text, get=cfg(), sat=sat) is None, text
+
+
+def test_one_to_three_named_test_files_are_light_and_anything_unclear_is_not():
+    sat = lambda: "busy"  # noqa: E731
+    for text in ["node --test src/lib/a.test.ts", "node --test a.test.mjs b.spec.js test/c.js",
+                 "cd x && timeout 120 node --import tsx --test src/a.test.ts 2>&1 | tail -20",
+                 "node --test --test-name-pattern 'one case' src/a.test.ts > out.log"]:
+        assert hr.gate(text, get=cfg(), sat=sat) is None, text
+    for text in ["node --test", "node --test src", "node --test 'src/**/*.test.ts'",
+                 "node --test a.test.js b.test.js c.test.js d.test.js", "node --test $FILES",
+                 "node --test $(ls *.test.ts)", "node --import ./setup.test.mjs --test",
+                 "node --test --experimental-test-coverage a.test.js", "xargs node --test a.test.js",
+                 "node --test a.test.js && node --test"]:
+        assert hr.gate(text, get=cfg(), sat=sat), text
+
+
+def test_only_a_build_refusal_says_the_files_are_not_copied_back():
+    sat = lambda: "busy"  # noqa: E731
+    assert "not copied back" in hr.gate("npm run build", get=cfg(), sat=sat)
+    assert "not copied back" not in hr.gate("npm test", get=cfg(), sat=sat)
+
+
+def test_a_tree_built_out_of_a_project_declares_it_in_its_own_git_config(tmp_path):
+    """B-378: a release extract is a fresh repository with its own origin, and ran here."""
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({"projects": {"source": {"path": str(tmp_path / "source")}}}))
+    tree = tmp_path / "extract-1.2.3"
+    subprocess.run(["git", "init", "-q", str(tree)], check=True)
+    assert hr.project_name(str(tree), registry) == "extract-1.2.3"
+    subprocess.run(["git", "-C", str(tree), "config", hr.DECLARE_KEY, "source"], check=True)
+    assert hr.project_name(str(tree), registry) == "source"
+    assert hr.tree_name("source", str(tree), registry).startswith("source--extract-1.2.3-")
+    subprocess.run(["git", "-C", str(tree), "config", hr.DECLARE_KEY, "nobody"], check=True)
+    assert hr.project_name(str(tree), registry) == "extract-1.2.3"
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "-C", str(tree), "config", hr.DECLARE_KEY, "source"], check=True)
+    subprocess.run(["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    subprocess.run(["git", "clone", "-q", str(tree), str(clone)], check=True)
+    assert hr.project_name(str(clone), registry) == "clone"  # a clone does not carry the declaration
+
+
+def test_a_continued_line_or_a_redirect_does_not_hide_the_rest_of_a_command():
+    sat = lambda: "busy"  # noqa: E731
+    for text in ["node --test a.test.js \\\n  b.test.js \\\n  c.test.js \\\n  d.test.js \\\n  src/",
+                 "node --test a.test.js \\\n  --experimental-test-coverage",
+                 "node --test a.test.js >out.log src/", "bash <<< 'npm test'", "> out.log npm test"]:
+        assert hr.gate(text, get=cfg(), sat=sat), text
+
+
+def test_many_flags_do_not_stall_the_gate():
+    t0 = time.time()
+    hr.gate("pnpm " + "--filter=a " * 40 + "-w " * 40 + "dev", get=cfg(), sat=lambda: "busy")
+    assert time.time() - t0 < 2
+
+
 def test_the_gate_script_fails_open_on_bad_input():
     root = Path(hr.__file__).parents[2]
     res = subprocess.run([str(root / "bin" / "set-hook-heavy-run")], input="not json", text=True, capture_output=True)
@@ -1799,3 +1866,104 @@ def test_an_ignored_name_with_pattern_characters_is_not_copied(tmp_path):
     subprocess.run(["rsync", "-a", "--exclude=/.git", f"--exclude-from={excludes}", f"{src}/", f"{dst}/"],
                    check=True)
     assert sorted(p.name for p in dst.iterdir()) == [".gitignore", "kept[1]"]
+
+
+def test_a_sync_keeps_what_only_the_host_installed_and_still_deletes_what_the_tree_dropped(tmp_path):
+    """B-369: a tree without `.venv` here deleted the host's, and the prepare mark kept it that way."""
+    src, dst = tmp_path / "src", tmp_path / "host" / "copy"
+    (src / "sub").mkdir(parents=True)
+    (src / ".gitignore").write_text(".venv/\nnode_modules/\n")
+    (src / "sub" / "kept.txt").write_text("k")
+    (src / "dropped.txt").write_text("d")
+    _git("init", "-q", cwd=src)
+    _git("add", "-A", cwd=src)
+    _git("commit", "-qm", "x", cwd=src)
+
+    def run(cmd, **kw):
+        if cmd[0] == "ssh":
+            return subprocess.run(["bash", "-c", cmd[-1]], cwd=tmp_path, **kw)
+        if cmd[0] == "rsync":
+            local = [a for i, a in enumerate(cmd) if a != "-e" and cmd[i - 1] != "-e"]
+            local[-1] = str(tmp_path / local[-1].split(":", 1)[1]) + "/"
+            return subprocess.run(local, **kw)
+        return subprocess.run(cmd, **kw)
+
+    host = hr.Host(name="h", ssh="h", root="host")
+    rdir = tmp_path / hr.remote_dir(host, "p", str(src))
+    hr.sync(host, "p", str(src), run=run)
+    (rdir / "dist").mkdir()  # ignored on the host, not an install directory: stale output goes
+    (rdir / "dist" / "x").write_text("old")
+    (src / ".gitignore").write_text(".venv/\nnode_modules/\ndist/\n")
+    hr.sync(host, "p", str(src), run=run)
+    (rdir / "dist").mkdir(exist_ok=True)
+    (rdir / "dist" / "x").write_text("old")
+    for made in (".venv", "sub/node_modules"):
+        (rdir / made).mkdir()
+        (rdir / made / "x").write_text("installed there")
+    (src / "dropped.txt").unlink()
+    hr.sync(host, "p", str(src), run=run)
+    assert (rdir / ".venv" / "x").is_file() and (rdir / "sub" / "node_modules" / "x").is_file()
+    assert not (rdir / "dropped.txt").exists() and not (rdir / "dist").exists()
+
+
+def test_a_built_trees_copy_leaves_the_host_with_the_last_run_that_used_it(tmp_path, monkeypatch):
+    removed = []
+
+    def run(cmd, **kw):
+        removed.append(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    host = hr.Host(name="h", ssh="h", root="off")
+    root = str(tmp_path / "tree")
+    monkeypatch.setattr(hr, "derived_from", lambda r, registry=None, run=None: "source")
+    with hr.passing_copy(host, "source", root, run=run, base=tmp_path):
+        with hr.passing_copy(host, "source", root, run=run, base=tmp_path):
+            pass
+        assert removed == []  # the outer run still uses the copy
+    assert len(removed) == 1 and removed[0].startswith("rm -rf -- off/source--tree-")
+    assert f"off/{hr.PREPARE_MARKS}/source--tree-" in removed[0]
+    removed.clear()
+    with pytest.raises(RuntimeError):
+        with hr.passing_copy(host, "source", root, run=run, base=tmp_path):
+            raise RuntimeError("the run failed")
+    assert len(removed) == 1
+    removed.clear()
+    monkeypatch.setattr(hr, "derived_from", lambda r, registry=None, run=None: None)
+    with hr.passing_copy(host, "source", root, run=run, base=tmp_path):
+        pass
+    assert removed == []
+    hr._remove_copy(host, "source", "off/source", run=run)  # a project's own copy is never removed
+    assert removed == []
+    hr._remove_copy(host, "source", "off/source-1a2b3c", run=run)  # a built tree named like its project
+    assert len(removed) == 1
+
+
+def test_a_copy_that_could_not_be_removed_is_removed_by_the_next_run_there(tmp_path, monkeypatch):
+    calls, code = [], {"value": 255}
+
+    def run(cmd, **kw):
+        calls.append(cmd[-1])
+        return subprocess.CompletedProcess(cmd, code["value"], "", "")
+
+    host = hr.Host(name="h", ssh="h", root="off")
+    monkeypatch.setattr(hr, "derived_from", lambda r, registry=None, run=None: "source")
+    with hr.passing_copy(host, "source", str(tmp_path / "tree"), run=run, base=tmp_path):
+        pass
+    code["value"] = 0
+    hr.sweep_copies(host, run=run, base=tmp_path)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    hr.sweep_copies(host, run=run, base=tmp_path)
+    assert len(calls) == 2  # gone, so no longer remembered
+
+
+def test_a_worktree_of_a_registered_project_is_not_a_built_tree(tmp_path):
+    main, wt = tmp_path / "main", tmp_path / "wt"
+    main.mkdir()
+    _git("init", "-q", cwd=main)
+    _git("commit", "-qm", "x", "--allow-empty", cwd=main)
+    _git("worktree", "add", "-q", str(wt), cwd=main)
+    _git("config", hr.DECLARE_KEY, "p", cwd=main)
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({"projects": {"p": {"path": str(main)}}}))
+    assert hr.derived_from(str(wt), registry) is None and hr.derived_from(str(main), registry) is None
+    assert hr.project_name(str(wt), registry) == "p"

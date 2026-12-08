@@ -173,6 +173,8 @@ def _detail(payload: Any) -> Dict[str, Any]:
 
 #: What the bus says when the addressee shares several rooms with the sender.
 ROOM_REQUIRED = "`room` is required"
+#: B-380: the bus picked the pair's project room, and the desk's new seat is not in it.
+SEAT_NOT_IN_ROOM = "send: nobody in "
 
 
 def _dm_room(seat: str, *, run: Run) -> Optional[str]:
@@ -214,10 +216,12 @@ def ask(project: str, text: str, *, seat: str, kind: str = "REQUEST", subject: O
     try:
         done = run([SAC, "send", kind, text, "--to", desk["seat"]],
                    capture_output=True, text=True, timeout=60)
-        if getattr(done, "returncode", 1) != 0 and ROOM_REQUIRED in (getattr(done, "stderr", "") or ""):
+        refused = (getattr(done, "stderr", "") or "") if getattr(done, "returncode", 1) != 0 else ""
+        if ROOM_REQUIRED in refused or SEAT_NOT_IN_ROOM in refused:
             # Asking a desk of one's OWN project (measured 2026-11-24): asker and desk share
             # every project room, so the bus cannot pick one and refuses. A room of two with
-            # the desk's seat is unambiguous, and wakes exactly that seat.
+            # the desk's seat is unambiguous, and wakes exactly that seat. The same room serves a
+            # project room that holds nobody by the desk's name (B-380).
             room = _dm_room(desk["seat"], run=run)
             if room:
                 logger.info("set-fleet-ask: the bus needed a room; sending in a room of two")
