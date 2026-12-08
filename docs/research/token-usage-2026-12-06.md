@@ -654,3 +654,81 @@ What is NOT measured, and limits the above:
   compact). What a compact costs in lost thread is still not measured.
 - The clear figure is read from sessions whose first lines carry the handoff-reload mark; a session
   cleared by hand without a handoff is in the other group.
+
+## What the fixed part of a request consists of, in this repository (2026-12-08)
+
+The section above ends on the fixed part every request carries. The owner chose to have it broken
+down before any threshold. Measured by a `sonnet` subagent, read-only; the character counts below
+were checked again by the steering session with `wc -c`.
+
+**Four headless runs**, one after the other, each `claude -p "Reply with the single word ok"
+--output-format json --model sonnet`; the figure is input + cache write + cache read of the one
+request:
+
+| run | where | tokens |
+|---|---|---|
+| a | this repository | 72 086 |
+| b | an empty directory (user settings only) | 34 328 |
+| c | b with `--strict-mcp-config` and an empty MCP config | 32 623 |
+| d | c with `--tools ""` | 8 064 |
+
+So the repository adds 37 758 tokens to every request (a − b), the user-level MCP servers 1 705
+(b − c), and the built-in tools together with the skill, agent and deferred-tool listings 24 559
+(c − d; the flag removes all of them at once, so their split below is by character share).
+
+**The parts.** Characters are measured (from the run's own transcript attachments and the files);
+tokens are estimated at 2.8 characters per token, the ratio that a − b gives for the repository's
+part. The same data calibrates the ratio, so the small remainder is not an independent check.
+
+| part | characters | tokens (est.) | who can shorten it |
+|---|---:|---:|---|
+| always-loaded rule files, 9 | 51 864 | 18 500 | this repository |
+| built-in tool definitions, 13 | 32 183 | 11 000 | nobody here (the runtime) |
+| skills listing, 115 skills | about 30 000 | 10 700 | partly: project skills here, user skills by the owner |
+| project `CLAUDE.md` | 29 709 | 10 600 | this repository |
+| global `CLAUDE.md` | 12 184 | 4 400 | the owner |
+| deferred tool names, 102 | 11 172 | 4 000 | the owner (connectors, plugins) |
+| runtime system prompt and environment | about 8 100 | 3 700 | nobody here |
+| MCP server instructions | 7 533 | 2 700 | the owner |
+| memory index `MEMORY.md` | 7 336 | 2 600 | this repository's sessions |
+| agent listing | about 4 400 | 1 500 | nobody here (3 project agents are about 330 characters) |
+| SessionStart bus note | 1 473 | 500 | the bus project |
+| sum | | about 70 200 | measured for run a: 72 086 |
+
+The nine always-loaded rule files, largest first: `release-safety` 14 211 characters,
+`capability-guide` 13 036, `model-routing` 5 642, `evidence-discipline` 5 500, `project-role` 4 149,
+`cross-cutting-checklist` 3 287, `page-links` 2 448, `file-references` 2 338, `auto-answer-taught`
+1 253. Eight more rule files carry `paths:` and load only on a match (21 500 characters, not in the
+sum).
+
+**This repository's own sessions, last 7 days** (150 sessions, first request): with a handoff
+reloaded n 23, median 83 136 (p10 81 577, p90 88 432), all on Fable or Opus; without one n 127,
+median 44 108, p90 80 699, and by model: Sonnet 63 sessions, median 44 282; GLM 38, 41 803; Opus 15,
+80 833; Fable 7, 79 012. The handoff excerpt itself is about 3 000 tokens (Fable with and without).
+
+What this says:
+
+1. **More than half of this repository's fixed part is its own text**: 37 758 of 72 086 tokens, and
+   of that the rule files and `CLAUDE.md` are about 29 000. Every request of every session here pays
+   it, a steering session hundreds of times a day at cache-read weight and in full after each hour
+   of idling.
+2. **Two files are a quarter of the rule text and are reference tables**: `release-safety` and
+   `capability-guide`, about 9 800 tokens together. A table read on demand (a skill, or `paths:`)
+   costs nothing until it is needed. What must stay resident is the handful of lines that change
+   behaviour when nobody looks them up.
+3. **The runtime's own part is about 15 000 tokens** (tool definitions, system prompt, agent
+   listing) and is not ours to change. The skills listing and the connector tool names, about
+   14 700, are the owner's settings.
+
+What is NOT measured:
+
+- the split of c − d by a run (one more run would do it); no single file's exact token count;
+- why this repository's Sonnet sessions start near 44 000 when the headless Sonnet run in the same
+  tree carries 72 086 (headless runs started with trimmed settings are a likely part of that group;
+  not checked);
+- an interactive session's start (only `-p` runs were made), and any other repository;
+- what dropping a rule from the resident set costs in behaviour. That is the risk of point 2, and a
+  rule moved out of sight has failed here before (see the release-safety rule's own history).
+
+Side effect of the measurement: four transcripts under the runtime's projects directory, one of them
+in this repository's folder.
