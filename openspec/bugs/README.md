@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-374 — B-322 again: six commands added on 2026-12-06 were never linked into `~/.local/bin`, so in every consumer tree the rule-refresh and read-run hooks were silently skipped
+- **state:** machine fixed 2026-12-07 13:1x by linking the six exactly as `install_scripts` does (`ln -sf <checkout>/bin/<name> ~/.local/bin/<name>`); `set-doctor --offline` → `install/commands` is `warn` (the 4 pip console scripts of B-229), not `fail`. **The structural hole B-322 left open for consumers is still open**, and this is its second instance in two days.
+- **reported:** 2026-12-07 by set-watchdog (finding `877dcf55a8c2a5b7`, doctor-delta `install/commands` fail — the same fingerprint as B-322).
+- **measured:** `set-doctor` → `FAIL commands 6 of 74 installer command(s) missing from ~/.local/bin: set-glm-read, set-glm-night, set-progress, set-hook-rule-refresh, set-hook-read-run, set-hook-post-tool`. `git log --diff-filter=A` puts all six on 2026-12-06 (`ee2859dc`, `3117e660`, `32e48be3`, `594158e5`, `552972cb`); all six are in `install.sh`'s `scripts=(…)` list, and `install.sh` was not re-run after them. set-core's own `.claude/settings.json` calls them as `"$CLAUDE_PROJECT_DIR/bin/<name>"` (B-322's fix), so set-core sessions were unaffected. Consumer trees get them from `set-deploy-hooks` as `command -v set-hook-post-tool >/dev/null 2>&1 || exit 0; exec set-hook-post-tool` (and the same for `set-hook-rule-refresh`), so in a consumer the hook exited 0 without running. That is quieter than B-322's 127.
+- **fail direction:** open and silent: in consumer trees, rule edits did not reach running sessions and the read-run nudge, including the subagent hand-back of B-354, did not fire; the guard made the absence look like success.
+- **fix direction (decided, not built):** nothing on this machine re-links `bin/` after a pull or a commit that adds a command, so every new command repeats this until a human or the watchdog notices. The next change that touches `install.sh` gives it an idempotent link-only mode (`install_scripts` alone) and runs it from a set-core `post-merge`/`post-commit` hook when `bin/` or `install.sh` changed. That keeps the doctor read-only and the watchdog a detector, not the repair path.
+- **fixed when:** a commit that adds a command to `install.sh`'s list leaves `command -v <name>` resolving on this machine without a manual step; today's instance: `install/commands` is not `fail`, and the next doctor-delta tick passes `877dcf55a8c2a5b7`.
+
 ### B-373 — the commit gate blocks the owner's own dictation in a private repository on env-marker, where the family rule is to commit it as it is
 - **state:** open, waiting for the owner's decision (it loosens a leak gate and changes `openspec/specs/env-leak-gate`).
 - **reported:** 2026-12-07 by a consumer project's session over the bus.
