@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-369 — `set-run-heavy` trusts its prepare mark without the prepared files being there: a copy that lost `node_modules` is never prepared again
+- **state:** open. The one affected copy was repaired by hand on 2026-12-08 (its mark removed, one prepare run).
+- **reported:** 2026-12-08 by a consumer worktree's session over the bus: an unattended lane blocked on `ERR_MODULE_NOT_FOUND` and a missing `tsc` on the host.
+- **measured:** on the host the copy had no `node_modules` directory while `.set-heavy-prepared/<copy>` existed (mtime 05:03). `prepare()` (`lib/set_orch/heavy_runs.py`) returns early when the mark equals the key of lockfiles, prepare command and image; nothing looks at the copy. After `rm` of the mark the next run prepared and `node_modules/.bin/tsc` existed. The reporter says its `npm ci` died with a bus error (exit 135) around 05:03; why the files vanished is **not proven**. Two possible causes read from the code, neither reproduced end to end: (1) slots are per host and nothing locks a copy, so two runs from one tree can run `npm ci` in the same directory at once; (2) `sync()` runs `rsync --delete` and excludes only the ignored paths that exist locally (`ignored_list()`), so a tree with no local `node_modules` would delete the host's prepared one.
+- **fail direction:** the runner reports the project's own command as failing; every later run from that tree fails the same way until the mark is removed by hand.
+- **fixed when:** with a matching mark and the prepared output removed from the copy, the next run prepares again (a test); a sync from a tree without `node_modules` leaves the host's in place (a test); and two concurrent runs from one tree do not run the prepare at the same time (a test).
+
 ### B-368 — a session run in a scratch copy of a project overwrites that project's path in the bus registry, and `set-fleet-ask` then refuses the real project as `not-on-bus`
 - **state:** open — two sides: the bus keeps one `project` path per agent name and the last session to register wins (set-agent-comm), and set-core's `enrolled_on_bus` (`lib/set_orch/fleet/desk.py`) takes that answer as "no hooks there".
 - **reported:** 2026-12-07 by this session, when a request the owner had asked to be sent again (B-330, to the `set-claude-handoff` desk) was refused.
