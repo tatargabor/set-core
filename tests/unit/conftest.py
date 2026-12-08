@@ -65,6 +65,7 @@ def _desk_autostart_not_read_from_the_machine(monkeypatch):
     monkeypatch.setenv(local_config.env_key("fleet_desk_autostart"), "on")
     # The cap too: a machine set to 1 or 10 would change the below-cap and at-cap tests.
     monkeypatch.setenv(local_config.env_key("fleet_desk_autostart_max_per_hour"), "3")
+    monkeypatch.setenv(local_config.env_key("fleet_desk_autostart_exempt"), "")
     yield
 
 

@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-376 — in the bounded mode a desk that already ended holds a cap slot for the hour, and a cap refusal drops the request
+- **state:** open. Both are what the spec of `fleet-desk-autostart-bounds` says, so changing either is the owner's decision. The project he was waiting on is covered by `fleet_desk_autostart_exempt` (2026-12-08); every other project is not.
+- **reported:** 2026-12-08 by a peer session over the bus, with the owner's words „inditsd […] sessiont ha kell de az a rendszer automata kellene mukodjon”.
+- **measured:** by the reporter from the mandate store: three desks started 10:28:42–10:33:58, the first answered and was closed by the quiet sweep within minutes, and requests to its project at 10:59 and 11:13 were refused with `autostart-cap`, nothing delivered. Read in `lib/set_orch/fleet/desk.py`: `_recent_desk_starts` counts ended desks too, and `_refuse_past_cap` raises without queueing.
+- **options:** (a) a new start for a project whose own desk already started inside the window takes no further slot; (b) a cap refusal holds the request and starts the desk when the oldest start leaves the window, and the refusal names that time. (b) starts a session for a stored request, which the bounded mode was built to prevent, so it needs its own age bound.
+- **fixed when:** the owner has chosen, and a test shows a refused request reaching a desk without a manual step, or the refusal is kept on purpose and this entry says so.
+
 ### B-375 — `set-threads` is in `bin/` and in the capability guide but not in `install.sh`, so it is not on PATH and its own `setup` timers cannot be installed from a normal shell
 - **state:** open. Same family as B-322/B-374, but one step earlier: the command was never added to `install.sh`'s `scripts=(…)` list, so even a fresh `install.sh` run leaves it unlinked. `set-glm-review` had the same defect and was fixed while archiving `glm-commit-reviewer` (2026-12-08).
 - **reported:** 2026-12-08 by this session, while verifying the six finished changes before archiving them.

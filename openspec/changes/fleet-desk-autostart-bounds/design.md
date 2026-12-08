@@ -31,7 +31,18 @@ the cost of a desk's start (B-353); the project role rule's rollout into other t
 - **The refusal text is the interface.** An asking agent reads it: use `--batch` or tell the owner, do not
   loop, do not send the same request to more projects.
 
+- **A per-project exemption from the cap, in local config** (owner's decision, 2026-12-08, relayed by a
+  peer session and checked in that session's transcript as a typed human turn). One project that many
+  others ask during owner-attended work was refused twice while he waited: its own desk, started and
+  swept inside the hour, had used one of the three slots. Exempt starts are also left out of the count,
+  so that project cannot use up the room of the others. Empty by default: no project name is in this
+  repository. What still bounds an exempt project: one desk at a time (the label), only a request made
+  now starts one, and `off`.
+
 ## Risks / Trade-offs
+
+- An exempt project can be started more than the cap in an hour, once after each quiet sweep → accepted
+  by the owner for the projects he lists.
 
 - A request posted straight into a room, or released from a hold, waits for a live desk indefinitely in
   `bounded` → it stays open and visible, and its sender's waiting bound ends it; mitigation is `--batch`

@@ -56,6 +56,21 @@ In the `bounded` mode the resolver SHALL count the desk mandates the framework c
 - **WHEN** the three starts are more than an hour old
 - **THEN** a new request starts a desk
 
+### Requirement: The owner can take a project out of the hourly cap
+The framework SHALL read local config `fleet_desk_autostart_exempt` on every decision: a list of registry names, or a comma-separated string; unset, empty or any other value SHALL mean no project. In the `bounded` mode a start for a listed project SHALL NOT be refused with `autostart-cap`, and desk starts of listed projects SHALL NOT count against the cap of the others. A listed project SHALL get no other exception: the `off` mode refuses it, the takeover watch starts none for it in `bounded`, and every precheck of a start applies.
+
+#### Scenario: an exempt project when the cap is full
+- **WHEN** the cap is reached and a request addresses a listed project with no live desk
+- **THEN** one desk is started
+
+#### Scenario: exempt starts leave the others their room
+- **WHEN** the last hour holds starts of listed projects only, and a request addresses an unlisted project
+- **THEN** the starts of the listed projects are not counted
+
+#### Scenario: the full brake
+- **WHEN** the mode is `off` and a request addresses a listed project with no live desk
+- **THEN** it is refused with `autostart-off`
+
 ### Requirement: The on mode is the unbounded behaviour and is never the default
 In the `on` mode the resolver SHALL apply no cap and the takeover watch SHALL start and replace desks as its own change describes. The framework SHALL NOT select `on` unless the key holds one of its words.
 

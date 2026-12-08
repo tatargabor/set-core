@@ -73,6 +73,10 @@ _AUTOSTART_ON = ("on", "true", "1", "yes")
 AUTOSTART_OFF, AUTOSTART_ON, AUTOSTART_BOUNDED = "off", "on", "bounded"
 CONFIG_AUTOSTART_MAX = "fleet_desk_autostart_max_per_hour"
 DEFAULT_AUTOSTART_MAX = 3
+#: Projects the owner took out of the cap: a start for one is never refused with `autostart-cap`,
+#: and is not counted against the others. `off` still stops it. Empty by default; names live only
+#: in local config.
+CONFIG_AUTOSTART_EXEMPT = "fleet_desk_autostart_exempt"
 AUTOSTART_WINDOW_SECONDS = 3600.0
 
 REFUSALS = (
@@ -187,6 +191,19 @@ def autostart_max_per_hour() -> int:
     return max(0, value)
 
 
+def autostart_exempt() -> frozenset:
+    """Registry names the hourly cap does not apply to. A list, or a comma-separated string.
+
+    Anything else reads as empty: a value that cannot be understood must not lift the cap.
+    """
+    raw = local_config.get(CONFIG_AUTOSTART_EXEMPT)
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    if not isinstance(raw, (list, tuple)):
+        return frozenset()
+    return frozenset(name.strip() for name in raw if isinstance(name, str) and name.strip())
+
+
 def quiet_seconds() -> float:
     raw = local_config.get(CONFIG_QUIET_MINUTES)
     if raw is None:
@@ -294,18 +311,25 @@ class DeskResolver:
         self._wall = wall
 
     def _recent_desk_starts(self) -> int:
-        """Desks the framework started in the last hour, ended ones included: a start is a start."""
+        """Desks the framework started in the last hour, ended ones included: a start is a start.
+
+        A desk of a project exempt from the cap is not counted.
+        """
+        exempt = autostart_exempt()
         since = self._wall() - AUTOSTART_WINDOW_SECONDS
         count = 0
         for record in self.mandates.all().values():
             at = record.get("declared_at")
             if (record.get("kind") == "desk" and record.get("source") == "start"
+                    and record.get("project") not in exempt
                     and isinstance(at, (int, float)) and at >= since):
                 count += 1
         return count
 
     def _refuse_past_cap(self, project: str) -> None:
         """Raise `autostart-cap` when the hour's desk starts are used up (the bounded mode)."""
+        if project in autostart_exempt():
+            return
         try:
             recent = self._recent_desk_starts()
         except Exception as exc:  # noqa: BLE001 — an unreadable count must not read as "room"
@@ -314,8 +338,8 @@ class DeskResolver:
         if recent >= cap:
             raise DeskRefused(
                 "autostart-cap",
-                f"{project} has no live desk, and {recent} desk(s) were started on this machine in the last "
-                f"hour; the cap is {cap} (`{CONFIG_AUTOSTART_MAX}`). Nothing was started and the request was "
+                f"{project} has no live desk, and {recent} desk start(s) on this machine in the last "
+                f"hour count against the cap; the cap is {cap} (`{CONFIG_AUTOSTART_MAX}`). Nothing was started and the request was "
                 "not delivered. Send it with `set-fleet-ask --batch` so it waits for a live desk, or tell "
                 "the owner. Do not retry in a loop and do not send the same request to more projects.")
 

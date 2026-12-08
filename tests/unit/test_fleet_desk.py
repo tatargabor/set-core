@@ -402,6 +402,52 @@ def test_bounded_a_takeover_never_starts_a_desk_through_the_resolver(world, monk
     assert err.value.reason == "autostart-off" and world.starts == []
 
 
+def _exempt(monkeypatch, value):
+    monkeypatch.setenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART_EXEMPT), value)
+
+
+def test_an_exempt_project_starts_past_the_cap(world, monkeypatch):
+    _bounded(monkeypatch)
+    _exempt(monkeypatch, "other, beta")
+    _started_desks(world, 3)
+    found = world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert found.started is True and len(world.starts) == 1
+
+
+def test_exempt_starts_do_not_use_up_the_others_room(world, monkeypatch):
+    _bounded(monkeypatch)
+    _exempt(monkeypatch, "p0")
+    _started_desks(world, 3)          # p0 is exempt, so two count
+    found = world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert found.started is True
+
+
+def test_an_exemption_of_another_project_lifts_nothing(world, monkeypatch):
+    _bounded(monkeypatch)
+    _exempt(monkeypatch, "bet,beta-two")
+    _started_desks(world, 3)
+    with pytest.raises(DeskRefused) as err:
+        world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert err.value.reason == "autostart-cap" and world.starts == []
+
+
+def test_off_still_stops_an_exempt_project(world, monkeypatch):
+    monkeypatch.setenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART), "off")
+    _exempt(monkeypatch, "beta")
+    with pytest.raises(DeskRefused) as err:
+        world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert err.value.reason == "autostart-off" and world.starts == []
+
+
+@pytest.mark.parametrize("raw, names", [
+    (None, set()), (True, set()), (3, set()), ({"beta": 1}, set()), ("", set()),
+    (["beta", " gamma ", 4, ""], {"beta", "gamma"}), ("beta, gamma", {"beta", "gamma"}),
+])
+def test_the_exempt_list_reads_a_list_or_a_string_and_nothing_else(monkeypatch, raw, names):
+    monkeypatch.setattr(desk_mod.local_config, "get", lambda key, *a, **kw: raw)
+    assert desk_mod.autostart_exempt() == names
+
+
 def test_on_is_unbounded(world, monkeypatch):
     monkeypatch.setenv(desk_mod.local_config.env_key(desk_mod.CONFIG_AUTOSTART), "on")
     _started_desks(world, 9)

@@ -5,6 +5,8 @@
 - [x] 1.3 The takeover watch starts and replaces only when `takeover_may_start()`
 - [x] 1.4 Tests: modes, cap, window, what counts, live desk in every mode, takeover in `bounded`; with the cap check and the takeover gate disabled the new tests fail
 
+- [x] 1.5 `fleet_desk_autostart_exempt`: listed projects skip the cap and are not counted (owner, 2026-12-08); tests, and they fail with the two checks removed
+
 ## 2. On the owner's machine
 
 - [x] 2.1 `fleet_desk_autostart bounded`, the dashboard service restarted, the first takeover round read: no start
