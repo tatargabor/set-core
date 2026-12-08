@@ -126,7 +126,7 @@ DIR=""; INTERVAL=60; THRESHOLD=""; FRESHNESS=""; BG="false"; AFTER=""; AFTER_GIV
 HELPER_TIMEOUT=30
 CONTINUE_PROMPT=""; CONTINUE_DELAY=20; CONTINUE_WAIT=120; AUTOPILOT=0; COMPACT_BG="false"; COMPACT_THRESHOLD=""
 COMPACT_CONTINUE="Continue after an automatic /compact (compact-on-background): your background agents are still running and will notify you. Re-read your own handoff file in full, then continue its CURRENT next step - a later UPDATE section supersedes earlier next steps, and a step marked done is never redone. Write a fresh handoff before the context fills again."
-DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): read the reloaded handoff file in full - it is THIS session's own thread. Continue with its CURRENT next step - a later UPDATE section supersedes the original next-steps list, and a step marked done is never redone. A project-level goal or plan file is context, not a work queue: never take over a step or lane another session owns. Stop and wait only at a decision that the thread's recorded human direction does not already answer - ask it on its own line starting with NEED INPUT: so the keep-going hook lets the stop through."
+DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): read the reloaded handoff file in full - it is THIS session's own thread. Continue with its CURRENT next step - a later UPDATE section supersedes the original next-steps list, and a step marked done is never redone. A project-level goal or plan file is context, not a work queue: never take over a step or lane another session owns. A wait the handoff records is a lead, not a fact: before re-arming it, check in THIS turn that it is still open (a fleet engagement with set-fleet-ask --show <id>, a bus answer in the room's history - an answer read before the clear no longer shows as unread -, a pid with ps -p); a background task the cleared session started never notifies this one, so read its output or re-run it. Stop and wait only at a decision that the thread's recorded human direction does not already answer - ask it on its own line starting with NEED INPUT: so the keep-going hook lets the stop through."
 # After a WARM-IDLE clear the session was not working: its turn had ended in a wait. Continuing
 # "the next step" there would start work nobody asked for (owner request 2026-11-24), but ASSERTING
 # "waiting for the user" parked sessions whose handoff waited on a running agent or a bus notice
@@ -137,7 +137,7 @@ DEFAULT_CONTINUE="Autopilot continue after an automatic /clear (auto-continue): 
 # WAITING ON: line, which the fleet does not count as an owner handover (set-core state.py
 # matches only NEED INPUT / ALL DONE) and the keep-going hook lets through. --idle-continue
 # overrides it; `default` selects this text.
-DEFAULT_IDLE_CONTINUE="IDLE WAIT RELOADED - this session was cleared after an idle wait (warm-idle): its last turn had ended in a wait, not in work. Read the reloaded handoff file in full - it is THIS session's own thread, and IT names what the wait was on. Do NOT start any new work; the only acting allowed is re-arming a wait the handoff already records. Reply with one short message whose own first line names the wait, then stop: NEED INPUT: <the open question or decision the handoff puts to the owner> - only when the handoff waits on the owner's answer; or WAITING ON: <the process, fleet agent or bus notice the handoff waits for> - re-arm that wait exactly as the handoff says (check the pid, restart the background watch) before you stop. The fleet counts only NEED INPUT as a handover to the owner; WAITING ON parks this session on its wait, and the keep-going hook lets both markers through."
+DEFAULT_IDLE_CONTINUE="IDLE WAIT RELOADED - this session was cleared after an idle wait (warm-idle): its last turn had ended in a wait, not in work. Read the reloaded handoff file in full - it is THIS session's own thread, and IT names what the wait was on. Do NOT start any new work; the only acting allowed is re-arming a wait the handoff already records. Reply with one short message whose own first line names the wait, then stop: NEED INPUT: <the open question or decision the handoff puts to the owner> - only when the handoff waits on the owner's answer; or WAITING ON: <the process, fleet agent or bus notice the handoff waits for, its id, and the command that showed it still open> - re-arm that wait exactly as the handoff says (restart the background watch) before you stop. VERIFY THE WAIT FIRST: the handoff's wait is a lead, not a fact. Check in this turn that it is still open - a fleet engagement with set-fleet-ask --show <id>, a bus answer in the room's history (an answer read before the clear no longer shows as unread), a pid with ps -p; a background task the cleared session started never notifies this one, so read its output or re-run it. A wait that is already over is not a wait: read its result and continue the handoff's next step that it was blocking. The fleet counts only NEED INPUT as a handover to the owner; WAITING ON parks this session on its wait, and the keep-going hook lets both markers through."
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="$2"; shift 2;;
@@ -369,11 +369,17 @@ fi
 # Every worktree of DIR is a legitimate session cwd — and each tree gates from ITS OWN
 # .set/handoff (9.1). The main tree is first; worktree enumeration failing (plain dir, no
 # git) leaves the main tree alone, which is the pre-9.1 behavior.
-WORKTREES="$DIR"
-while IFS= read -r wt; do
-  [ -n "$wt" ] && [ "$wt" != "$DIR" ] && WORKTREES="$WORKTREES
+# Listed again on every pass (B-367, measured 2026-12-07): a list built once never saw a worktree
+# created later, so its session sat at 414k with an armed handoff and was never cleared.
+list_worktrees() {
+  local wt
+  WORKTREES="$DIR"
+  while IFS= read -r wt; do
+    [ -n "$wt" ] && [ "$wt" != "$DIR" ] && WORKTREES="$WORKTREES
 $wt"
-done < <(git -C "$DIR" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+  done < <(git -C "$DIR" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+}
+list_worktrees
 
 tree_of() { printf '%s\n' "$WORKTREES" | grep -Fx "$1"; }
 
@@ -953,6 +959,7 @@ heartbeat() {
 
 while :; do
   log_rotate
+  list_worktrees
   heartbeat
   payback_check
   for rec in "$HOME"/.claude/sessions/*.json; do
@@ -973,6 +980,11 @@ while :; do
       EFF_AFTER="$WIRED_MS"
       wired_here=$(wired_ms_of "$tree")
       [ -n "$wired_here" ] && EFF_AFTER="$wired_here"
+      # A worktree added after the start check with a corrupt stamp: never read as "no filter".
+      if [ -z "$wired_here" ] && [ -f "$tree/.set/handoff/.reload-wired-at" ]; then
+        no_log_due "${sid}stamp" corrupt && log "skip  $sid  wiring stamp is not a parseable date: $tree/.set/handoff/.reload-wired-at"
+        continue
+      fi
     fi
     if [ -n "$EFF_AFTER" ]; then
       started=$(jq -r '.startedAt // 0' "$rec" 2>/dev/null)
@@ -1038,12 +1050,12 @@ while :; do
           log "skip  $sid  warm-idle waits: fleet agent $label is not idle (no Escape for an idle rotation)"
           continue
         fi
-        if ! stop_turn turn_owner presence_owner esc_owner "$label"; then
-          log "skip  $sid  turn=$(turn_owner "$label") presence=$(presence_owner "$label") on fleet agent $label after one Escape — not typing this pass"
+        if [ "$DRY" = "1" ]; then
+          log "dry   $sid  ELIGIBLE (presence ok, turn=$(turn_owner "$label")) — would owner-write $CMD to fleet agent $label"
           continue
         fi
-        if [ "$DRY" = "1" ]; then
-          log "dry   $sid  ELIGIBLE (presence ok, turn stopped) — would owner-write $CMD to fleet agent $label"
+        if ! stop_turn turn_owner presence_owner esc_owner "$label"; then
+          log "skip  $sid  turn=$(turn_owner "$label") presence=$(presence_owner "$label") on fleet agent $label after one Escape — not typing this pass"
           continue
         fi
         if ! why=$(disk_ok "$tree"); then
@@ -1093,12 +1105,12 @@ while :; do
       log "skip  $sid  warm-idle waits: pane $pane is not idle (no Escape for an idle rotation)"
       continue
     fi
-    if ! stop_turn turn_tmux presence_tmux esc_tmux "$pane"; then
-      log "skip  $sid  turn=$(turn_tmux "$pane") presence=$(presence_tmux "$pane") in pane $pane after one Escape — not typing this pass"
+    if [ "$DRY" = "1" ]; then
+      log "dry   $sid  ELIGIBLE (presence ok, turn=$(turn_tmux "$pane")) — would $CMD pane $pane"
       continue
     fi
-    if [ "$DRY" = "1" ]; then
-      log "dry   $sid  ELIGIBLE (presence ok, turn stopped) — would $CMD pane $pane"
+    if ! stop_turn turn_tmux presence_tmux esc_tmux "$pane"; then
+      log "skip  $sid  turn=$(turn_tmux "$pane") presence=$(presence_tmux "$pane") in pane $pane after one Escape — not typing this pass"
       continue
     fi
     if ! why=$(disk_ok "$tree"); then

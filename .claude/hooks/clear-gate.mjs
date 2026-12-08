@@ -43,6 +43,9 @@
  *                   DECLARE no background work via BACKGROUND_NONE_PATTERN; unresolvable ⇒
  *                   blocked (an unreadable declaration is not a "none"). The gate never looks
  *                   at processes — only at that declaration.
+ *                   ON by default since B-330, independent of the above: a background AGENT (Agent,
+ *                   fork, Workflow) with no completion notification in the transcript refuses the
+ *                   clear. `--background-agents-block false` turns it off.
  *   Clear request — `.clear-request-<session8>` (or `.clear-request-any`, whichever session of the
  *                   tree is eligible first) in the handoff dir: JSON {"next","from","at"}. A valid
  *                   request (parses, non-empty `next`, younger than the request TTL) whose `next`
@@ -90,8 +93,9 @@
  *        [--compact-on-background true|false] [--compact-threshold N]
  *        [--request-ttl SEC] [--request-window SEC] [--nudge-ratio R]
  *        [--idle-minutes M] [--idle-floor N] [--armed-idle-floor N]
- *   The verdict's `action` is `clear` (all gates hold), `compact` (opt-in: only background work refuses
- *   the clear; the session keeps its agents) or null.
+ *   The verdict's `action` is `clear` (all gates hold), `compact` (only background work refuses the
+ *   clear, so the session keeps it: by default for a running agent at the size threshold, otherwise
+ *   opt-in) or null.
  *   A hook-style JSON on stdin (session_id, transcript_path, cwd) is also accepted.
  *
  * Exit code is 0 whenever the evaluation itself ran (eligible or not); 2 on usage/setup error.
@@ -138,6 +142,63 @@ export const DEFAULT_COMPACT_THRESHOLD = 400_000
 // Background work survives /clear on 2.1.330 (measured 2026-11-23) — blocking on it is opt-in.
 export const DEFAULT_BACKGROUND_WORK_BLOCKS = false
 const BACKGROUND_NONE_PATTERN = "none left|none running|no (?:background|running)|nem fut(?: semmi)?|nincs(?: futó)? háttér"
+// B-330 (set-core register, owner 2026-12-06): a session with a background AGENT still running is
+// never cleared. The agent survives a /clear (measured 2026-11-23), but the context that launched it
+// does not: its result lands in a session that does not know why it asked. Read from the transcript,
+// not from the handoff's prose: a launch record (Agent / fork: `agentId`, Workflow: `taskId`, both
+// `status: async_launched`) with no later task-notification or TaskStop for that id. Plain background
+// bash has neither field, so it and the `sac wait` watch stay out (B-294).
+const AGENT_SCAN_CHUNK = 4 << 20
+const NOTIFICATION_ID = /<task-id>([^<\s]+)<\/task-id>/g
+
+/** The text of a record that IS a task notification — never a tool result or a request blob quoting one. */
+function notificationText(e) {
+  const t = e.type === "queue-operation" ? e.content
+    : e.type === "attachment" && e.attachment?.type === "queued_command" ? e.attachment.prompt
+    : e.type === "user" ? e.message?.content
+    : null
+  const s = Array.isArray(t) ? t.map((b) => (b?.type === "text" ? b.text : "")).join("\n") : t
+  return typeof s === "string" && s.includes("<task-notification>") && !s.startsWith("[") ? s : null
+}
+
+/**
+ * Ids of the background agents this transcript launched and has not heard back from. `since` (ms) is the
+ * live process's start: an agent launched by an earlier process died with it and will never notify.
+ * The whole file is read, in chunks: a long-running agent's launch can lie far behind any tail.
+ */
+export function openBackgroundAgents(path, { since = null } = {}) {
+  const open = new Map()
+  const line = (l) => {
+    if (!l.includes("async_launched") && !l.includes("<task-id>") && !l.includes('"task_id"') && !l.includes('"resumedAgentId"')) return
+    let e; try { e = JSON.parse(l) } catch { return }
+    const r = e.toolUseResult
+    if (r && typeof r === "object") {
+      const launched = r.status === "async_launched" ? r.agentId ?? r.taskId : r.resumedAgentId
+      if (launched) open.set(launched, Date.parse(e.timestamp ?? ""))
+      if (r.task_id) open.delete(r.task_id) // TaskStop
+    }
+    const n = notificationText(e)
+    if (n) for (const m of n.matchAll(NOTIFICATION_ID)) open.delete(m[1])
+  }
+  let fd
+  try {
+    fd = openSync(path, "r")
+    const buf = Buffer.alloc(AGENT_SCAN_CHUNK)
+    let rest = []
+    for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) {
+      let from = 0
+      for (let nl; (nl = buf.indexOf(10, from)) !== -1 && nl < n; from = nl + 1) {
+        line(Buffer.concat([...rest, buf.subarray(from, nl)]).toString("utf8"))
+        rest = []
+      }
+      if (from < n) rest.push(Buffer.from(buf.subarray(from, n)))
+    }
+    if (rest.length) line(Buffer.concat(rest).toString("utf8"))
+  } catch { return [] } // an unreadable transcript already fails the idle gate
+  finally { if (fd != null) closeSync(fd) }
+  return [...open].filter(([, at]) => since == null || !Number.isFinite(at) || at >= since).map(([id]) => id)
+}
+
 // Warm-idle rotation (change warm-idle-rotation, measured 2026-11-23): the runtime's own idle
 // compaction (documented: `idleCompaction`, floor CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS = 200 000)
 // starts at ~53.8 min after the last request and writes its record at ~54.8. A session idle for
@@ -275,7 +336,7 @@ export function tokensFromTranscript(path) {
  *   record is arbitrary. The session's birth is the EARLIEST start among its records: identity
  *   is the id, never the process, and a restored session must not disown its own marker.
  */
-export function sessionStartAt(sessionId) {
+export function sessionStartAt(sessionId, { latest = false } = {}) {
   const dir = join(process.env.HOME ?? "", ".claude", "sessions")
   if (!existsSync(dir)) return null
   let earliest = null
@@ -284,7 +345,7 @@ export function sessionStartAt(sessionId) {
     try {
       const rec = JSON.parse(readFileSync(join(dir, f), "utf8"))
       if (rec.sessionId === sessionId && Number.isFinite(rec.startedAt)) {
-        earliest = earliest == null ? rec.startedAt : Math.min(earliest, rec.startedAt)
+        earliest = earliest == null ? rec.startedAt : (latest ? Math.max : Math.min)(earliest, rec.startedAt)
       }
     } catch { /* a malformed record is not ours to fix */ }
   }
@@ -556,6 +617,14 @@ export function evaluate(opts = {}) {
       else bgDetail = `blocked: handoff ${h.name} has no resolvable "none" declaration`
     }
   }
+  // A running background AGENT refuses the clear by default (B-330), whatever the handoff declares.
+  const agents = (opts.backgroundAgentsBlock ?? true) && transcriptPath && existsSync(transcriptPath)
+    ? openBackgroundAgents(transcriptPath, { since: sessionStartAt(sessionId, { latest: true }) })
+    : []
+  if (agents.length) {
+    bgOk = false
+    bgDetail = `blocked: ${agents.length} background agent(s) still running (${agents.slice(0, 5).join(", ")}) — a /clear would drop the context that launched them`
+  }
   add("background", bgOk, bgDetail)
 
   // 5. optout — kill switches, two scopes: `.no-autoclear` in the handoff dir disables the
@@ -576,9 +645,11 @@ export function evaluate(opts = {}) {
   // session's own marker (a fresh handoff), idle, no opt-out, and the compact threshold.
   let action = eligible ? "clear" : null
   const compactThreshold = Number(opts.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD)
-  if (!eligible && opts.compactOnBackground) {
+  if (!eligible && (opts.compactOnBackground || agents.length)) {
     const ok = Object.fromEntries(gates.map((g) => [g.name, g.ok]))
-    const tokOk = tok.tokens != null && tok.tokens >= compactThreshold
+    // A running agent (B-330) compacts by default, but only where a SIZE clear was due; a warm-idle or
+    // requested rotation just waits for the agent. The opt-in keeps its own compact threshold.
+    const tokOk = tok.tokens != null && ((opts.compactOnBackground && tok.tokens >= compactThreshold) || (agents.length > 0 && over))
     if (tokOk && ok.marker && ok.idle && ok.optout && !ok.background) action = "compact"
   }
   // Arm nudge — due when this session has no FRESH marker (none, or a stale one), is idle, not opted
@@ -628,6 +699,7 @@ function main(argv) {
     else if (a === "--tokens-file") o.tokensFile = argv[++i]
     else if (a === "--background-none-pattern") o.backgroundNonePattern = argv[++i]
     else if (a === "--background-work-blocks") o.backgroundWorkBlocks = argv[++i] === "true"
+    else if (a === "--background-agents-block") o.backgroundAgentsBlock = argv[++i] !== "false"
     else if (a === "--compact-on-background") o.compactOnBackground = argv[++i] !== "false"
     else if (a === "--compact-threshold") o.compactThreshold = argv[++i]
     else if (a === "--request-ttl") o.requestTtlSec = argv[++i]
