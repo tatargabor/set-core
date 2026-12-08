@@ -579,3 +579,78 @@ What this says, and what it does not:
 4. A side observation: after the compaction the fleet's agent list still showed 280 291 tokens for
    that session, marked `unmeasured` and `cold`; its figure is the last request's until the session
    takes a turn.
+
+## The first request after a compact, and the replay with it (2026-12-08)
+
+Point 3 of the section above left one figure open: what the session really works at right after a
+compact. It is measured now, and it changes the replay's result.
+
+`python3 docs/research/scripts/compact_size_scan.py --first-request` reads, after each
+`compact_boundary`, the usage of the first main-thread answer (input + cache write + cache read):
+
+| size before | measured | first request: p10 | median | p90 | max |
+|---|---|---|---|---|---|
+| 150–200 k | 20 | 100 143 | 104 054 | 138 945 | 147 896 |
+| 200–300 k | 136 | 88 211 | 113 014 | 139 669 | 154 862 |
+| over 300 k | 461 | 104 015 | 138 598 | 178 231 | 212 040 |
+| all | 618 | | 131 197 | 173 676 | |
+
+618 of the 720 compactions have an answer after the boundary; 102 have none (the session ended
+there). The first request was at or under 40 000 in 0 of 618, under 60 000 in 1, under 80 000 in 3,
+under 100 000 in 77. The first request minus `postTokens`: median 88 871, p10 69 803, p90 112 284.
+
+So the size after a compact that matters is about 100–140 k, not the 40 k the replay assumed and not
+the 25–45 k of `postTokens`. The difference is what every request carries whatever the conversation
+holds (system prompt, tool list, rule files, memory index) plus what the runtime attaches again.
+
+**A clear is not smaller.** `python3 docs/research/scripts/fresh_first_request_scan.py 7`, first
+request of each session of the last 7 days: with a handoff reloaded at the start (an automatic
+clear) n 175, p10 81 687, median 103 593, p90 113 579, one of them at or under 60 000; without one
+(this group also holds headless runs) n 1 548, p10 29 129, median 73 282, p90 102 049.
+
+**The replay with the measured size** (`REPLAY_S=<tokens> .venv/bin/python
+docs/research/scripts/context_policy_replay.py 7`, steering sessions, 219 sessions, baseline 965.2 M;
+the window is the 7 days before 2026-12-08, so the first column differs a little from the table of
+2026-12-07):
+
+| policy | S = 40 000 (the assumption) | S = 113 000 | S = 138 000 |
+|---|---|---|---|
+| wait-point compact at 80 k | saves 30.7 % | costs 1.3 % more | costs 11.0 % more |
+| at 120 k | 28.7 % | 4.5 % | costs 8.4 % more |
+| at 160 k | 25.1 % | 11.4 % | 3.7 % |
+| at 200 k | 21.1 % | 11.5 % | 7.3 % |
+| at 250 k | 17.3 % | 9.8 % | 7.1 % |
+| at 300 k | 11.6 % | 6.8 % | 5.2 % |
+| at 400 k | 1.5 % | 0.7 % | 0.5 % |
+| hard cap at 120 k | 41.8 % | costs 99 % more | costs 826 % more |
+| hard cap at 200 k | 32.1 % | 15.2 % | 6.2 % |
+| hard cap at 250 k | 25.5 % | 13.8 % | 9.8 % |
+
+With S = 113 000 a wait-point compact at 200 k runs 203 times in the week, with a median of 23
+active minutes between two; a hard cap at 200 k 414 times, 17 minutes apart.
+
+What this says:
+
+1. **The saving of any threshold policy is half of what the first replay showed, or less**: 4–12 % for
+   a wait-point compact at 160–250 k, against the 17–25 % read from the assumed 40 000.
+2. **A threshold under about 160 k loses money, and a cap at or under the size after a compact
+   loops**: the session is compacted, starts again above the cap and is compacted again. This is the
+   measured form of the owner's objection to the 80 k cap.
+3. **The larger lever is the fixed part.** About 70–110 k of every request is there before the
+   conversation starts, after a compact and after a clear alike. A threshold cannot reach it;
+   shortening what every session loads can, and it pays on every request, not only at a wake.
+4. **A 300 k trigger** (the value the handoff package's per-class flag was asked to carry) sits at
+   5–7 % in this table. It is not a loss, and it is not where the saving is.
+
+What is NOT measured, and limits the above:
+
+- 661 of the 720 compactions are from November, before the start-load clean-up of 2026-11-28. Since
+  that day there are 7 compactions, 6 with an answer after them (first request: 98 145 for the one
+  compacted from 281 k, median 178 381 for the five compacted from over 300 k). Too few to say the
+  fixed part moved.
+- What the fixed part consists of (system prompt, tools, rules, memory, re-attached files) is not
+  broken down here.
+- The replay keeps its other assumptions (the cache model, the same growth per request after a
+  compact). What a compact costs in lost thread is still not measured.
+- The clear figure is read from sessions whose first lines carry the handoff-reload mark; a session
+  cleared by hand without a handoff is in the other group.

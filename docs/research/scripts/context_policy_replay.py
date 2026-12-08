@@ -270,6 +270,11 @@ comp = [e for e in events if e[4] == "compact"]
 use = comp if len(comp) >= 10 else events
 S_REAL = sorted(e[3] for e in use)
 S = int(pct(S_REAL, 0.5)) if len(use) >= 10 else 40_000
+# REPLAY_S=<tokens> overrides the size after a compact. The replay's contexts are request
+# sizes, so the fitting figure is the FIRST REQUEST after a compaction
+# (compact_size_scan.py --first-request), not `postTokens`.
+if os.environ.get("REPLAY_S", "").isdigit():
+    S = int(os.environ["REPLAY_S"])
 
 
 # ------------------------------------------------------------------ pricing and replay
