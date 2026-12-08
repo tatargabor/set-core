@@ -57,7 +57,7 @@ In the `bounded` mode the resolver SHALL count the desk mandates the framework c
 - **THEN** a new request starts a desk
 
 ### Requirement: The owner can take a project out of the hourly cap
-The framework SHALL read local config `fleet_desk_autostart_exempt` on every decision: a list of registry names, or a comma-separated string; unset, empty or any other value SHALL mean no project. In the `bounded` mode a start for a listed project SHALL NOT be refused with `autostart-cap`, and desk starts of listed projects SHALL NOT count against the cap of the others. A listed project SHALL get no other exception: the `off` mode refuses it, the takeover watch starts none for it in `bounded`, and every precheck of a start applies.
+The framework SHALL read local config `fleet_desk_autostart_exempt` on every decision: a list of registry names, the same list as JSON text (what `set-config set` stores), or a comma-separated string; unset, empty or any other value SHALL mean no project. In the `bounded` mode a start for a listed project SHALL NOT be refused with `autostart-cap`, and desk starts of listed projects SHALL NOT count against the cap of the others. A listed project SHALL get no other exception: the `off` mode refuses it, the takeover watch starts none for it in `bounded`, and every precheck of a start applies.
 
 #### Scenario: an exempt project when the cap is full
 - **WHEN** the cap is reached and a request addresses a listed project with no live desk

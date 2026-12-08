@@ -442,6 +442,7 @@ def test_off_still_stops_an_exempt_project(world, monkeypatch):
 @pytest.mark.parametrize("raw, names", [
     (None, set()), (True, set()), (3, set()), ({"beta": 1}, set()), ("", set()),
     (["beta", " gamma ", 4, ""], {"beta", "gamma"}), ("beta, gamma", {"beta", "gamma"}),
+    ('["beta", "gamma"]', {"beta", "gamma"}), ('["beta", ', set()),
 ])
 def test_the_exempt_list_reads_a_list_or_a_string_and_nothing_else(monkeypatch, raw, names):
     monkeypatch.setattr(desk_mod.local_config, "get", lambda key, *a, **kw: raw)

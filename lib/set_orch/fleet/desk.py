@@ -192,12 +192,18 @@ def autostart_max_per_hour() -> int:
 
 
 def autostart_exempt() -> frozenset:
-    """Registry names the hourly cap does not apply to. A list, or a comma-separated string.
+    """Registry names the hourly cap does not apply to. A list, JSON list text (what `set-config
+    set` stores), or a comma-separated string.
 
     Anything else reads as empty: a value that cannot be understood must not lift the cap.
     """
     raw = local_config.get(CONFIG_AUTOSTART_EXEMPT)
-    if isinstance(raw, str):
+    if isinstance(raw, str) and raw.strip().startswith("["):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return frozenset()
+    elif isinstance(raw, str):
         raw = raw.split(",")
     if not isinstance(raw, (list, tuple)):
         return frozenset()
