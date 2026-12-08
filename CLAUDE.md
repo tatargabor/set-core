@@ -43,18 +43,11 @@ survive the compact; the task in flight does not outrank them.**
    information. **MET as of 2026-07-24** — all of it reaches the framework now; see items
    1–3d of "Next, in order" in the living record for what each one cost.
 
-   *Corrected 2026-07-24 after the consumer's side caught it:* this said "test environment"
-   and "live environment", which is narrower than what was asked for and produces a
-   different next step. An environment is a place — is it up, what is its URL. A **system**
-   also covers whether its tests run, whether they are green, and when they last ran.
+   *System*, not environment: an environment is a place (is it up, what is its URL); a system
+   also covers whether its tests run, whether they are green, and when they last ran. Both the
+   test system and the live system were reached without one change to the framework. **Goal 2 is
+   a closed item; goal 5 is the open one.**
 
-   *Corrected again the same day, because this paragraph was stale in the direction that
-   causes wasted work:* it said the second "needs its own contract command and is not
-   built", and a session reading only this file would have gone off to build one. Both are
-   done — the test system through a `commitsSince`-carrying answer that deliberately has no
-   `ok` field, the live system through a separate `health` command — and **neither cost the
-   framework a single change**, which is the seventh time the declaration-driven design has
-   held. Goal 2 is a closed item; goal 5 is the open one.
 3. **The project supplies the data; set-core supplies the abstraction.** The consumer exposes
    endpoints — a command speaking a versioned contract — and set-core's abstraction layer is
    extended to read them. The layer stays domain-free; the domain stays on the project side.
@@ -89,22 +82,15 @@ Three things follow, and none of them is optional:
   domain on the project's side — which is also what the confidentiality boundary demands.
   If a design only works for one consumer, it is not finished.
 
-**On the `set-factory` verdict, which this partly supersedes.** The user has asked for a
-factory layer directly, so the 2026-07-19 "no" no longer settles the question — but read
-what it actually rejected before treating this as a reversal, because most of it still
-holds and the distinction is what keeps the work honest:
-
-- **Still rejected, and nothing above asks for it:** a new repo or layer above set-core;
-  the meetings→requirements pipeline (permanently out); set-core *executing* deployments.
-- **The verdict's own finding, which the goals above are a direct continuation of:** the
-  factory frame *is already* the set-core ↔ project split, the OpenSpec chain *is* one
-  ADW, and the genuinely missing piece is a **router between differentiated ADWs**
-  (chore / bug / feature / hotfix) — an extension of an existing router, not a new system.
-- **The one real tension, and how it resolves:** the verdict said delegate release and
-  promotion to the tools that already do them. The goal above is to *plan, prepare and
-  manage* releases, which is not the same act as shipping them. set-core shows the state
-  and helps decide; the project's own CI remains the only thing that deploys. Keep that
-  line visible in whatever gets built — it is also the consumer's own iron rule.
+**The `set-factory` verdict of 2026-07-19 still governs three things, and they are not open:** no
+new repo or layer above set-core; the meetings→requirements pipeline is permanently out; set-core
+never *executes* a deployment. What the user has since asked for sits outside those three:
+*planning, preparing and managing* releases is not the same act as shipping them. set-core shows
+the state and helps decide; the project's own CI remains the only thing that deploys — keep that
+line visible in whatever gets built. The verdict's own finding is what the goals above continue:
+the missing piece is a **router between differentiated ADWs** (chore / bug / feature / hotfix), an
+extension of an existing router, not a new system
+(`docs/research/set-factory-verdict-2026-07-19.md`).
 
 **Standing constraint — NEVER deploy a consumer to production. Test environment at most.**
 Stated by the user on 2026-07-24 and not time-limited. It binds every path, not just the
@@ -134,33 +120,40 @@ was sealed, the fifth write path through a worktree, what "verified" meant — i
   `.claude/`, hook config and gate scripts after the real run; an empty diff on hand-authored
   files is the pass condition.
 
+## Release safety — the resident lines
+
+set-core is public: a pushed customer name or credential cannot be taken back. Three gates run
+`set-leakscan` — git hooks on a human's commit and push, `set-hook-leakscan` on an agent's
+`git commit` and `git push` — and none is redundant.
+
+- **A gate that blocks is never bypassed**: no `--no-verify`, no `-c core.hooksPath=`. Fix the
+  finding, move a machine-local value to local config (`set-config set <key> <value>`, read in code
+  with `set_orch.local_config.get()`), or record a deliberate exception in
+  `~/.config/set-core/leakscan-allow.txt` and say so out loud. A plain allow line does not silence
+  a deny-list term: only a `literal:` line does.
+- **The deny-list `~/.config/set-core/leakscan-deny.txt` is never committed anywhere** — the list
+  is the leak. Nor is any pattern file that names a consumer.
+- **Release order:** scan → push `main` → tag → scan the tag message → push the tag. After a
+  history scrub push explicit refspecs only, never `--tags`, `--all` or `--mirror`.
+- **Already pushed → the credential is compromised: rotate it.** Scrubbing history is cleanup.
+- **Read [`.claude/rules/release-safety.md`](.claude/rules/release-safety.md) in full** before a
+  release or a tag, before any history rewrite, when a gate blocks and the finding is not obvious,
+  and before changing the scanner, its lists or its hooks. It is no longer loaded into every
+  session: it loads by itself only when the scanner's own files or `docs/release/` are read.
+
 ## "comm" means `set-agent-comm` (`sac`) — stated by the user, 2026-08-19
 
-**When anything in this project says *comm*, *messaging*, or *the bus*, the default subject is
-[`set-agent-comm`](https://github.com/tatargabor/set-agent-comm) (`sac`, `~/code2/set-agent-comm`)
-— the newer external system, and the good one.** Written down because a session got it wrong in
-exactly the way that costs a decision: it read a review finding's "framework bus" column as the
-**git-based** `/set:msg` path and merged that path's measurement into `sac`'s, which made a
-working system look dead.
+**When anything in this project says *comm*, *messaging*, or *the bus*, the subject is
+[`set-agent-comm`](https://github.com/tatargabor/set-agent-comm) (`sac`).** Three things are
+separate, and only the first is *comm*:
 
-The three things are separate and only one of them is *comm*:
-
-| | what it is | measured state |
-|---|---|---|
-| **`sac`** — THIS is comm | file channel + registry, rooms, typed messages, declared focus, appending writes, and it solved waking an idle session | 2026-08-19: **2 of 4** live agents reachable — see the enrolment note below |
-| `/set:msg`, `/set:inbox`, `/set:broadcast`, MCP `send_message`/`get_inbox` | the **older git-based** path through a `.set-control` worktree | 2026-08-19: **0 of 39** registered projects have that worktree, so these error everywhere. Do not build on it; do not quote its numbers as comm's. |
-| the runtime's own cross-session socket | Claude Code's native channel, `/run/user/1000/cc-socks/<pid>.sock` | reaches every live session because a session does not opt into existing |
-
-**Why `sac`'s coverage is not a defect, and what follows from it — the user's answer, 2026-08-19:**
-`sac` knows an agent that **enrolled a seat**; it cannot message one that has not. That is not a
-gap to route around with a second channel — **enrolling an agent is its own module**, and the way
-to 4-of-4 is to enrol, not to keep two transports alive forever. So a surface that finds an
-unreachable agent offers *enrolment*, never a parallel path.
-
-**And the older path's number must not be borrowed.** `0/39` is a fact about the git-based
-worktree bus. Stating it about "comm" describes a working system as a dead one — the same
-defect class as measuring a proxy instead of the thing, with the fail direction that abandons
-something that works.
+- **`sac`** — rooms, typed messages, declared focus; it wakes an idle session. It reaches an agent
+  that **enrolled a seat**. An unreachable agent is offered *enrolment*, never a second transport.
+- **`/set:msg`, `/set:inbox`, `/set:broadcast`, MCP `send_message` / `get_inbox`** — the older
+  git-based path through a `.set-control` worktree. Retired; it errors everywhere. Do not build on
+  it, and never quote its numbers as comm's: that describes a working system as a dead one.
+- **The runtime's own cross-session socket** — Claude Code's native channel. It reaches every live
+  session, and it is not *comm* either.
 
 ## Cross-project file channel — superseded by `sac`
 
@@ -171,13 +164,9 @@ cycle) is NOT a channel — do not revive it.**
 
 ## Framework work goes through OpenSpec again — decided by the user, 2026-07-24
 
-**On the set-core side this is settled, not a preference.** It was reopened because a day's
-work slipped past it unnoticed: **81 commits, zero through an OpenSpec change**, and set-core's
-largest new capability — the consumer status contract — had **no capability spec at all**.
-The user's reason is the one that matters and it is not process hygiene: OpenSpec was adopted
-here because set-core's accumulated knowledge had outgrown what plain agent operations could
-carry. A capability that lives only in code, commit messages and a decision log is exactly
-that failure returning.
+**Settled, not a preference.** OpenSpec was adopted here because set-core's accumulated knowledge
+had outgrown what plain agent operations could carry; a capability that lives only in code, commit
+messages and a decision log is that failure returning.
 
 **The rule, and the line it draws:**
 
@@ -192,35 +181,19 @@ that failure returning.
   is `2026-07-24-consumer-status-contract` (20 requirements, three capabilities). Do not
   invent a new format for this — that change is the worked example.
 
-**What this does NOT license.** It is not a reason to route a five-minute peer-reported fix
-through a proposal, and it does not reopen the research habit the Discipline note below
-closes. Two measured cautions, both current: **10 of 28 existing changes fail
-`openspec validate --strict`**, and the last archive before 2026-07-24 was in April — so
-adding changes without archiving them is a real failure mode here, not a hypothetical one.
-The delta parser also **ends a section at any `##` heading**, so scope blocks written inside
-`## ADDED Requirements` parse as zero requirements and validate as an empty change.
+**What this does NOT license:** routing a five-minute peer-reported fix through a proposal, or
+reopening the research habit the Discipline note below closes. Archive what you add: changes that
+pile up unarchived are a measured failure mode here. And the delta parser **ends a section at any
+`##` heading**, so a scope block inside `## ADDED Requirements` parses as zero requirements.
 
-**The `/opsx:*` skills and commands are GENERATED — never customize them (2026-08-17).**
-`.claude/skills/openspec-*/SKILL.md` and `.claude/commands/opsx/*.md` carry
-`generatedBy: "<cli-version>"` and are rewritten wholesale by every `openspec update` — no
-preserve marker, no merge. An update from 1.1.1 to 1.9.0 took with it the spec-verify
-sentinels the gate parses, the `input.md` pre-read and the domain-knowledge loading; two
-unit tests noticed and nothing else did. The direction matters: the new upstream versions
-were **better**, so reverting was never the answer — only the carrier was wrong. Put an
-OpenSpec-native rule in `openspec/schemas/spec-driven/schema.yaml` or `openspec/config.yaml`
-(`context:`, `rules:`, `operations.*.guidance` — all three measured to reach the agent), and
-a framework rule in a framework-owned file. Full table and the measurements:
+**The `/opsx:*` skills and commands are GENERATED — never customize them.**
+`.claude/skills/openspec-*/SKILL.md` and `.claude/commands/opsx/*.md` are rewritten wholesale by
+every `openspec update`. Put an OpenSpec-native rule in `openspec/schemas/spec-driven/schema.yaml`
+or `openspec/config.yaml` (`context:`, `rules:`, `operations.*.guidance`), and a framework rule in
+a framework-owned file. Full table and the measurements:
 [`.claude/rules/openspec-artifacts.md`](.claude/rules/openspec-artifacts.md).
 
 **Discipline.** Between 2026-07-14 and Phase 0′ this repo produced five research documents and zero lines of code while a six-line guard stood between an orchestration run and a production-data mirror. Research is not the default next step — shipping the listed items is. Before proposing a new investigation, check whether it is already answered in `docs/research/`.
-
-**Partly superseded — see the goals section at the top of this file.** The 2026-07-19
-verdict (`docs/research/set-factory-verdict-2026-07-19.md`) still governs three things and
-they are not open: no new repo or layer above set-core, the meetings→requirements pipeline
-is permanently excluded, and set-core never *executes* a deployment. What the user has since
-asked for — seeing project status in set-core, and planning/preparing/managing releases —
-sits outside those three, and the verdict's own finding (the missing piece is a router
-between differentiated ADWs) is what it continues.
 
 **Known unrelated debt, and how to measure a regression.** This repo has a substantial
 pre-existing failure count in `tests/unit`. **A debt figure is a measurement with a
@@ -252,71 +225,36 @@ never by being deleted.
   written are indistinguishable — the same reason a completeness claim must be a
   measurement rather than a summary.
 
-**And verify a relayed report before entering it.** The first three entries came from
-three different reporters and one was wider than the code: "the screen cannot stop an
-agent at all" was really "stopping is reachable only through an open terminal". The
-narrower statement is the one somebody can act on, and the checking cost seconds.
+**Verify a relayed report before entering it**, and enter the narrower statement the code
+supports: that is the one somebody can act on, and the check costs seconds.
 
 ## The product is in ENGLISH — stated by the user, 2026-08-19
 
-**set-core and every open-source `set-*` project are English.** Code, identifiers, UI strings,
-comments, `.md` documentation, OpenSpec artifacts — all of it. The reason is not taste: these
-repositories are public, and a framework nobody outside one language can read
-is a framework nobody outside it can use.
+**set-core and every open-source `set-*` project are English**: code, identifiers, UI strings,
+comments, `.md` documentation, OpenSpec artifacts, and — settled 2026-08-29 — commit messages, PR
+bodies, tag messages and release notes. These repositories are public; a framework readable in
+one language only is usable in one language only. The consumer projects are the Hungarian ones:
+the domain lives on the project's side, and so does its language. The chat language is set in the
+global `~/.claude/CLAUDE.md`.
 
 ⚠ **Which repositories are public is a MEASUREMENT WITH A DATE, not a list to inherit** — re-run
-`gh repo list tatargabor --json name,visibility`; a remembered list has been wrong in the
-reassuring direction before.
+`gh repo list tatargabor --json name,visibility`.
 
-**The consumer projects are the Hungarian ones** —
-which is the same split the abstraction already draws: the domain lives on the project's side,
-and so does its language.
+**The exceptions are the load-bearing half of this rule:**
 
-**The chat language is set in the global `~/.claude/CLAUDE.md`** (Hungarian chat, owner's
-decision 2026-10-29, confirmed 2026-11-03); this file's 2026-08-29 "talking to the user is
-English" line was superseded by it and moved to the history file.
-
-**The exceptions do not follow the conversation into English.** A verbatim quote of the user stays
-in the language they said it in — inside an English sentence — for the same reason it does in a
-commit message: a paraphrase destroys the evidence a quote carries. Same for the domain word.
-
-**The exceptions are the load-bearing half of this rule**, because a rule stated without them
-is either ignored or applied to things it would damage. Measured on 2026-08-19: **130 `.md`
-files under this repo carry Hungarian**, and most of them are one of these:
-
-- **`docs/howitworks/hu/`** — a deliberate translation living beside `docs/howitworks/en/`.
-  A translated doc set is not a breach of an English-first rule; it is the rule succeeding.
+- **`docs/howitworks/hu/`** — a deliberate translation beside `docs/howitworks/en/`.
 - **Test fixtures that simulate a Hungarian consumer** (`tests/e2e/scaffolds/**`). Translating
-  them would make the fixture stop resembling what it stands for, and weaken the test.
-- **Verbatim quotes of the user inside English comments.** A quote is a quote because it is
-  what was actually said; paraphrasing it into English destroys the evidence it carries.
+  them would weaken the test.
+- **A verbatim quote of the user stays in the language it was said in**, inside the English
+  sentence, comment or commit message: a paraphrase destroys the evidence a quote carries.
+- **The domain word stays.** A consumer's business vocabulary is not a technical term to translate.
 
-Everything else — a UI string, a doc, a spec, an error message — is English.
+**History is NOT rewritten.** The older commits and docs are Hungarian, the new ones English; a
+mass rewrite would break every sha reference in the bug register, the living record and the
+archived changes. Expect a mixed log — deliberate, not drift.
 
 **There is no i18n layer** — UI strings are literals and tests assert them. Translate a file and
 its tests in the same commit, and say in the commit which files are still untranslated.
-
-**SETTLED 2026-08-29 by the user: commit messages are ENGLISH from now on.** This paragraph
-used to say the question was deliberately left open, and it is now closed in the English
-direction — the user's words were *"tell agents here in the project to switch to english"*, and
-the consumer side is switching in the same round.
-
-**What changes:** every commit message written from now on, in this repo and in every public
-`set-*` repo. Same for anything else an agent writes that lands in the repository or in a
-published artifact — a PR body, a tag message, a release note.
-
-**What does NOT change, and both halves are load-bearing:**
-
-- **History is NOT rewritten.** Measured 2026-08-29: 38 of the last 40 subjects carry Hungarian
-  diacritics, out of **2641 commits total**. Converting a history is a different act from writing
-  the next message; a mass rewrite would break every sha reference in the bug register, the living
-  record and the archived changes, for no reader's benefit. So expect a mixed log — deliberate,
-  not drift.
-- **The three exceptions above still hold.** A verbatim quote of the user stays verbatim, inside
-  an English message; `docs/howitworks/hu/` stays translated; the Hungarian-consumer test fixtures
-  stay Hungarian. A commit message quoting the user says what was actually said.
-- **The domain word stays.** The consumer's business vocabulary is not a technical term to
-  translate — that rule is unaffected by which language the surrounding sentence is in.
 
 ## External Project Confidentiality
 
@@ -371,6 +309,13 @@ extra checks (traceability matrix, acceptance criteria, scope boundary, overshoo
 per-change `verify-hook.sh`) nor the two sentinels the gate parses. The orchestrator's gate
 resolves and names that file automatically; an interactive run does not.
 
+## Where the longer text went
+
+Rationale, measurements and superseded wording moved out of this file are kept verbatim in
+[`docs/history/claude-md-moved-2026-12-08.md`](docs/history/claude-md-moved-2026-12-08.md) and
+[`docs/history/claude-md-moved-2026-11-28.md`](docs/history/claude-md-moved-2026-11-28.md). They
+are records, not instructions; read one when a rule here seems to lack its reason.
+
 ## Auto-Commit After Apply
 <!-- set-core:managed — DO NOT edit or remove this section. It is auto-generated by `set-project init`. -->
 
@@ -401,13 +346,10 @@ When compacting context, always preserve:
 - **The living record's path, and that it is read BACK, not summarised forward.** A compact
   keeps confidence and loses precision; the record is the only carrier that does not. If the
   summary and `docs/integration/consumer-integration.md` disagree, the file wins.
-- **That the channel watches must be CHECKED after the compact, not re-armed on reflex.**
-  Both the Monitor and the cron survive it (verified), so an unconditional re-arm produces
-  duplicates — two notifications per entry, two answers to one question. Nothing reports a
-  watch's death either, and a peer waiting on an answer looks exactly like a peer with
-  nothing to say: `CronList` for the cron, `pgrep -af "<watched file>"` for the Monitor —
-  never `ps -p <remembered pid>` and never a task registry, both of which answer a
-  different question than the one being asked. Then fill only the real gap.
+- **That a watch (Monitor, cron) is CHECKED after the compact, not re-armed on reflex.** Both
+  survive it, so an unconditional re-arm produces duplicates, and nothing reports a watch's death:
+  `CronList` for the cron, `pgrep -af "<watched file>"` for the Monitor — never
+  `ps -p <remembered pid>` and never a task registry. Then fill only the real gap.
 
 ## Getting Started
 <!-- set-core:managed — DO NOT edit or remove this section. It is auto-generated by `set-project init`. -->

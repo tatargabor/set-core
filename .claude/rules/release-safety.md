@@ -1,3 +1,14 @@
+---
+# Loads only when the leak scanner's own files or the release docs are read. The lines every
+# session needs are in CLAUDE.md ("Release safety — the resident lines"). Read this file in full
+# before a release, a tag or a history rewrite, and when a gate blocks and the finding is unclear.
+paths:
+  - "bin/set-leakscan"
+  - "bin/set-hook-leakscan"
+  - "tests/unit/test_leakscan*.py"
+  - "docs/release/**"
+---
+
 # Release Safety — Pre-Push Sensitive Content Scan
 
 **Before every release** — before `git push`, before `git tag`, before pushing a tag —

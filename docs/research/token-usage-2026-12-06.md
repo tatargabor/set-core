@@ -732,3 +732,59 @@ What is NOT measured:
 
 Side effect of the measurement: four transcripts under the runtime's projects directory, one of them
 in this repository's folder.
+
+## The resident set shortened, and what it measured (2026-12-08, evening)
+
+The owner's answer to the section above was to do it. Done inside this repository only; his own
+settings (the skills listing, the connector tool names) are untouched.
+
+| what | before | after |
+|---|---:|---:|
+| always-loaded instruction text, characters (`set_doctor.start_load.measure`) | 82 391 | 56 111 |
+| of it `CLAUDE.md` | 30 038 | 25 421 |
+| of it `release-safety` | 14 212 | 0 (loads on a matching read) |
+| of it `capability-guide` | 13 037 | 5 586 |
+| first request of a headless run here, tokens (run a above) | 72 086 | 65 183 |
+
+The token figures are one run each, about two hours apart, so anything else that changed in the
+session start between them is inside the difference. A run on the first version of the change read
+64 725; the final one is 458 higher because one section went back in unchanged (below) and the
+review added lines.
+
+What moved, and how each move can be checked:
+
+- **`CLAUDE.md`**: nine blocks of rationale, dated measurements and superseded wording moved
+  verbatim to `docs/history/claude-md-moved-2026-12-08.md`; a short operative text stands in their
+  place. A script made the move and asserted that every non-blank line of the old file is in the
+  new file or in the record. The `Persistent Memory` section carries the `set-core:managed` marker
+  and was left as it is: shortening it is a change of the deployed template, for every project.
+- **`release-safety`**: the file is where it was (the scanner skips it by path), now with `paths:`
+  frontmatter. The lines a session needs without looking anything up are a section of `CLAUDE.md`.
+- **`capability-guide`**: the 39-row table is `docs/reference/capabilities.md`; the rule file is a
+  one-line-per-capability index. `tests/unit/test_capability_index.py` fails when a row of the
+  table has no line in the index; on its first run it found one.
+
+**Is a moved rule still found when it is needed?** Three headless `sonnet` sessions in this
+repository, each asked one question and told to name its source:
+
+| question | what the answer needed | result |
+|---|---|---|
+| a history scrub with a backup tag: what goes wrong | a paragraph that is now only in the on-demand `release-safety` file | correct, and it named that file with line numbers |
+| the config key and default of the hourly desk-start number | a row that is now only in the reference table | correct, named the table's line |
+| a commit refused by the leak gate over a machine name: what to do, what never | the resident lines alone | correct in one turn, no file read |
+
+Three probes show that the pointer works when the question names the subject. They do not show
+what a session does when nothing prompts it to look: that is the case the resident lines are for,
+and only use will show whether the right lines stayed.
+
+A `sonnet` review of the change found no lost operative rule and three warnings, all fixed before
+the commit: the index offered `fleet_desk_autostart on` as an equal choice; the new test keyed a
+row on its bare command, so one `set-threads` line stood in for five rows; and a managed section
+had been edited.
+
+**The ratio in the table of parts above was too low.** It estimated tokens at 2.8 characters each.
+Here 26 280 characters fewer gave 6 903 tokens fewer, 3.8 characters per token. So the rule files
+and `CLAUDE.md` were nearer 21 000 tokens than 29 000 before the change, and are about 14 800 now.
+
+What is left of the fixed part, largest first: the runtime's tool definitions and system prompt,
+the skills listing and the deferred tool names (the owner's settings), `CLAUDE.md`.
