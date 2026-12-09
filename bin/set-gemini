@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""set-gemini — Claude Code on the Gemini provider, through the local gateway.
+
+Google's API speaks neither the Anthropic protocol nor an auth this login can
+use, so the provider is GATEWAY-BACKED: a local translating gateway (a
+supervised user service on loopback) is the endpoint, and this command resolves
+it through `set_orch.providers` — the same resolver the fleet's agent owner
+uses. One measured value, one place, two carriers.
+
+Usage — the same surface as the sibling launcher:
+
+    set-gemini -p "prompt"                  one call
+    set-gemini -p "…" --output-format json  structured output
+    set-gemini                              an interactive session
+    set-gemini --check                      configuration plus a live probe
+    set-gemini --print-env                  the env that would be set (token MASKED)
+    set-gemini --model NAME                 a specific model from the catalogue
+
+`--check` probes the PATH, and names which half is broken:
+
+    1. gateway unreachable   → names the address and the user unit that starts it
+    2. local credential off  → the gateway refused the token (providers.json vs
+                               the gateway's master key)
+    3. upstream key missing  → the gateway is healthy; the vendor refused the
+                               key; names the credential file to paste it into
+    4. healthy               → a round trip through the gateway was answered
+
+The upstream credential (an AI Studio API key) lives ONLY in the gateway's
+credential file — `~/.config/set-core/gemini-gateway/env`, mode 0600 — never in
+the provider configuration and never in this repository. The probe request goes
+to the gateway directly (not through the harness): the check's job is to say
+which HALF of the path is broken, and a harness round trip would conflate the
+two. Any launch is the test of the whole path.
+
+Everything not listed above is passed through to `claude` untouched. The
+credential never becomes a shell variable, never reaches stdout, and never
+appears in a process listing: it is placed in the child's environment and the
+process is replaced.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import socket
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+from set_orch.providers import is_secret_env_key, resolve  # noqa: E402
+from set_orch.providers.config import config_dir, load_or_legacy  # noqa: E402
+from set_orch.providers.resolver import merge_settings_args  # noqa: E402
+from set_orch.providers.errors import ProviderError  # noqa: E402
+
+PROVIDER = "gemini"
+GATEWAY_UNIT = "gemini-gateway.service"
+
+DIM, RED, RESET = "\033[2m", "\033[31m", "\033[0m"
+
+logger = logging.getLogger("set-gemini")
+
+#: Message fragments that mean the UPSTREAM credential, not the gateway. Matched
+#: case-insensitively against the gateway's error text; the gateway wraps the
+#: vendor's refusal in its own envelope, and an upstream auth failure arrives as
+#: envelope type `api_error` / HTTP 500 — measured on the live gateway — so the
+#: STATUS alone cannot classify and the text is what is read.
+UPSTREAM_KEY_MARKERS = (
+    "missing gemini api key",
+    "api key not valid",
+    "api_key_invalid",
+    "unauthenticated",
+)
+
+
+def note(message: str) -> None:
+    print(f"{DIM}set-gemini: {message}{RESET}", file=sys.stderr)
+
+
+def die(message: str) -> None:
+    print(f"{RED}set-gemini: {message}{RESET}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def masked(token: str) -> str:
+    return f"{token[:6]}…{token[-4:]} ({len(token)} chars)"
+
+
+def credential_file() -> Path:
+    """Where the gateway's upstream key lives — beside the rest of this
+    machine's set-core configuration, so a redirected config dir redirects it
+    too (that is what makes the check testable)."""
+    return config_dir() / "gemini-gateway" / "env"
+
+
+def read_upstream_key_state() -> str:
+    """One clause about the credential file, for the key-missing message."""
+    path = credential_file()
+    try:
+        for line in path.read_text().splitlines():
+            if line.startswith("GEMINI_API_KEY=") and line.split("=", 1)[1].strip():
+                return ""
+    except OSError:
+        return f" The credential file {path} does not exist yet."
+    return f" The credential file {path} carries no GEMINI_API_KEY value."
+
+
+def probe_gateway(plan) -> None:
+    """Classify the path's health, in path order — the first broken half wins.
+
+    The gateway is probed directly with a minimal Anthropic Messages request
+    carried by the resolved credential: what is being measured is the route,
+    the translation and the upstream key, not the harness.
+    """
+    base = plan.env["ANTHROPIC_BASE_URL"]
+    token = plan.env["ANTHROPIC_AUTH_TOKEN"]
+    parsed = urlparse(base)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    # -- half 1: is anything listening? -----------------------------------
+    try:
+        socket.create_connection((host, port), timeout=3).close()
+    except OSError as exc:
+        die(
+            f"the gateway is unreachable at {host}:{port} ({exc.strerror or exc}). "
+            f"Start it with: systemctl --user start {GATEWAY_UNIT}"
+        )
+        return
+
+    # -- half 2..4: the request, through the resolved credential ----------- #
+    request = urllib.request.Request(
+        base.rstrip("/") + "/v1/messages",
+        data=json.dumps({
+            "model": plan.model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Reply with ONE word: OK"}],
+        }).encode(),
+        headers={
+            "x-api-key": token,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        },
+        method="POST",
+    )
+    status, body_text = None, ""
+    try:
+        with urllib.request.urlopen(request, timeout=60) as resp:  # noqa: S310 — loopback gateway from the resolved config
+            status, body_text = resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        body_text = exc.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, OSError) as exc:
+        die(f"the gateway at {base} did not answer a well-formed request: {exc}")
+        return
+
+    lowered = body_text.lower()
+    if status == 401 or status == 403:
+        die(
+            f"the gateway refused the LOCAL credential (HTTP {status}). The token in the "
+            f"provider configuration and the gateway's own master key have drifted; check "
+            f"providers.<provider>.credential.token against {credential_file()}."
+        )
+    if any(marker in lowered for marker in UPSTREAM_KEY_MARKERS):
+        first_line = body_text.strip().splitlines()[0][:300]
+        die(
+            f"the gateway is healthy but the UPSTREAM key is missing or refused: {first_line}."
+            f"{read_upstream_key_state()} Paste an AI Studio key from "
+            "https://aistudio.google.com/apikey as GEMINI_API_KEY in that file, then "
+            f"run: systemctl --user restart {GATEWAY_UNIT}"
+        )
+    if status == 200:
+        try:
+            content = json.loads(body_text).get("content")
+            if isinstance(content, list) and content:
+                note("OK — the path is live: the gateway answered for "
+                     f"{plan.model} at {base}.")
+                return
+        except ValueError:
+            pass
+        die(f"the gateway answered HTTP 200 with something that is not a message reply: "
+            f"{body_text[:300]!r}")
+    die(f"the gateway answered HTTP {status} and none of the known failures matched; "
+        f"the reply begins: {body_text[:300]!r}")
+
+
+def main(argv):
+    passthrough = [a for a in argv if a not in ("--check", "--print-env")]
+    want_check = "--check" in argv
+    want_env = "--print-env" in argv
+
+    # The caller's own flags win. Reading them here rather than appending blindly
+    # is what keeps `set-gemini --model X` meaning what it says.
+    requested_model = None
+    if "--model" in passthrough:
+        i = passthrough.index("--model")
+        if i + 1 < len(passthrough):
+            requested_model = passthrough[i + 1]
+
+    try:
+        cfg, notice = load_or_legacy()
+        if notice:
+            note(notice)
+        plan = resolve(provider=PROVIDER, model=requested_model, config=cfg)
+    except ProviderError as exc:
+        die(str(exc))
+        return 1
+
+    if want_env:
+        for key in sorted(plan.env):
+            value = plan.env[key]
+            print(f"{key}={masked(value) if is_secret_env_key(key) else value}")
+        print(f"# unset: {', '.join(plan.unset)}")
+        print(f"# args:  {' '.join(plan.args)}")
+        print(f"# {plan.describe()}")
+        return 0
+
+    child_env = dict(os.environ)
+    for key in plan.unset:
+        child_env.pop(key, None)
+    child_env.update(plan.env)
+
+    # The guard, at the point of the effect. A variable the resolver returned that
+    # did not survive is not an error anywhere downstream — the measured
+    # consequence is a compaction loop that reads from outside as a slow model.
+    lost = [k for k, v in plan.env.items() if child_env.get(k) != v]
+    if lost:
+        die(f"the resolved environment did not survive: {', '.join(lost)}. Refusing to start.")
+
+    args = list(passthrough)
+    # Do not duplicate a flag the caller passed, and deliver the resolved model:
+    # both rules live on the plan, so this caller and the owner cannot drift.
+    # One --settings: the CLI keeps only the last (measured as B-285 on the
+    # sibling launcher).
+    args = merge_settings_args(args + list(plan.launch_args(args)))
+
+    if want_check:
+        note(f"probe: {plan.describe()}")
+        probe_gateway(plan)
+        return 0
+
+    # ⚠ Not decoration: a frame switch has to be VISIBLE. Without this line the run
+    # is indistinguishable from a plain `claude`, and the next reader — person or
+    # agent — assigns its cost and its quality to the wrong frame.
+    note(plan.describe())
+    logger.info("set-gemini: launching on %s", plan.describe())
+    os.execvpe("claude", ["claude", *args], child_env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

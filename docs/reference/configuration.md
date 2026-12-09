@@ -229,6 +229,18 @@ nothing copies it into a project tree, and the deploy path never writes one.
                          "fable": "gpt-6-astra", "haiku": "gpt-5.6-luna" },
       "model_ids": { "gpt-6-astra": "anthropic-openai-oauth__gpt-6-astra",
                      "gpt-5.6-luna": "anthropic-openai-oauth__gpt-5.6-luna" }
+    },
+    "gemini": {
+      "models": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon",
+                 "gemini-4-hydrogen", "gemini-3.8-flash"],
+      "requires_credential": true,
+      "default_model": "gemini-4-neon",
+      "credential": { "token": "the local gateway's master key",
+                      "base_url": "http://127.0.0.1:17646" },
+      "env": { "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1000000" },
+      "args": ["--autocompact", "800k"],
+      "model_aliases": { "opus": "gemini-4-carbon", "fable": "gemini-4-carbon",
+                         "sonnet": "gemini-4-neon", "haiku": "gemini-3.8-flash" }
     }
   },
   "projects": {
@@ -324,9 +336,37 @@ answers looks like one nobody started. Name the interpreter by absolute path in 
 and set an explicit `Environment=PATH=…`.
 
 **Launching.** Any declared provider can be chosen when starting an agent from the fleet
-surface — the owner service resolves it through the same resolver as everything else. `set-glm`
-is a GLM-specific convenience wrapper and has no per-provider counterpart; for anything else
-the fleet's provider selection (or a project override) is the shipped path.
+surface — the owner service resolves it through the same resolver as everything else.
+`set-glm` and `set-gemini` are per-provider convenience launchers over the same resolver;
+for anything else the fleet's provider selection (or a project override) is the shipped path.
+
+**The Gemini gateway (concrete recipe).** Google serves its models over its own protocols
+only — an Anthropic-protocol route does not exist (`/v1beta/messages`: 404), and the OAuth
+login of Google's own CLI is refused by the public API (401 UNAUTHENTICATED on the
+OpenAI-compatible surface; 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT on the native one) — so the
+connector is gateway-backed, with a translating proxy as the endpoint:
+
+```bash
+# 1. the translating proxy, in a dedicated venv (nothing else touches it)
+uv venv ~/.local/share/gemini-gateway/venv && uv pip install --python ~/.local/share/gemini-gateway/venv/bin/python 'litellm[proxy]'
+# 2. config + credential file (mode 0600): model_list with the catalogue,
+#    api_key: os.environ/GEMINI_API_KEY, drop_params: true; the env file carries
+#    GEMINI_API_KEY=<AI Studio key from https://aistudio.google.com/apikey> and
+#    LITELLM_MASTER_KEY (the local credential providers.json must carry as
+#    providers.gemini.credential.token)
+# 3. the user unit (~/.config/systemd/user/gemini-gateway.service), same shape as
+#    the other gateway's: ExecStart <venv>/bin/litellm --config … --host 127.0.0.1 --port 17646,
+#    EnvironmentFile=%h/.config/set-core/gemini-gateway/env, Restart=on-failure
+systemctl --user daemon-reload && systemctl --user enable --now gemini-gateway.service
+set-gemini --check        # names which half is missing: gateway down / upstream key
+```
+
+⚠ **This gateway's local credential is a REAL secret** (the proxy refuses to start
+without a master key — measured), unlike the other gateway's "any local value" placeholder:
+the token in `providers.gemini.credential.token` must equal the gateway env file's
+`LITELLM_MASTER_KEY`, and both files are mode 0600. Two Google credentials serve two
+surfaces, deliberately: the CLI's OAuth login serves the CLI, the AI Studio key serves the
+gateway.
 
 **Quota.** A provider whose plan exposes a usage endpoint also appears in the fleet header's
 account strip beside the Claude accounts and GLM, with its own rolling windows. That
