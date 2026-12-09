@@ -24,6 +24,11 @@
 - [x] 4.4 Full provider test set green in a runner slot (the host run failed: itldev1 has no project env — B-381; the one failing file outside the new tests is B-337, known open debt)
 - [ ] 4.5 Sonnet review of the diff after the Anthropic weekly reset (2026-12-11 14:00); findings get a follow-up fix commit. The commit preceded the review at the owner's word, asked 2026-12-09 [REQ: the-launcher-resolves-through-the-one-resolver]
 
+## 5. Live verification (2026-12-10)
+
+- [x] 5.1 Real key in place; `set-gemini --check` reaches Google and back — the key AUTHENTICATES; the vendor answers HTTP 402 (project prepayment credits depleted), which the check classifies as its own billing state, held as a test (14 passed) [REQ: the-check-names-which-half-is-missing]
+- [ ] 5.2 OWNER DECISION: fund the AI Studio project behind the key, or wait for a maintained subscription-backed bridge (none exists as of 2026-12-09 — see design, Open Questions); after either, `set-gemini --check` says "the path is live" [REQ: the-check-names-which-half-is-missing]
+
 ## Acceptance Criteria (from spec scenarios)
 
 - Provider resolution: catalogue model accepted, provider-level default provenance, declared env/args delivered (spec scenarios 1–2) — measured by 2.2 and 4.1.

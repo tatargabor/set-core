@@ -134,5 +134,15 @@ are additive (one CLI, one test file, docs); removing them reverts cleanly.
 
 ## Open Questions
 
-- None blocking. The final live verification (a real round trip through
-  `set-gemini --check`) lands when the operator pastes the AI Studio key.
+- ~~The final live verification~~ — **measured 2026-12-10**: with a real key pasted into
+  the gateway's credential file, the check reaches Google and back; the key AUTHENTICATES
+  (the refusal is not auth), and the answer is HTTP 402 "Your prepayment credits are
+  depleted" — the AI Studio project behind the key has no spendable credits. The check
+  classifies this as its own state (upstream billing, `ai.studio/projects` named) rather
+  than unknown; held as a test.
+- **Open, the owner's:** fund the AI Studio project (pay-per-token, the working path) or
+  wait for a maintained subscription-backed bridge — measured 2026-12-09 that none exists
+  (the maintained gateway's current release still ships no Google template, and its own
+  data marks the Antigravity surface "Interactions API only; coding agents send multiturn
+  chat via the standard Gemini path"). If the bridge appears, adopt it as done for the
+  other gateway-backed provider.

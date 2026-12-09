@@ -23,7 +23,9 @@ Usage — the same surface as the sibling launcher:
                                the gateway's master key)
     3. upstream key missing  → the gateway is healthy; the vendor refused the
                                key; names the credential file to paste it into
-    4. healthy               → a round trip through the gateway was answered
+    4. upstream billing      → the key is VALID but the vendor project has no
+                               spendable credits; names the billing surface
+    5. healthy               → a round trip through the gateway was answered
 
 The upstream credential (an AI Studio API key) lives ONLY in the gateway's
 credential file — `~/.config/set-core/gemini-gateway/env`, mode 0600 — never in
@@ -75,6 +77,17 @@ UPSTREAM_KEY_MARKERS = (
     "api key not valid",
     "api_key_invalid",
     "unauthenticated",
+)
+
+#: Fragments that mean the key AUTHENTICATED but the vendor project cannot pay.
+#: Measured on the live path 2026-12-10: a valid key against a project with an
+#: empty prepayment balance arrives as HTTP 402, envelope type `api_error`,
+#: message "Your prepayment credits are depleted…" — none of which the key
+#: markers match, so without its own branch this state reported as "unknown".
+UPSTREAM_BILLING_MARKERS = (
+    "prepayment credits",
+    "paymentrequirederror",
+    "billing",
 )
 
 
@@ -173,6 +186,14 @@ def probe_gateway(plan) -> None:
             f"{read_upstream_key_state()} Paste an AI Studio key from "
             "https://aistudio.google.com/apikey as GEMINI_API_KEY in that file, then "
             f"run: systemctl --user restart {GATEWAY_UNIT}"
+        )
+    if status == 402 or any(marker in lowered for marker in UPSTREAM_BILLING_MARKERS):
+        first_line = body_text.strip().splitlines()[0][:300]
+        die(
+            f"the path is live and the UPSTREAM key is VALID, but the Google project "
+            f"behind it cannot pay: {first_line}. Manage credits/billing at "
+            "https://ai.studio/projects, or paste a key from a project that has "
+            f"credits, then run: systemctl --user restart {GATEWAY_UNIT}"
         )
     if status == 200:
         try:

@@ -225,6 +225,28 @@ def test_check_local_credential_refused_is_its_own_state(cfgdir):
     assert "UPSTREAM key is missing" not in r.stderr
 
 
+def test_check_upstream_billing_is_its_own_state_not_unknown(cfgdir):
+    """Measured 2026-12-10 on the live path: a valid key + an empty prepayment
+    balance arrives as HTTP 402 / "prepayment credits are depleted". Held as a
+    test so the classifier never reports that state as unknown again."""
+    body = json.dumps({"type": "error", "error": {"type": "api_error",
+        "message": "litellm.PaymentRequiredError: GeminiException - "
+                   "{\"error\": {\"code\": 402, \"message\": \"Your prepayment "
+                   "credits are depleted. Please go to AI Studio at "
+                   "https://ai.studio/projects to manage your project and billing.\"}}"}})
+    stub = Stub(402, body)
+    try:
+        write_base_url(cfgdir, stub.base_url)
+        r = run(cfgdir, "--check")
+    finally:
+        stub.close()
+    assert r.returncode == 1, r.stderr
+    assert "UPSTREAM key is VALID" in r.stderr
+    assert "ai.studio/projects" in r.stderr
+    assert "none of the known failures matched" not in r.stderr
+    assert "UPSTREAM key is missing" not in r.stderr
+
+
 def test_check_a_200_that_is_not_a_reply_is_reported_as_such(cfgdir):
     stub = Stub(200, json.dumps({"error": "surprise"}))
     try:
