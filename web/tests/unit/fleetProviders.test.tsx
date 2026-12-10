@@ -19,18 +19,22 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import Fleet from '../../src/pages/Fleet'
 import {
   fetchProviderCatalogue,
+  LAST_START_CHOICE_KEY,
   levelLabel,
   modelsFor,
   offerableProviders,
   previewResolution,
   providerMark,
+  readLastStartChoice,
+  reconcileStartChoice,
+  saveLastStartChoice,
   shortModel,
   upstreamNotice,
   type ProviderCatalogue,
   type UpstreamModelReport,
 } from '../../src/lib/fleetProviders'
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+afterEach(() => { cleanup(); localStorage.removeItem(LAST_START_CHOICE_KEY); vi.unstubAllGlobals() })
 
 const CATALOGUE: ProviderCatalogue = {
   default_provider: 'anthropic',
@@ -290,6 +294,77 @@ describe('the form', () => {
       expect(el.textContent).toMatch(/could not be read/)
     })
     expect(document.querySelector('[data-fleet-start="provider"]')).toBeNull()
+  })
+
+  it('remembers the last started provider and model across dialog opens and reloads', async () => {
+    const started = stubFleet()
+    await openStartForm()
+
+    const select = await waitFor(() => {
+      const el = document.querySelector('[data-fleet-start="provider"]') as HTMLSelectElement | null
+      if (!el) throw new Error('not yet')
+      return el
+    })
+    fireEvent.change(select, { target: { value: 'glm' } })
+    const models = await waitFor(() => {
+      const el = document.querySelector('[data-fleet-start="model"]') as HTMLSelectElement | null
+      if (!el) throw new Error('no model select yet')
+      return el
+    })
+    fireEvent.change(models, { target: { value: 'glm-4.6' } })
+    fireEvent.submit(document.querySelector('[data-fleet-start="form"]') as HTMLFormElement)
+    await waitFor(() => expect(started.length).toBe(1))
+
+    // Simulate a full reload (unmount + fresh render) and open the dialog again.
+    cleanup()
+    const startedAgain = stubFleet()
+    await openStartForm()
+    const rememberedProvider = await waitFor(() => {
+      const el = document.querySelector('[data-fleet-start="provider"]') as HTMLSelectElement | null
+      if (!el) throw new Error('not yet')
+      return el
+    })
+    const rememberedModel = document.querySelector('[data-fleet-start="model"]') as HTMLSelectElement
+    expect(rememberedProvider.value).toBe('glm')
+    expect(rememberedModel.value).toBe('glm-4.6')
+
+    // Submitting without changing anything sends the remembered provider/model.
+    fireEvent.submit(document.querySelector('[data-fleet-start="form"]') as HTMLFormElement)
+    await waitFor(() => expect(startedAgain.length).toBe(1))
+    expect(startedAgain[0].provider).toBe('glm')
+    expect(startedAgain[0].model).toBe('glm-4.6')
+
+    // Switching back to default and starting clears the remembered preference.
+    cleanup()
+    const startedDefault = stubFleet()
+    await openStartForm()
+    const pSel = await waitFor(() => {
+      const el = document.querySelector('[data-fleet-start="provider"]') as HTMLSelectElement | null
+      if (!el) throw new Error('not yet')
+      return el
+    })
+    fireEvent.change(pSel, { target: { value: '' } })
+    fireEvent.submit(document.querySelector('[data-fleet-start="form"]') as HTMLFormElement)
+    await waitFor(() => expect(startedDefault.length).toBe(1))
+    expect(startedDefault[0].provider).toBeUndefined()
+    expect(readLastStartChoice()).toEqual({ provider: null, model: null })
+  })
+
+  it('drops a remembered provider when it is no longer usable in the catalogue', async () => {
+    saveLastStartChoice({ provider: 'needs-key', model: 'm1' })
+    stubFleet()
+    await openStartForm()
+
+    const select = await waitFor(() => {
+      const el = document.querySelector('[data-fleet-start="provider"]') as HTMLSelectElement | null
+      if (!el) throw new Error('not yet')
+      return el
+    })
+    await waitFor(() => expect(select.value).toBe(''))
+    expect(reconcileStartChoice(CATALOGUE, { provider: 'glm', model: 'removed-model' }))
+      .toEqual({ provider: 'glm', model: null })
+    expect(reconcileStartChoice(CATALOGUE, { provider: 'unknown', model: 'm' }))
+      .toEqual({ provider: null, model: null })
   })
 })
 

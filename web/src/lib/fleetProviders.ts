@@ -353,3 +353,73 @@ export function upstreamNotice(
   titles.push('Run `set-providers upstream` for the full advice.')
   return { text: parts.join(' · '), title: titles.join('\n') }
 }
+
+/** Browser-local memory of the last provider/model chosen in the Start Agent dialog. */
+export const LAST_START_CHOICE_KEY = 'set-fleet-start-provider'
+
+export interface StartProviderChoice {
+  provider: string | null
+  model: string | null
+}
+
+export const EMPTY_START_CHOICE: StartProviderChoice = { provider: null, model: null }
+
+/** Read the last saved provider/model choice from localStorage, or defaults when absent/corrupt. */
+export function readLastStartChoice(): StartProviderChoice {
+  try {
+    const raw = localStorage.getItem(LAST_START_CHOICE_KEY)
+    if (!raw) return EMPTY_START_CHOICE
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return EMPTY_START_CHOICE
+    const provider = typeof parsed.provider === 'string' && parsed.provider.trim()
+      ? parsed.provider.trim()
+      : null
+    const model = typeof parsed.model === 'string' && parsed.model.trim()
+      ? parsed.model.trim()
+      : null
+    return { provider, model }
+  } catch {
+    return EMPTY_START_CHOICE
+  }
+}
+
+/** Persist the provider/model choice across reloads; selecting both defaults clears the entry. */
+export function saveLastStartChoice(choice: StartProviderChoice): void {
+  try {
+    const provider = choice.provider?.trim() || null
+    const model = choice.model?.trim() || null
+    if (!provider && !model) {
+      localStorage.removeItem(LAST_START_CHOICE_KEY)
+      return
+    }
+    localStorage.setItem(LAST_START_CHOICE_KEY, JSON.stringify({ provider, model }))
+  } catch {
+    /* localStorage unavailable (private mode, quota) — keep working in-memory */
+  }
+}
+
+/**
+ * Validate a remembered choice against the live catalogue so a removed or
+ * disabled provider/model is never pre-selected silently.
+ */
+export function reconcileStartChoice(
+  cat: ProviderCatalogue | null,
+  choice: StartProviderChoice,
+): StartProviderChoice {
+  if (!cat) return choice
+  if (choice.provider) {
+    const card = cat.providers.find(p => p.name === choice.provider)
+    if (!card || !card.usable) return EMPTY_START_CHOICE
+    if (choice.model && !card.models.includes(choice.model)) {
+      return { provider: choice.provider, model: null }
+    }
+    return choice
+  }
+  if (choice.model) {
+    const effectiveProvider = cat.resolved?.provider ?? cat.default_provider ?? null
+    const models = modelsFor(cat, effectiveProvider)
+    if (!models.includes(choice.model)) return EMPTY_START_CHOICE
+    return choice
+  }
+  return EMPTY_START_CHOICE
+}

@@ -99,6 +99,8 @@ import type { StartLocation } from '../lib/fleetStartLocations'
 import {
   fetchProviderCatalogue, fetchUpstreamModels, levelLabel, modelsFor, offerableProviders, upstreamNotice,
   previewResolution, providerMark,
+  readLastStartChoice, reconcileStartChoice, saveLastStartChoice,
+  type StartProviderChoice,
 } from '../lib/fleetProviders'
 import type { ProviderCatalogue, UpstreamModelReport } from '../lib/fleetProviders'
 import { blockUnexpectedFrom, declaredStanding, instructability, phaseRepeatsBlock, purposeStanding } from '../lib/fleetDeclared'
@@ -1793,8 +1795,8 @@ function StartAgent({ project, onStarted }: { project: FleetProject; onStarted: 
   // distinction the locations above draw, and for the same reason.
   const [catalogue, setCatalogue] = useState<ProviderCatalogue | null>(null)
   const [catalogueFailed, setCatalogueFailed] = useState(false)
-  const [provider, setProvider] = useState<string | null>(null)
-  const [model, setModel] = useState<string | null>(null)
+  const [choice, setChoice] = useState<StartProviderChoice>(() => readLastStartChoice())
+  const { provider, model } = choice
   // `undefined` = not asked yet (render nothing); `null` = asked and could not read.
   const [upstream, setUpstream] = useState<UpstreamModelReport | null | undefined>(undefined)
 
@@ -1815,6 +1817,9 @@ function StartAgent({ project, onStarted }: { project: FleetProject; onStarted: 
       if (cancelled) return
       setCatalogueFailed(answer === null)
       setCatalogue(answer)
+      if (answer) {
+        setChoice(prev => reconcileStartChoice(answer, prev))
+      }
     })
     return () => { cancelled = true }
   }, [open, project.name])
@@ -1884,7 +1889,13 @@ function StartAgent({ project, onStarted }: { project: FleetProject; onStarted: 
          `files` before it became a glyph. */
       <button
         data-fleet-start="offer"
-        onClick={() => { setLabel(suggest()); setMandate(EMPTY_DRAFT); setOpen(true); setError(null) }}
+        onClick={() => {
+          setLabel(suggest())
+          setMandate(EMPTY_DRAFT)
+          setChoice(reconcileStartChoice(catalogue, readLastStartChoice()))
+          setOpen(true)
+          setError(null)
+        }}
         aria-label="start an agent"
         className="p-1 rounded border border-transparent text-sky-300 hover:text-sky-200 hover:border-surface-line shrink-0"
         title="Start an agent here — the framework starts it and holds it, and this one will have a terminal in the browser."
@@ -1961,6 +1972,7 @@ function StartAgent({ project, onStarted }: { project: FleetProject; onStarted: 
                 return r.json()
               })
               .then((agent: { label?: string }) => {
+                saveLastStartChoice({ provider, model })
                 setOpen(false)
                 onStarted(String(agent.label ?? name))
               })
@@ -2004,7 +2016,7 @@ function StartAgent({ project, onStarted }: { project: FleetProject; onStarted: 
             <select
               data-fleet-start="provider"
               value={provider ?? ''}
-              onChange={e => { setProvider(e.target.value || null); setModel(null) }}
+              onChange={e => setChoice({ provider: e.target.value || null, model: null })}
               aria-label="provider to start the agent on"
               className="bg-surface-panel border border-surface-line rounded px-1.5 py-0.5 text-xs text-fg-strong w-full"
             >
@@ -2021,7 +2033,7 @@ function StartAgent({ project, onStarted }: { project: FleetProject; onStarted: 
             <select
               data-fleet-start="model"
               value={model ?? ''}
-              onChange={e => setModel(e.target.value || null)}
+              onChange={e => setChoice(prev => ({ ...prev, model: e.target.value || null }))}
               aria-label="model to start the agent on"
               className="bg-surface-panel border border-surface-line rounded px-1.5 py-0.5 text-xs text-fg-strong w-full"
             >
