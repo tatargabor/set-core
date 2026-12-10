@@ -79,6 +79,21 @@ def _derive_status(payload: Dict[str, Any]) -> tuple[str, Optional[str]]:
     return "idle", None
 
 
+def _read_existing_record(record_dir: Path, pid: int) -> Optional[Dict[str, Any]]:
+    target = record_dir / f"{pid}.json"
+    if not target.is_file():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _arm_warn_path(record_dir: Path, pid: int) -> Path:
+    return record_dir / f".arm-warn-{pid}.txt"
+
+
 def _write_record(record_dir: Path, pid: int, record: Dict[str, Any]) -> None:
     record_dir.mkdir(parents=True, exist_ok=True)
     target = record_dir / f"{pid}.json"
@@ -191,42 +206,90 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
     event = str(payload.get("hookEventName") or "")
     pid = _find_agy_pid(proc_root=proc_root)
     cwd = payload.get("cwd") or None
+    now_ms = int(time.time() * 1000)
+    record_dir = _record_dir()
+    existing_record = _read_existing_record(record_dir, pid) if pid is not None else None
+    session_id = str(payload.get("conversationId") or "")
+    clear_predecessor: Optional[str] = None
+
     if pid is not None:
-        now_ms = int(time.time() * 1000)
         status, waiting_for = _derive_status(payload)
         if not cwd:
             try:
                 cwd = os.readlink(f"{proc_root}/{pid}/cwd")
             except OSError:
                 cwd = None
+        if event == "SessionStart" and session_id:
+            try:
+                from set_orch.fleet import agy_ecosystem as eco
+                clear_predecessor = eco.find_clear_predecessor(
+                    pid=pid,
+                    session_id=session_id,
+                    cwd=cwd,
+                    existing_record=existing_record,
+                    now_ms=now_ms,
+                )
+            except Exception:
+                clear_predecessor = None
+
+        started_at = now_ms
+        if isinstance(existing_record, dict) and isinstance(existing_record.get("startedAt"), (int, float)):
+            if not cwd or not existing_record.get("cwd") or Path(existing_record["cwd"]) == Path(cwd):
+                started_at = int(existing_record["startedAt"])
+
         record: Dict[str, Any] = {
             "pid": pid,
-            "sessionId": payload.get("conversationId") or None,
+            "sessionId": session_id or None,
             "transcriptPath": payload.get("transcriptPath") or None,
             "cwd": cwd,
             "harness": "agy",
             "status": status,
+            "startedAt": started_at,
             "statusUpdatedAt": now_ms,
             "updatedAt": now_ms,
         }
+        if event != "SessionStart" and isinstance(existing_record, dict):
+            if existing_record.get("clearedFrom"):
+                record["clearedFrom"] = existing_record["clearedFrom"]
+            if existing_record.get("clearedAt"):
+                record["clearedAt"] = existing_record["clearedAt"]
         if waiting_for:
             record["waitingFor"] = waiting_for
         if os.environ.get("SET_FLEET_LABEL"):
             record["name"] = os.environ["SET_FLEET_LABEL"]
         try:
-            _write_record(_record_dir(), pid, record)
+            _write_record(record_dir, pid, record)
         except OSError:
             pass
 
     if event == "PreInvocation":
         if payload.get("invocationNum", 0) == 0:
             _maybe_supersede_continuation(payload.get("conversationId"))
+        if pid is not None:
+            warn_file = _arm_warn_path(record_dir, pid)
+            if warn_file.is_file():
+                try:
+                    warn_text = warn_file.read_text(encoding="utf-8").strip()
+                    warn_file.unlink(missing_ok=True)
+                    if warn_text:
+                        return {"injectSteps": [{"systemMessage": {"systemMessage": warn_text}}]}
+                except OSError:
+                    pass
     elif event == "PostToolUse":
         if pid is not None and cwd:
             try:
                 from set_orch.fleet import agy_ecosystem as eco
-                if eco.should_send_heartbeat(_record_dir(), pid):
+                if eco.should_send_heartbeat(record_dir, pid):
                     eco.run_sac_hook("heartbeat", session_id=payload.get("conversationId"), cwd=cwd)
+            except Exception:
+                pass
+        if cwd:
+            try:
+                from set_orch.fleet import agy_ecosystem as eco
+                warn_text = eco.run_handoff_arm(payload, cwd=cwd)
+                if warn_text and pid is not None:
+                    record_dir.mkdir(parents=True, exist_ok=True)
+                    _arm_warn_path(record_dir, pid).write_text(warn_text, encoding="utf-8")
             except Exception:
                 pass
     elif event == "Stop":
@@ -253,6 +316,14 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
             sac_ctx = eco.run_sac_hook("session-start", session_id=payload.get("conversationId"), cwd=cwd)
             if sac_ctx:
                 steps.append({"systemMessage": {"systemMessage": sac_ctx}})
+            if clear_predecessor:
+                reinject = eco.run_handoff_reinject(
+                    session_id=session_id,
+                    prev_session_id=clear_predecessor,
+                    cwd=cwd,
+                )
+                if reinject:
+                    steps.append({"systemMessage": {"systemMessage": reinject}})
         except Exception:
             pass
         context = _mandate_context()

@@ -40,12 +40,27 @@ function records(text) {
   return out
 }
 
-/** One entry per API request: streaming writes the same message id several times. */
+/** One entry per API request: streaming writes the same message id several times. Supports Claude and `agy`. */
 function requests(recs) {
   const seen = new Map()
   for (const r of recs) {
-    if (r?.type !== "assistant" || !r.message?.usage) continue
-    seen.set(r.message.id ?? `${r.timestamp}-${seen.size}`, r)
+    if (r?.type === "assistant" && r.message?.usage) {
+      seen.set(r.message.id ?? `${r.timestamp}-${seen.size}`, {
+        timestamp: r.timestamp,
+        usage: r.message.usage,
+      })
+    } else if (r?.type === "PLANNER_RESPONSE" && (r.input_tokens != null || r.cache_read_tokens != null)) {
+      const ts = r.created_at ?? r.timestamp
+      seen.set(`agy-${r.step_index ?? seen.size}`, {
+        timestamp: ts,
+        usage: {
+          input_tokens: r.input_tokens || 0,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: r.cache_read_tokens || 0,
+          output_tokens: r.output_tokens || 0,
+        },
+      })
+    }
   }
   return [...seen.values()]
 }
@@ -62,11 +77,19 @@ function equivOf(u) {
 }
 
 const HANDOFF_COMMAND = /^\s*\/handoff\b|<command-name>\/handoff<\/command-name>/
-const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit"])
+const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "write_file", "edit_file", "replace_file_content", "multi_replace_file_content"])
 const SHELL_WRITE = /(^|[^0-9&])>|\btee\b|\s-i\b|\b(cp|mv)\s/
 
 /** Does this assistant record START writing the handoff named `name` (a file write, a shell write, or the skill)? */
 function writesHandoff(r, name) {
+  if (r?.type === "PLANNER_RESPONSE" && Array.isArray(r.tool_calls)) {
+    for (const tc of r.tool_calls) {
+      const args = tc?.args ?? {}
+      if (WRITE_TOOLS.has(tc?.name) && String(args.Path ?? args.TargetFile ?? args.path ?? "").endsWith(`/${name}`)) return true
+      if (tc?.name === "run_command" && String(args.CommandLine ?? args.command ?? "").includes(name) && SHELL_WRITE.test(String(args.CommandLine ?? args.command ?? ""))) return true
+    }
+    return false
+  }
   for (const c of Array.isArray(r?.message?.content) ? r.message.content : []) {
     if (c?.type !== "tool_use") continue
     const inp = c.input ?? {}
@@ -82,9 +105,10 @@ export function handoffCost(text, markerMs, untilMs = Date.now(), handoffName = 
   let since = null
   let opener = ""
   for (const r of recs) {
-    const t = Date.parse(r?.timestamp ?? "")
+    const t = Date.parse(r?.timestamp ?? r?.created_at ?? "")
     if (!Number.isFinite(t) || t > markerMs) continue
     if (r.type === "user" && typeof r.message?.content === "string") { since = t; opener = r.message.content }
+    if (r.type === "USER_INPUT" && typeof r.content === "string") { since = t; opener = r.content }
   }
   // A turn the /handoff command opened IS the handoff turn. Otherwise the session wrote its handoff
   // itself, often at the end of a long work turn (measured 2026-11-24: 90 work requests, 3.67M,
@@ -93,17 +117,17 @@ export function handoffCost(text, markerMs, untilMs = Date.now(), handoffName = 
   let scope = "turn"
   if (since != null && handoffName && !HANDOFF_COMMAND.test(opener)) {
     const first = recs.find((r) => {
-      const t = Date.parse(r?.timestamp ?? "")
-      return r?.type === "assistant" && t >= since && t <= markerMs && writesHandoff(r, handoffName)
+      const t = Date.parse(r?.timestamp ?? r?.created_at ?? "")
+      return (r?.type === "assistant" || r?.type === "PLANNER_RESPONSE") && t >= since && t <= markerMs && writesHandoff(r, handoffName)
     })
-    if (first) { since = Date.parse(first.timestamp); scope = "self-written" }
+    if (first) { since = Date.parse(first.timestamp ?? first.created_at); scope = "self-written" }
   }
   const all = requests(recs)
   const inTurn = all.filter((r) => { const t = Date.parse(r.timestamp); return since != null && t >= since && t <= untilMs })
   const before = all.filter((r) => since != null && Date.parse(r.timestamp) < since).at(-1)
   const sum = { requests: inTurn.length, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, equiv: 0 }
   for (const r of inTurn) {
-    const u = r.message.usage
+    const u = r.usage
     sum.input += u.input_tokens || 0
     sum.cacheWrite += u.cache_creation_input_tokens || 0
     sum.cacheRead += u.cache_read_input_tokens || 0
@@ -111,14 +135,14 @@ export function handoffCost(text, markerMs, untilMs = Date.now(), handoffName = 
     sum.equiv += equivOf(u)
   }
   sum.equiv = Math.round(sum.equiv)
-  return { ...sum, scope, since: since == null ? null : new Date(since).toISOString(), contextBefore: before ? ctxOf(before.message.usage) : null }
+  return { ...sum, scope, since: since == null ? null : new Date(since).toISOString(), contextBefore: before ? ctxOf(before.usage) : null }
 }
 
 export function payback(text, contextBefore, n) {
   const all = requests(records(text))
   if (all.length < n) return { requests: all.length }
   const first = all.slice(0, n)
-  const avgContext = Math.round(first.reduce((a, r) => a + ctxOf(r.message.usage), 0) / n)
+  const avgContext = Math.round(first.reduce((a, r) => a + ctxOf(r.usage), 0) / n)
   return { requests: n, avgContext, savedEquiv: Math.round(Math.max(0, contextBefore - avgContext) * RATE.read * n) }
 }
 

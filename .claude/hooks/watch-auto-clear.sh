@@ -435,15 +435,56 @@ fi
 # dir and mv'd into place only while the target still does not exist (the re-check narrows the
 # two-watchers race; both would write equivalent content anyway), and the repair logs the
 # written line once like a first write.
-excluded_record() { # $1 = tree, $2 = sid, $3 = startedAt ms, $4 = effective filter ms → rc 0 always
-  local s8 f tmp
+AGY_SESSIONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/set-core/agy-sessions"
+
+# Resolve the per-PID session record across Claude Code and Antigravity (`agy`).
+session_record_for_pid() { # $1 = pid → path or empty
+  [ -n "${1:-}" ] || return 0
+  if [ -f "$HOME/.claude/sessions/$1.json" ]; then
+    printf '%s' "$HOME/.claude/sessions/$1.json"
+  elif [ -f "$AGY_SESSIONS_DIR/$1.json" ]; then
+    printf '%s' "$AGY_SESSIONS_DIR/$1.json"
+  fi
+}
+
+# Resolve a session record's transcript path across Claude Code and Antigravity (`agy`).
+transcript_for_record() { # $1 = record json path, $2 = sid, $3 = cwd → path
+  local rec="$1" sid="$2" cwd="$3" harness tp slug
+  harness=$(jq -r '.harness // "claude"' "$rec" 2>/dev/null)
+  if [ "$harness" = "agy" ]; then
+    tp=$(jq -r '.transcriptPath // empty' "$rec" 2>/dev/null)
+    if [ -n "$tp" ] && [ -f "$tp" ]; then printf '%s' "$tp"; return 0; fi
+    local base="$HOME/.gemini/antigravity-cli/brain/$sid/.system_generated/logs"
+    if [ -f "$base/transcript_full.jsonl" ]; then printf '%s' "$base/transcript_full.jsonl"; return 0; fi
+    if [ -f "$base/transcript.jsonl" ]; then printf '%s' "$base/transcript.jsonl"; return 0; fi
+    printf '%s' "${tp:-$base/transcript_full.jsonl}"
+    return 0
+  fi
+  slug=$(printf '%s' "$cwd" | sed 's/\//-/g')
+  printf '%s' "$HOME/.claude/projects/$slug/$sid.jsonl"
+}
+
+# Antigravity (`agy`) does not remove its PID record on exit (measured 2026-12-10), so dead PIDs
+# must be skipped before gating to avoid evaluating stale transcripts or recycled PIDs.
+agy_pid_alive() { # $1 = pid
+  [ "${HANDOFF_TEST_ALLOW_DEAD_AGY:-0}" = "1" ] && return 0
+  [ -n "${1:-}" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  local comm
+  comm=$(ps -o comm= -p "$1" 2>/dev/null | tr -d ' ')
+  case "$comm" in *agy*) return 0;; *) return 1;; esac
+}
+
+excluded_record() { # $1 = tree, $2 = sid, $3 = startedAt ms, $4 = effective filter ms, $5 = harness → rc 0 always
+  local s8 f tmp resume_bin="claude"
+  [ "${5:-claude}" = "agy" ] && resume_bin="agy"
   s8=$(printf '%s' "$2" | tr -cd 'a-zA-Z0-9' | cut -c1-8)
   f="$1/.set/handoff/.excluded-$s8"
   [ -s "$f" ] && return 0
   mkdir -p "$1/.set/handoff" 2>/dev/null
   tmp="$f.tmp.$$"
-  if printf '%s claude --resume %s\nExcluded by the start filter: this process started %s, before --started-after %s — its hook snapshot predates the clear-reload wiring, so a /clear here would reload nothing. Exit and run the resume command on line 1 (same session id, new process, current hooks) to be watched again.\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$(ms_to_iso "$3")" "$(ms_to_iso "$4")" > "$tmp" 2>/dev/null \
+  if printf '%s %s --resume %s\nExcluded by the start filter: this process started %s, before --started-after %s — its hook snapshot predates the clear-reload wiring, so a /clear here would reload nothing. Exit and run the resume command on line 1 (same session id, new process, current hooks) to be watched again.\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$resume_bin" "$2" "$(ms_to_iso "$3")" "$(ms_to_iso "$4")" > "$tmp" 2>/dev/null \
       && [ -s "$tmp" ] \
       && { [ -s "$f" ] || mv -f "$tmp" "$f" 2>/dev/null; } \
       && [ -s "$f" ]; then
@@ -657,7 +698,7 @@ cost_log() { # $1 = tree, $2 = cleared sid, $3 = its transcript, $4 = pid
   printf '%s %s %s %s\n' "$4" "$(printf '%s' "$j" | jq -r '.contextBefore // 0')" "$eq" "$(date +%s)" > "$1/.set/handoff/.cost-$s8" 2>/dev/null
 }
 payback_check() { # every pass: a recorded clear whose fresh session has made PAYBACK_REQUESTS requests
-  local t f s8 pid ctx eq at now fresh slug tr j
+  local t f s8 pid ctx eq at now rec fresh cwd tr j
   [ -f "$COST" ] || return 0
   now=$(date +%s)
   while IFS= read -r t; do
@@ -666,13 +707,14 @@ payback_check() { # every pass: a recorded clear whose fresh session has made PA
       s8=${f##*/.cost-}
       read -r pid ctx eq at < "$f" 2>/dev/null
       case "$at" in ''|*[!0-9]*) rm -f "$f"; continue;; esac
-      fresh=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$pid.json" 2>/dev/null)
+      rec=$(session_record_for_pid "$pid")
+      fresh=$([ -n "$rec" ] && jq -r '.sessionId // empty' "$rec" 2>/dev/null)
       if [ -z "$fresh" ] || [ $((now - at)) -gt "$PAYBACK_MAX_S" ]; then
         log "payback  $s8  not measured: the fresh session ended or did not reach $PAYBACK_REQUESTS requests within 24 h (handoff cost ≈ $eq)"
         rm -f "$f"; continue
       fi
-      slug=$(jq -r '.cwd // empty' "$HOME/.claude/sessions/$pid.json" 2>/dev/null | sed 's/\//-/g')
-      tr="$HOME/.claude/projects/$slug/$fresh.jsonl"
+      cwd=$(jq -r '.cwd // empty' "$rec" 2>/dev/null)
+      tr=$(transcript_for_record "$rec" "$fresh" "$cwd")
       [ -f "$tr" ] || continue
       j=$(node "$COST" payback "$tr" "$ctx" "$PAYBACK_REQUESTS" 2>/dev/null)
       [ "$(printf '%s' "$j" | jq -r '.savedEquiv // empty' 2>/dev/null)" ] || continue
@@ -733,12 +775,13 @@ PY
 # hand. So: text first, Enter separately, then VERIFY from the pid's own fresh transcript
 # (the runtime record rewrites sessionId on a clear) and re-press Enter up to 3× if needed.
 verify_submitted() { # $1 = pid, $2 = fragment expected in a USER entry of the fresh transcript
-  local sid slug
-  sid=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$1.json" 2>/dev/null)
+  local rec sid cwd t
+  rec=$(session_record_for_pid "$1")
+  [ -n "$rec" ] || return 1
+  sid=$(jq -r '.sessionId // empty' "$rec" 2>/dev/null)
   [ -n "$sid" ] || return 1
-  slug=$(jq -r '.cwd // empty' "$HOME/.claude/sessions/$1.json" 2>/dev/null | sed 's/\//-/g')
-  [ -n "$slug" ] || return 1
-  local t="$HOME/.claude/projects/$slug/$sid.jsonl"
+  cwd=$(jq -r '.cwd // empty' "$rec" 2>/dev/null)
+  t=$(transcript_for_record "$rec" "$sid" "$cwd")
   # A whole-file grep confirmed nothing (the 21:25:16Z false confirm matched "auto-continue" in a
   # skill_listing attachment present from birth): only a user STRING entry counts (probe M2 — a
   # queued message leaves no user entry, so a user-string hit is real submission evidence).
@@ -774,8 +817,9 @@ continue_finish() { # $1 = pid, $2 = where (log label), $3 = the text typed, $4.
 # The continuation gate: the FRESH session id (the runtime record rewrites it on a clear) and,
 # under --autopilot, the drift guard's verdict for it (specs: drift-guard). Prints the fresh id.
 continue_gate() { # $1 = pid, $2 = the cleared session id, $3 = tree
-  local fresh verdict
-  fresh=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$1.json" 2>/dev/null)
+  local rec fresh verdict
+  rec=$(session_record_for_pid "$1")
+  fresh=$([ -n "$rec" ] && jq -r '.sessionId // empty' "$rec" 2>/dev/null)
   if [ -z "$fresh" ] || [ "$fresh" = "$2" ]; then
     log "CONTINUE held  no fresh session id on pid $1 after the clear of $2"
     return 1
@@ -799,9 +843,10 @@ continue_gate() { # $1 = pid, $2 = the cleared session id, $3 = tree
 # 10 s for up to --continue-wait seconds (default 120). A row a human is typing in still holds
 # at once: their prompt is the fresh session's first prompt.
 continue_ready() { # $1 = tmux|owner, $2 = pane or label, $3 = pid, $4 = cleared sid; sets CONTINUE_WHY
-  local waited=0 fresh state
+  local waited=0 rec fresh state
   while :; do
-    fresh=$(jq -r '.sessionId // empty' "$HOME/.claude/sessions/$3.json" 2>/dev/null)
+    rec=$(session_record_for_pid "$3")
+    fresh=$([ -n "$rec" ] && jq -r '.sessionId // empty' "$rec" 2>/dev/null)
     if [ -n "$fresh" ] && [ "$fresh" != "$4" ]; then
       if [ "$1" = tmux ]; then state=$(presence_tmux "$2"); else state=$(presence_owner "$2"); fi
       safe_to_type "$state" && { [ "$waited" -gt 0 ] && log "CONTINUE ready  after ${waited}s → $2"; return 0; }
@@ -883,7 +928,7 @@ pane_of_pid() {
   local pp loc
   while IFS=$'\t' read -r pp loc; do
     if is_descendant "$1" "$pp"; then printf '%s' "$loc"; return 0; fi
-  done < <(tmux list-panes -a -F '#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
+  done < <(tmux list-panes -a -F $'#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
 }
 
 # Arm nudge (--arm-nudge): the gate's `.nudge.due` names an idle, unarmed session at ≥ nudge-ratio ×
@@ -968,8 +1013,13 @@ while :; do
   list_worktrees
   heartbeat
   payback_check
-  for rec in "$HOME"/.claude/sessions/*.json; do
+  for rec in "$HOME"/.claude/sessions/*.json "$AGY_SESSIONS_DIR"/*.json; do
     [ -f "$rec" ] || continue
+    harness=$(jq -r '.harness // "claude"' "$rec" 2>/dev/null)
+    rec_pid=$(jq -r '.pid // empty' "$rec" 2>/dev/null)
+    if [ "$harness" = "agy" ]; then
+      agy_pid_alive "$rec_pid" || continue
+    fi
     sid=$(jq -r '.sessionId // empty' "$rec" 2>/dev/null) || continue
     cwd=$(jq -r '.cwd // empty' "$rec" 2>/dev/null)
     tree=$(tree_of "$cwd")
@@ -993,16 +1043,15 @@ while :; do
       fi
     fi
     if [ -n "$EFF_AFTER" ]; then
-      started=$(jq -r '.startedAt // 0' "$rec" 2>/dev/null)
+      started=$(jq -r '.startedAt // .updatedAt // 0' "$rec" 2>/dev/null)
       if [ "${started:-0}" -ge "$EFF_AFTER" ] 2>/dev/null; then :; else
-        excluded_record "$tree" "$sid" "$started" "$EFF_AFTER"
+        excluded_record "$tree" "$sid" "$started" "$EFF_AFTER" "$harness"
         continue
       fi
     fi
     included_cleanup "$tree" "$sid" "$EFF_AFTER"
-    slug=$(printf '%s' "$cwd" | sed 's/\//-/g')
-    transcript="$HOME/.claude/projects/$slug/$sid.jsonl"
-    gate_args=(--session "$sid" --transcript "$transcript" --dir "$tree/.set/handoff" --json --background-work-blocks "$BG")
+    transcript=$(transcript_for_record "$rec" "$sid" "$cwd")
+    gate_args=(--session "$sid" --transcript "$transcript" --dir "$tree/.set/handoff" --json --background-work-blocks "$BG" --harness "$harness")
     [ -n "$THRESHOLD" ] && gate_args+=(--threshold "$THRESHOLD")
     [ -n "$INTERACTIVE" ] && gate_args+=(--interactive-threshold "$INTERACTIVE")
     [ -n "$FRESHNESS" ] && gate_args+=(--freshness "$FRESHNESS")
@@ -1036,7 +1085,7 @@ while :; do
     pane=""; pane_pid=$(jq -r '.pid // empty' "$rec" 2>/dev/null)
     while IFS=$'\t' read -r pp loc; do
       if is_descendant "$pane_pid" "$pp"; then pane="$loc"; break; fi
-    done < <(tmux list-panes -a -F '#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
+    done < <(tmux list-panes -a -F $'#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
     if [ -z "$pane" ]; then
       label="$(fleet_label_for_pid "$pane_pid")"
       if [ -n "$label" ]; then

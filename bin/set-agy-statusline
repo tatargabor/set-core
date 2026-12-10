@@ -94,6 +94,65 @@ if [ -n "$dir" ] && [ -d "$dir" ] && [ "$total_input" -gt 0 ]; then
     fi
 fi
 
+# Sync agy-sessions/<pid>.json when /clear (or /resume) switches session_id on the
+# same live agy process. Measured 2026-12-10: agy does not fire SessionStart after /clear
+# until the next user prompt arrives, whereas statusLine receives the new session_id
+# immediately. Updating the PID record here unblocks watch-auto-clear.sh's continue_ready
+# wait and marks `clearedFrom` (when total_input == 0) so SessionStart reloads the handoff.
+if [ -n "$session_id" ]; then
+    agy_pid="${SET_AGY_STATUSLINE_PID:-}"
+    if [ -z "$agy_pid" ]; then
+        p=$$
+        depth=0
+        while [ "$depth" -lt 12 ] && [ "${p:-0}" -gt 1 ]; do
+            comm=""
+            ppid=""
+            if [ -r "/proc/$p/comm" ] && [ -r "/proc/$p/stat" ]; then
+                IFS= read -r comm < "/proc/$p/comm" 2>/dev/null || comm=""
+                stat_line=$(cat "/proc/$p/stat" 2>/dev/null || true)
+                after_paren="${stat_line##*) }"
+                read -r _ ppid _ <<< "$after_paren"
+            else
+                read -r ppid comm < <(ps -o ppid=,comm= -p "$p" 2>/dev/null || true)
+            fi
+            [ "$comm" = "agy" ] && agy_pid="$p"
+            [ -n "$ppid" ] && [ "$ppid" != "$p" ] || break
+            p="$ppid"
+            depth=$((depth + 1))
+        done
+    fi
+    if [ -n "$agy_pid" ]; then
+        rec_dir="${XDG_DATA_HOME:-$HOME/.local/share}/set-core/agy-sessions"
+        rec_file="$rec_dir/$agy_pid.json"
+        if [ -f "$rec_file" ]; then
+            old_sid=$(jq -r '.sessionId // empty' "$rec_file" 2>/dev/null || true)
+            if [ -n "$old_sid" ] && [ "$old_sid" != "$session_id" ]; then
+                now_ms=$(( $(date +%s) * 1000 ))
+                new_tr="$HOME/.gemini/antigravity-cli/brain/$session_id/.system_generated/logs/transcript_full.jsonl"
+                tmp_rec="${rec_file}.tmp.$$"
+                if jq --arg sid "$session_id" \
+                      --arg tr "$new_tr" \
+                      --arg old "$old_sid" \
+                      --argjson now "$now_ms" \
+                      --argjson is_clear "$([ "$total_input" -eq 0 ] && echo true || echo false)" '
+                    .sessionId = $sid
+                    | .transcriptPath = $tr
+                    | .status = "idle"
+                    | .statusUpdatedAt = $now
+                    | .updatedAt = $now
+                    | if $is_clear then .clearedFrom = $old | .clearedAt = $now
+                      else del(.clearedFrom, .clearedAt) end
+                ' "$rec_file" > "$tmp_rec" 2>/dev/null && [ -s "$tmp_rec" ]; then
+                    chmod 600 "$tmp_rec" 2>/dev/null || true
+                    mv -f "$tmp_rec" "$rec_file" 2>/dev/null || rm -f "$tmp_rec" 2>/dev/null
+                else
+                    rm -f "$tmp_rec" 2>/dev/null
+                fi
+            fi
+        fi
+    fi
+fi
+
 # Context usage display.
 total_tokens=$((total_input + total_output))
 ctx_info=""

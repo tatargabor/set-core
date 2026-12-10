@@ -985,3 +985,166 @@ def test_set_agy_statusline_renders_tokens_seat_loop_and_persists_handoff(tmp_pa
     assert "Ctx: 1500 tok" in res2.stdout
 
 
+def test_agy_statusline_syncs_pid_record_on_clear_and_resume(tmp_path: Path):
+    import subprocess
+
+    script = ROOT / "bin" / "set-agy-statusline"
+    proj = tmp_path / "repo"
+    proj.mkdir()
+    xdg = tmp_path / "xdg"
+    rec_dir = xdg / "set-core" / "agy-sessions"
+    rec_dir.mkdir(parents=True)
+
+    pid = 424242
+    old_sid = "1111aaaa-0000-4000-8000-000000000001"
+    new_sid = "2222bbbb-0000-4000-8000-000000000002"
+    resumed_sid = "3333cccc-0000-4000-8000-000000000003"
+    rec_file = rec_dir / f"{pid}.json"
+    rec_file.write_text(json.dumps({
+        "pid": pid,
+        "sessionId": old_sid,
+        "transcriptPath": "/old/transcript.jsonl",
+        "cwd": str(proj),
+        "harness": "agy",
+        "status": "idle",
+        "startedAt": 1700000000000,
+        "updatedAt": 1700000001000,
+    }))
+
+    env = dict(os.environ, XDG_DATA_HOME=str(xdg), SET_AGY_STATUSLINE_PID=str(pid))
+
+    # After /clear: total_input_tokens == 0 and new session_id -> sets clearedFrom
+    clear_payload = {
+        "cwd": str(proj),
+        "session_id": new_sid,
+        "model": {"display_name": "Gemini 4 Neon (High)"},
+        "context_window": {"total_input_tokens": 0, "total_output_tokens": 0, "context_window_size": 1048576},
+    }
+    res = subprocess.run([str(script)], input=json.dumps(clear_payload), text=True, capture_output=True, env=env)
+    assert res.returncode == 0
+    rec = json.loads(rec_file.read_text())
+    assert rec["sessionId"] == new_sid
+    assert rec["clearedFrom"] == old_sid
+    assert rec["startedAt"] == 1700000000000
+    assert new_sid in rec["transcriptPath"]
+
+    # After /resume into an existing non-empty session: total_input_tokens > 0 -> clears clearedFrom
+    resume_payload = {
+        "cwd": str(proj),
+        "session_id": resumed_sid,
+        "model": {"display_name": "Gemini 4 Neon (High)"},
+        "context_window": {"total_input_tokens": 50000, "total_output_tokens": 1000, "context_window_size": 1048576},
+    }
+    res2 = subprocess.run([str(script)], input=json.dumps(resume_payload), text=True, capture_output=True, env=env)
+    assert res2.returncode == 0
+    rec2 = json.loads(rec_file.read_text())
+    assert rec2["sessionId"] == resumed_sid
+    assert "clearedFrom" not in rec2
+
+
+def test_agy_session_hook_arms_handoff_and_reinjects_after_clear(tmp_path: Path, monkeypatch):
+    import importlib.machinery
+    import importlib.util
+    import shutil
+    import time
+
+    hook_path = ROOT / "bin" / "set-hook-agy-session"
+    loader = importlib.machinery.SourceFileLoader("set_hook_agy_session_mod", str(hook_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+
+    xdg = tmp_path / "xdg"
+    proj = tmp_path / "proj"
+    hdir = proj / ".set" / "handoff"
+    hdir.mkdir(parents=True)
+    hooks_dir = proj / ".claude" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    for fname in ("clear-gate.mjs", "handoff-arm.mjs", "handoff-reinject-clear.mjs"):
+        shutil.copy2(ROOT / ".claude" / "hooks" / fname, hooks_dir / fname)
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    monkeypatch.setenv("SET_AGY_HOOK_PID", "555555")
+    monkeypatch.delenv("SET_FLEET_MANDATE", raising=False)
+
+    old_sid = "aaaa1111-0000-4000-8000-000000000001"
+    new_sid = "bbbb2222-0000-4000-8000-000000000002"
+
+    # 1. Fresh SessionStart does NOT inject any handoff
+    fresh = mod.handle({
+        "hookEventName": "SessionStart",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "transcriptPath": str(tmp_path / "t1.jsonl"),
+    })
+    assert "injectSteps" not in fresh or not any("Fresh context" in str(s) for s in fresh.get("injectSteps", []))
+
+    # 2. Incomplete handoff write queues a warning for the next PreInvocation and does NOT arm
+    sheet = hdir / "1210-abcd--agy-flow.md"
+    sheet.write_text("# HANDOFF: agy-flow — 2026-12-10 · ID: 1210-abcd\n\n## 0. Start here\nonly zero\n")
+    post_bad = mod.handle({
+        "hookEventName": "PostToolUse",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "toolCall": {"name": "write_file", "args": {"Path": str(sheet)}},
+    })
+    assert post_bad == {}
+    assert not (hdir / ".written-aaaa1111").exists()
+
+    pre_warn = mod.handle({
+        "hookEventName": "PreInvocation",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "invocationNum": 1,
+    })
+    assert pre_warn.get("injectSteps"), "incomplete handoff warning surfaced on next PreInvocation"
+    assert "NOT armed" in pre_warn["injectSteps"][0]["systemMessage"]["systemMessage"]
+    # Consumed once — second PreInvocation stays quiet
+    assert mod.handle({
+        "hookEventName": "PreInvocation",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "invocationNum": 2,
+    }) == {}
+
+    # 3. Complete handoff write arms .written-<session8>
+    sheet.write_text("\n".join([
+        "# HANDOFF: agy-flow — 2026-12-10T22:00:00+01:00   ·   ID: 1210-abcd",
+        "## 0. Start here — probe commands", "none",
+        "## 1. Open work — EVERY thread on this line", "none",
+        "## 2. What was decided (and where it is written)", "none",
+        "## 3. What is blocked — DECISION or WORK", "none",
+        "## 4. What this round measured / changed", "none left",
+        "## 5. Next steps, in order", "1. ship",
+        "## 6. What NOT to touch", "no parallel thread",
+        "## 7. What we learned about the METHOD", "nothing",
+    ]) + "\n")
+    mod.handle({
+        "hookEventName": "PostToolUse",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "toolCall": {"name": "write_file", "args": {"Path": str(sheet)}},
+    })
+    assert (hdir / ".written-aaaa1111").is_file()
+
+    # 4. Simulate /clear (statusline updates record with clearedFrom) -> next SessionStart reloads handoff!
+    rec_file = xdg / "set-core" / "agy-sessions" / "555555.json"
+    rec = json.loads(rec_file.read_text())
+    rec["sessionId"] = new_sid
+    rec["clearedFrom"] = old_sid
+    rec["clearedAt"] = int(time.time() * 1000)
+    rec_file.write_text(json.dumps(rec))
+
+    reloaded = mod.handle({
+        "hookEventName": "SessionStart",
+        "conversationId": new_sid,
+        "cwd": str(proj),
+        "transcriptPath": str(tmp_path / "t2.jsonl"),
+    })
+    msgs = [s["systemMessage"]["systemMessage"] for s in reloaded.get("injectSteps", [])]
+    assert any("1210-abcd--agy-flow.md" in m for m in msgs), f"expected handoff reload in {msgs}"
+    # clearedFrom consumed on SessionStart
+    rec_after = json.loads(rec_file.read_text())
+    assert "clearedFrom" not in rec_after
+
+
+

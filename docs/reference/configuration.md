@@ -379,6 +379,16 @@ to `~/.claude/CLAUDE.md`. Verify the live path with `set-agy --check`. If the
 running `set-agent-owner` predates `harness-selection`, the fleet API refuses
 `agy` starts with HTTP 503 until you run `set-fleet-owner-restart`.
 
+For **auto-handoff, auto-clear, and auto-reload** in `agy`: `set-hook-agy-session`
+arms `.set/handoff/.written-<session8>` on `PostToolUse` handoff writes (surfacing any
+structural warning on the next `PreInvocation`) and reloads the cleared session's
+handoff on `SessionStart` via `injectSteps`. `set-agy-statusline` persists live context
+tokens to `.set/handoff/.context-tokens-<session8>` and immediately updates
+`~/.local/share/set-core/agy-sessions/<pid>.json` with the new `sessionId` and
+`clearedFrom` on `/clear` (because `agy` does not fire `SessionStart` until the next
+user prompt arrives), allowing `set-claude-handoff`'s `watch-auto-clear.sh` to nudge
+`/handoff`, fire `/clear`, and confirm auto-continue on both tmux and fleet-owner seats.
+
 **The Gemini gateway (concrete recipe).** Google serves its models over its own protocols
 only — an Anthropic-protocol route does not exist (`/v1beta/messages`: 404), and the OAuth
 login of Google's own CLI is refused by the public API (401 UNAUTHENTICATED on the

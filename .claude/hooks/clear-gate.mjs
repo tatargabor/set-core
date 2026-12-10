@@ -145,11 +145,14 @@ const BACKGROUND_NONE_PATTERN = "none left|none running|no (?:background|running
 // B-330 (set-core register, owner 2026-12-06): a session with a background AGENT still running is
 // never cleared. The agent survives a /clear (measured 2026-11-23), but the context that launched it
 // does not: its result lands in a session that does not know why it asked. Read from the transcript,
-// not from the handoff's prose: a launch record (Agent / fork: `agentId`, Workflow: `taskId`, both
-// `status: async_launched`) with no later task-notification or TaskStop for that id. Plain background
-// bash has neither field, so it and the `sac wait` watch stay out (B-294).
+// not from the handoff's prose: a launch record (Claude Agent / fork: `agentId`, Workflow: `taskId`,
+// both `status: async_launched`; agy `invoke_subagent`: GENERIC content naming `Created the following
+// subagent:` + `conversationId`) with no later completion notification or kill/stop for that id. Plain
+// background bash has neither field, so it and the `sac wait` watch stay out (B-294).
 const AGENT_SCAN_CHUNK = 4 << 20
 const NOTIFICATION_ID = /<task-id>([^<\s]+)<\/task-id>/g
+const AGY_SUBAGENT_CREATED = /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([^"]+)"/
+const AGY_MESSAGE_SENDER = /\bsender=([0-9a-f-]{8,})\b/g
 
 /** The text of a record that IS a task notification — never a tool result or a request blob quoting one. */
 function notificationText(e) {
@@ -169,7 +172,8 @@ function notificationText(e) {
 export function openBackgroundAgents(path, { since = null } = {}) {
   const open = new Map()
   const line = (l) => {
-    if (!l.includes("async_launched") && !l.includes("<task-id>") && !l.includes('"task_id"') && !l.includes('"resumedAgentId"')) return
+    if (!l.includes("async_launched") && !l.includes("<task-id>") && !l.includes('"task_id"') && !l.includes('"resumedAgentId"')
+        && !l.includes("Created the following subagent:") && !l.includes("manage_subagents") && !l.includes("sender=")) return
     let e; try { e = JSON.parse(l) } catch { return }
     const r = e.toolUseResult
     if (r && typeof r === "object") {
@@ -179,6 +183,25 @@ export function openBackgroundAgents(path, { since = null } = {}) {
     }
     const n = notificationText(e)
     if (n) for (const m of n.matchAll(NOTIFICATION_ID)) open.delete(m[1])
+    // Antigravity (`agy`) subagents: launched via invoke_subagent (GENERIC content), completed via
+    // SYSTEM_MESSAGE `[Message] ... sender=<id>`, or terminated via manage_subagents kill/kill_all.
+    if (e.type === "GENERIC" && typeof e.content === "string" && e.content.includes("Created the following subagent:")) {
+      const m = AGY_SUBAGENT_CREATED.exec(e.content)
+      if (m) open.set(m[1], Date.parse(e.created_at ?? e.timestamp ?? ""))
+    }
+    if (e.type === "SYSTEM_MESSAGE" && typeof e.content === "string" && e.content.includes("[Message]")) {
+      for (const m of e.content.matchAll(AGY_MESSAGE_SENDER)) open.delete(m[1])
+    }
+    if (e.type === "PLANNER_RESPONSE" && Array.isArray(e.tool_calls)) {
+      for (const tc of e.tool_calls) {
+        if (tc?.name !== "manage_subagents") continue
+        const action = tc.args?.Action
+        if (action === "kill_all") open.clear()
+        else if (action === "kill" && Array.isArray(tc.args?.ConversationIds)) {
+          for (const id of tc.args.ConversationIds) open.delete(id)
+        }
+      }
+    }
   }
   let fd
   try {
@@ -259,7 +282,7 @@ export function isFleetWorker(path, bytes = 512 << 10) {
     fd = openSync(path, "r")
     const buf = Buffer.alloc(bytes)
     const lines = buf.subarray(0, readSync(fd, buf, 0, bytes, 0)).toString("utf8").split("\n").slice(0, 40)
-    return lines.some((l) => l.includes('"type":"attachment"') && /Mandate: m-[0-9a-f]+ \(kind: work\)/.test(l))
+    return lines.some((l) => (l.includes('"type":"attachment"') || l.includes('"type":"SYSTEM_MESSAGE"')) && /Mandate: m-[0-9a-f]+ \(kind: work\)/.test(l))
   } catch { return false } finally { if (fd != null) closeSync(fd) }
 }
 
@@ -330,7 +353,7 @@ export function tailLines(path, bytes = TAIL_BYTES) {
   } catch { return null } finally { if (fd != null) closeSync(fd) }
 }
 
-/** Last usage triple in the transcript — the formula context-guard has run in production. */
+/** Last usage triple in the transcript — supports both Claude (`message.usage`) and `agy` (`PLANNER_RESPONSE`). */
 export function tokensFromTranscript(path) {
   try {
     const lines = tailLines(path) ?? []
@@ -340,32 +363,39 @@ export function tokensFromTranscript(path) {
       if (u && (u.input_tokens != null || u.cache_read_input_tokens != null)) {
         return (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0)
       }
+      // Antigravity (`agy`) PLANNER_RESPONSE: input_tokens (uncached) and cache_read_tokens are disjoint
+      // and sum to prompt context size (measured 2026-12-10 in set-core cache_heat.py).
+      if (e?.type === "PLANNER_RESPONSE" && (e.input_tokens != null || e.cache_read_tokens != null)) {
+        return (e.input_tokens ?? 0) + (e.cache_read_tokens ?? 0)
+      }
     }
   } catch { /* unreadable transcript ⇒ unknown */ }
   return null
 }
 
-/**
- * Session start time from the runtime's own records (~/.claude/sessions/<pid>.json).
- * Two measured bugs lived here (fixed 2026-09-13):
- * - the old filter skipped any file whose NAME contains a dot — true of every `<pid>.json` —
- *   so the marker gate's start check NEVER ran (it announced the skip and passed on presence);
- * - a fleet restore restarts the PROCESS but keeps the session id, so matching any single
- *   record is arbitrary. The session's birth is the EARLIEST start among its records: identity
- *   is the id, never the process, and a restored session must not disown its own marker.
- */
-export function sessionStartAt(sessionId, { latest = false } = {}) {
-  const dir = join(process.env.HOME ?? "", ".claude", "sessions")
-  if (!existsSync(dir)) return null
+/** Directories holding per-PID session records (Claude Code + Antigravity CLI). */
+export function sessionRecordDirs({ home = process.env.HOME ?? "", xdgDataHome = process.env.XDG_DATA_HOME ?? "" } = {}) {
+  const dirs = []
+  if (home) dirs.push(join(home, ".claude", "sessions"))
+  const dataRoot = xdgDataHome || (home ? join(home, ".local", "share") : "")
+  if (dataRoot) dirs.push(join(dataRoot, "set-core", "agy-sessions"))
+  return dirs
+}
+
+export function sessionStartAt(sessionId, { latest = false, home, xdgDataHome } = {}) {
   let earliest = null
-  for (const f of readdirSync(dir)) {
-    if (!f.endsWith(".json")) continue // skips the <pid>.<hash>.key files too
-    try {
-      const rec = JSON.parse(readFileSync(join(dir, f), "utf8"))
-      if (rec.sessionId === sessionId && Number.isFinite(rec.startedAt)) {
-        earliest = earliest == null ? rec.startedAt : (latest ? Math.max : Math.min)(earliest, rec.startedAt)
-      }
-    } catch { /* a malformed record is not ours to fix */ }
+  for (const dir of sessionRecordDirs({ home, xdgDataHome })) {
+    if (!existsSync(dir)) continue
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".json")) continue // skips the <pid>.<hash>.key files too
+      try {
+        const rec = JSON.parse(readFileSync(join(dir, f), "utf8"))
+        const ts = Number.isFinite(rec.startedAt) ? rec.startedAt : (rec.harness === "agy" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : null)
+        if (rec.sessionId === sessionId && ts != null) {
+          earliest = earliest == null ? ts : (latest ? Math.max : Math.min)(earliest, ts)
+        }
+      } catch { /* a malformed record is not ours to fix */ }
+    }
   }
   return earliest
 }
@@ -378,7 +408,9 @@ export function sessionStartAt(sessionId, { latest = false } = {}) {
  */
 const INTERRUPT_MARKER = /^\[Request interrupted by user( for tool use)?\]\s*$/
 
-/** Idle: no unanswered user message, no tool_use left without its tool_result. */
+const AGY_TYPES = new Set(["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"])
+
+/** Idle: no unanswered user message, no tool_use left without its tool_result. Supports Claude and `agy`. */
 export function transcriptIdle(path, window = 200) {
   if (!path || !existsSync(path)) return { idle: false, reason: "transcript missing" }
   let lines
@@ -389,9 +421,43 @@ export function transcriptIdle(path, window = 200) {
   } catch { return { idle: false, reason: "transcript unreadable" } }
   const pending = new Set()
   let last = null
+  let isAgy = false
+  let agyPending = 0
+  let agyLast = null
   for (const line of lines) {
     let e; try { e = JSON.parse(line) } catch { continue }
     const type = e.type
+    if (AGY_TYPES.has(type)) {
+      isAgy = true
+      if (type === "USER_INPUT") {
+        agyPending = 0
+        agyLast = { type: "user" }
+      } else if (type === "PLANNER_RESPONSE") {
+        if (e.status === "CANCELED") {
+          agyPending = 0
+          agyLast = { type: "interrupt" }
+        } else if (e.status && e.status !== "DONE") {
+          agyLast = { type: "running" }
+        } else {
+          const nTools = Array.isArray(e.tool_calls) ? e.tool_calls.length : 0
+          if (nTools > 0) {
+            agyPending = nTools
+            agyLast = { type: "tools" }
+          } else {
+            agyPending = 0
+            agyLast = { type: "assistant-text" }
+          }
+        }
+      } else if (type === "GENERIC") {
+        if (e.status === "DONE" || e.status === "ERROR" || e.status === "CANCELED") {
+          if (agyPending > 0) agyPending--
+        }
+      } else if (type === "SYSTEM_MESSAGE" && typeof e.content === "string" && e.content.includes("[Message]")) {
+        // An incoming background task / subagent notification wakes the agent into a new turn.
+        agyLast = { type: "system-wake" }
+      }
+      continue
+    }
     if (type === "assistant" && Array.isArray(e.message?.content)) {
       for (const block of e.message.content) {
         if (block?.type === "tool_use") pending.add(block.id)
@@ -409,6 +475,15 @@ export function transcriptIdle(path, window = 200) {
       }
     }
   }
+  if (isAgy) {
+    if (agyPending > 0) return { idle: false, reason: `tool call(s) awaiting result: ${agyPending}` }
+    if (agyLast?.type === "user") return { idle: false, reason: "user message awaiting response" }
+    if (agyLast?.type === "running") return { idle: false, reason: "planner response still running" }
+    if (agyLast?.type === "tools") return { idle: false, reason: "tool result(s) awaiting assistant response" }
+    if (agyLast?.type === "system-wake") return { idle: false, reason: "background notification awaiting response" }
+    if (agyLast?.type === "interrupt") return { idle: true, reason: "turn interrupted by the user, nothing pending" }
+    return { idle: true, reason: "turn ended, nothing pending" }
+  }
   if (pending.size > 0) return { idle: false, reason: `tool call(s) awaiting result: ${[...pending].length}` }
   if (last?.type === "user") return { idle: false, reason: "user message awaiting response" }
   if (last?.type === "interrupt") return { idle: true, reason: "turn interrupted by the user, nothing pending" }
@@ -418,7 +493,7 @@ export function transcriptIdle(path, window = 200) {
 /**
  * When the last assistant record was written (ms), or null. This is the clock the runtime's idle
  * compaction runs on (the age of the last request), so the warm-idle trigger reads it here and not
- * from the process or the pane, which would measure the human.
+ * from the process or the pane, which would measure the human. Supports Claude and `agy`.
  */
 export function lastAssistantAt(path, window = 400) {
   if (!path || !existsSync(path)) return null
@@ -426,8 +501,8 @@ export function lastAssistantAt(path, window = 400) {
   lines = (tailLines(path) ?? []).slice(-window)
   for (let i = lines.length - 1; i >= 0; i--) {
     let e; try { e = JSON.parse(lines[i]) } catch { continue }
-    if (e?.type !== "assistant") continue
-    const t = Date.parse(e.timestamp ?? "")
+    if (e?.type !== "assistant" && e?.type !== "PLANNER_RESPONSE") continue
+    const t = Date.parse(e.timestamp ?? e.created_at ?? "")
     if (Number.isFinite(t)) return t
   }
   return null
@@ -596,7 +671,9 @@ export function evaluate(opts = {}) {
     lastAt, now, markerMtime: markerFresh ? markerMtime : null, nudgeRecord: records.latest,
     runtimeCompacts: typeof opts.idleCompaction === "boolean"
       ? opts.idleCompaction
-      : idleCompactionSetting({ projectDir: resolve(dir, "..", ".."), home: opts.home ?? process.env.HOME }).on,
+      : opts.harness === "agy"
+        ? false
+        : idleCompactionSetting({ projectDir: resolve(dir, "..", ".."), home: opts.home ?? process.env.HOME }).on,
   })
   const warmDetail = warm.due || warm.late || (warm.minutes != null && warm.minutes >= Number(opts.idleMinutes ?? DEFAULT_IDLE_MINUTES))
     ? `; ${WARM_IDLE}: ${warm.reason}` : ""
@@ -732,6 +809,8 @@ function main(argv) {
     else if (a === "--idle-minutes") o.idleMinutes = argv[++i]
     else if (a === "--idle-floor") o.idleFloor = argv[++i]
     else if (a === "--armed-idle-floor") o.armedIdleFloor = argv[++i]
+    else if (a === "--harness") o.harness = argv[++i]
+    else if (a === "--idle-compaction") o.idleCompaction = argv[++i] === "true"
     else { console.error(`unknown flag: ${a}`); return 2 }
   }
   if (!o.sessionId || !o.transcriptPath) {

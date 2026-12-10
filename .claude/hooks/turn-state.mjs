@@ -53,21 +53,31 @@ const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g
 const GLYPH = "\\*\u2733\u2734\u2735\u2736\u2737\u2739\u273A\u273B\u273D\u273E\u2726\u2727\u2728\u00B7\u2742"
 const SPINNER = new RegExp(`^ {0,2}[${GLYPH}] [A-Z][A-Za-z'’-]*ing…\\s*$`)
 const QUEUE_HINT = "Press up to edit queued messages"
+// Antigravity (`agy`) working indicators (measured live 2026-12-10):
+// Braille spinner (`⣾⣽⣻⢿⡿⣟⣯⣷` + space) and footer `esc to cancel` (idle shows `? for shortcuts`).
+const AGY_BRAILLE = /^ {0,2}[\u2800-\u28ff] /
+const AGY_CANCEL_HINT = "esc to cancel"
+const AGY_IDLE_HINT = "? for shortcuts"
+const AGY_PROMPT_RE = /─{10,}[^\r\n]*\r?\n\x1b\[94m>\x1b\[(?:39|0)?m/
 
 export function classifyScreen(screen) {
   const lines = String(screen ?? "").split(/\r?\n/).map((l) => l.replace(ANSI, ""))
-  const spinner = lines.some((l) => SPINNER.test(l))
+  const spinner = lines.some((l) => SPINNER.test(l) || AGY_BRAILLE.test(l))
   const hint = lines.some((l) => l.includes(QUEUE_HINT))
+  // `esc to cancel` appears both while a turn is running AND in the slash autocomplete popup;
+  // in either case typing is unsafe (autocomplete also trips presence=typed).
+  const agyWorking = lines.some((l) => l.trimStart().startsWith(AGY_CANCEL_HINT))
   if (spinner && hint) return "queued"
   if (hint) return "queued"
-  if (spinner) return "working"
+  if (spinner || agyWorking) return "working"
   return "idle"
 }
 
 export function classifyStream(raw) {
   const s = String(raw ?? "")
   const window = s.slice(-800)
-  if (!window.includes("❯\xa0") && !window.includes(QUEUE_HINT) && !SPINNER.test(window)) return "unknown"
+  const hasAgy = AGY_PROMPT_RE.test(s) || window.includes(AGY_IDLE_HINT) || window.includes(AGY_CANCEL_HINT)
+  if (!window.includes("❯\xa0") && !window.includes(QUEUE_HINT) && !SPINNER.test(window) && !hasAgy) return "unknown"
   // The tail is a concatenation of row paints separated by \r — each segment is a line for matching.
   return classifyScreen(window.replace(/\r/g, "\n"))
 }
@@ -86,6 +96,8 @@ export function transcriptSaysSubmitted(jsonlText, fragment) {
     try {
       const rec = JSON.parse(line)
       if (rec?.type === "user" && typeof rec?.message?.content === "string" && rec.message.content.includes(fragment)) return true
+      // Antigravity (`agy`) transcript records submitted user messages as `USER_INPUT` with string `content`.
+      if (rec?.type === "USER_INPUT" && typeof rec?.content === "string" && rec.content.includes(fragment)) return true
       // A prompt typed while the fresh session was already busy (a background task's notification
       // started a turn) is drained INTO that turn as a `queued_command` attachment, not a user
       // string. That attachment is delivery: the model reads it. A bare queue-operation `enqueue`
@@ -134,9 +146,18 @@ export function classifyActivity(delta, tail) {
   if (d > 0) return "working"
   const t = String(tail ?? "")
   const prompt = t.lastIndexOf("❯\xa0")
-  if (prompt < 0) return "unknown"
-  if (t.lastIndexOf("Resume this session with") > prompt) return "exited"
-  return "idle"
+  if (prompt >= 0) {
+    if (t.lastIndexOf("Resume this session with") > prompt) return "exited"
+    return "idle"
+  }
+  // Antigravity (`agy`) prompt box + footer: idle shows `? for shortcuts`, working shows `esc to cancel`.
+  const agyIdle = t.lastIndexOf(AGY_IDLE_HINT)
+  const agyCancel = t.lastIndexOf(AGY_CANCEL_HINT)
+  if (AGY_PROMPT_RE.test(t) || agyIdle >= 0 || agyCancel >= 0) {
+    if (agyCancel > agyIdle) return "working"
+    return "idle"
+  }
+  return "unknown"
 }
 
 const invoked = process.argv[1] ? resolve(process.argv[1]) : ""

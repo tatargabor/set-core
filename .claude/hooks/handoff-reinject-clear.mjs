@@ -325,11 +325,14 @@ export function sameEventDoubleFire(dedupPath, now = Date.now(), windowMs = DEDU
   return existsSync(dedupPath) && now - statSync(dedupPath).mtimeMs < windowMs
 }
 
-/** The `claude` process this hook runs under: walk the parent chain to a runtime session record. */
-function claudePid() {
+/** The `claude` or `agy` process this hook runs under: walk the parent chain to a runtime session record. */
+function sessionPid() {
+  const dataRoot = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
+  const agyDir = join(dataRoot, "set-core", "agy-sessions")
   let p = process.pid
-  for (let i = 0; i < 12 && p > 1; i++) {
+  for (let i = 0; i < 16 && p > 1; i++) {
     if (existsSync(join(homedir(), ".claude", "sessions", `${p}.json`))) return p
+    if (existsSync(join(agyDir, `${p}.json`))) return p
     try {
       const stat = readFileSync(`/proc/${p}/stat`, "utf8")
       p = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1])
@@ -376,7 +379,7 @@ export function previousSessionOf(dir, pid, now = Date.now()) {
 function main() {
   const ev = readEvent()
   const dir = process.env.HANDOFF_DIR ?? join(ev.cwd ?? process.cwd(), ".set/handoff")
-  const prevSessionId = ev.source === "clear" ? previousSessionOf(dir, claudePid()) : ""
+  const prevSessionId = ev.source === "clear" ? (ev.prev_session_id || previousSessionOf(dir, sessionPid())) : ""
   const injection = buildInjection({ dir, source: ev.source, now: Date.now(), sessionId: ev.session_id, prevSessionId })
   if (!injection) return
 

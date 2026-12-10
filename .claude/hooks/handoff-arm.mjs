@@ -46,10 +46,33 @@ export function bashHandoffTarget(command, cwd, now = Date.now(), windowMs = 15_
   return ""
 }
 
+/** Normalize Claude Code (snake_case) or Antigravity (`agy` camelCase) PostToolUse payloads. */
+function normalizeEvent(ev) {
+  if (!ev || typeof ev !== "object") return {}
+  if (ev.tool_name || ev.session_id) return ev
+  const tc = ev.toolCall && typeof ev.toolCall === "object" ? ev.toolCall : null
+  if (!tc && !ev.conversationId) return ev
+  const rawName = String(tc?.name ?? "")
+  const args = tc?.args && typeof tc.args === "object" ? tc.args : {}
+  const toolMap = {
+    write_file: "Write",
+    edit_file: "Edit",
+    replace_file_content: "Edit",
+    multi_replace_file_content: "MultiEdit",
+    run_command: "Bash",
+  }
+  const tool_name = toolMap[rawName] ?? rawName
+  const tool_input = tool_name === "Bash"
+    ? { command: args.CommandLine ?? args.command ?? "" }
+    : { file_path: args.Path ?? args.TargetFile ?? args.path ?? args.file_path ?? "" }
+  return { session_id: ev.conversationId ?? "", cwd: ev.cwd ?? "", tool_name, tool_input }
+}
+
 export function targetOf(ev, now = Date.now()) {
-  const file = ev?.tool_name === "Bash"
-    ? bashHandoffTarget(ev?.tool_input?.command, ev?.cwd, now)
-    : resolve(ev?.cwd || process.cwd(), ev?.tool_input?.file_path || "")
+  const n = normalizeEvent(ev)
+  const file = n?.tool_name === "Bash"
+    ? bashHandoffTarget(n?.tool_input?.command, n?.cwd, now)
+    : resolve(n?.cwd || process.cwd(), n?.tool_input?.file_path || "")
   return SHEET.test(file) ? file : ""
 }
 
@@ -65,17 +88,19 @@ function log(dir, line) {
  * there (no `# HANDOFF` header) and machine pages stay quiet.
  */
 export function misnamedSheet(ev) {
-  if (ev?.tool_name === "Bash") return ""
-  const p = resolve(ev?.cwd || process.cwd(), ev?.tool_input?.file_path || "")
+  const n = normalizeEvent(ev)
+  if (n?.tool_name === "Bash") return ""
+  const p = resolve(n?.cwd || process.cwd(), n?.tool_input?.file_path || "")
   if (!/\.set\/handoff\/[^/]+\.md$/.test(p) || /--allapot\.md$/.test(p) || SHEET.test(p)) return ""
   try { return /^# HANDOFF/.test(readFileSync(p, "utf8").trimStart()) ? p : "" } catch { return "" }
 }
 
 function warnMisnamed(ev) {
-  const p = misnamedSheet(ev)
+  const n = normalizeEvent(ev)
+  const p = misnamedSheet(n)
   if (!p) return 0
   const name = p.replace(/^.*\//, "")
-  log(dirname(p), `skip  ${ev.session_id ?? "?"}  ${name} is not a handoff path (ID must be <MMDD>-<4 hex>) — NOT armed`)
+  log(dirname(p), `skip  ${n.session_id ?? "?"}  ${name} is not a handoff path (ID must be <MMDD>-<4 hex>) — NOT armed`)
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse",
     additionalContext: `⚠ ${name} is NOT armed for auto-clear: a handoff file must be named \`<MMDD>-<4 hex>--<slug>.md\`, with the ID taken from ` +
       "the command (`date +%m%d` and `openssl rand -hex 2`), never typed by hand. Rename it with the right ID (and fix the header's `ID:`), then write it again with Write or Edit." } }) + "\n")
@@ -85,8 +110,9 @@ function warnMisnamed(ev) {
 async function main() {
   let input = ""
   for await (const chunk of process.stdin) input += chunk
-  let ev
-  try { ev = JSON.parse(input) } catch { return 0 } // a hook error must never break the work
+  let raw
+  try { raw = JSON.parse(input) } catch { return 0 } // a hook error must never break the work
+  const ev = normalizeEvent(raw)
   const file = targetOf(ev)
   if (!file) return warnMisnamed(ev)
   if (!existsSync(file) || !ev.session_id) return 0

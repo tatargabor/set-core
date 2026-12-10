@@ -29,6 +29,15 @@ import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const PROMPT = "❯\xa0"
+// Antigravity (`agy`) TUI input row (measured live 2026-12-10 on tmux and ownerd streams):
+// blue `>` (`\x1b[94m>\x1b[39m` or `\x1b[94m>\x1b[m`) bounded directly above and below by horizontal
+// rule lines (`─` × 10+). Requiring both borders avoids false matches on the trust dialog
+// (`\x1b[94m> Yes, I trust this folder`) and slash autocomplete rows.
+const AGY_PROMPT_RE = /^\x1b\[94m>\x1b\[(?:39|0)?m/
+const AGY_RULE_RE = /─{10,}/
+const AGY_STREAM_BOX_RE = /─{10,}[^\r\n]*\r?\n\x1b\[94m>\x1b\[(?:39|0)?m([^\r\n]*)\r?\n[^\r\n]*─{10,}/g
+const AGY_SYNC_FRAME_RE = /\x1b\[\?2026h([\s\S]*?)\x1b\[\?2026l/g
+const AGY_CURSOR_ROW_MOVE_RE = /[\r\n]|\x1b\[[0-9;]*[ABEFGHf]|\x1bM/
 const LEAD = /^(?:\x1b\[(?:0|39|49|22)?m|\x1b\[K)*/
 const ANY_CSI = /\x1b\[[0-9;?]*[A-Za-z]/g
 // Everything else that paints nothing: OSC titles (ESC ] … BEL/ST), charset selects (ESC ( B),
@@ -40,44 +49,95 @@ const NON_PRINTING = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()*+][0-9A-Za-z]|\x
 const visible = (t) => t.replace(ANY_CSI, "").replace(NON_PRINTING, "")
 
 /** Classify what follows the input prompt glyph. */
-export function classifyAfterPrompt(after) {
+export function classifyAfterPrompt(after, { agy = false } = {}) {
   const s = String(after ?? "")
   const rest = s.slice(LEAD.exec(s)[0].length)
   if (visible(rest).trim() === "") return "empty"
   if (rest.startsWith("\x1b[2m")) return "ghost"
+  // agy renders its placeholder ("Auto mode: edits & safe commands auto-approved ...") in SGR 90 (bright black / gray).
+  if (agy && /^ ?\x1b\[90m/.test(rest)) return "ghost"
   return "typed"
 }
 
 /** What follows the prompt on the last input row of a rendered screen (tmux capture-pane -p -e), or null. */
-function inputRowOf(screen) {
+function inputRowInfo(screen) {
   const rows = String(screen ?? "").split(/\r?\n/)
   for (let i = rows.length - 1; i >= 0; i--) {
     const at = rows[i].lastIndexOf(PROMPT)
-    if (at >= 0) return rows[i].slice(at + PROMPT.length)
+    if (at >= 0) return { after: rows[i].slice(at + PROMPT.length), agy: false }
+  }
+  for (let i = rows.length - 2; i >= 1; i--) {
+    const m = AGY_PROMPT_RE.exec(rows[i])
+    if (m && AGY_RULE_RE.test(rows[i - 1]) && AGY_RULE_RE.test(rows[i + 1])) {
+      return { after: rows[i].slice(m[0].length), agy: true }
+    }
+  }
+  return null
+}
+
+function inputRowOf(screen) {
+  return inputRowInfo(screen)?.after ?? null
+}
+
+/**
+ * Detect incremental typing emitted by `agy` AFTER the last full input-box paint.
+ * Measured live 2026-12-10 on a fleet `agy` seat: typing sends `\x1b[?2026h<char>\x1b[?2026l`
+ * (or `\x08 \x08`) directly at the input cursor without moving rows, whereas spinner/output and
+ * statusline updates always move rows (`\n`, `\r`, `\x1b[nA`, etc.) before writing text.
+ */
+function agyIncrementalTypedAfter(raw, fromIdx) {
+  const tail = raw.slice(fromIdx)
+  // Skip past the remainder of the box paint's own sync frame (footer + cursor-return to input row).
+  const firstEnd = tail.indexOf("\x1b[?2026l")
+  const afterBox = firstEnd >= 0 ? tail.slice(firstEnd + "\x1b[?2026l".length) : ""
+  if (!afterBox) return null
+  for (const m of afterBox.matchAll(AGY_SYNC_FRAME_RE)) {
+    const body = m[1]
+    if (!body || AGY_CURSOR_ROW_MOVE_RE.test(body)) continue
+    if (body.includes("\x08") || visible(body).trim() !== "") return body
   }
   return null
 }
 
 /** What follows the prompt in the last paint of the input row of a raw stream (ownerd tail), or null. */
-function inputPaintOf(raw) {
+function inputPaintInfo(raw) {
   const s = String(raw ?? "")
-  const at = s.lastIndexOf(PROMPT)
-  if (at < 0) return null
-  const tail = s.slice(at + PROMPT.length)
-  const end = tail.search(/[\r\n]/)
-  return end < 0 ? tail : tail.slice(0, end)
+  const claudeAt = s.lastIndexOf(PROMPT)
+  let agyLast = null
+  for (const m of s.matchAll(AGY_STREAM_BOX_RE)) agyLast = m
+  if (claudeAt >= 0 && (!agyLast || claudeAt > agyLast.index)) {
+    const tail = s.slice(claudeAt + PROMPT.length)
+    const end = tail.search(/[\r\n]/)
+    return { after: end < 0 ? tail : tail.slice(0, end), agy: false }
+  }
+  if (agyLast) {
+    const baseAfter = agyLast[1]
+    const baseState = classifyAfterPrompt(baseAfter, { agy: true })
+    if (baseState !== "typed") {
+      const inc = agyIncrementalTypedAfter(s, agyLast.index + agyLast[0].length)
+      if (inc != null) return { after: inc, agy: true, incremental: true }
+    }
+    return { after: baseAfter, agy: true }
+  }
+  return null
+}
+
+function inputPaintOf(raw) {
+  return inputPaintInfo(raw)?.after ?? null
 }
 
 /** A rendered screen (tmux capture-pane -p -e): the last row carrying the input prompt. */
 export function classifyInputRow(screen) {
-  const after = inputRowOf(screen)
-  return after == null ? "unknown" : classifyAfterPrompt(after)
+  const info = inputRowInfo(screen)
+  return info == null ? "unknown" : classifyAfterPrompt(info.after, { agy: info.agy })
 }
 
 /** A raw terminal byte stream (ownerd tail): the last paint of the input row, up to its \r or \n. */
 export function classifyStream(raw) {
-  const after = inputPaintOf(raw)
-  return after == null ? "unknown" : classifyAfterPrompt(after)
+  const info = inputPaintInfo(raw)
+  if (info == null) return "unknown"
+  if (info.incremental) return "typed"
+  return classifyAfterPrompt(info.after, { agy: info.agy })
 }
 
 /**

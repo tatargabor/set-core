@@ -18,6 +18,7 @@
 - [x] 3.5 Extend `lib/set_orch/fleet/conversation.py` to render `agy` `transcript.jsonl` turns in the Fleet UI log panel.
 - [x] 3.6 Wire `agy` across Question Relay, Continuation, Auto-Answer, and Relay Backfill (`question_relay.py`, `continuation.py`, `auto_answer.py`, `relay_backfill.py` `KIND_AGY_STOP` detached carrier + read-only `agy -p` auto-answer decider).
 - [x] 3.7 Wire shared `.claude` + `set` + `aiplus` ecosystem into `agy`: `bin/set-mcp-server` (dynamic `CLAUDE_PROJECT_DIR=$PWD`), `~/.gemini/config/mcp_config.json` (`set-core`/`kb_search`, `agent-comm`, `devauth`), `~/.gemini/config/AGENTS.md` -> `~/.claude/CLAUDE.md`, `~/.gemini/config/skills.json` (global + `aiplus-devkit` + workspace `.claude/skills`), and `lib/set_orch/fleet/agy_ecosystem.py` (project `CLAUDE.md`, `.claude/rules/`, `.claude/agents/`, and `sac` bus hooks on `SessionStart`/`PostToolUse`/`Stop`).
+- [x] 3.8 Wire auto-handoff + auto-clear + auto-reload for `agy`: `bin/set-agy-statusline` PID-record sync on `/clear` (`clearedFrom`), `bin/set-hook-agy-session` + `agy_ecosystem.py` (`PostToolUse` handoff arming, `PreInvocation` arm-warning delivery, `SessionStart` reload after automatic or manual `/clear`), and `set-claude-handoff` template support (`watch-auto-clear.sh`, `clear-gate.mjs`, `presence.mjs`, `turn-state.mjs`, `handoff-arm.mjs`, `handoff-reinject-clear.mjs`, `handoff-cost.mjs`).
 
 ## 4. Tests, docs & live machine wiring
 

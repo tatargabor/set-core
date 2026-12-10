@@ -464,3 +464,233 @@ def should_send_heartbeat(record_dir: Path, pid: int, now: Optional[float] = Non
         return True
     except OSError:
         return False
+
+
+_AGY_ARM_TOOL_MAP = {
+    "write_file": "Write",
+    "edit_file": "Edit",
+    "replace_file_content": "Edit",
+    "multi_replace_file_content": "MultiEdit",
+    "run_command": "Bash",
+}
+_FIRELOCK_MAX_AGE_MS = 900_000
+_CLEARED_FROM_MAX_AGE_MS = 900_000
+
+
+def _resolve_handoff_cmd(
+    root: Optional[Path],
+    *,
+    hook_name: str,
+    local_filename: str,
+    require_snippet: Optional[str] = None,
+) -> Optional[List[str]]:
+    """Locate the node script or `set-claude-handoff` CLI for a handoff hook."""
+    local = (root / ".claude" / "hooks" / local_filename) if root else None
+    pkg_bin = shutil.which("set-claude-handoff") or str(Path.home() / ".local" / "bin" / "set-claude-handoff")
+    has_pkg = os.access(pkg_bin, os.X_OK)
+
+    if local and local.is_file():
+        if require_snippet is None:
+            return ["node", str(local)]
+        try:
+            if require_snippet in local.read_text(encoding="utf-8", errors="replace"):
+                return ["node", str(local)]
+        except OSError:
+            pass
+        if has_pkg:
+            return [pkg_bin, "hook", hook_name]
+        return ["node", str(local)]
+
+    if has_pkg:
+        return [pkg_bin, "hook", hook_name]
+    return None
+
+
+def _extract_additional_context(stdout: str) -> Optional[str]:
+    if not stdout or not stdout.strip():
+        return None
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        specific = data.get("hookSpecificOutput")
+        if isinstance(specific, dict) and isinstance(specific.get("additionalContext"), str):
+            return specific["additionalContext"].strip() or None
+    return None
+
+
+def run_handoff_arm(
+    payload: Dict[str, Any],
+    *,
+    cwd: Optional[str],
+    root: Optional[Path] = None,
+    timeout: float = 8.0,
+) -> Optional[str]:
+    """Arm `.set/handoff/.written-<session8>` when an `agy` tool writes a handoff sheet.
+
+    Translates `agy`'s camelCase `PostToolUse` payload into Claude Code's `handoff-arm.mjs`
+    shape so both upgraded and existing project-local copies of `handoff-arm.mjs` work.
+    Fast-paths out with zero subprocesses unless the target path or shell command mentions
+    `.set/handoff/`. Returns any warning `additionalContext` emitted by `handoff-arm.mjs`.
+    """
+    session_id = str(payload.get("conversationId") or "")
+    if not session_id or not cwd:
+        return None
+    tc = payload.get("toolCall")
+    if not isinstance(tc, dict):
+        return None
+    raw_name = str(tc.get("name") or "")
+    claude_tool = _AGY_ARM_TOOL_MAP.get(raw_name)
+    if not claude_tool:
+        return None
+    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    if claude_tool == "Bash":
+        command = str(args.get("CommandLine") or args.get("command") or "")
+        if ".set/handoff/" not in command:
+            return None
+        tool_input = {"command": command}
+    else:
+        file_path = str(
+            args.get("Path")
+            or args.get("TargetFile")
+            or args.get("path")
+            or args.get("file_path")
+            or ""
+        )
+        if ".set/handoff/" not in file_path:
+            return None
+        tool_input = {"file_path": file_path}
+
+    proj_root = root or project_root_of(cwd)
+    cmd = _resolve_handoff_cmd(proj_root, hook_name="arm", local_filename="handoff-arm.mjs")
+    if not cmd:
+        return None
+
+    claude_payload = {
+        "session_id": session_id,
+        "cwd": cwd,
+        "tool_name": claude_tool,
+        "tool_input": tool_input,
+    }
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(claude_payload),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _extract_additional_context(proc.stdout)
+
+
+def find_clear_predecessor(
+    *,
+    pid: Optional[int],
+    session_id: str,
+    cwd: Optional[str],
+    existing_record: Optional[Dict[str, Any]],
+    now_ms: Optional[int] = None,
+) -> Optional[str]:
+    """Return the cleared predecessor session ID when this `SessionStart` follows `/clear`.
+
+    Covers both automatic clears (watcher's `.firelock-<pid>`) and manual `/clear`
+    (statusline's `clearedFrom` or an existing same-PID same-cwd record holding the
+    previous `sessionId`). Returns `None` on a fresh `agy` startup so unrelated sessions
+    never inherit another thread's handoff.
+    """
+    if not session_id:
+        return None
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+
+    # 1. Explicit `clearedFrom` written by `set-agy-statusline` when `/clear` reset context to 0.
+    if isinstance(existing_record, dict):
+        rec_cwd = existing_record.get("cwd")
+        same_cwd = not cwd or not rec_cwd or Path(rec_cwd) == Path(cwd)
+        cleared_from = existing_record.get("clearedFrom")
+        cleared_at = existing_record.get("clearedAt")
+        if (
+            same_cwd
+            and isinstance(cleared_from, str)
+            and cleared_from
+            and cleared_from != session_id
+            and (
+                not isinstance(cleared_at, (int, float))
+                or (now - cleared_at) <= _CLEARED_FROM_MAX_AGE_MS
+            )
+        ):
+            return cleared_from
+
+        # 2. Same live PID, same cwd, different previous sessionId (fast `/clear` before statusline ran).
+        prev_sid = existing_record.get("sessionId")
+        updated_at = existing_record.get("updatedAt")
+        if (
+            same_cwd
+            and isinstance(prev_sid, str)
+            and prev_sid
+            and prev_sid != session_id
+            and isinstance(updated_at, (int, float))
+            and (now - updated_at) <= 24 * 3600 * 1000
+        ):
+            return prev_sid
+
+    # 3. Watcher's `.firelock-<pid>` in `<cwd>/.set/handoff` (automatic `/clear`).
+    if pid is not None and cwd:
+        lock_path = Path(cwd) / ".set" / "handoff" / f".firelock-{pid}"
+        if lock_path.is_file():
+            try:
+                lock = json.loads(lock_path.read_text(encoding="utf-8"))
+                sid = str(lock.get("sid") or "")
+                at = lock.get("at")
+                if sid and sid != session_id and isinstance(at, (int, float)) and (now - at) < _FIRELOCK_MAX_AGE_MS:
+                    return sid
+            except (OSError, ValueError):
+                pass
+    return None
+
+
+def run_handoff_reinject(
+    *,
+    session_id: Optional[str],
+    prev_session_id: Optional[str],
+    cwd: Optional[str],
+    root: Optional[Path] = None,
+    timeout: float = 10.0,
+) -> Optional[str]:
+    """Reload the cleared session's handoff for `agy` `SessionStart` injection."""
+    if not session_id or not prev_session_id or not cwd or session_id == prev_session_id:
+        return None
+    proj_root = root or project_root_of(cwd)
+    cmd = _resolve_handoff_cmd(
+        proj_root,
+        hook_name="reinject",
+        local_filename="handoff-reinject-clear.mjs",
+        require_snippet="prev_session_id",
+    )
+    if not cmd:
+        return None
+    payload = {
+        "source": "clear",
+        "session_id": session_id,
+        "prev_session_id": prev_session_id,
+        "cwd": cwd,
+    }
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(payload),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _extract_additional_context(proc.stdout)
