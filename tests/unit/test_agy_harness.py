@@ -776,3 +776,100 @@ def test_agy_ecosystem_collects_claude_md_rules_and_sac_env(tmp_path: Path):
     assert eco.should_send_heartbeat(hb_dir, 1234, now=1000.0) is True
     assert eco.should_send_heartbeat(hb_dir, 1234, now=1005.0) is False
 
+
+# --------------------------------------------------------------------------- #
+# 7. agy CLI status line (bin/set-agy-statusline)
+# --------------------------------------------------------------------------- #
+
+
+def test_set_agy_statusline_renders_tokens_seat_loop_and_persists_handoff(tmp_path: Path):
+    import subprocess
+
+    script = ROOT / "bin" / "set-agy-statusline"
+    proj = tmp_path / "demo-repo"
+    proj.mkdir()
+    (proj / ".set").mkdir()
+    (proj / ".set" / "loop-state.json").write_text(json.dumps({
+        "status": "running",
+        "current_iteration": 2,
+        "max_iterations": 5,
+    }))
+
+    xdg_data = tmp_path / "xdg"
+    comm_dir = xdg_data / "set-agent-comm"
+    comm_dir.mkdir(parents=True)
+    sid = "abcdef12-3456-7890-abcd-ef1234567890"
+    (comm_dir / "registry.json").write_text(json.dumps({
+        "agents": {
+            "demo-repo": {
+                "seats": {
+                    "demo-repo#abcdef12": {"session": sid}
+                }
+            }
+        }
+    }))
+
+    payload = {
+        "cwd": str(proj),
+        "session_id": sid,
+        "model": {
+            "id": "Gemini 4 Neon (High)",
+            "display_name": "Gemini 4 Neon (High)",
+            "effort": "high",
+        },
+        "workspace": {"current_dir": str(proj), "project_dir": str(proj)},
+        "vcs": {"type": "git", "branch": "main"},
+        "context_window": {
+            "total_input_tokens": 88244,
+            "total_output_tokens": 61074,
+            "context_window_size": 1048576,
+            "used_percentage": 14.24,
+            "remaining_percentage": 85.76,
+        },
+        "subagents": [
+            {"name": "w1", "role": "worker", "status": "running"},
+            {"name": "w2", "role": "worker", "status": "completed"},
+        ],
+    }
+
+    env = dict(os.environ, XDG_DATA_HOME=str(xdg_data))
+    res = subprocess.run(
+        [str(script)],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert res.returncode == 0
+    line = res.stdout.strip()
+    assert "[demo-repo] demo-repo (main)" in line
+    assert "Gemini 4 Neon (High)" in line
+    assert "· high" not in line  # effort already in display_name
+    assert "Ctx: 14% (149318/1048k)" in line
+    assert "set-ralph: 2/5" in line
+    assert "Agents: 1" in line
+    assert f"⧉ {sid}" in line
+    assert "💬 demo-repo#abcdef12" in line
+
+    persisted = json.loads((proj / ".set" / "handoff" / ".context-tokens-abcdef12").read_text())
+    assert persisted["totalInputTokens"] == 88244
+    assert persisted["updatedAt"].endswith("Z")
+
+    # Malformed or empty stdin exits 0 silently (never trips agy's 30-failure cutoff)
+    bad = subprocess.run([str(script)], input="not-json", text=True, capture_output=True, env=env, check=False)
+    assert bad.returncode == 0
+    assert bad.stdout == ""
+
+    # Fallback when context_window_size is 0 but tokens exist, and effort appended when absent
+    small_payload = {
+        "cwd": str(proj),
+        "model": {"display_name": "gemini-4-neon", "effort": "high"},
+        "context_window": {"total_input_tokens": 1200, "total_output_tokens": 300, "context_window_size": 0},
+    }
+    res2 = subprocess.run([str(script)], input=json.dumps(small_payload), text=True, capture_output=True, env=env, check=False)
+    assert res2.returncode == 0
+    assert "gemini-4-neon · high" in res2.stdout
+    assert "Ctx: 1500 tok" in res2.stdout
+
+

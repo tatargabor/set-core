@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Antigravity CLI (agy) status line script for set-core.
+# Mirrors ~/.claude/statusline.sh: shows folder, git branch, model, context
+# token usage, set-loop status, active subagents, session id, and agent-comm
+# seat, and persists .set/handoff/.context-tokens-<session8> for clear-gate.
+
+set -u
+
+input=$(cat 2>/dev/null || true)
+[ -n "$input" ] || exit 0
+
+if ! command -v jq >/dev/null 2>&1; then
+    exit 0
+fi
+
+# Extract all fields in one jq pass (agy enforces a 5s timeout and disables
+# the statusline after 30 consecutive failures).
+parsed=$(printf '%s' "$input" | jq -r '
+    def clean: tostring | gsub("[\r\n]"; " ");
+    [
+        ((.model.display_name // .model.id // "agy") | clean),
+        ((.model.effort // .effort.level // "") | clean),
+        ((.workspace.current_dir // .cwd // "") | clean),
+        ((.session_id // .conversation_id // "") | clean),
+        ((.vcs.branch // "") | clean),
+        (if (.context_window.used_percentage | type) == "number" then
+            (.context_window.used_percentage) as $u |
+            if ($u > 0 and $u < 1) then (((($u * 10) | ceil) / 10) | tostring)
+            else ($u | round | tostring)
+            end
+         else "" end),
+        ((.context_window.context_window_size // 0) | floor | tostring),
+        ((.context_window.total_input_tokens // 0) | floor | tostring),
+        ((.context_window.total_output_tokens // 0) | floor | tostring),
+        (if (.subagents | type) == "array" then
+            ([.subagents[] | select((.status // "running") == "running")] | length)
+         elif (.agents | type) == "array" then
+            (.agents | length)
+         else 0 end | tostring)
+    ] | .[]
+' 2>/dev/null) || exit 0
+
+{
+    IFS= read -r model
+    IFS= read -r effort
+    IFS= read -r dir
+    IFS= read -r session_id
+    IFS= read -r branch
+    IFS= read -r used_fmt
+    IFS= read -r ctx_size
+    IFS= read -r total_input
+    IFS= read -r total_output
+    IFS= read -r agents
+} <<< "$parsed"
+
+# Append effort only if non-empty and not already embedded in display_name
+# (agy names models like "Gemini 4 Argon (Medium)").
+if [ -n "$effort" ]; then
+    model_lc=$(printf '%s' "$model" | tr '[:upper:]' '[:lower:]')
+    effort_lc=$(printf '%s' "$effort" | tr '[:upper:]' '[:lower:]')
+    case "$model_lc" in
+        *"($effort_lc)"*|*"· $effort_lc"*) ;;
+        *) model="$model · $effort" ;;
+    esac
+fi
+
+folder=$(basename "${dir:-.}")
+
+# Git branch fallback when payload vcs object omits branch.
+if [ -z "$branch" ] && [ -n "$dir" ] && [ -d "$dir" ]; then
+    branch=$(cd "$dir" 2>/dev/null && git -c core.useBuiltinFSMonitor=false rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+fi
+git_info=""
+[ -n "$branch" ] && git_info=" ($branch)"
+
+# Ensure integer defaults before arithmetic.
+[[ "${ctx_size:-}" =~ ^[0-9]+$ ]] || ctx_size=0
+[[ "${total_input:-}" =~ ^[0-9]+$ ]] || total_input=0
+[[ "${total_output:-}" =~ ^[0-9]+$ ]] || total_output=0
+[[ "${agents:-}" =~ ^[0-9]+$ ]] || agents=0
+
+# Persist live context token count for clear-gate (wait_detect.py / read_run.py).
+if [ -n "$dir" ] && [ -d "$dir" ] && [ "$total_input" -gt 0 ]; then
+    session8=$(printf '%s' "$session_id" | tr -cd 'a-zA-Z0-9' | cut -c1-8)
+    tokens_file="$dir/.set/handoff/.context-tokens${session8:+-$session8}"
+    if mkdir -p "$(dirname "$tokens_file")" 2>/dev/null; then
+        tmp_file="${tokens_file}.tmp.$$"
+        if printf '{"totalInputTokens":%s,"updatedAt":"%s"}\n' \
+            "$total_input" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp_file" 2>/dev/null; then
+            mv -f "$tmp_file" "$tokens_file" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null
+        else
+            rm -f "$tmp_file" 2>/dev/null
+        fi
+    fi
+fi
+
+# Context usage display.
+total_tokens=$((total_input + total_output))
+ctx_info=""
+if [ "$ctx_size" -gt 0 ]; then
+    ctx_size_k=$((ctx_size / 1000))
+    if [ -z "$used_fmt" ]; then
+        used_fmt=$((total_tokens * 100 / ctx_size))
+    fi
+    ctx_info=" | Ctx: ${used_fmt}% (${total_tokens}/${ctx_size_k}k)"
+elif [ "$total_tokens" -gt 0 ]; then
+    ctx_info=" | Ctx: ${total_tokens} tok"
+fi
+
+# Session id and agent-comm seat lookup.
+session_info=""
+if [ -n "$session_id" ]; then
+    session_info=" | ⧉ $session_id"
+    comm_registry="${XDG_DATA_HOME:-$HOME/.local/share}/set-agent-comm/registry.json"
+    if [ -f "$comm_registry" ]; then
+        seat=$(jq -r --arg s "$session_id" '
+            [ .agents // {} | .[] | .seats // {} | to_entries[]
+              | select(.value.session == $s) | .key ] | first // empty
+        ' "$comm_registry" 2>/dev/null || true)
+        [ -n "$seat" ] && session_info="$session_info | 💬 $seat"
+    fi
+fi
+
+# set-loop status (loop-state.json in current worktree).
+ralph_status=""
+if [ -n "$dir" ] && [ -f "$dir/.set/loop-state.json" ]; then
+    loop_parsed=$(jq -r '
+        (.status // ""),
+        (.current_iteration // 0 | tostring),
+        (.max_iterations // 0 | tostring)
+    ' "$dir/.set/loop-state.json" 2>/dev/null || true)
+    {
+        IFS= read -r status
+        IFS= read -r iteration
+        IFS= read -r max_iter
+    } <<< "$loop_parsed"
+    case "${status:-}" in
+        running) ralph_status=" | 🔄 set-ralph: $iteration/$max_iter" ;;
+        done)    ralph_status=" | ✅ set-ralph: done" ;;
+        stuck)   ralph_status=" | ⚠️ set-ralph: stuck" ;;
+        stopped) ralph_status=" | ⏹️ set-ralph: stopped" ;;
+    esac
+fi
+
+printf '[%s] %s%s | %s%s%s | Agents: %s%s\n' \
+    "$folder" "$folder" "$git_info" "$model" "$ctx_info" "$ralph_status" "$agents" "$session_info"
