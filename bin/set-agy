@@ -135,6 +135,14 @@ def probe_agy(plan, child_env: dict[str, str]) -> None:
 
     note(f"OK — the path is live: {resolved_bin} answered for {wire_model}.")
 
+    try:
+        from set_orch.fleet import agy_ecosystem as eco
+
+        for issue in eco.validate_global_skills_json():
+            note(f"WARNING: {issue}")
+    except Exception:
+        pass
+
 
 def main(argv: Sequence[str]) -> int:
     passthrough = [a for a in argv if a not in ("--check", "--print-env")]

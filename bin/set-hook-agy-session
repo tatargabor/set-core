@@ -248,9 +248,8 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
         steps = []
         try:
             from set_orch.fleet import agy_ecosystem as eco
-            proj_ctx = eco.collect_claude_context(cwd)
-            if proj_ctx:
-                steps.append({"systemMessage": {"systemMessage": proj_ctx}})
+            for msg in eco.collect_claude_messages(cwd):
+                steps.append({"systemMessage": {"systemMessage": msg}})
             sac_ctx = eco.run_sac_hook("session-start", session_id=payload.get("conversationId"), cwd=cwd)
             if sac_ctx:
                 steps.append({"systemMessage": {"systemMessage": sac_ctx}})

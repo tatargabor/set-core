@@ -27,6 +27,12 @@ from typing import Any, Dict, List, Optional, Tuple
 MAX_CLAUDE_MD_CHARS = 28_000
 MAX_RULES_CHARS = 36_000
 MAX_SINGLE_RULE_CHARS = 12_000
+MAX_SKILLS_CHARS = 12_000
+MAX_SKILL_DESC_CHARS = 240
+#: `agy` truncates a single `systemMessage` step around ~48 KB (measured 2026-12-10).
+#: Splitting SessionStart injections into chunks under this cap prevents rules,
+#: project skills, or agent indices at the tail from being silently cut off.
+MAX_SYSTEM_MESSAGE_CHARS = 30_000
 HEARTBEAT_MIN_INTERVAL_S = 30.0
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
@@ -51,24 +57,125 @@ def project_root_of(cwd: Optional[str]) -> Optional[Path]:
 
 
 def _parse_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
-    """Extract lightweight YAML frontmatter key -> raw value and the remaining body."""
+    """Extract lightweight YAML frontmatter key -> raw value and the remaining body.
+
+    Handles single-line values, simple YAML lists (`- item`), and folded/literal
+    block scalars (`>`, `>-`, `|`, `|-`) used in `SKILL.md` descriptions.
+    """
     match = _FRONTMATTER_RE.match(text)
     if not match:
         return {}, text
     meta: Dict[str, str] = {}
     current_key: Optional[str] = None
+    block_mode = False
     for raw_line in match.group(1).splitlines():
         line = raw_line.rstrip()
-        if not line.strip() or line.strip().startswith("#"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
             continue
         if ":" in line and not line[0].isspace():
             key, val = line.split(":", 1)
             current_key = key.strip().lower()
-            meta[current_key] = val.strip().strip("\"'")
-        elif current_key and line.lstrip().startswith("- "):
-            item = line.lstrip()[2:].strip().strip("\"'")
-            meta[current_key] = f"{meta[current_key]}, {item}" if meta[current_key] else item
+            raw_val = val.strip()
+            if raw_val in (">", ">-", ">+", "|", "|-", "|+"):
+                meta[current_key] = ""
+                block_mode = True
+            else:
+                meta[current_key] = raw_val.strip("\"'")
+                block_mode = False
+        elif current_key and line[0].isspace():
+            if not block_mode and stripped.startswith("- "):
+                item = stripped[2:].strip().strip("\"'")
+                meta[current_key] = f"{meta[current_key]}, {item}" if meta[current_key] else item
+            elif block_mode or meta.get(current_key):
+                meta[current_key] = f"{meta[current_key]} {stripped}".strip()
+            else:
+                meta[current_key] = stripped
     return meta, text[match.end():]
+
+
+def _is_skipped_skill_part(part: str) -> bool:
+    return part.startswith(".") or ".bak-" in part
+
+
+def _collect_project_skills(root: Path) -> List[str]:
+    """Build a compact progressive-disclosure index for `<root>/.claude/skills/**/SKILL.md`.
+
+    Global `~/.gemini/config/skills.json` only accepts absolute paths in `agy`
+    (`customization.go` rejects both `~/` and workspace-relative paths such as
+    `.claude/skills`), and native `skills.json` entries only scan one level deep
+    (missing nested groups such as `.claude/skills/set/*`). Indexing project
+    skills here bridges them at `SessionStart` without modifying any repository.
+    """
+    skills_dir = root / ".claude" / "skills"
+    if not skills_dir.is_dir():
+        return []
+    lines: List[str] = []
+    used_chars = 0
+    for skill_md in sorted(skills_dir.rglob("SKILL.md")):
+        try:
+            rel_parts = skill_md.relative_to(skills_dir).parts[:-1]
+        except ValueError:
+            continue
+        if not rel_parts or any(_is_skipped_skill_part(p) for p in rel_parts):
+            continue
+        try:
+            raw = skill_md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        meta, _ = _parse_frontmatter(raw)
+        name = meta.get("name") or ":".join(rel_parts)
+        desc = " ".join((meta.get("description") or "").split())
+        if len(desc) > MAX_SKILL_DESC_CHARS:
+            desc = desc[: MAX_SKILL_DESC_CHARS - 1].rstrip() + "…"
+        entry = f"- `{name}` (`{skill_md}`): {desc}" if desc else f"- `{name}` (`{skill_md}`)"
+        if used_chars + len(entry) + 1 > MAX_SKILLS_CHARS:
+            lines.append(f"- [… additional skills under `{skills_dir}` omitted over index budget]")
+            break
+        lines.append(entry)
+        used_chars += len(entry) + 1
+    return lines
+
+
+def validate_global_skills_json(home: Optional[Path] = None) -> List[str]:
+    """Return problems in `~/.gemini/config/skills.json` that stop `agy` loading skills.
+
+    Measured 2026-12-10 against `agy` (`customization.go:694`): global
+    `skills.json` rejects both `~/` and relative paths (such as `.claude/skills`)
+    with `must be an absolute path: path is not absolute`, causing every skill in
+    those entries — including symlinked `set-copilot` skills under
+    `~/.claude/skills` — to silently disappear from the session.
+    """
+    cfg_path = (home or Path.home()) / ".gemini" / "config" / "skills.json"
+    if not cfg_path.is_file():
+        return []
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"{cfg_path}: could not parse JSON ({type(exc).__name__})"]
+    if not isinstance(data, dict):
+        return [f"{cfg_path}: root must be a JSON object"]
+
+    issues: List[str] = []
+    for section in ("entries", "inherits"):
+        items = data.get(section)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                issues.append(f"{cfg_path}: `{section}` item has empty `path`")
+                continue
+            if not raw_path.startswith("/"):
+                issues.append(
+                    f"{cfg_path}: `{section}` path {raw_path!r} is not absolute — "
+                    "`agy` rejects `~/` and relative paths in global `skills.json`"
+                )
+            elif not Path(raw_path).exists():
+                issues.append(f"{cfg_path}: `{section}` path {raw_path!r} does not exist")
+    return issues
 
 
 def _latest_aiplus_devkit(home: Optional[Path] = None) -> Optional[Path]:
@@ -93,17 +200,11 @@ def _is_aiplus_project(root: Path) -> bool:
     return "aiplus" in root.name.lower() or "ai-plus" in root.name.lower()
 
 
-def collect_claude_context(
+def _collect_sections(
     cwd: Optional[str],
     *,
     home: Optional[Path] = None,
-) -> Optional[str]:
-    """Assemble project `CLAUDE.md`, `.claude/rules/`, and agent pointers for `SessionStart`.
-
-    Returns None when the project has no `.claude` assets to bridge (or when `cwd` is
-    invalid). Skips `CLAUDE.md` when a native `AGENTS.md` or `GEMINI.md` already exists
-    at the project root so instructions are never loaded twice.
-    """
+) -> Optional[Tuple[str, List[str]]]:
     root = project_root_of(cwd)
     if root is None:
         return None
@@ -163,14 +264,33 @@ def collect_claude_context(
             always_on.append(f"### Rule: `{rel}`\n\n{snippet}")
             used_chars += len(snippet)
         if always_on:
-            sections.append("## Project rules (`.claude/rules/`)\n\n" + "\n\n".join(always_on))
+            # Group always-on rules so each chunk stays under MAX_SYSTEM_MESSAGE_CHARS
+            chunk: List[str] = []
+            chunk_len = 0
+            for rule_block in always_on:
+                if chunk and chunk_len + len(rule_block) + 2 > MAX_SYSTEM_MESSAGE_CHARS - 200:
+                    sections.append("## Project rules (`.claude/rules/`)\n\n" + "\n\n".join(chunk))
+                    chunk = []
+                    chunk_len = 0
+                chunk.append(rule_block)
+                chunk_len += len(rule_block) + 2
+            if chunk:
+                sections.append("## Project rules (`.claude/rules/`)\n\n" + "\n\n".join(chunk))
         if scoped_index:
             sections.append(
                 "## Scoped / additional project rules (read with `read_file` when relevant)\n"
                 + "\n".join(scoped_index)
             )
 
-    # 3. Project agents & aiplus-devkit agents pointer index
+    # 3. Project skills (.claude/skills/**/SKILL.md) progressive-disclosure index
+    skill_lines = _collect_project_skills(root)
+    if skill_lines:
+        sections.append(
+            "## Project skills (`.claude/skills/` — read `SKILL.md` with `read_file` when relevant)\n"
+            + "\n".join(skill_lines)
+        )
+
+    # 4. Project agents & aiplus-devkit agents pointer index
     agent_lines: List[str] = []
     proj_agents = root / ".claude" / "agents"
     if proj_agents.is_dir():
@@ -190,10 +310,62 @@ def collect_claude_context(
         return None
     header = (
         f"[set-core .claude ecosystem bridge — project `{root.name}` at `{root}`]\n"
-        "The rules and instructions below come from this repository's `.claude/` configuration "
-        "and apply to this session. Project and global skills are natively loaded via `skills.json`, "
-        "and `set-core` (`kb_search`), `agent-comm`, and `devauth` MCP tools are available globally."
+        "The rules, instructions, and project skills below come from this repository's `.claude/` "
+        "configuration and apply to this session. Global skills are natively loaded via "
+        "`~/.gemini/config/skills.json` (absolute paths), and `set-core` (`kb_search`), "
+        "`agent-comm`, and `devauth` MCP tools are available globally."
     )
+    return header, sections
+
+
+def collect_claude_messages(
+    cwd: Optional[str],
+    *,
+    home: Optional[Path] = None,
+    max_chars: int = MAX_SYSTEM_MESSAGE_CHARS,
+) -> List[str]:
+    """Assemble project `.claude` context split into `systemMessage` chunks under `max_chars`.
+
+    `agy` truncates a single `SessionStart` `systemMessage` at ~48 KB; splitting
+    into bounded steps keeps every section — especially project skills and agent
+    definitions — intact in repositories with large `CLAUDE.md` + `.claude/rules/`.
+    """
+    collected = _collect_sections(cwd, home=home)
+    if collected is None:
+        return []
+    header, sections = collected
+    messages: List[str] = []
+    current = header
+    for sec in sections:
+        candidate = f"{current}\n\n{sec}"
+        if current != header and len(candidate) > max_chars:
+            messages.append(current)
+            current = sec
+        elif current == header and len(candidate) > max_chars:
+            messages.append(header)
+            current = sec
+        else:
+            current = candidate
+    if current:
+        messages.append(current)
+    return messages
+
+
+def collect_claude_context(
+    cwd: Optional[str],
+    *,
+    home: Optional[Path] = None,
+) -> Optional[str]:
+    """Assemble project `CLAUDE.md`, `.claude/rules/`, `.claude/skills/`, and agent pointers.
+
+    Returns None when the project has no `.claude` assets to bridge (or when `cwd` is
+    invalid). Skips `CLAUDE.md` when a native `AGENTS.md` or `GEMINI.md` already exists
+    at the project root so instructions are never loaded twice.
+    """
+    collected = _collect_sections(cwd, home=home)
+    if collected is None:
+        return None
+    header, sections = collected
     return header + "\n\n" + "\n\n".join(sections)
 
 

@@ -816,6 +816,79 @@ def test_agy_ecosystem_collects_claude_md_rules_and_sac_env(tmp_path: Path):
     assert eco.should_send_heartbeat(hb_dir, 1234, now=1005.0) is False
 
 
+def test_agy_ecosystem_indexes_project_skills_and_chunks_messages(tmp_path: Path):
+    from set_orch.fleet import agy_ecosystem as eco
+
+    proj = tmp_path / "demo-proj"
+    (proj / ".git").mkdir(parents=True)
+    (proj / "CLAUDE.md").write_text("# Demo\n" + ("word " * 800) + "\n")
+
+    skills = proj / ".claude" / "skills"
+    (skills / "auto-clear").mkdir(parents=True)
+    (skills / "auto-clear" / "SKILL.md").write_text(
+        "---\n"
+        "name: auto-clear\n"
+        "description: >\n"
+        "  Arm or switch off the automatic clear cycle.\n"
+        "  Second line folded cleanly.\n"
+        "---\n\n# Body\n"
+    )
+    (skills / "set" / "kb").mkdir(parents=True)
+    (skills / "set" / "kb" / "SKILL.md").write_text(
+        "---\nname: set:kb\ndescription: Search the project knowledge base.\n---\n"
+    )
+    # Skipped directories: hidden and backup copies
+    (skills / ".trash" / "old").mkdir(parents=True)
+    (skills / ".trash" / "old" / "SKILL.md").write_text("---\nname: trashed\ndescription: ignore\n---\n")
+    (skills / "dd.bak-2026-08-09").mkdir(parents=True)
+    (skills / "dd.bak-2026-08-09" / "SKILL.md").write_text("---\nname: dd-bak\ndescription: ignore\n---\n")
+
+    ctx = eco.collect_claude_context(str(proj), home=tmp_path / "home")
+    assert ctx is not None
+    assert "`auto-clear`" in ctx
+    assert "Arm or switch off the automatic clear cycle. Second line folded cleanly." in ctx
+    assert "`set:kb`" in ctx
+    assert "Search the project knowledge base." in ctx
+    assert "trashed" not in ctx
+    assert "dd-bak" not in ctx
+
+    # Chunking keeps every step under the cap and retains the skills section intact
+    msgs = eco.collect_claude_messages(str(proj), home=tmp_path / "home", max_chars=2500)
+    assert len(msgs) >= 2
+    assert any("`set:kb`" in m for m in msgs)
+    assert any("`auto-clear`" in m for m in msgs)
+
+
+def test_validate_global_skills_json_flags_non_absolute_paths(tmp_path: Path):
+    from set_orch.fleet import agy_ecosystem as eco
+
+    home = tmp_path / "home"
+    cfg_dir = home / ".gemini" / "config"
+    cfg_dir.mkdir(parents=True)
+    real_skills = home / ".claude" / "skills"
+    real_skills.mkdir(parents=True)
+
+    (cfg_dir / "skills.json").write_text(json.dumps({
+        "entries": [
+            {"path": "~/.claude/skills"},
+            {"path": ".claude/skills"},
+            {"path": str(real_skills)},
+            {"path": str(home / "does-not-exist")},
+        ]
+    }))
+
+    issues = eco.validate_global_skills_json(home=home)
+    assert len(issues) == 3
+    assert any("~/.claude/skills" in i and "not absolute" in i for i in issues)
+    assert any(".claude/skills" in i and "not absolute" in i for i in issues)
+    assert any("does-not-exist" in i and "does not exist" in i for i in issues)
+
+    (cfg_dir / "skills.json").write_text(json.dumps({
+        "entries": [{"path": str(real_skills)}]
+    }))
+    assert eco.validate_global_skills_json(home=home) == []
+
+
 # --------------------------------------------------------------------------- #
 # 7. agy CLI status line (bin/set-agy-statusline)
 # --------------------------------------------------------------------------- #

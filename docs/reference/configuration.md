@@ -369,9 +369,12 @@ on `SessionStart`, `PreInvocation`, `PostToolUse`, and `Stop` (do not wire
 `PreToolUse`). Session records are written atomically to
 `~/.local/share/set-core/agy-sessions/<pid>.json`. Shared global MCP servers
 (`set-core` via `set-mcp-server`, `agent-comm`, `devauth`) live in
-`~/.gemini/config/mcp_config.json`; shared skills (`~/.claude/skills`,
-`aiplus-devkit`, and workspace `.claude/skills`) live in
-`~/.gemini/config/skills.json`; global rules symlink `~/.gemini/config/AGENTS.md`
+`~/.gemini/config/mcp_config.json`; shared global skills (`<HOME>/.claude/skills`,
+which also carries symlinked `set-copilot` skills, plus the `aiplus-devkit` skills
+directory) live in `~/.gemini/config/skills.json` using **absolute paths only**
+(`agy` rejects both `~/` and relative paths like `.claude/skills` in global
+`skills.json` — project-local `.claude/skills/` are bridged at `SessionStart` by
+`agy_ecosystem.py`); global rules symlink `~/.gemini/config/AGENTS.md`
 to `~/.claude/CLAUDE.md`. Verify the live path with `set-agy --check`. If the
 running `set-agent-owner` predates `harness-selection`, the fleet API refuses
 `agy` starts with HTTP 503 until you run `set-fleet-owner-restart`.
