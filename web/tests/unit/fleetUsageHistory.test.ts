@@ -186,17 +186,24 @@ describe('the legend', () => {
 
   it('orders families by FAMILY_ORDER regardless of the order the endpoint lists them in', () => {
     const shares = rangeShares(history({
-      families: ['other', 'sonnet', 'glm', 'opus'],
-      models: { opus: ['claude-opus-4'], sonnet: ['claude-sonnet-4'], glm: ['glm-5.3'], other: ['x'] },
+      families: ['other', 'gemini', 'sonnet', 'glm', 'opus'],
+      models: {
+        opus: ['claude-opus-4'],
+        sonnet: ['claude-sonnet-4'],
+        glm: ['glm-5.3'],
+        gemini: ['gemini-4-neon-high'],
+        other: ['x'],
+      },
       totals: {
         opus: fig({ raw: 300 }),
         sonnet: fig({ raw: 100 }),
         glm: fig({ raw: 50 }),
+        gemini: fig({ raw: 50 }),
         other: fig({ raw: 50 }),
       },
     }), 'raw')
 
-    expect(shares.map(s => s.family)).toEqual(['opus', 'sonnet', 'glm', 'other'])
+    expect(shares.map(s => s.family)).toEqual(['opus', 'sonnet', 'glm', 'gemini', 'other'])
   })
 
   it('names no family when the range holds nothing', () => {

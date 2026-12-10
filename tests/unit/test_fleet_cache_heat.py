@@ -262,3 +262,57 @@ def test_a_single_record_larger_than_a_chunk_is_read_whole(tmp_path):
                          "message": {"content": "y" * 150_000}})
     path = _write(tmp_path, [big, padded])
     assert read_cache_heat(path).tokens == 141_403
+
+
+# ─── Antigravity (`agy`) transcripts ──────────────────────────────────────
+
+
+def _agy_record(*, when: datetime, input_tokens: int = 12_000,
+                cache_read_tokens: int = 148_000, output_tokens: int = 500,
+                model: str | None = "gemini-4-neon-high",
+                step_index: int = 5) -> str:
+    rec: dict = {
+        "step_index": step_index,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": when.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "input_tokens": input_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "output_tokens": output_tokens,
+    }
+    if model is not None:
+        rec["model"] = model
+    return json.dumps(rec)
+
+
+def test_agy_planner_response_measures_prompt_tokens_and_model(tmp_path):
+    """In `agy` transcripts, `input_tokens` and `cache_read_tokens` are disjoint
+    and sum to the prompt context size."""
+    path = _write(tmp_path, [
+        _agy_record(when=NOW - timedelta(minutes=2), input_tokens=9_168, cache_read_tokens=0, step_index=1),
+        _agy_record(when=NOW, input_tokens=12_735, cache_read_tokens=148_498, step_index=3),
+    ])
+    heat = read_cache_heat(path)
+    assert heat is not None
+    assert heat.tokens == 12_735 + 148_498
+    assert heat.model == "gemini-4-neon-high"
+    assert heat.started_at == NOW
+    assert heat.ttl_seconds == 300
+    assert heat.rewrite_usd is None
+
+
+def test_agy_first_turn_with_zero_cache_read_still_measures_input_tokens(tmp_path):
+    path = _write(tmp_path, [
+        _agy_record(when=NOW, input_tokens=9_168, cache_read_tokens=0, step_index=1),
+    ])
+    heat = read_cache_heat(path)
+    assert heat is not None
+    assert heat.tokens == 9_168
+
+
+def test_agy_zero_tokens_is_absent(tmp_path):
+    path = _write(tmp_path, [
+        _agy_record(when=NOW, input_tokens=0, cache_read_tokens=0, step_index=1),
+    ])
+    assert read_cache_heat(path) is None

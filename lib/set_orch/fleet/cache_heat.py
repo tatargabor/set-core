@@ -173,8 +173,71 @@ def _tail_lines(path: str) -> Iterator[str]:
         logger.debug("cache heat: cannot read transcript (%s)", type(exc).__name__)
 
 
+def _parse_timestamp(raw_time: object) -> Optional[datetime]:
+    if not isinstance(raw_time, str):
+        return None
+    try:
+        started_at = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+    except ValueError:
+        # Length only. A timestamp is not domain data, but this path also fires
+        # on a malformed record, and "log the shape" is cheaper to keep than to
+        # re-decide each time.
+        logger.debug("cache heat: unparseable timestamp (%d chars)", len(raw_time))
+        return None
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=timezone.utc)
+    return started_at
+
+
+def _int_or_none(value: object) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def _heat_from_agy_record(record: dict) -> Optional[CacheHeat]:
+    """An Antigravity (`agy`) PLANNER_RESPONSE record turned into cache/context state.
+
+    Measured 2026-12-10 on live `agy` transcripts: `input_tokens` (uncached
+    prompt tokens) and `cache_read_tokens` are disjoint and sum to the prompt
+    context size (`turn N input + cache_read == turn N+1 cache_read`). `agy`
+    does not publish an explicit cache TTL, so the conservative 5-minute floor
+    applies — the same rule a read-only Claude turn uses.
+    """
+    if record.get("type") != "PLANNER_RESPONSE":
+        return None
+    input_tokens = _int_or_none(record.get("input_tokens"))
+    cache_read = _int_or_none(record.get("cache_read_tokens"))
+    if input_tokens is None and cache_read is None:
+        return None
+    tokens = (input_tokens or 0) + (cache_read or 0)
+    if tokens <= 0:
+        return None
+
+    started_at = _parse_timestamp(record.get("created_at"))
+    if started_at is None:
+        return None
+
+    model = record.get("model")
+    model = model if isinstance(model, str) else None
+    ttl_seconds = _TTL_SECONDS["ephemeral_5m_input_tokens"]
+
+    return CacheHeat(
+        started_at=started_at,
+        tokens=tokens,
+        ttl_seconds=ttl_seconds,
+        model=model,
+        rewrite_usd=cache_rewrite_cost_usd(
+            model=model, tokens=tokens, ttl_seconds=ttl_seconds,
+        ),
+    )
+
+
 def _heat_from_record(record: dict) -> Optional[CacheHeat]:
     """One transcript record turned into cache state, or None if it is not one."""
+    if record.get("type") == "PLANNER_RESPONSE":
+        return _heat_from_agy_record(record)
+
     usage = (record.get("message") or {}).get("usage")
     if not isinstance(usage, dict):
         return None
@@ -208,19 +271,9 @@ def _heat_from_record(record: dict) -> Optional[CacheHeat]:
         # rather than promising warmth that may already be gone.
         ttl_seconds = _TTL_SECONDS["ephemeral_5m_input_tokens"]
 
-    raw_time = record.get("timestamp")
-    if not isinstance(raw_time, str):
+    started_at = _parse_timestamp(record.get("timestamp"))
+    if started_at is None:
         return None
-    try:
-        started_at = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
-    except ValueError:
-        # Length only. A timestamp is not domain data, but this path also fires
-        # on a malformed record, and "log the shape" is cheaper to keep than to
-        # re-decide each time.
-        logger.debug("cache heat: unparseable timestamp (%d chars)", len(raw_time))
-        return None
-    if started_at.tzinfo is None:
-        started_at = started_at.replace(tzinfo=timezone.utc)
 
     model = (record.get("message") or {}).get("model")
     model = model if isinstance(model, str) else None

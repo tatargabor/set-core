@@ -25,6 +25,7 @@ Three properties are behaviour, not implementation detail:
 from __future__ import annotations
 
 
+import hashlib
 import json
 import logging
 import math
@@ -58,12 +59,12 @@ DEFAULT_RETENTION_SECONDS = 8 * 86400
 BUCKET_SECONDS = 300
 
 #: The order families appear in the answer — largest expected first.
-FAMILY_ORDER = ("opus", "sonnet", "fable", "haiku", "glm", "other")
+FAMILY_ORDER = ("opus", "sonnet", "fable", "haiku", "glm", "gemini", "other")
 
 #: The order `family_of` matches in — the first family whose name the model
 #: contains wins. Distinct from FAMILY_ORDER on purpose: matching order is
 #: about precedence, answer order about reading.
-_MATCH_FAMILIES = ("opus", "sonnet", "haiku", "fable", "glm")
+_MATCH_FAMILIES = ("opus", "sonnet", "haiku", "fable", "glm", "gemini")
 
 #: range name -> (bucket seconds, bucket count).
 RANGES: Dict[str, Tuple[int, int]] = {
@@ -206,12 +207,23 @@ class UsageHistory:
 
     def __init__(self, projects_dir: Optional[Path] = None, interval: int = DEFAULT_INTERVAL_SECONDS,
                  retention_seconds: int = DEFAULT_RETENTION_SECONDS,
-                 now: Callable[[], float] = time.time):
+                 now: Callable[[], float] = time.time,
+                 agy_dir: Optional[Path] = None):
         if projects_dir is None:
             base = os.environ.get("CLAUDE_CONFIG_DIR")
             root = Path(base) if base else Path.home() / ".claude"
             projects_dir = root / "projects"
+            if agy_dir is None:
+                agy_override = os.environ.get("AGY_BRAIN_DIR")
+                if agy_override:
+                    agy_dir = Path(agy_override)
+                elif not base:
+                    # Only include the machine's Antigravity brain directory by
+                    # default when the caller has not redirected the transcript
+                    # root via CLAUDE_CONFIG_DIR (e.g. hermetic script tests).
+                    agy_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain"
         self._projects_dir = Path(projects_dir)
+        self._agy_dir: Optional[Path] = Path(agy_dir) if agy_dir is not None else None
         self._interval = interval
         self._retention = retention_seconds
         self._now = now
@@ -243,6 +255,7 @@ class UsageHistory:
         self._state = "scanning"
         self._scanned_at: Optional[str] = None
         self._last_error: Optional[str] = None
+        self._current_file_key: Optional[str] = None
 
     # ---- classification --------------------------------------------------
 
@@ -264,8 +277,55 @@ class UsageHistory:
 
     # ---- ingestion -------------------------------------------------------
 
+    def _record_counts(self, *, key: str, bucket: int, family: str, model_name: str,
+                       input_tokens: int, cache_read: int, cw5: int, cw1h: int,
+                       output: int) -> None:
+        with self._lock:
+            previous = self._seen.get(key)
+            if previous is not None:
+                # A later line of a request already counted: only a larger
+                # output grows, and it grows in the bucket the request was
+                # first put in — not in whatever bucket the later line wears.
+                prev_bucket, counted_output = previous
+                delta = max(0, output - counted_output)
+                if delta > 0:
+                    slot = self._buckets.setdefault(prev_bucket, {}).setdefault(family, [0] * 6)
+                    slot[_OUTPUT] += delta
+                    self._seen[key] = (prev_bucket, max(counted_output, output))
+                return
+            slot = self._buckets.setdefault(bucket, {}).setdefault(family, [0] * 6)
+            slot[_REQUESTS] += 1
+            slot[_INPUT] += input_tokens
+            slot[_CACHE_READ] += cache_read
+            slot[_CW5] += cw5
+            slot[_CW1H] += cw1h
+            slot[_OUTPUT] += output
+            self._seen[key] = (bucket, output)
+            # R-e: a family stops ADDING names once it holds 256 distinct ones.
+            # The answer keeps at most 64 of them anyway, so a memory bound on
+            # the collector's set loses nothing that could ever be shown.
+            family_names = self._models.setdefault(family, set())
+            if len(family_names) < _MAX_FAMILY_NAMES:
+                # N-4 / N-A: the name is cut to 128 characters BEFORE it is
+                # checked and before it enters the set — the 256-name bound
+                # then bounds memory too — and the printable check runs on
+                # the cut name, the exact string an answer could carry. The
+                # cut comes FIRST, so a long name whose only unprintable
+                # character lies past position 128 is stored and shown cut
+                # (before N-4 such a name was dropped whole), and two names
+                # that share their first 128 characters merge into one slot
+                # here instead of two.
+                stored_name = model_name[:128]
+                if _model_name_ok(stored_name):
+                    family_names.add(stored_name)
+
     def ingest_line(self, line: Union[str, bytes]) -> None:
         """Parse one transcript line into the counts.
+
+        Reads both Claude Code assistant records (`type == "assistant"`,
+        `message.usage`) and Antigravity (`agy`) planner responses
+        (`type == "PLANNER_RESPONSE"`, top-level `input_tokens`,
+        `cache_read_tokens`, `output_tokens`).
 
         Malformed JSON is skipped silently — a transcript's last line can be
         half-written, and a bad line in the middle is not worth a pass. A
@@ -276,7 +336,45 @@ class UsageHistory:
             record = json.loads(line)
         except Exception:
             return
-        if not isinstance(record, dict) or record.get("type") != "assistant":
+        if not isinstance(record, dict):
+            return
+        rec_type = record.get("type")
+
+        if rec_type == "PLANNER_RESPONSE":
+            if not any(k in record for k in ("input_tokens", "cache_read_tokens", "output_tokens")):
+                return
+            model = record.get("model")
+            family = self.family_of(model)
+            if family is None:
+                return
+            epoch = _parse_epoch(record.get("created_at"))
+            if epoch is None:
+                return
+            if epoch + BUCKET_SECONDS <= self._now() - self._retention:
+                return
+            step_index = record.get("step_index")
+            if isinstance(step_index, bool) or not isinstance(step_index, int):
+                with self._lock:
+                    self._unkeyed += 1
+                return
+            file_key = self._current_file_key
+            key = (f"agy:{file_key}:{step_index}" if file_key
+                   else f"agy:{record.get('created_at')}:{step_index}:{model}")
+            bucket = int(epoch // BUCKET_SECONDS) * BUCKET_SECONDS
+            self._record_counts(
+                key=key,
+                bucket=bucket,
+                family=family,
+                model_name=str(model),
+                input_tokens=_count(record.get("input_tokens")),
+                cache_read=_count(record.get("cache_read_tokens")),
+                cw5=0,
+                cw1h=0,
+                output=_count(record.get("output_tokens")),
+            )
+            return
+
+        if rec_type != "assistant":
             return
         message = record.get("message")
         if not isinstance(message, dict):
@@ -319,44 +417,17 @@ class UsageHistory:
         if cw5 == 0 and cw1h == 0 and stated_total > 0:
             cw5 = stated_total
 
-        with self._lock:
-            previous = self._seen.get(key)
-            if previous is not None:
-                # A later line of a request already counted: only a larger
-                # output grows, and it grows in the bucket the request was
-                # first put in — not in whatever bucket the later line wears.
-                prev_bucket, counted_output = previous
-                delta = max(0, output - counted_output)
-                if delta > 0:
-                    slot = self._buckets.setdefault(prev_bucket, {}).setdefault(family, [0] * 6)
-                    slot[_OUTPUT] += delta
-                    self._seen[key] = (prev_bucket, max(counted_output, output))
-                return
-            slot = self._buckets.setdefault(bucket, {}).setdefault(family, [0] * 6)
-            slot[_REQUESTS] += 1
-            slot[_INPUT] += input_tokens
-            slot[_CACHE_READ] += cache_read
-            slot[_CW5] += cw5
-            slot[_CW1H] += cw1h
-            slot[_OUTPUT] += output
-            self._seen[key] = (bucket, output)
-            # R-e: a family stops ADDING names once it holds 256 distinct ones.
-            # The answer keeps at most 64 of them anyway, so a memory bound on
-            # the collector's set loses nothing that could ever be shown.
-            family_names = self._models.setdefault(family, set())
-            if len(family_names) < _MAX_FAMILY_NAMES:
-                # N-4 / N-A: the name is cut to 128 characters BEFORE it is
-                # checked and before it enters the set — the 256-name bound
-                # then bounds memory too — and the printable check runs on
-                # the cut name, the exact string an answer could carry. The
-                # cut comes FIRST, so a long name whose only unprintable
-                # character lies past position 128 is stored and shown cut
-                # (before N-4 such a name was dropped whole), and two names
-                # that share their first 128 characters merge into one slot
-                # here instead of two.
-                stored_name = str(message.get("model"))[:128]
-                if _model_name_ok(stored_name):
-                    family_names.add(stored_name)
+        self._record_counts(
+            key=key,
+            bucket=bucket,
+            family=family,
+            model_name=str(message.get("model")),
+            input_tokens=input_tokens,
+            cache_read=cache_read,
+            cw5=cw5,
+            cw1h=cw1h,
+            output=output,
+        )
 
     # ---- scanning --------------------------------------------------------
 
@@ -365,9 +436,17 @@ class UsageHistory:
         return open(path, "rb")
 
     def _iter_files(self) -> List[str]:
-        """Every `*.jsonl` under the projects directory, in a fixed order."""
+        """Every transcript file under the configured directories, in a fixed order.
+
+        Reads `*.jsonl` under the Claude projects directory, plus compact
+        `transcript.jsonl` files under the Antigravity (`agy`) brain directory
+        when present (`transcript_full.jsonl` is skipped because it duplicates
+        the exact same `PLANNER_RESPONSE` token counts).
+        """
         root = self._projects_dir
-        if not root.is_dir():
+        has_projects = root.is_dir()
+        has_agy = self._agy_dir is not None and self._agy_dir.is_dir()
+        if not has_projects and not has_agy:
             raise TranscriptDirectoryMissing(ERROR_NO_DIRECTORY)
         # `os.walk`, not `rglob`: a recursive glob swallows a directory it may
         # not list, and every transcript under it would vanish with no count.
@@ -377,9 +456,14 @@ class UsageHistory:
             self._walk_errors += 1
 
         found: List[str] = []
-        for directory, _subdirs, names in os.walk(root, onerror=unlistable):
-            found.extend(os.path.join(directory, name) for name in names
-                         if name.endswith(".jsonl"))
+        if has_projects:
+            for directory, _subdirs, names in os.walk(root, onerror=unlistable):
+                found.extend(os.path.join(directory, name) for name in names
+                             if name.endswith(".jsonl"))
+        if has_agy and self._agy_dir is not None:
+            for directory, _subdirs, names in os.walk(self._agy_dir, onerror=unlistable):
+                if "transcript.jsonl" in names:
+                    found.append(os.path.join(directory, "transcript.jsonl"))
         return sorted(found)
 
     def scan_once(self) -> None:
@@ -428,25 +512,31 @@ class UsageHistory:
             if last_newline < 0:
                 continue  # nothing complete yet; the next pass reads the line
             self._files[path] = (stat.st_ino, offset + last_newline + 1)
-            for raw in data[:last_newline + 1].split(b"\n"):
-                if not raw.strip():
-                    continue
-                if b'"usage"' not in raw:
-                    continue  # a cheap pre-filter; parsing still decides
-                # The offset above already moved past this chunk, so a line that
-                # raised would take the REST of the chunk with it, for good. One
-                # bad line costs one line, and it is counted.
-                try:
-                    self.ingest_line(raw)
-                except Exception as exc:
-                    # Counted at once, under the lock, and not at the end of the
-                    # pass: a pass that is stopped or fails later has already
-                    # moved past this line, and a count kept in a local would be
-                    # lost with it.
-                    with self._lock:
-                        self._failed_lines += 1
-                    logger.warning("usage history: one line could not be ingested (%s)",
-                                   type(exc).__name__)
+            self._current_file_key = hashlib.sha256(
+                path.encode("utf-8", errors="surrogatepass")
+            ).hexdigest()[:16]
+            try:
+                for raw in data[:last_newline + 1].split(b"\n"):
+                    if not raw.strip():
+                        continue
+                    if b'"usage"' not in raw and b'"PLANNER_RESPONSE"' not in raw:
+                        continue  # a cheap pre-filter; parsing still decides
+                    # The offset above already moved past this chunk, so a line that
+                    # raised would take the REST of the chunk with it, for good. One
+                    # bad line costs one line, and it is counted.
+                    try:
+                        self.ingest_line(raw)
+                    except Exception as exc:
+                        # Counted at once, under the lock, and not at the end of the
+                        # pass: a pass that is stopped or fails later has already
+                        # moved past this line, and a count kept in a local would be
+                        # lost with it.
+                        with self._lock:
+                            self._failed_lines += 1
+                        logger.warning("usage history: one line could not be ingested (%s)",
+                                       type(exc).__name__)
+            finally:
+                self._current_file_key = None
 
         # Files that left the DISK: forget their offsets. A file that is merely
         # older than the window, or whose stat failed this once, keeps its
@@ -676,7 +766,7 @@ def not_running_snapshot(range_name: str = "24h") -> Dict[str, object]:
                         range_name=range_name, now_epoch=time.time())
 
 
-def report(projects_dir=None) -> Dict[str, object]:
+def report(projects_dir=None, agy_dir=None) -> Dict[str, object]:
     """One pass over a transcripts directory, as the `__main__` block runs it.
 
     This is the form a remote host's usage is read in: the collector's own
@@ -686,7 +776,7 @@ def report(projects_dir=None) -> Dict[str, object]:
     traceback on stdout, which the reader would count as a malformed report
     and lose the reason for.
     """
-    collector = UsageHistory(projects_dir=projects_dir)
+    collector = UsageHistory(projects_dir=projects_dir, agy_dir=agy_dir)
     collector._pass()
     return collector.export()
 

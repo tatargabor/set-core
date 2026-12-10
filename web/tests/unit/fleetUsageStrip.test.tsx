@@ -367,6 +367,38 @@ describe('the GLM account and the purge offer', () => {
     expect(rows[1].textContent).toContain('7d')
   })
 
+  it('shows Gemini beside Claude and GLM while compact, with scoped 3p windows only in detail', async () => {
+    installFetch(snapshot({
+      accounts: [
+        usageAccount({ name: 'alpha@example.invalid' }),
+        usageAccount({
+          name: 'Gemini', kind: 'gemini',
+          windows: [
+            usageWindow({ group: 'session', kind: 'gemini-5h', utilization: 12, window_seconds: 5 * 3600 }),
+            usageWindow({ group: 'weekly', kind: 'gemini-weekly', utilization: 4, window_seconds: 7 * 24 * 3600 }),
+            usageWindow({
+              group: 'session', kind: '3p-5h', utilization: 0, window_seconds: 5 * 3600,
+              scope: { model: 'Claude and GPT models', surface: null },
+            }),
+          ],
+        }),
+      ],
+    }))
+    const { container } = render(<FleetUsageStrip />)
+
+    await waitFor(() => {
+      const geminiCompact = container.querySelector('[data-fleet-usage-compact="Gemini"]')
+      expect(geminiCompact).toBeTruthy()
+      // Only the 2 unscoped Gemini windows appear on the compact strip.
+      expect(geminiCompact!.querySelectorAll('[data-fleet-usage-window="measured"]').length).toBe(2)
+    })
+
+    fireEvent.click(container.querySelector('[data-fleet-usage-toggle]')!)
+    const row = container.querySelector('[data-fleet-usage-account="Gemini"]')!
+    expect(row.querySelectorAll('[data-fleet-usage-window="measured"]').length).toBe(3)
+    expect(row.textContent).toContain('Claude and GPT models')
+  })
+
   it('does not describe the critical band as the service\'s', async () => {
     // With GLM behind the same strip, set-core bands one source itself, so the
     // old wording — "windows the service calls critical" — was true of one

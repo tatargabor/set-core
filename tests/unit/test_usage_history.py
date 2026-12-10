@@ -997,3 +997,82 @@ def test_the_script_without_a_transcripts_directory_reports_the_error(tmp_path):
     report = json.loads(done.stdout)
     assert report["last_error"] == "transcript-directory-not-found"
     assert report["buckets"] == {}
+
+
+# ─── Gemini & Antigravity (`agy`) transcripts ───────────────────────────────
+
+
+def test_gemini_family_classification():
+    assert UsageHistory.family_of("gemini-4-neon-high") == "gemini"
+    assert UsageHistory.family_of("gemini-3.8-flash") == "gemini"
+    assert UsageHistory.family_of("gemini-pro-orchestrator-neon") == "gemini"
+    # Claude models run through `agy` still map to their own families.
+    assert UsageHistory.family_of("claude-opus-5-5-high") == "opus"
+    assert UsageHistory.family_of("claude-sonnet-5-5-high") == "sonnet"
+
+
+def test_agy_transcript_scan_counts_planner_responses_and_skips_full_duplicate(tmp_path):
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    agy_brain = tmp_path / "brain"
+    logs_dir = agy_brain / "conv-1234" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+
+    ts = _ts(-60)
+    rec1 = json.dumps({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": ts,
+        "model": "gemini-4-neon-high",
+        "input_tokens": 9_000,
+        "cache_read_tokens": 0,
+        "output_tokens": 200,
+    })
+    rec2 = json.dumps({
+        "step_index": 3,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": ts,
+        "model": "gemini-4-neon-high",
+        "input_tokens": 2_000,
+        "cache_read_tokens": 7_000,
+        "output_tokens": 300,
+    })
+    user_rec = json.dumps({
+        "step_index": 0,
+        "source": "USER",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": ts,
+        "content": "hello",
+    })
+    body = "\n".join([user_rec, rec1, rec2]) + "\n"
+    (logs_dir / "transcript.jsonl").write_text(body, encoding="utf-8")
+    # Exact duplicate written by agy alongside transcript.jsonl — must NOT double-count.
+    (logs_dir / "transcript_full.jsonl").write_text(body, encoding="utf-8")
+
+    collector = UsageHistory(projects_dir=projects, agy_dir=agy_brain, now=lambda: FIXED)
+    collector.scan_once()
+    snap = collector.snapshot("1h")
+
+    assert snap["families"] == ["gemini"]
+    assert snap["models"] == {"gemini": ["gemini-4-neon-high"]}
+    totals = snap["totals"]["gemini"]
+    assert totals["requests"] == 2
+    assert totals["input"] == 11_000
+    assert totals["cache_read"] == 7_000
+    assert totals["cache_write"] == 0
+    assert totals["output"] == 500
+    assert totals["raw"] == 18_500
+
+    # A second scan does not double-count, even if step_index appears in another conversation.
+    conv2_logs = agy_brain / "conv-5678" / ".system_generated" / "logs"
+    conv2_logs.mkdir(parents=True)
+    (conv2_logs / "transcript.jsonl").write_text(rec1 + "\n", encoding="utf-8")
+    collector.scan_once()
+    snap2 = collector.snapshot("1h")
+    assert snap2["totals"]["gemini"]["requests"] == 3
+    assert snap2["totals"]["gemini"]["input"] == 20_000

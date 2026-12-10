@@ -80,6 +80,10 @@ _MILLION_MARKERS = ("[1m]", "-1m", "_1m", "(1m)")
 #:     reports `context_window: 272000` for gpt-6-astra and its siblings.
 #:   - `glm-*` 900 000 — `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in this machine's
 #:     `providers.json` for the glm provider.
+#:   - `gemini-*` 1 000 000 — sourced from `gemini-model-connector/design.md`
+#:     and `providers.json` (`CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000` for the
+#:     Gemini 4 / 3.8 family, including `agy`'s `gemini-4-*` and
+#:     `gemini-pro-orchestrator*` models).
 #:   - `claude-*` 200 000 — the standard window; the 1M variants are handled
 #:     above by marker rather than by a second row per model.
 #:   - `claude-opus-5-5` 1 000 000 — measured 2026-11-23: the runtime's own status
@@ -93,6 +97,7 @@ _WINDOWS: Dict[str, int] = {
     "gpt-5.5": 272_000,
     "gpt-5.4": 272_000,
     "glm-": 900_000,
+    "gemini-": 1_000_000,
     "claude-opus-5-5": 1_000_000,
     "claude-": 200_000,
 }

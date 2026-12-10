@@ -32,10 +32,10 @@
  * painted a model red would read as an alarm.
  */
 
-export type UsageFamily = 'opus' | 'sonnet' | 'fable' | 'haiku' | 'glm' | 'other'
+export type UsageFamily = 'opus' | 'sonnet' | 'fable' | 'haiku' | 'glm' | 'gemini' | 'other'
 
 /** The stacking order: opus lowest in every stack, other on top. Fixed across views. */
-export const FAMILY_ORDER: UsageFamily[] = ['opus', 'sonnet', 'fable', 'haiku', 'glm', 'other']
+export const FAMILY_ORDER: UsageFamily[] = ['opus', 'sonnet', 'fable', 'haiku', 'glm', 'gemini', 'other']
 
 export type UsageRange = '1h' | '6h' | '24h' | '7d'
 export const USAGE_RANGES: UsageRange[] = ['1h', '6h', '24h', '7d']
@@ -133,6 +133,7 @@ export const FAMILY_COLOR: Record<UsageFamily, string> = {
   fable: '#9887ef',
   haiku: '#e24d8b',
   glm: '#0aac23',
+  gemini: '#22d3ee',
   other: '#878a98',
 }
 

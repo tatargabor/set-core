@@ -246,5 +246,6 @@ def test_the_default_source_list_contains_no_provider_backed_source():
         "discover_accounts",        # the Claude accounts
         "discover_glm_account",     # the provider credential's plan
         "discover_astra_account",   # the ChatGPT/Codex plan's own login
+        "discover_gemini_account",  # the Antigravity/Gemini plan via `agy usage`
     ]
     assert all(not hasattr(s, "credential") for s in sources)

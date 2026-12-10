@@ -24,6 +24,7 @@ Two rules run through all three modules and are worth stating once:
 
 from .accounts import Account, discover_accounts
 from .astra import KIND_ASTRA, AstraUsageClient, discover_astra_account
+from .gemini import KIND_GEMINI, GeminiUsageClient, discover_gemini_account
 from .glm import KIND_GLM, GlmUsageClient, discover_glm_account
 from .history import UsageHistory, not_running_snapshot
 from .poller import DEFAULT_INTERVAL_SECONDS, UsagePoller, UsageSource
@@ -37,7 +38,7 @@ from .client import (
 
 
 def default_sources() -> list:
-    """The sources this machine measures: the Claude accounts, GLM, then the ChatGPT plan.
+    """The sources this machine measures: Claude, GLM, ChatGPT, and Gemini (agy).
 
     Injected at the server rather than defaulted in `UsagePoller`, so a bare
     constructor — every existing test — stays hermetic and never reads this
@@ -47,6 +48,7 @@ def default_sources() -> list:
         UsageSource(discover=discover_accounts, client=UsageClient()),
         UsageSource(discover=discover_glm_account, client=GlmUsageClient()),
         UsageSource(discover=discover_astra_account, client=AstraUsageClient()),
+        UsageSource(discover=discover_gemini_account, client=GeminiUsageClient()),
     ]
 
 
@@ -59,6 +61,9 @@ __all__ = [
     "KIND_ASTRA",
     "AstraUsageClient",
     "discover_astra_account",
+    "KIND_GEMINI",
+    "GeminiUsageClient",
+    "discover_gemini_account",
     "AccountUsage",
     "UsageClient",
     "UsageWindow",

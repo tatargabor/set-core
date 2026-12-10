@@ -29,6 +29,10 @@ class TestResolveWindow:
         ("glm-5.3-flash", 900_000),
         ("gpt-6-astra", 272_000),
         ("gpt-5.6-luna", 272_000),
+        ("gemini-4-neon-high", 1_000_000),
+        ("gemini-4-carbon", 1_000_000),
+        ("gemini-3.8-flash", 1_000_000),
+        ("gemini-pro-orchestrator-neon", 1_000_000),
     ])
     def test_known_families_resolve(self, model, expected):
         assert resolve_window(model) == expected
