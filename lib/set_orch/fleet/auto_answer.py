@@ -1361,7 +1361,17 @@ def build_prompt(kind: str, questions: Sequence[Question], kb_hits: Sequence[Dic
 FORK_FLAGS = ("-p", "--fork-session", "--no-session-persistence", "--strict-mcp-config",
               "--tools", "Read,Grep,Glob", "--output-format", "json",
               "--settings", json.dumps({"disableAllHooks": True}))
-AGY_DECIDE_FLAGS = ("-p", "--output-format", "json", "--disable-slash-commands")
+AGY_DECIDE_FLAGS = ("--input-format", "stream-json", "--output-format", "stream-json",
+                    "--disable-slash-commands")
+
+
+def _uses_stream_json_input(argv: Sequence[str]) -> bool:
+    for i, arg in enumerate(argv):
+        if arg == "--input-format" and i + 1 < len(argv) and argv[i + 1] == "stream-json":
+            return True
+        if arg == "--input-format=stream-json":
+            return True
+    return False
 
 
 def fork_argv(launch: Launch, session_id: str) -> List[str]:
@@ -1406,14 +1416,19 @@ def run_bounded(argv: Sequence[str], prompt: str, *, cwd: str, env: Dict[str, st
     child_env[GUARD_ENV] = "1"
     child_env[WAIT_DETECT_GUARD_ENV] = "1"
     t0 = time.monotonic()
+    wire_prompt = (
+        json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+        if _uses_stream_json_input(argv) else prompt
+    )
     with tempfile.TemporaryFile("w+", encoding="utf-8") as stdin, \
-            tempfile.TemporaryFile("w+", encoding="utf-8") as stdout:
-        stdin.write(prompt)
+            tempfile.TemporaryFile("w+", encoding="utf-8") as stdout, \
+            tempfile.TemporaryFile("w+", encoding="utf-8") as stderr:
+        stdin.write(wire_prompt)
         stdin.flush()
         stdin.seek(0)
         try:
             proc = popen(list(argv), cwd=cwd or None, env=child_env, stdin=stdin, stdout=stdout,
-                         stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+                         stderr=stderr, text=True, start_new_session=True)
         except OSError as exc:
             return None, f"could not start ({type(exc).__name__})"
         try:
@@ -1430,34 +1445,60 @@ def run_bounded(argv: Sequence[str], prompt: str, *, cwd: str, env: Dict[str, st
             _kill_group(proc.pid)
         stdout.seek(0)
         out = stdout.read()
+        stderr.seek(0)
+        err_snip = stderr.read(400).strip().replace("\n", " | ")
     took = time.monotonic() - t0
     if proc.returncode != 0:
-        logger.warning("auto answer: decision exited %s after %.1f s", proc.returncode, took)
+        if err_snip:
+            logger.warning("auto answer: decision exited %s after %.1f s: %s", proc.returncode, took, err_snip)
+        else:
+            logger.warning("auto answer: decision exited %s after %.1f s", proc.returncode, took)
         return None, f"exited {proc.returncode}"
     logger.info("auto answer: decision returned in %.1f s", took)
     return out, "ok"
 
 
+def _agy_result_pair(obj: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    if not isinstance(obj.get("response"), str):
+        return None
+    usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+    return obj["response"], {
+        "input_tokens": usage.get("input_tokens"),
+        "cache_read_input_tokens": usage.get("cache_read_tokens"),
+        "cache_creation_input_tokens": 0,
+        "output_tokens": usage.get("output_tokens"),
+    }
+
+
 def result_text(stdout: Optional[str]) -> Tuple[str, Dict[str, Any]]:
-    """`--output-format json` → (the model's text, its usage). A plain reply passes through."""
+    """`--output-format json` / `stream-json` → (the model's text, its usage). A plain reply passes through."""
     if not stdout:
         return "", {}
     try:
         data = json.loads(stdout)
     except ValueError:
+        # `agy --output-format stream-json` emits NDJSON events with a terminal `result` event.
+        for raw in reversed(stdout.splitlines()):
+            raw = raw.strip()
+            if not raw or not raw.startswith("{"):
+                continue
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                pair = _agy_result_pair(ev["result"])
+                if pair is not None:
+                    return pair
         return stdout, {}
     if isinstance(data, dict) and isinstance(data.get("result"), str):
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         return data["result"], {k: usage.get(k) for k in ("input_tokens", "cache_read_input_tokens",
                                                           "cache_creation_input_tokens", "output_tokens")}
-    if isinstance(data, dict) and isinstance(data.get("response"), str):
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        return data["response"], {
-            "input_tokens": usage.get("input_tokens"),
-            "cache_read_input_tokens": usage.get("cache_read_tokens"),
-            "cache_creation_input_tokens": 0,
-            "output_tokens": usage.get("output_tokens"),
-        }
+    if isinstance(data, dict):
+        pair = _agy_result_pair(data)
+        if pair is not None:
+            return pair
     return stdout, {}
 
 

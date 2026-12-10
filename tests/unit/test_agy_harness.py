@@ -641,6 +641,24 @@ def test_continuation_and_auto_answer_understand_agy_transcript(tmp_path: Path):
     assert usage["input_tokens"] == 100
     assert usage["cache_read_input_tokens"] == 50
 
+    # NDJSON stream-json output from `agy --input-format stream-json --output-format stream-json`
+    ndjson = "\n".join([
+        json.dumps({"event": "init", "conversation_id": "c1"}),
+        json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "ok"}}),
+        json.dumps({
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": '{"answers": [{"key": "Q1", "choice": "Keep going"}]}',
+                "usage": {"input_tokens": 200, "cache_read_tokens": 75, "output_tokens": 30},
+            },
+        }),
+    ])
+    stream_text, stream_usage = aa.result_text(ndjson)
+    assert stream_text == '{"answers": [{"key": "Q1", "choice": "Keep going"}]}'
+    assert stream_usage["input_tokens"] == 200
+    assert stream_usage["cache_read_input_tokens"] == 75
+
     launch = aa.Launch(
         argv=["agy", "--model", "gemini-4-neon-high"],
         env={}, unset=(), provider="agy", model="gemini-4-neon-high",
@@ -650,7 +668,26 @@ def test_continuation_and_auto_answer_understand_agy_transcript(tmp_path: Path):
     assert argv[0] == "agy"
     assert "--resume" not in argv
     assert "--fork-session" not in argv
-    assert "-p" in argv and "--output-format" in argv
+    assert "-p" not in argv  # `-p` consumes the next flag as prompt text; use stream-json on stdin
+    assert "--input-format" in argv and "--output-format" in argv
+    assert argv[argv.index("--input-format") + 1] == "stream-json"
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+
+    # Verify run_bounded frames the prompt as a stream-json user event on stdin
+    seen_stdin = {}
+    def _fake_popen(cmd, **kwargs):
+        seen_stdin["raw"] = kwargs["stdin"].read()
+        kwargs["stdout"].write(ndjson + "\n")
+        proc = MagicMock()
+        proc.pid = 999999
+        proc.returncode = 0
+        proc.wait.return_value = 0
+        return proc
+
+    out, reason = aa.run_bounded(argv, "Decide Q1", cwd=str(tmp_path), env={}, timeout=10, popen=_fake_popen)
+    assert reason == "ok" and out is not None
+    framed = json.loads(seen_stdin["raw"].strip())
+    assert framed == {"event": "user", "message": {"content": "Decide Q1"}}
 
 
 def test_relay_backfill_run_agy_stop_posts_and_types_answer(tmp_path: Path):
