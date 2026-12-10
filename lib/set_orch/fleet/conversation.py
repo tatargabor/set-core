@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +29,39 @@ OPEN_TAIL_BYTES = 2 * 1024 * 1024
 
 #: Entry kinds that carry no conversation and would only add noise.
 SKIPPED_TYPES = {"file-history-snapshot", "queue-operation", "last-prompt", "ai-title", "mode"}
+AGY_TYPES = {"USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"}
+_AGY_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def _agy_turn(entry: dict) -> Optional["Turn"]:
+    kind = entry.get("type")
+    stamp = entry.get("created_at")
+    if kind == "USER_INPUT":
+        if entry.get("source") != "USER_EXPLICIT":
+            return None
+        raw = entry.get("content")
+        if not isinstance(raw, str):
+            return None
+        m = _AGY_USER_REQ_RE.search(raw)
+        text = (m.group(1) if m else raw).strip()
+        if not text:
+            return None
+        return Turn(role="user", timestamp=stamp, text=text)
+    if kind == "PLANNER_RESPONSE":
+        text = str(entry.get("content") or "").strip()
+        thinking = str(entry.get("thinking") or "").strip()
+        raw_calls = entry.get("tool_calls")
+        tools: List[Dict[str, Any]] = []
+        if isinstance(raw_calls, list):
+            for idx, call in enumerate(raw_calls):
+                if isinstance(call, dict):
+                    tools.append({"name": call.get("name"), "id": call.get("id") or f"agy-{entry.get('step_index', 0)}-{idx}"})
+        if not (text or thinking or tools):
+            return None
+        return Turn(role="assistant", timestamp=stamp, text=text, thinking=thinking, tools=tools)
+    if kind == "GENERIC":
+        return Turn(role="user", timestamp=stamp, results=1)
+    return None
 
 
 @dataclass
@@ -101,6 +135,11 @@ def read_conversation(
         if not isinstance(entry, dict):
             continue
         kind = entry.get("type")
+        if kind in AGY_TYPES:
+            agy_turn = _agy_turn(entry)
+            if agy_turn is not None:
+                turns.append(agy_turn)
+            continue
         if kind in SKIPPED_TYPES:
             continue
         sidechain = bool(entry.get("isSidechain"))

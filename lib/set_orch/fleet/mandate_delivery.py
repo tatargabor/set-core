@@ -98,17 +98,27 @@ def opening_line(kind: str, *, requested_by_agent: bool) -> Optional[str]:
 
 
 def launch_additions(
-    mandate_id: str, *, label: str, kind: str = "work", requested_by_agent: bool = False,
+    mandate_id: str,
+    *,
+    label: str,
+    kind: str = "work",
+    requested_by_agent: bool = False,
+    harness: str = "claude",
 ) -> Tuple[Dict[str, str], List[str]]:
     """What the owner adds to a start that has a mandate id: (environment, argv tail).
 
     Everything here is derived from the id, the label and the kind. No caller text reaches
     the argv through this path — the goal travels in the record and arrives through the hook.
-    The opening line is last because it is the positional prompt.
+    On the `claude` harness the opening line is last because it is the positional prompt; on
+    the `agy` harness Claude-only `--settings` hooks are omitted (mandate injection runs via
+    `set-hook-agy-session` on `SessionStart`) and an opening line uses `-i <prompt>`.
     """
     env = {mandate.ENV_MANDATE: mandate_id, mandate.ENV_LABEL: label}
-    tail = ["--settings", launch_settings()]
     line = opening_line(kind, requested_by_agent=requested_by_agent)
+    if harness == "agy":
+        tail = ["-i", line] if line else []
+        return env, tail
+    tail = ["--settings", launch_settings()]
     if line:
         tail.append(line)
     return env, tail

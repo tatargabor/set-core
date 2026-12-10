@@ -796,12 +796,9 @@ def own_session(start: Optional[int] = None, records: Optional[Path] = None,
     for _ in range(32):
         if not pid or pid <= 1:
             return None
-        try:
-            data = json.loads((records / f"{pid}.json").read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("sessionId"):
-                return str(data["sessionId"])
-        except (OSError, ValueError):
-            pass
+        data = aa._read_session_record_for_pid(pid, records)
+        if isinstance(data, dict) and data.get("sessionId"):
+            return str(data["sessionId"])
         pid = ppid(pid)
     return None
 

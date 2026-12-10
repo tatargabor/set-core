@@ -13,8 +13,10 @@ default, and a default that flips the wrong way publishes a token.
 """
 
 from .config import (
-    CONFIG_NAME, LEGACY_NAME, Credential, ProjectOverride, Provider,
-    ProvidersConfig, config_dir, config_path, legacy_path, load, load_or_legacy,
+    CONFIG_NAME, HARNESS_AGY, HARNESS_BINARIES, HARNESS_CLAUDE,
+    HARNESS_DEFAULT_ARGV, KNOWN_HARNESSES, LEGACY_NAME, Credential,
+    ProjectOverride, Provider, ProvidersConfig, config_dir, config_path,
+    legacy_path, load, load_or_legacy,
 )
 from .errors import (
     ConfigError, IncompleteCredential, MissingCredential, ProviderError,
@@ -27,9 +29,10 @@ from .resolver import (
 )
 
 __all__ = [
-    "CONFIG_NAME", "LEGACY_NAME", "Credential", "ProjectOverride", "Provider",
-    "ProvidersConfig", "config_dir", "config_path", "legacy_path", "load",
-    "load_or_legacy",
+    "CONFIG_NAME", "HARNESS_AGY", "HARNESS_BINARIES", "HARNESS_CLAUDE",
+    "HARNESS_DEFAULT_ARGV", "KNOWN_HARNESSES", "LEGACY_NAME", "Credential",
+    "ProjectOverride", "Provider", "ProvidersConfig", "config_dir",
+    "config_path", "legacy_path", "load", "load_or_legacy",
     "ConfigError", "IncompleteCredential", "MissingCredential", "ProviderError",
     "UnknownModel", "UnknownProvider",
     "FOREIGN_KEYS", "LEVEL_DEFAULT", "LEVEL_PROJECT", "LEVEL_PROVIDER",

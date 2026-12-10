@@ -39,14 +39,41 @@ SESSION_RECORD_DIR = Path.home() / ".claude" / "sessions"
 #: Where the runtime keeps one transcript directory per project.
 SESSION_LOG_ROOT = Path.home() / ".claude" / "projects"
 
+#: Where `set-hook-agy-session` writes one record per live `agy` session, named by pid.
+def agy_session_record_dir() -> Path:
+    root = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(root) / "set-core" / "agy-sessions"
+
+
+#: Where `agy` writes per-conversation transcripts (`<id>/.system_generated/logs/transcript.jsonl`).
+AGY_LOG_ROOT = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+
 #: `comm` is truncated to 15 characters by the kernel, so match on that basis.
 AGENT_COMM = "claude"
+AGENT_COMMS = ("claude", "agy")
+
+#: `agy` subcommands that are utilities or protocol servers, never interactive agent sessions.
+AGY_SUBCOMMANDS = frozenset({
+    "acp", "agent", "agents", "changelog", "conversations", "help", "install",
+    "mcp", "mic-serve", "models", "plugin", "plugins", "remote-control",
+    "update", "usage",
+})
 
 #: Flags that mean "this is a one-shot subprocess, not a session someone is sitting at".
 #: Finding CB-8: the framework itself spawns these during every orchestration run, with
 #: the project as cwd — exactly what discovery enumerates — and each would otherwise get
 #: a tile, reported as waiting the moment it finished its last turn.
-NON_INTERACTIVE_FLAGS = ("-p", "--print")
+NON_INTERACTIVE_FLAGS = ("-p", "--print", "--prompt")
+
+
+def is_agent_comm(comm: Optional[str]) -> bool:
+    """Whether a kernel `comm` names a supported agent harness."""
+    return comm in AGENT_COMMS
+
+
+def harness_of_comm(comm: Optional[str]) -> str:
+    """The harness name for a kernel `comm` (`"agy"` or `"claude"`)."""
+    return "agy" if comm == "agy" else "claude"
 
 #: Flags that mean the process is not a session at all, though its comm, exe and argv[0]
 #: are the agent binary's. Measured 2026-11-23 on the relation map: a `claude
@@ -86,6 +113,8 @@ class Agent:
     name: Optional[str] = None
     #: `interactive` for a session someone is sitting at; `oneshot` for a `-p` subprocess.
     kind: str = "interactive"
+    #: Which CLI runtime owns this session (`"claude"` or `"agy"`).
+    harness: str = "claude"
     #: Which sources knew about this agent: "process", "session-record", "registry".
     sources: List[str] = field(default_factory=list)
 
@@ -148,7 +177,7 @@ def _proc_cwd(pid: int, proc_root: str = "/proc") -> Optional[str]:
 
 
 def _live_agent_pids(proc_root: str = "/proc") -> List[int]:
-    """Every live process whose executable identity is the agent binary.
+    """Every live process whose executable identity is a supported agent binary.
 
     Identity, not substring: matching command lines instead finds every shell
     that happens to have the word in a path — 31 of them on the machine this was
@@ -161,7 +190,14 @@ def _live_agent_pids(proc_root: str = "/proc") -> List[int]:
     see its docstring for the caller that must not be told "nothing" by a reader
     that could not look.
     """
-    return procsource.live_pids(AGENT_COMM, root=proc_root) or []
+    found: List[int] = []
+    seen = set()
+    for comm in AGENT_COMMS:
+        for pid in procsource.live_pids(comm, root=proc_root) or []:
+            if pid not in seen:
+                seen.add(pid)
+                found.append(pid)
+    return found
 
 
 def _classify_kind(pid: int, proc_root: str = "/proc") -> str:
@@ -201,19 +237,25 @@ def _argv_belies_identity(argv: Sequence[str]) -> bool:
         return False
     if any(flag in list(argv)[1:] for flag in NOT_A_SESSION_FLAGS):
         return True
-    return os.path.basename(argv[0]) != AGENT_COMM
+    exe = os.path.basename(argv[0])
+    if exe not in AGENT_COMMS:
+        return True
+    if exe == "agy":
+        # Utility subcommands (`agy models`, `agy usage`, `agy acp`, `agy remote-control`, …)
+        # share the binary name and are not interactive agent sessions.
+        if len(argv) > 1 and argv[1] in AGY_SUBCOMMANDS:
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------- #
 # the runtime's session records
 # --------------------------------------------------------------------------- #
 
-def _load_session_records(record_dir: Path = SESSION_RECORD_DIR) -> Dict[int, dict]:
-    """pid -> record, for records that are readable and name their own pid."""
-    records: Dict[int, dict] = {}
+def _read_record_dir(record_dir: Path, records: Dict[int, dict]) -> None:
     if not record_dir.is_dir():
         logger.debug("fleet discovery: no session record dir at %s", record_dir)
-        return records
+        return
     for path in record_dir.glob("*.json"):
         try:
             data = json.loads(path.read_text())
@@ -225,10 +267,49 @@ def _load_session_records(record_dir: Path = SESSION_RECORD_DIR) -> Dict[int, di
             logger.warning("fleet discovery: session record %s has no pid", path.name)
             continue
         records[pid] = data
+
+
+def _load_session_records(
+    record_dir: Path = SESSION_RECORD_DIR,
+    agy_record_dir: Optional[Path] = None,
+) -> Dict[int, dict]:
+    """pid -> record, for records that are readable and name their own pid."""
+    records: Dict[int, dict] = {}
+    _read_record_dir(record_dir, records)
+    extra_dir = agy_record_dir if agy_record_dir is not None else (
+        agy_session_record_dir() if record_dir == SESSION_RECORD_DIR else None
+    )
+    if extra_dir is not None and extra_dir != record_dir:
+        _read_record_dir(extra_dir, records)
     return records
 
 
-def _session_log_for(session_id: str, log_root: Path = SESSION_LOG_ROOT) -> Optional[str]:
+def _agy_session_log_for(
+    session_id: Optional[str],
+    record: Optional[dict],
+    agy_log_root: Optional[Path] = None,
+) -> Optional[str]:
+    if record and isinstance(record.get("transcriptPath"), str) and record["transcriptPath"]:
+        recorded = Path(record["transcriptPath"])
+        # Prefer the compact `transcript.jsonl` sibling over `transcript_full.jsonl`
+        # when present: measured ~2x smaller with identical turn/token metadata, so
+        # bounded 256 KB tail reads cover twice as many turns and keep excerpts visible.
+        if recorded.name == "transcript_full.jsonl":
+            compact = recorded.with_name("transcript.jsonl")
+            if compact.is_file():
+                return str(compact)
+        return str(recorded)
+    if not session_id:
+        return None
+    root = AGY_LOG_ROOT if agy_log_root is None else agy_log_root
+    candidate = root / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if candidate.is_file():
+        return str(candidate)
+    full = root / session_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+    return str(full) if full.is_file() else None
+
+
+def _session_log_for(session_id: str, log_root: Optional[Path] = None) -> Optional[str]:
     """The transcript for a session id, or None.
 
     A missing log is reported as missing. There is deliberately no fallback to
@@ -243,13 +324,40 @@ def _session_log_for(session_id: str, log_root: Path = SESSION_LOG_ROOT) -> Opti
     """
     if not session_id:
         return None
-    matches = sorted(log_root.glob(f"*/{session_id}.jsonl"))
-    if not matches:
-        return None
-    return str(matches[0])
+    root = SESSION_LOG_ROOT if log_root is None else log_root
+    matches = sorted(root.glob(f"*/{session_id}.jsonl"))
+    if matches:
+        return str(matches[0])
+    if log_root is None or root == SESSION_LOG_ROOT:
+        return _agy_session_log_for(session_id, None)
+    return None
 
 
-def session_log_index(log_root: Path = SESSION_LOG_ROOT) -> Dict[str, str]:
+def _index_agy_logs(agy_log_root: Path, index: Dict[str, str]) -> None:
+    try:
+        entries = list(os.scandir(agy_log_root))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if not entry.is_dir():
+                continue
+            sid = entry.name
+            if sid in index:
+                continue
+            logs_dir = Path(entry.path) / ".system_generated" / "logs"
+            compact = logs_dir / "transcript.jsonl"
+            if compact.is_file():
+                index[sid] = str(compact)
+                continue
+            full = logs_dir / "transcript_full.jsonl"
+            if full.is_file():
+                index[sid] = str(full)
+        except OSError:
+            continue
+
+
+def session_log_index(log_root: Optional[Path] = None) -> Dict[str, str]:
     """Every transcript under the root, keyed by session id — one scan.
 
     Selection matches `_session_log_for` exactly: when two project directories
@@ -259,13 +367,12 @@ def session_log_index(log_root: Path = SESSION_LOG_ROOT) -> Dict[str, str]:
     for the per-id glob — a roster read over 380 entries paid 380 scans for one
     scan's worth of answer.
     """
+    root = SESSION_LOG_ROOT if log_root is None else log_root
     index: Dict[str, str] = {}
     try:
-        root_entries = list(os.scandir(log_root))
+        root_entries = list(os.scandir(root))
     except OSError:
-        # A root that cannot be read holds no transcript — the same answer the
-        # per-id glob's empty match list gives for a missing root.
-        return index
+        root_entries = []
     for entry in root_entries:
         try:
             if not entry.is_dir():
@@ -279,6 +386,8 @@ def session_log_index(log_root: Path = SESSION_LOG_ROOT) -> Dict[str, str]:
                         index[session_id] = path
         except OSError:
             continue  # a directory that cannot be read holds no answer we owe
+    if log_root is None or root == SESSION_LOG_ROOT:
+        _index_agy_logs(AGY_LOG_ROOT, index)
     return index
 
 
@@ -399,6 +508,13 @@ def discover_agents(
         record = records.get(pid)
         session_id = None
         name = None
+        exe_harness = (
+            "agy"
+            if (argv and os.path.basename(argv[0]) == "agy")
+            or (record and record.get("harness") == "agy")
+            or procsource.comm(pid, root=proc_root) == "agy"
+            else "claude"
+        )
         if record is not None:
             sources.append("session-record")
             session_id = record.get("sessionId")
@@ -406,8 +522,12 @@ def discover_agents(
         if pid in registry:
             sources.append("registry")
 
-        if session_id and log_index is None:
-            log_index = session_log_index(log_root)
+        if exe_harness == "agy":
+            session_log = _agy_session_log_for(session_id, record)
+        else:
+            if session_id and log_index is None:
+                log_index = session_log_index(log_root)
+            session_log = log_index.get(session_id) if session_id and log_index is not None else None
         root, project_name = resolve_project(cwd)
         agents.append(
             Agent(
@@ -417,9 +537,10 @@ def discover_agents(
                 project_name=project_name,
                 branch=_git_branch(cwd),
                 session_id=session_id,
-                session_log=log_index.get(session_id) if session_id and log_index is not None else None,
+                session_log=session_log,
                 name=name,
                 kind=kind,
+                harness=exe_harness,
                 sources=sources,
                 binding_confirmed=record is not None,
                 record=record,
@@ -486,7 +607,7 @@ def parent_seat(
     depth = 0
     while current and current > 1 and depth < max_depth:
         comm = procsource.comm(current, root=proc_root)
-        if comm is not None and comm == AGENT_COMM:
+        if comm is not None and is_agent_comm(comm):
             record = records.get(current) or {}
             return {
                 "seat": record.get("name"),
@@ -521,16 +642,18 @@ def live_session_ids(
     §6.1). So the failure is surfaced rather than flattened, and the caller
     treats undeterminable liveness as live.
     """
-    pids = procsource.live_pids(AGENT_COMM, root=proc_root)
-    if pids is None:
-        # The one place in this module that must NOT flatten to empty. Before the
-        # process source existed this function carried its own platform branch,
-        # because `/proc` does not exist on macOS and the walk below could only
-        # ever return None there — "liveness undeterminable", permanently, which
-        # the caller reads as "the session is live". Safe for a resume and
-        # useless for everything else.
-        return None
-    live_pids = set(pids)
+    live_pids = set()
+    for comm in AGENT_COMMS:
+        pids = procsource.live_pids(comm, root=proc_root)
+        if pids is None:
+            # The one place in this module that must NOT flatten to empty. Before the
+            # process source existed this function carried its own platform branch,
+            # because `/proc` does not exist on macOS and the walk below could only
+            # ever return None there — "liveness undeterminable", permanently, which
+            # the caller reads as "the session is live". Safe for a resume and
+            # useless for everything else.
+            return None
+        live_pids.update(pids)
 
     try:
         records = _load_session_records(record_dir)
@@ -560,9 +683,9 @@ def _resume_targets(pids: Sequence[int], proc_root: str = "/proc") -> set:
     targets = set()
     for argv in argvs.values():
         for i, arg in enumerate(argv or []):
-            if arg in ("--resume", "-r", "--session-id") and i + 1 < len(argv):
+            if arg in ("--resume", "-r", "--session-id", "--conversation") and i + 1 < len(argv):
                 value = argv[i + 1]
-            elif arg.startswith(("--resume=", "--session-id=")):
+            elif arg.startswith(("--resume=", "--session-id=", "--conversation=")):
                 value = arg.split("=", 1)[1]
             else:
                 continue
@@ -578,7 +701,7 @@ def is_agent_process(pid: int, proc_root: str = "/proc") -> bool:
     name, and matching command lines finds every shell whose path happens to
     contain the word — 31 of them on the machine this was measured on.
     """
-    return procsource.comm(pid, root=proc_root) == AGENT_COMM
+    return is_agent_comm(procsource.comm(pid, root=proc_root))
 
 
 def discover_agent(
@@ -619,6 +742,13 @@ def discover_agent(
     session_id = record.get("sessionId") if record else None
     sources = ["process"] + (["session-record"] if record else [])
     root, project_name = resolve_project(cwd) if resolve_git else (None, None)
+    exe_harness = harness_of_comm(procsource.comm(pid, root=proc_root))
+    if record and record.get("harness") == "agy":
+        exe_harness = "agy"
+    if exe_harness == "agy":
+        session_log = _agy_session_log_for(session_id, record)
+    else:
+        session_log = _session_log_for(session_id, log_root) if session_id else None
 
     return Agent(
         pid=pid,
@@ -627,9 +757,10 @@ def discover_agent(
         project_name=project_name,
         branch=_git_branch(cwd) if resolve_git else None,
         session_id=session_id,
-        session_log=_session_log_for(session_id, log_root) if session_id else None,
+        session_log=session_log,
         name=record.get("name") if record else None,
         kind=_classify_kind(pid, proc_root),
+        harness=exe_harness,
         sources=sources,
         binding_confirmed=record is not None,
         record=record,

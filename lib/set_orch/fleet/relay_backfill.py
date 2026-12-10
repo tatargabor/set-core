@@ -136,11 +136,18 @@ class OpenQuestion:
 
 
 def _session_record(pid: int, records: Path) -> Optional[Dict[str, Any]]:
-    try:
-        data = json.loads((records / f"{int(pid)}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return None
-    return data if isinstance(data, dict) else None
+    candidates = [records / f"{int(pid)}.json"]
+    if records == SESSION_RECORDS:
+        from . import discovery
+        candidates.append(discovery.agy_session_record_dir() / f"{int(pid)}.json")
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 
 def _fleet_agents() -> List[Dict[str, Any]]:
@@ -500,11 +507,16 @@ def pull_in(trigger: str, w: Optional[World] = None, *, decide_waiting: bool = F
     return report
 
 
+KIND_AGY_STOP = "agy-stop"
+
+
 def run_job(job: Dict[str, Any], w: Optional[World] = None) -> str:
     """The carrier's body: hand over with its own pid, then carry to the answer."""
     w = w or World()
     if job.get("kind") == qr.KIND_CONTINUATION:
         return run_continuation(job, w)
+    if job.get("kind") == KIND_AGY_STOP:
+        return run_agy_stop(job, w)
     q = OpenQuestion(session_id=str(job["session_id"]), cwd=str(job.get("cwd") or ""),
                      project=str(job.get("project") or ""), transcript=str(job.get("transcript") or ""),
                      tool_use_id=str(job["tool_use_id"]), tool_input=job.get("tool_input") or {},
@@ -623,6 +635,93 @@ def run_continuation(job: Dict[str, Any], w: Optional[World] = None, *,
     type_line(label, ct.instruction(answer, note.get("by")))
     logger.info("relay backfill [%s]: next step answered on the channel; typed into %s", sid, label or "?")
     return "typed"
+
+
+def run_agy_stop(
+    job: Dict[str, Any],
+    w: Optional[World] = None,
+    *,
+    suggester: Optional[Callable[[str], Optional[tuple]]] = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    label_live: Callable[[str], bool] = _label_live,
+    type_line: Callable[[str, str], None] = _type,
+) -> str:
+    """Carrier for a finished `agy` turn (`Stop` hook is synchronous, so work runs detached).
+
+    Reads the newest assistant message + opening prompt from the `agy` transcript, builds a
+    continuation question (using the configured suggester when available, or a clean excerpt
+    fallback when the classifier/suggester is unavailable), and delegates to `run_continuation`
+    so the question reaches Auto-Answer and Discord and any reply is typed into the `agy` PTY.
+    """
+    from . import continuation as ct
+    w = w or World()
+    base = w.base or qr.state_dir()
+    state = qr.readiness(w.get)
+    if not (state["enabled"] and state["ready"]) or state["target"] != "command":
+        return "relay-off"
+    raw_cont = w.get(ct.KEY_CONTINUE)
+    if raw_cont is not None and not qr._truthy(raw_cont):
+        return "continue-off"
+
+    session_id = str(job.get("session_id") or "")
+    sid = qr._safe_id(session_id)[:8] or "unknown"
+    if not session_id:
+        return "no-session"
+    if qr.waiting_record(session_id, base):
+        return "already-held"
+
+    label = str(job.get("label") or "") or (fleet_label(session_id, w) or "")
+    if not label:
+        logger.info("relay backfill [%s]: agy stop is not in a fleet terminal; left in the terminal", sid)
+        return "not fleet-held"
+
+    armed = float(job.get("armed") or w.wall())
+    transcript = job.get("transcript") or w.log_for(session_id)
+    if ct._superseded_since(session_id, armed, base):
+        return "superseded by a prompt typed in the terminal"
+    if transcript and ct.moved_on(w.read(transcript), armed):
+        return "the session moved on to a newer turn"
+
+    message = ct.last_assistant_message(transcript) if transcript else ""
+    if not message:
+        logger.debug("relay backfill [%s]: agy stop has no assistant text; nothing posted", sid)
+        return "empty"
+
+    opening = ct.opening_prompt(transcript) if transcript else None
+    parsed = (
+        suggester(message)
+        if suggester is not None
+        else ct.suggest(message, w.get, opening)
+    )
+    if parsed:
+        summary, nexts = parsed[0], list(parsed[1])
+        goal = parsed[2] if len(parsed) > 2 else ""
+    else:
+        compact = " ".join(message.split())
+        summary = (compact[:597] + "…") if len(compact) > 600 else compact
+        nexts = []
+        goal = (" ".join(opening.split())[:ct.GOAL_MAX]) if opening else ""
+
+    cwd = str(job.get("cwd") or "")
+    project = str(job.get("project") or (w.project_name(cwd) if cwd else "unknown"))
+    question = ct.continuation_question(project, sid, summary, goal)
+    options = ct.continuation_options(nexts)
+    cont_job = {
+        "kind": qr.KIND_CONTINUATION,
+        "session_id": session_id,
+        "cwd": cwd,
+        "project": project,
+        "transcript": str(transcript or ""),
+        "armed": armed,
+        "started": armed,
+        "label": label,
+        "question": question,
+        "options": options,
+    }
+    return run_continuation(
+        cont_job, w, clock=clock, sleep=sleep, label_live=label_live, type_line=type_line,
+    )
 
 
 def repull_after_timeout(session_id: str) -> Dict[str, Any]:

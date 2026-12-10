@@ -61,6 +61,7 @@ def cmd_show(args) -> int:
         project=args.project, provider=args.provider, model=args.model, config=cfg
     )
     print(plan.describe())
+    print(f"  harness: {plan.harness} ({plan.binary})")
     print(f"  args:  {' '.join(plan.args) or '(none)'}")
     # The env is printed by KEY. Its values include the credential, and a command
     # whose ordinary output can be pasted into a chat must not carry one.

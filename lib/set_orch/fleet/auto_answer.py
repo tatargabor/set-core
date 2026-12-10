@@ -228,16 +228,34 @@ def set_agent_off(entry: str, off: bool, get: Getter = local_config.get) -> List
     return new
 
 
+def _read_session_record_for_pid(pid: Any, records: Path) -> Optional[Dict[str, Any]]:
+    candidates = [records / f"{int(pid)}.json"]
+    if records in (SESSION_RECORDS, SESSION_RECORD_DIR):
+        from . import discovery
+        candidates.append(discovery.agy_session_record_dir() / f"{int(pid)}.json")
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
 def label_of_session(session_id: str, records: Optional[Path] = None) -> Optional[str]:
     """The fleet terminal label holding this session: owner agent pid → its session record."""
     from .owner_client import OwnerClient
     records = records or SESSION_RECORDS
     for agent in OwnerClient().list_agents():
-        try:
-            data = json.loads((records / f"{int(agent.get('pid'))}.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
+        pid = agent.get("pid")
+        if pid is None:
             continue
-        if isinstance(data, dict) and data.get("sessionId") == session_id:
+        try:
+            data = _read_session_record_for_pid(pid, records)
+        except (ValueError, TypeError):
+            continue
+        if data and data.get("sessionId") == session_id:
             return str(agent.get("label") or "") or None
     return None
 
@@ -881,11 +899,16 @@ def transcript_of(session_id: str, projects: Path = PROJECTS_DIR) -> Optional[Pa
     for path in projects.glob(f"*/{session_id}.jsonl"):
         if path.is_file():
             return path
+    if projects == PROJECTS_DIR:
+        from . import discovery
+        agy_log = discovery._agy_session_log_for(session_id, None)
+        if agy_log:
+            return Path(agy_log)
     return None
 
 
 def transcript_model(path: Path, tail: int = 1 << 20) -> Optional[str]:
-    """The model of the session's newest assistant entry (`message.model`, measured S4)."""
+    """The model of the session's newest assistant entry (`message.model` or `agy` `model`)."""
     try:
         size = path.stat().st_size
         with path.open("rb") as handle:
@@ -900,7 +923,14 @@ def transcript_model(path: Path, tail: int = 1 << 20) -> Optional[str]:
             entry = json.loads(line)
         except ValueError:
             continue
-        message = entry.get("message") if isinstance(entry, dict) else None
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("type") == "PLANNER_RESPONSE":
+            agy_model = entry.get("model")
+            if isinstance(agy_model, str) and agy_model and not agy_model.startswith("<"):
+                return agy_model
+            continue
+        message = entry.get("message")
         model = message.get("model") if isinstance(message, dict) else None
         if entry.get("type") == "assistant" and isinstance(model, str) and model and not model.startswith("<"):
             return model
@@ -909,20 +939,27 @@ def transcript_model(path: Path, tail: int = 1 << 20) -> Optional[str]:
 
 def session_pid(session_id: str, records: Path = SESSION_RECORD_DIR) -> Optional[int]:
     """The live process of a session, from the runtime's own per-pid records."""
-    try:
-        files = list(records.glob("*.json"))
-    except OSError:
-        return None
-    for path in files:
+    dirs = [records]
+    if records == SESSION_RECORD_DIR:
+        from . import discovery
+        agy_dir = discovery.agy_session_record_dir()
+        if agy_dir != records:
+            dirs.append(agy_dir)
+    for folder in dirs:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            files = list(folder.glob("*.json"))
+        except OSError:
             continue
-        if isinstance(data, dict) and data.get("sessionId") == session_id:
+        for path in files:
             try:
-                return int(data.get("pid"))
-            except (TypeError, ValueError):
-                return None
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("sessionId") == session_id:
+                try:
+                    return int(data.get("pid"))
+                except (TypeError, ValueError):
+                    return None
     return None
 
 
@@ -947,6 +984,7 @@ class Launch:
     provider: str
     model: str
     source: str                   # "record" | "transcript"
+    harness: str = "claude"
 
     def describe(self) -> str:
         return f"{self.provider}/{self.model} (from the {self.source})"
@@ -960,9 +998,11 @@ def _plan_launch(provider: str, model: Optional[str], source: str, resolve: Call
         # The session's measured model is not in the catalogue: keep the provider, and
         # pass the model as the caller's value, which `launch_args` lets win.
         plan = resolve(provider=provider)
-    base = ["claude"] + (["--model", model] if model else [])
+    binary = getattr(plan, "binary", "claude")
+    harness = getattr(plan, "harness", "claude")
+    base = [binary] + (["--model", model] if model else [])
     return Launch(argv=base + list(plan.launch_args(base)), env=dict(plan.env), unset=tuple(plan.unset),
-                  provider=plan.provider, model=model or plan.model, source=source)
+                  provider=plan.provider, model=model or plan.model, source=source, harness=harness)
 
 
 def _belongs(model: str, provider: str, catalogue: Dict[str, Any]) -> bool:
@@ -1009,7 +1049,12 @@ def session_launch(session_id: str, transcript: Optional[Path], *,
         if rec_provider:
             logger.warning("auto answer: the unit's provider record (%s) does not match the session's measured "
                            "model; the measured model wins", rec_provider)
-        if model.startswith("claude-"):
+        is_agy_transcript = bool(transcript and "antigravity-cli" in str(transcript))
+        if is_agy_transcript:
+            for p in cat.get("providers") or []:
+                if p.get("harness") == "agy" and model in (p.get("models") or []):
+                    return _plan_launch(str(p["name"]), model, "transcript", resolve)
+        if model.startswith("claude-") and not is_agy_transcript:
             return Launch(argv=["claude", "--model", model], env={}, unset=(), provider="anthropic",
                           model=model, source="transcript")
         for p in cat.get("providers") or []:
@@ -1316,9 +1361,14 @@ def build_prompt(kind: str, questions: Sequence[Question], kb_hits: Sequence[Dic
 FORK_FLAGS = ("-p", "--fork-session", "--no-session-persistence", "--strict-mcp-config",
               "--tools", "Read,Grep,Glob", "--output-format", "json",
               "--settings", json.dumps({"disableAllHooks": True}))
+AGY_DECIDE_FLAGS = ("-p", "--output-format", "json", "--disable-slash-commands")
 
 
 def fork_argv(launch: Launch, session_id: str) -> List[str]:
+    if getattr(launch, "harness", "claude") == "agy":
+        # Never `--resume` a live `agy` session (it has no `--fork-session` flag);
+        # run a clean read-only `agy -p` decider on the same provider/model instead.
+        return [*launch.argv, *AGY_DECIDE_FLAGS]
     # One --settings (B-285): the launch's own (a provider override) and the fork's hooks-off.
     from ..providers.resolver import merge_settings_args
     return merge_settings_args([*launch.argv, "--resume", session_id, *FORK_FLAGS])
@@ -1400,6 +1450,14 @@ def result_text(stdout: Optional[str]) -> Tuple[str, Dict[str, Any]]:
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         return data["result"], {k: usage.get(k) for k in ("input_tokens", "cache_read_input_tokens",
                                                           "cache_creation_input_tokens", "output_tokens")}
+    if isinstance(data, dict) and isinstance(data.get("response"), str):
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        return data["response"], {
+            "input_tokens": usage.get("input_tokens"),
+            "cache_read_input_tokens": usage.get("cache_read_tokens"),
+            "cache_creation_input_tokens": 0,
+            "output_tokens": usage.get("output_tokens"),
+        }
     return stdout, {}
 
 
@@ -1538,6 +1596,24 @@ def operator_turns(path: Optional[Path], before: float, exclude: Iterable[str] =
     return [t for t, _ in operator_turns_dated(path, before, exclude)]
 
 
+_AGY_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def _agy_recent_context(path: Optional[Path], limit_chars: int = 8000) -> str:
+    """Compact recent turns from an `agy` transcript for a headless decider."""
+    if path is None:
+        return ""
+    from . import conversation
+    conv = conversation.read_conversation(str(path), limit=12)
+    chunks: List[str] = []
+    for turn in conv.get("turns") or []:
+        text = str(turn.get("text") or "").strip()
+        if not text:
+            continue
+        role = "USER" if turn.get("role") == "user" else "ASSISTANT"
+        chunks.append(f"{role}: {text[:1200]}")
+    body = "\n\n".join(chunks)
+    return body[-limit_chars:] if body else ""
 def operator_turns_dated(path: Optional[Path], before: float,
                          exclude: Iterable[str] = ()) -> List[Tuple[str, float]]:
     """`operator_turns` with each turn's timestamp — what dates an operator quote.
@@ -1572,13 +1648,29 @@ def operator_turns_dated(path: Optional[Path], before: float,
 
     with handle:
         for line in handle:
-            if b'"user"' not in line and b'"queued_command"' not in line:
+            if b'"user"' not in line and b'"queued_command"' not in line and b'"USER_INPUT"' not in line:
                 continue
             try:
                 entry = json.loads(line)
             except ValueError:
                 continue
             if not isinstance(entry, dict) or entry.get("isMeta"):
+                continue
+            if entry.get("type") == "USER_INPUT":
+                if entry.get("source") != "USER_EXPLICIT":
+                    continue
+                ts = _epoch(entry.get("created_at"))
+                if ts is None or ts >= before:
+                    continue
+                when = ts
+                raw = entry.get("content")
+                if isinstance(raw, str):
+                    m = _AGY_USER_REQ_RE.search(raw)
+                    t = (m.group(1) if m else raw).strip()
+                    for instruction in _RELAY_CONTINUE.findall(t):
+                        keep(instruction)
+                    if t and not t.startswith(_INJECTED_PREFIXES + _PEER_PREFIXES):
+                        keep(t)
                 continue
             ts = _epoch(entry.get("timestamp"))
             if ts is None or ts >= before:
@@ -1951,9 +2043,14 @@ def decide(envelope: Dict[str, Any], *, kind: str, session_id: str, cwd: str, as
     bound = decide_timeout_s(get)
     if launch is not None:
         method = "fork"
-        prompt = build_prompt(kind, questions, hits, locations, conversation=True,
+        is_agy = getattr(launch, "harness", "claude") == "agy"
+        prompt = build_prompt(kind, questions, hits, locations, conversation=not is_agy,
                               allowed=allow_families(get), standing=standing_decisions(get),
                               taught=taught)
+        if is_agy:
+            recent = _agy_recent_context(path)
+            if recent:
+                prompt += "\n\nRecent conversation turns from this session:\n" + recent
         out, reason = runner(fork_argv(launch, session_id), prompt, cwd=cwd, env=launch.env,
                              unset=launch.unset, timeout=bound)
         notes.append(f"fork on {launch.describe()}: {reason}")

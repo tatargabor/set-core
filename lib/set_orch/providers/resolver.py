@@ -57,7 +57,10 @@ import logging
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from .config import MODEL_ALIASES, Credential, Provider, ProvidersConfig, load
+from .config import (
+    HARNESS_BINARIES, HARNESS_CLAUDE, HARNESS_DEFAULT_ARGV, MODEL_ALIASES,
+    Credential, Provider, ProvidersConfig, load,
+)
 from .errors import (
     IncompleteCredential, MissingCredential, UnknownModel, UnknownProvider,
 )
@@ -136,6 +139,22 @@ class LaunchPlan:
     #: argv this plan hands out is exactly the argv `set-providers show`
     #: described — the two answer from the same resolved value.
     model_ids: Dict[str, str] = field(default_factory=dict)
+    #: Which agent CLI runtime executes this plan (`"claude"` or `"agy"`).
+    harness: str = HARNESS_CLAUDE
+
+    @property
+    def binary(self) -> str:
+        """The executable name for this plan's harness."""
+        return HARNESS_BINARIES[self.harness]
+
+    @property
+    def default_argv(self) -> Tuple[str, ...]:
+        """The bare interactive argv for this plan's harness."""
+        return HARNESS_DEFAULT_ARGV[self.harness]
+
+    def resume_argv(self, session_id: str) -> Tuple[str, ...]:
+        """The interactive resume argv for this plan's harness."""
+        return (*self.default_argv, "--resume", session_id)
 
     def uses_default_credential(self) -> bool:
         """Whether the credential came from the machine default.
@@ -206,7 +225,10 @@ class LaunchPlan:
         provider is indistinguishable from an ordinary one, and the next reader
         assigns its cost and its quality to the wrong frame.
         """
-        where = self.env.get("ANTHROPIC_BASE_URL", "the CLI's own login")
+        where = self.env.get(
+            "ANTHROPIC_BASE_URL",
+            "the CLI's own login" if self.harness == HARNESS_CLAUDE else f"the {self.harness} CLI's own login",
+        )
         return (
             f"{self.provider}: {self.model} @ {where} "
             f"(provider from {self.provenance.get('provider', '?')}, "
@@ -461,13 +483,16 @@ def resolve(
         # own model (its declared default, else the resolved one). `launch_args()` always
         # adds it and `merge_settings_args()` folds it into the caller's own --settings
         # (caller wins on a shared key) — the CLI keeps only the last --settings (B-285).
+        # Applies ONLY to the `claude` harness: other harnesses (`agy`) do not read Claude
+        # Code's settings schema and must not receive a Claude-specific `--settings` JSON.
         + tuple(flag
                 for k in MODEL_STEERING_KEYS
-                if chosen != "anthropic" and k not in declared.env
+                if declared.harness == HARNESS_CLAUDE and chosen != "anthropic" and k not in declared.env
                 for flag in ("--settings",
                              json.dumps({"env": {k: declared.default_model or chosen_model}}))),
         provenance=provenance,
         model_ids=declared.effective_model_ids(),
+        harness=declared.harness,
     )
     logger.info("providers: resolved %s", plan.describe())
     return plan
@@ -491,6 +516,7 @@ def catalogue(config: Optional[ProvidersConfig] = None) -> Dict[str, object]:
         "providers": [
             {
                 "name": p.name,
+                "harness": p.harness,
                 "models": list(p.models),
                 "usable": p.is_usable(),
                 "reason": None if p.is_usable() else "no credential configured",

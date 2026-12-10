@@ -1,0 +1,294 @@
+"""Bridge the `.claude/` project ecosystem and `sac` agent bus into `agy` sessions.
+
+Antigravity CLI (`agy`) natively discovers `~/.gemini/config/` (global `AGENTS.md`,
+`mcp_config.json`, `skills.json`, `hooks.json`) and workspace `AGENTS.md` / `.agents/`.
+Existing `set-core` and consumer (`aiplus-*`) repositories keep their project instructions,
+rules, agent role definitions, and `sac` (`set-agent-comm`) bus wiring under `CLAUDE.md`
+and `.claude/`.
+
+This module bridges those project-local assets cleanly at `SessionStart` / `PostToolUse` /
+`Stop` via `bin/set-hook-agy-session` without modifying or duplicating files in any project
+working tree.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+#: Caps keep injected project instructions well within context budgets while matching
+#: Claude Code's own always-on rule discipline.
+MAX_CLAUDE_MD_CHARS = 28_000
+MAX_RULES_CHARS = 36_000
+MAX_SINGLE_RULE_CHARS = 12_000
+HEARTBEAT_MIN_INTERVAL_S = 30.0
+
+_FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
+_SAC_ENV_RE = re.compile(r"\b(SET_AGENT_NAME|SET_AGENT_ROOM)=([^\s\"';|&]+)")
+
+
+def project_root_of(cwd: Optional[str]) -> Optional[Path]:
+    """Walk up from `cwd` to the nearest repo root (`.git` or `.claude`), or `cwd`."""
+    if not cwd:
+        return None
+    start = Path(cwd)
+    if not start.is_dir():
+        return None
+    cur = start.resolve()
+    home = Path.home().resolve()
+    for parent in (cur, *cur.parents):
+        if (parent / ".git").exists() or (parent / ".claude").is_dir():
+            return parent
+        if parent == home:
+            break
+    return cur
+
+
+def _parse_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
+    """Extract lightweight YAML frontmatter key -> raw value and the remaining body."""
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
+        return {}, text
+    meta: Dict[str, str] = {}
+    current_key: Optional[str] = None
+    for raw_line in match.group(1).splitlines():
+        line = raw_line.rstrip()
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        if ":" in line and not line[0].isspace():
+            key, val = line.split(":", 1)
+            current_key = key.strip().lower()
+            meta[current_key] = val.strip().strip("\"'")
+        elif current_key and line.lstrip().startswith("- "):
+            item = line.lstrip()[2:].strip().strip("\"'")
+            meta[current_key] = f"{meta[current_key]}, {item}" if meta[current_key] else item
+    return meta, text[match.end():]
+
+
+def _latest_aiplus_devkit(home: Optional[Path] = None) -> Optional[Path]:
+    cache = (home or Path.home()) / ".claude" / "plugins" / "cache" / "aiplus-devkit" / "aiplus-devkit"
+    if not cache.is_dir():
+        return None
+    candidates = [p for p in cache.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    if not candidates:
+        return None
+
+    def _ver_key(p: Path):
+        return [int(x) if x.isdigit() else x for x in p.name.split(".")]
+
+    candidates.sort(key=_ver_key)
+    return candidates[-1]
+
+
+def _is_aiplus_project(root: Path) -> bool:
+    rules_dir = root / ".claude" / "rules"
+    if rules_dir.is_dir() and any(rules_dir.glob("aiplus-*.md")):
+        return True
+    return "aiplus" in root.name.lower() or "ai-plus" in root.name.lower()
+
+
+def collect_claude_context(
+    cwd: Optional[str],
+    *,
+    home: Optional[Path] = None,
+) -> Optional[str]:
+    """Assemble project `CLAUDE.md`, `.claude/rules/`, and agent pointers for `SessionStart`.
+
+    Returns None when the project has no `.claude` assets to bridge (or when `cwd` is
+    invalid). Skips `CLAUDE.md` when a native `AGENTS.md` or `GEMINI.md` already exists
+    at the project root so instructions are never loaded twice.
+    """
+    root = project_root_of(cwd)
+    if root is None:
+        return None
+    # Never inject `~/.claude` as a "project" when launched in `$HOME` itself:
+    # `~/.gemini/config/AGENTS.md` already symlinks `~/.claude/CLAUDE.md`.
+    resolved_home = (home or Path.home()).resolve()
+    if root.resolve() == resolved_home:
+        return None
+
+    sections: List[str] = []
+
+    # 1. Project CLAUDE.md (unless native AGENTS.md / GEMINI.md already covers this root)
+    claude_md = root / "CLAUDE.md"
+    has_native = (root / "AGENTS.md").is_file() or (root / "GEMINI.md").is_file()
+    if claude_md.is_file() and not has_native:
+        try:
+            text = claude_md.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            text = ""
+        if text:
+            if len(text) > MAX_CLAUDE_MD_CHARS:
+                text = (
+                    text[:MAX_CLAUDE_MD_CHARS].rstrip()
+                    + f"\n\n[... truncated at {MAX_CLAUDE_MD_CHARS} chars; read {claude_md} for the rest ...]"
+                )
+            sections.append(f"## Project instructions (`{claude_md}`)\n\n{text}")
+
+    # 2. Project .claude/rules/**/*.md (always-on inline, path-scoped as pointers)
+    rules_dir = root / ".claude" / "rules"
+    if rules_dir.is_dir():
+        always_on: List[str] = []
+        scoped_index: List[str] = []
+        used_chars = 0
+        for path in sorted(rules_dir.rglob("*.md")):
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            meta, body = _parse_frontmatter(raw)
+            rel = str(path.relative_to(root))
+            scope = meta.get("paths") or meta.get("globs")
+            if scope:
+                scoped_index.append(f"- `{rel}` (read when touching: {scope})")
+                continue
+            body = body.strip()
+            if not body:
+                continue
+            if used_chars + min(len(body), MAX_SINGLE_RULE_CHARS) > MAX_RULES_CHARS:
+                scoped_index.append(f"- `{rel}` (always-on rule; read file on demand — over inline budget)")
+                continue
+            snippet = body
+            if len(snippet) > MAX_SINGLE_RULE_CHARS:
+                snippet = (
+                    snippet[:MAX_SINGLE_RULE_CHARS].rstrip()
+                    + f"\n[... truncated; read `{rel}` for full rule ...]"
+                )
+            always_on.append(f"### Rule: `{rel}`\n\n{snippet}")
+            used_chars += len(snippet)
+        if always_on:
+            sections.append("## Project rules (`.claude/rules/`)\n\n" + "\n\n".join(always_on))
+        if scoped_index:
+            sections.append(
+                "## Scoped / additional project rules (read with `read_file` when relevant)\n"
+                + "\n".join(scoped_index)
+            )
+
+    # 3. Project agents & aiplus-devkit agents pointer index
+    agent_lines: List[str] = []
+    proj_agents = root / ".claude" / "agents"
+    if proj_agents.is_dir():
+        names = sorted(p.stem for p in proj_agents.glob("*.md"))
+        if names:
+            agent_lines.append(f"- Project agents (`{proj_agents}`): {', '.join(names)}")
+    if _is_aiplus_project(root):
+        devkit = _latest_aiplus_devkit(home=home)
+        if devkit is not None and (devkit / "agents").is_dir():
+            names = sorted(p.stem for p in (devkit / "agents").glob("*.md"))
+            if names:
+                agent_lines.append(f"- aiplus-devkit agents (`{devkit / 'agents'}`): {', '.join(names)}")
+    if agent_lines:
+        sections.append("## Available agent definitions\n" + "\n".join(agent_lines))
+
+    if not sections:
+        return None
+    header = (
+        f"[set-core .claude ecosystem bridge — project `{root.name}` at `{root}`]\n"
+        "The rules and instructions below come from this repository's `.claude/` configuration "
+        "and apply to this session. Project and global skills are natively loaded via `skills.json`, "
+        "and `set-core` (`kb_search`), `agent-comm`, and `devauth` MCP tools are available globally."
+    )
+    return header + "\n\n" + "\n\n".join(sections)
+
+
+def _settings_commands(root: Path) -> List[str]:
+    commands: List[str] = []
+    for name in ("settings.json", "settings.local.json"):
+        path = root / ".claude" / name
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if not isinstance(hooks, dict):
+            continue
+        for groups in hooks.values():
+            if not isinstance(groups, list):
+                continue
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                for h in group.get("hooks") or []:
+                    if isinstance(h, dict) and isinstance(h.get("command"), str):
+                        commands.append(h["command"])
+    return commands
+
+
+def sac_bus_env(root: Optional[Path]) -> Optional[Dict[str, str]]:
+    """Extract `SET_AGENT_NAME` / `SET_AGENT_ROOM` for `sac hook` from `.claude/settings.json`."""
+    if root is None:
+        return None
+    found: Dict[str, str] = {}
+    for cmd in _settings_commands(root):
+        if "sac" not in cmd:
+            continue
+        for key, val in _SAC_ENV_RE.findall(cmd):
+            found.setdefault(key, val)
+    return found or None
+
+
+def run_sac_hook(
+    hook_name: str,
+    *,
+    session_id: Optional[str],
+    cwd: Optional[str],
+    root: Optional[Path] = None,
+    timeout: float = 4.0,
+) -> Optional[str]:
+    """Invoke `sac hook <hook_name>` if the project uses `sac`; return additionalContext if any."""
+    if not session_id or not cwd:
+        return None
+    proj_root = root or project_root_of(cwd)
+    bus_env = sac_bus_env(proj_root)
+    if not bus_env:
+        return None
+    sac_bin = shutil.which("sac") or str(Path.home() / ".local" / "bin" / "sac")
+    if not os.access(sac_bin, os.X_OK):
+        return None
+    env = {**os.environ, **bus_env}
+    payload = json.dumps({"session_id": session_id, "cwd": cwd})
+    try:
+        proc = subprocess.run(
+            [sac_bin, "hook", hook_name],
+            input=payload,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        specific = data.get("hookSpecificOutput")
+        if isinstance(specific, dict) and isinstance(specific.get("additionalContext"), str):
+            return specific["additionalContext"].strip() or None
+    return None
+
+
+def should_send_heartbeat(record_dir: Path, pid: int, now: Optional[float] = None) -> bool:
+    """Rate-limit `sac hook heartbeat` to once per HEARTBEAT_MIN_INTERVAL_S per PID."""
+    stamp_file = record_dir / f".hb-{pid}"
+    t = time.time() if now is None else now
+    try:
+        if stamp_file.exists() and (t - stamp_file.stat().st_mtime) < HEARTBEAT_MIN_INTERVAL_S:
+            return False
+        record_dir.mkdir(parents=True, exist_ok=True)
+        stamp_file.touch()
+        return True
+    except OSError:
+        return False

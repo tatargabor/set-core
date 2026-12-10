@@ -54,7 +54,7 @@ from . import procsource
 # is one fact with two spellings — the kind that stays consistent right up until
 # somebody changes one of them. The direction of the import is the safe one:
 # `discovery` is where identity is decided and it does not read runs.
-from .discovery import AGENT_COMM
+from .discovery import AGENT_COMM, is_agent_comm
 
 logger = logging.getLogger(__name__)
 
@@ -250,7 +250,7 @@ def _pid_state(pid: int, proc_root: str = "/proc", table=None) -> tuple:
     row = table.rows.get(pid)
     if row is None:
         return False, False
-    return True, row.comm == AGENT_COMM
+    return True, is_agent_comm(row.comm)
 
 
 def _status_of(record: dict, proc_root: str, table=None) -> tuple:

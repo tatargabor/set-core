@@ -1,0 +1,778 @@
+"""Unit tests for the first-class Antigravity CLI (`agy`) harness."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "lib"))
+
+from set_orch.fleet import discovery, mandate, mandate_delivery, ownerd, purpose, state  # noqa: E402
+from set_orch.fleet.ownerd import FEATURES, OwnerDaemon  # noqa: E402
+from set_orch.providers import (  # noqa: E402
+    HARNESS_AGY, HARNESS_CLAUDE, ConfigError, catalogue, config as prov_config, resolve,
+)
+
+
+def _load_script(name: str, rel_path: str):
+    path = ROOT / rel_path
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _write_providers_file(tmp_path: Path, data: dict) -> Path:
+    cfg_dir = tmp_path / "set-core"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    path = cfg_dir / "providers.json"
+    path.write_text(json.dumps(data))
+    os.chmod(path, 0o600)
+    return path
+
+
+def _sample_config_dict() -> dict:
+    return {
+        "version": 1,
+        "default": {"provider": "anthropic", "model": "opus"},
+        "providers": {
+            "anthropic": {
+                "models": ["opus", "sonnet"],
+                "requires_credential": False,
+                "credential": None,
+                "default_model": "opus",
+                "env": {},
+                "args": [],
+            },
+            "glm": {
+                "models": ["glm-5.3-flash"],
+                "requires_credential": True,
+                "credential": {"token": "secret-token-123456", "base_url": "https://api.z.ai/api/anthropic"},
+                "default_model": "glm-5.3-flash",
+                "env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "900000"},
+                "args": ["--autocompact", "700k"],
+            },
+            "agy": {
+                "harness": "agy",
+                "models": ["gemini-4-neon-high", "claude-opus-5-5-high"],
+                "requires_credential": False,
+                "credential": None,
+                "default_model": "gemini-4-neon-high",
+                "env": {},
+                "args": [],
+            },
+        },
+        "projects": {},
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 1. Provider config & resolver
+# --------------------------------------------------------------------------- #
+
+
+def test_harness_defaults_to_claude_and_accepts_agy(tmp_path: Path):
+    path = _write_providers_file(tmp_path, _sample_config_dict())
+    cfg = prov_config.load(path)
+    assert cfg.providers["anthropic"].harness == HARNESS_CLAUDE
+    assert cfg.providers["agy"].harness == HARNESS_AGY
+    assert cfg.providers["agy"].is_usable()
+
+
+def test_unknown_harness_is_refused(tmp_path: Path):
+    data = _sample_config_dict()
+    data["providers"]["agy"]["harness"] = "mystery-cli"
+    path = _write_providers_file(tmp_path, data)
+    with pytest.raises(ConfigError, match="harness.*mystery-cli"):
+        prov_config.load(path)
+
+
+def test_model_aliases_refused_on_agy_harness(tmp_path: Path):
+    data = _sample_config_dict()
+    data["providers"]["agy"]["model_aliases"] = {"sonnet": "gemini-4-neon-high"}
+    path = _write_providers_file(tmp_path, data)
+    with pytest.raises(ConfigError, match="model_aliases"):
+        prov_config.load(path)
+
+
+def test_resolve_agy_carries_harness_and_omits_claude_settings(tmp_path: Path):
+    path = _write_providers_file(tmp_path, _sample_config_dict())
+    cfg = prov_config.load(path)
+    plan = resolve(provider="agy", model="claude-opus-5-5-high", config=cfg)
+
+    assert plan.harness == HARNESS_AGY
+    assert plan.binary == "agy"
+    assert plan.default_argv == ("agy", "--dangerously-skip-permissions")
+    assert plan.resume_argv("conv-123") == ("agy", "--dangerously-skip-permissions", "--resume", "conv-123")
+    assert "--settings" not in plan.args
+    assert plan.launch_args(["agy", "--dangerously-skip-permissions"]) == ("--model", "claude-opus-5-5-high")
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" in plan.unset
+    assert "CLAUDE_CODE_SUBAGENT_MODEL" in plan.unset
+    assert "ANTHROPIC_BASE_URL" in plan.unset
+    assert "agy CLI's own login" in plan.describe()
+
+
+def test_catalogue_includes_harness(tmp_path: Path):
+    path = _write_providers_file(tmp_path, _sample_config_dict())
+    cfg = prov_config.load(path)
+    cat = catalogue(cfg)
+    by_name = {entry["name"]: entry for entry in cat["providers"]}
+    assert by_name["anthropic"]["harness"] == "claude"
+    assert by_name["agy"]["harness"] == "agy"
+
+
+# --------------------------------------------------------------------------- #
+# 2. bin/set-agy launcher
+# --------------------------------------------------------------------------- #
+
+
+def test_set_agy_print_env(tmp_path: Path, monkeypatch, capsys):
+    _write_providers_file(tmp_path, _sample_config_dict())
+    monkeypatch.setenv("SET_CONFIG_DIR", str(tmp_path / "set-core"))
+    mod = _load_script("set_agy_mod", "bin/set-agy")
+
+    rc = mod.main(["--print-env", "--model", "claude-opus-5-5-high"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "# harness: agy (agy)" in out
+    assert "claude-opus-5-5-high" in out
+
+
+def test_set_agy_check_reports_missing_binary(tmp_path: Path, monkeypatch, capsys):
+    _write_providers_file(tmp_path, _sample_config_dict())
+    monkeypatch.setenv("SET_CONFIG_DIR", str(tmp_path / "set-core"))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+    mod = _load_script("set_agy_mod_missing", "bin/set-agy")
+
+    with pytest.raises(SystemExit) as exc:
+        mod.main(["--check"])
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "not executable" in err
+
+
+def test_set_agy_check_succeeds_on_valid_probe(tmp_path: Path, monkeypatch, capsys):
+    _write_providers_file(tmp_path, _sample_config_dict())
+    monkeypatch.setenv("SET_CONFIG_DIR", str(tmp_path / "set-core"))
+    fake_bin_dir = tmp_path / "bin"
+    fake_bin_dir.mkdir()
+    fake_agy = fake_bin_dir / "agy"
+    fake_agy.write_text('#!/bin/sh\necho \'{"status":"SUCCESS","response":"OK"}\'\n')
+    os.chmod(fake_agy, 0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin_dir}:{os.environ.get('PATH', '')}")
+    mod = _load_script("set_agy_mod_ok", "bin/set-agy")
+
+    rc = mod.main(["--check", "--model=gemini-4-neon-high"])
+    assert rc == 0
+    err = capsys.readouterr().err
+    assert "OK — the path is live" in err
+
+
+def test_set_agy_execs_agy_binary(tmp_path: Path, monkeypatch):
+    _write_providers_file(tmp_path, _sample_config_dict())
+    monkeypatch.setenv("SET_CONFIG_DIR", str(tmp_path / "set-core"))
+    mod = _load_script("set_agy_mod_exec", "bin/set-agy")
+
+    called = {}
+
+    def fake_execvpe(binary, argv, env):
+        called["binary"] = binary
+        called["argv"] = argv
+        called["env"] = env
+
+    monkeypatch.setattr(os, "execvpe", fake_execvpe)
+    rc = mod.main(["--model", "claude-opus-5-5-high", "-p", "hi"])
+    assert rc == 0
+    assert called["binary"] == "agy"
+    assert called["argv"] == ["agy", "--model", "claude-opus-5-5-high", "-p", "hi"]
+
+
+# --------------------------------------------------------------------------- #
+# 3. Fleet owner launch, recovery & API guard
+# --------------------------------------------------------------------------- #
+
+
+def test_ownerd_advertises_harness_selection_and_starts_agy(tmp_path: Path, monkeypatch):
+    assert "harness-selection" in FEATURES
+    _write_providers_file(tmp_path, _sample_config_dict())
+    monkeypatch.setenv("SET_CONFIG_DIR", str(tmp_path / "set-core"))
+    monkeypatch.setattr(ownerd.lean_start, "plan", lambda _p: (["--settings", '{"enabledPlugins":{"x":false}}'], 1, 0))
+    monkeypatch.setattr(ownerd.provider_record, "record", lambda *a, **kw: None)
+
+    captured = {}
+
+    class _FakeOwner:
+        def start(self, argv, **kwargs):
+            captured["argv"] = list(argv)
+            captured["kwargs"] = kwargs
+            return SimpleNamespace(
+                label=kwargs["label"], unit="set-agent-test.scope", pid=4242,
+                cwd=kwargs["cwd"], master_fd=-1, population="started-here",
+                resumed_session=None, requested_by=kwargs.get("requested_by"),
+            )
+
+    daemon = OwnerDaemon.__new__(OwnerDaemon)
+    daemon.owner = _FakeOwner()
+    daemon._attach_drain = lambda _a: None
+
+    payload = asyncio.run(daemon._do_start({
+        "label": "agy-1",
+        "cwd": str(tmp_path),
+        "provider": "agy",
+        "model": "gemini-4-neon-high",
+        "mandate_id": "m-1",
+        "mandate_kind": "desk",
+    }))
+
+    assert captured["argv"][:2] == ["agy", "--dangerously-skip-permissions"]
+    assert "--model" in captured["argv"] and "gemini-4-neon-high" in captured["argv"]
+    assert "--settings" not in captured["argv"]
+    assert "-i" in captured["argv"]
+    assert captured["kwargs"]["env"][mandate.ENV_MANDATE] == "m-1"
+    assert payload["harness"] == "agy"
+
+
+def test_ownerd_recovers_agy_with_agy_resume_argv(tmp_path: Path, monkeypatch):
+    _write_providers_file(tmp_path, _sample_config_dict())
+    monkeypatch.setenv("SET_CONFIG_DIR", str(tmp_path / "set-core"))
+    monkeypatch.setattr(
+        ownerd.provider_record, "get",
+        lambda _u: {"provider": "agy", "model": "claude-opus-5-5-high", "project": "demo"},
+    )
+    monkeypatch.setattr(ownerd.lean_start, "plan", lambda _p: (["--settings", '{"enabledPlugins":{"x":false}}'], 1, 0))
+
+    captured = {}
+
+    def fake_recover(_owner, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            label="agy-1", unit=kwargs["unit"], pid=5151, cwd=kwargs["cwd"],
+            master_fd=-1, population="started-here", resumed_session=kwargs["session_id"],
+            requested_by=None,
+        )
+
+    monkeypatch.setattr(ownerd, "recover", fake_recover)
+    daemon = OwnerDaemon.__new__(OwnerDaemon)
+    daemon.owner = MagicMock()
+    daemon._attach_drain = lambda _a: None
+
+    asyncio.run(daemon._do_recover({
+        "unit": "set-agent-agy-1.scope",
+        "session_id": "conv-abc",
+        "cwd": str(tmp_path),
+        "label": "agy-1",
+    }))
+
+    assert captured["resume_argv"] == [
+        "agy", "--dangerously-skip-permissions", "--resume", "conv-abc",
+        "--model", "claude-opus-5-5-high",
+    ]
+
+
+def test_fleet_api_refuses_agy_start_when_owner_lacks_harness_selection(tmp_path: Path, monkeypatch):
+    from fastapi import HTTPException
+    from set_orch.api import fleet as fleet_api
+
+    _write_providers_file(tmp_path, _sample_config_dict())
+    monkeypatch.setenv("SET_CONFIG_DIR", str(tmp_path / "set-core"))
+    monkeypatch.setattr(fleet_api, "_start_location_verdict", lambda _c: (True, "ok"))
+    monkeypatch.setattr(fleet_api, "_safe_registry", lambda: [])
+    monkeypatch.setattr(fleet_api, "_project_for", lambda _c: None)
+    monkeypatch.setattr(fleet_api, "_owner_carries_mandates", lambda: True)
+    monkeypatch.setattr(fleet_api, "_owner_supports_harness", lambda: False)
+
+    body = fleet_api.StartAgentBody(label="agy-test", cwd=str(tmp_path), provider="agy")
+    with pytest.raises(HTTPException) as exc:
+        fleet_api.fleet_start_agent(body)
+    assert exc.value.status_code == 503
+    assert "set-fleet-owner-restart" in exc.value.detail
+    assert "agy" in exc.value.detail
+
+
+# --------------------------------------------------------------------------- #
+# 4. Discovery, purpose, session hook & transcript state
+# --------------------------------------------------------------------------- #
+
+
+def _make_fake_proc(tmp_path: Path, entries: dict[int, tuple[str, list[str], Path]]) -> str:
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    for pid, (comm, argv, cwd) in entries.items():
+        pdir = proc / str(pid)
+        pdir.mkdir()
+        (pdir / "comm").write_text(comm + "\n")
+        (pdir / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+        os.symlink(str(cwd), str(pdir / "cwd"))
+    return str(proc)
+
+
+def test_discovery_finds_interactive_agy_and_skips_subcommands_and_oneshot(tmp_path: Path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    proc_root = _make_fake_proc(tmp_path, {
+        101: ("agy", ["/usr/local/bin/agy", "--dangerously-skip-permissions", "--model", "gemini-4-neon-high"], work),
+        102: ("agy", ["agy", "models"], work),
+        103: ("agy", ["agy", "-p", "quick check"], work),
+        104: ("claude", ["claude", "--dangerously-skip-permissions"], work),
+    })
+
+    agy_records = tmp_path / "agy-sessions"
+    agy_records.mkdir()
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text('{"type":"PLANNER_RESPONSE","status":"DONE","content":"Ready."}\n')
+    (agy_records / "101.json").write_text(json.dumps({
+        "pid": 101,
+        "sessionId": "conv-101",
+        "transcriptPath": str(transcript),
+        "harness": "agy",
+        "status": "idle",
+    }))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    # Place agy-sessions under XDG_DATA_HOME/set-core/agy-sessions
+    real_agy_dir = tmp_path / "set-core" / "agy-sessions"
+    real_agy_dir.mkdir(parents=True)
+    (real_agy_dir / "101.json").write_text((agy_records / "101.json").read_text())
+
+    # Point SESSION_RECORD_DIR so _load_session_records picks up the extra agy dir too
+    monkeypatch.setattr(discovery, "SESSION_RECORD_DIR", tmp_path / "claude-sessions")
+
+    agents = discovery.discover_agents(
+        proc_root=proc_root,
+        record_dir=discovery.SESSION_RECORD_DIR,
+        log_root=tmp_path / "no-logs",
+    )
+    by_pid = {a.pid: a for a in agents}
+    assert set(by_pid) == {101, 104}
+    assert by_pid[101].harness == "agy"
+    assert by_pid[101].session_id == "conv-101"
+    assert by_pid[101].session_log == str(transcript)
+    assert by_pid[104].harness == "claude"
+
+    assert discovery.is_agent_comm("agy")
+    assert discovery.is_agent_comm("claude")
+    assert not discovery.is_agent_comm("bash")
+
+
+def test_purpose_recognises_agy_as_agent():
+    fake_table = SimpleNamespace(rows={77: SimpleNamespace(comm="agy")})
+    alive, is_agent = purpose._pid_state(77, table=fake_table)
+    assert (alive, is_agent) == (True, True)
+
+
+def test_state_reads_agy_transcript(tmp_path: Path):
+    log = tmp_path / "transcript.jsonl"
+    entries = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-09T22:00:00Z",
+            "content": "<USER_REQUEST>\nFix the tests\n</USER_REQUEST>\n<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-09T22:00:10Z",
+            "content": "All green now.\nALL DONE: ready to review.",
+        },
+    ]
+    log.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+
+    st = state.read_state(str(log), now=1796853620.0)
+    assert st.state == state.QUIET
+    assert st.excerpt_from == "agent"
+    assert "All green now." in (st.excerpt or "")
+    assert st.handover == state.HANDOVER_ALL_DONE
+    assert st.last_human_input_age == pytest.approx(20.0, abs=1.0)
+    assert state.who_has_the_floor(str(log)) == state.FLOOR_PERSON
+    assert state.resumed_since(str(log), "2026-12-09T22:00:05Z") == state.RESUMED
+
+    # Now append an open ask_question tool call -> ASKING
+    entries.append({
+        "step_index": 2,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "WAITING",
+        "created_at": "2026-12-09T22:00:15Z",
+        "tool_calls": [{"name": "ask_question", "args": {}}],
+    })
+    log.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+    st2 = state.read_state(str(log), now=1796853620.0)
+    assert st2.state == state.ASKING
+    assert st2.tool == "ask_question"
+    assert state.who_has_the_floor(str(log)) == state.FLOOR_AGENT
+
+
+    # Historical backgrounded GENERIC RUNNING step followed by a completed final reply
+    # must NOT keep the session pinned in `working` (agy never appends a second DONE
+    # line with the same step_index; measured live 2026-12-10).
+    bg_log = tmp_path / "bg_transcript.jsonl"
+    bg_entries = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-10T09:00:00Z",
+            "content": "<USER_REQUEST>\nRun checks\n</USER_REQUEST>",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2026-12-10T09:00:05Z",
+            "content": "Tool is running as a background task with task id: conv/task-1",
+        },
+        {
+            "step_index": 2,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-10T09:00:15Z",
+            "content": 'Task id "conv/task-1" finished with result: ok',
+        },
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-10T09:00:20Z",
+            "content": "Done — checks passed.",
+        },
+    ]
+    bg_log.write_text("\n".join(json.dumps(e) for e in bg_entries) + "\n")
+    st_bg = state.read_state(
+        str(bg_log),
+        now=1796893230.0,
+        record={"status": "idle", "statusUpdatedAt": 1796893220000},
+    )
+    assert st_bg.state == state.QUIET
+    assert st_bg.attention == state.ATTENTION_INPUT
+    assert st_bg.declaration_ignored is None
+
+
+def test_set_hook_agy_session_writes_record_and_injects_mandate(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("SET_AGY_HOOK_PID", "9001")
+    monkeypatch.setenv("SET_FLEET_LABEL", "agy-worker-1")
+
+    store = mandate.MandateStore(path=str(tmp_path / "mandates.json"))
+    store.create(
+        mandate_id="m-agy-1",
+        kind="work",
+        goal="Implement agy harness",
+        project="set-core",
+        cwd=str(tmp_path),
+        label="agy-worker-1",
+    )
+    monkeypatch.setenv("SET_FLEET_MANDATE", "m-agy-1")
+    monkeypatch.setattr(mandate, "default_store_path", lambda: str(tmp_path / "mandates.json"))
+
+    mod = _load_script("set_hook_agy_session_mod", "bin/set-hook-agy-session")
+
+    out = mod.handle({
+        "hookEventName": "SessionStart",
+        "conversationId": "conv-9001",
+        "transcriptPath": str(tmp_path / "transcript.jsonl"),
+        "cwd": str(tmp_path),
+    })
+    assert "injectSteps" in out
+    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Implement agy harness" in msg
+
+    rec_path = tmp_path / "set-core" / "agy-sessions" / "9001.json"
+    rec = json.loads(rec_path.read_text())
+    assert rec["pid"] == 9001
+    assert rec["sessionId"] == "conv-9001"
+    assert rec["harness"] == "agy"
+    assert rec["status"] == "idle"
+    assert rec["name"] == "agy-worker-1"
+
+    # PreToolUse with ask_question marks waiting and returns explicit allow (never `{}`)
+    out2 = mod.handle({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-9001",
+        "toolCall": {"name": "ask_question", "args": {}},
+    })
+    assert out2 == {"decision": "allow"}
+    rec2 = json.loads(rec_path.read_text())
+    assert rec2["status"] == "waiting"
+    assert rec2["waitingFor"] == "ask_question"
+
+    # Guard env prevents auto-answer / classifier `agy -p` calls from writing records or spawning relays
+    monkeypatch.setenv("SET_AUTO_ANSWER_WORKER", "1")
+    out3 = mod.handle({"hookEventName": "Stop", "conversationId": "conv-9001", "terminationReason": "NO_TOOL_CALL"})
+    assert out3 == {}
+
+
+# --------------------------------------------------------------------------- #
+# 5. Conversation UI, Roster resumability, Continuation, Auto-Answer & Relay
+# --------------------------------------------------------------------------- #
+
+
+def test_discovery_indexes_agy_logs_for_roster_resumability(tmp_path: Path, monkeypatch):
+    agy_root = tmp_path / "brain"
+    sid = "11111111-2222-3333-4444-555555555555"
+    logs_dir = agy_root / sid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    compact = logs_dir / "transcript.jsonl"
+    compact.write_text('{"type":"PLANNER_RESPONSE","status":"DONE","content":"ok"}\n')
+
+    monkeypatch.setattr(discovery, "SESSION_LOG_ROOT", tmp_path / "claude-projects")
+    monkeypatch.setattr(discovery, "AGY_LOG_ROOT", agy_root)
+
+    idx = discovery.session_log_index()
+    assert idx[sid] == str(compact)
+    assert discovery._session_log_for(sid) == str(compact)
+
+
+def test_conversation_reads_agy_transcript(tmp_path: Path):
+    from set_orch.fleet import conversation
+
+    log = tmp_path / "transcript.jsonl"
+    entries = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-10T09:00:00Z",
+            "content": "<USER_REQUEST>\nCheck the build\n</USER_REQUEST>\n<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-10T09:00:05Z",
+            "thinking": "Inspecting Makefile",
+            "tool_calls": [{"name": "read_file", "args": {}}],
+        },
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-10T09:00:06Z",
+            "content": "Makefile contents...",
+        },
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-10T09:00:10Z",
+            "content": "Build is green.",
+        },
+    ]
+    log.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+
+    conv = conversation.read_conversation(str(log))
+    assert conv["total_read"] == 4
+    assert conv["turns"][0]["role"] == "user"
+    assert conv["turns"][0]["text"] == "Check the build"
+    assert conv["turns"][1]["role"] == "assistant"
+    assert conv["turns"][1]["thinking"] == "Inspecting Makefile"
+    assert conv["turns"][1]["tools"][0]["name"] == "read_file"
+    assert conv["turns"][2]["results"] == 1
+    assert conv["turns"][3]["role"] == "assistant"
+    assert conv["turns"][3]["text"] == "Build is green."
+
+
+def test_continuation_and_auto_answer_understand_agy_transcript(tmp_path: Path):
+    from set_orch.fleet import auto_answer as aa
+    from set_orch.fleet import continuation as ct
+
+    agy_dir = tmp_path / "antigravity-cli" / "brain" / "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" / ".system_generated" / "logs"
+    agy_dir.mkdir(parents=True)
+    log = agy_dir / "transcript.jsonl"
+    entries = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-10T09:00:00Z",
+            "content": "<USER_REQUEST>\nWire agy into relay\n</USER_REQUEST>",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-10T09:00:20Z",
+            "model": "claude-opus-5-5-high",
+            "content": "Relay wiring complete and tests green.",
+        },
+    ]
+    log.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+
+    assert ct.opening_prompt(log) == "Wire agy into relay"
+    assert ct.last_assistant_message(log) == "Relay wiring complete and tests green."
+    assert ct.moved_on(entries, 1796893210.0) is True
+    assert ct.moved_on(entries, 1796893230.0) is False
+
+    assert aa.transcript_model(log) == "claude-opus-5-5-high"
+    turns = aa.operator_turns_dated(log, before=1796893300.0)
+    assert len(turns) == 1 and turns[0][0] == "Wire agy into relay"
+
+    text, usage = aa.result_text(json.dumps({
+        "status": "SUCCESS",
+        "response": '{"answers": []}',
+        "usage": {"input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 20},
+    }))
+    assert text == '{"answers": []}'
+    assert usage["input_tokens"] == 100
+    assert usage["cache_read_input_tokens"] == 50
+
+    launch = aa.Launch(
+        argv=["agy", "--model", "gemini-4-neon-high"],
+        env={}, unset=(), provider="agy", model="gemini-4-neon-high",
+        source="record", harness="agy",
+    )
+    argv = aa.fork_argv(launch, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    assert argv[0] == "agy"
+    assert "--resume" not in argv
+    assert "--fork-session" not in argv
+    assert "-p" in argv and "--output-format" in argv
+
+
+def test_relay_backfill_run_agy_stop_posts_and_types_answer(tmp_path: Path):
+    from set_orch.fleet import question_relay as qr
+    from set_orch.fleet import relay_backfill as rb
+
+    log = tmp_path / "transcript.jsonl"
+    log.write_text("\n".join([
+        json.dumps({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": "2026-12-10T09:00:00Z",
+            "content": "<USER_REQUEST>\nFinish the integration\n</USER_REQUEST>",
+        }),
+        json.dumps({
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": "2026-12-10T09:00:10Z",
+            "content": "Part 1 is done and tested.",
+        }),
+    ]) + "\n")
+
+    base = tmp_path / "relay"
+    posted = []
+
+    def fake_run(cmd, env_input, *, env=None, **kw):
+        envelope = json.loads(env_input)
+        posted.append(envelope)
+        q0 = envelope["questions"][0]
+        ans_dir = Path(q0["valasz_tar"])
+        ans_dir.mkdir(parents=True, exist_ok=True)
+        cid = q0["id"]
+        key = q0.get("key", "Q1")
+        (ans_dir / f"{cid}__{key}.json").write_text(json.dumps({"valasz": "→ Keep going toward the original goal"}))
+        return 0
+
+    cfg = {
+        qr.KEY_ENABLED: True,
+        qr.KEY_TARGET: "command",
+        qr.KEY_COMMAND: "/bin/true",
+        qr.KEY_AUDIENCE: "DEV",
+    }
+    typed = []
+    world = rb.World(
+        get=lambda k, **kw: cfg.get(k),
+        run=fake_run,
+        base=base,
+        project_name=lambda _cwd: "set-core",
+        wall=lambda: 1796893220.0,
+    )
+
+    outcome = rb.run_agy_stop(
+        {
+            "kind": rb.KIND_AGY_STOP,
+            "session_id": "conv-agy-stop-1",
+            "cwd": str(tmp_path),
+            "transcript": str(log),
+            "armed": 1796893215.0,
+            "label": "agy-worker-1",
+        },
+        world,
+        suggester=lambda _msg: ("Part 1 done.", ["Commit the changes"], "Finish integration"),
+        label_live=lambda _l: True,
+        type_line=lambda label, line: typed.append((label, line)),
+        sleep=lambda _s: None,
+    )
+    assert outcome == "typed"
+    assert len(posted) == 1
+    assert "Part 1 done." in posted[0]["questions"][0]["question"]
+    assert len(typed) == 1
+    assert typed[0][0] == "agy-worker-1"
+    assert "Re-read the goal" in typed[0][1]
+
+
+# --------------------------------------------------------------------------- #
+# 6. .claude ecosystem bridge & sac agent bus (agy_ecosystem.py)
+# --------------------------------------------------------------------------- #
+
+
+def test_agy_ecosystem_collects_claude_md_rules_and_sac_env(tmp_path: Path):
+    from set_orch.fleet import agy_ecosystem as eco
+
+    proj = tmp_path / "aiplus-demo"
+    (proj / ".git").mkdir(parents=True)
+    (proj / "CLAUDE.md").write_text("# Demo Project\nAlways run unit tests.\n")
+    rules = proj / ".claude" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "always.md").write_text("Keep responses short.\n")
+    (rules / "scoped.md").write_text("---\npaths:\n  - docs/release/**\n---\nRelease checklist.\n")
+    agents_dir = proj / ".claude" / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "code-reviewer.md").write_text("# Reviewer\n")
+    (proj / ".claude" / "settings.json").write_text(json.dumps({
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": "SET_AGENT_NAME=aiplus-demo SET_AGENT_ROOM=wpc-board,set sac hook session-start",
+                }]
+            }]
+        }
+    }))
+
+    ctx = eco.collect_claude_context(str(proj), home=tmp_path / "home")
+    assert ctx is not None
+    assert "Always run unit tests." in ctx
+    assert "Keep responses short." in ctx
+    assert "Release checklist." not in ctx  # path-scoped -> pointer only, not inlined
+    assert ".claude/rules/scoped.md" in ctx
+    assert "docs/release/**" in ctx
+    assert "code-reviewer" in ctx
+
+    bus = eco.sac_bus_env(proj)
+    assert bus == {"SET_AGENT_NAME": "aiplus-demo", "SET_AGENT_ROOM": "wpc-board,set"}
+
+    # Native AGENTS.md skips CLAUDE.md duplication
+    (proj / "AGENTS.md").write_text("# Native rules\n")
+    ctx2 = eco.collect_claude_context(str(proj), home=tmp_path / "home")
+    assert ctx2 is not None
+    assert "Always run unit tests." not in ctx2
+    assert "Keep responses short." in ctx2
+
+    # Heartbeat rate-limiter
+    hb_dir = tmp_path / "hb"
+    assert eco.should_send_heartbeat(hb_dir, 1234, now=1000.0) is True
+    assert eco.should_send_heartbeat(hb_dir, 1234, now=1005.0) is False
+

@@ -47,6 +47,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence
 
 from . import lean_start, mandate_delivery, provider_record, scopes
+from ..providers import HARNESS_CLAUDE
 from ..providers import resolver as providers
 from ..providers.errors import (
     ConfigError, IncompleteCredential, MissingCredential, ProviderError,
@@ -88,7 +89,7 @@ DEFAULT_AGENT_ARGV = ("claude", "--dangerously-skip-permissions")
 #: owner, the agent would start without the session-start carrier and without the
 #: id in its environment — a running agent whose tile claims a mandate it was never
 #: told and that nothing can join back to its record.
-FEATURES = frozenset({"provider-selection", "unit-origin", "mandate"})
+FEATURES = frozenset({"provider-selection", "unit-origin", "mandate", "harness-selection"})
 
 #: Resolution refusals, as KINDS rather than as prose. A caller that has to grep
 #: the sentence to tell "you named a provider that does not exist" from "this
@@ -651,10 +652,12 @@ class OwnerDaemon:
         """
         label = params["label"]
         cwd = params["cwd"]
-        argv = list(params.get("argv") or DEFAULT_AGENT_ARGV)
+        explicit_argv = params.get("argv")
+        argv = list(explicit_argv or DEFAULT_AGENT_ARGV)
         env = params.get("env")
         unset: Sequence[str] = ()
         plan = None
+        harness = HARNESS_CLAUDE
 
         if params.get("provider") or params.get("model") or params.get("project"):
             # Resolve on a thread: `load()` reads a file and stats it.
@@ -664,6 +667,9 @@ class OwnerDaemon:
                 provider=params.get("provider"),
                 model=params.get("model"),
             )
+            harness = plan.harness
+            if not explicit_argv:
+                argv = list(plan.default_argv)
             # The resolver's values outrank a caller-supplied mapping rather than
             # merging with it. A merge would let the two disagree about the same
             # key with nothing saying which won — and the losing half is a
@@ -676,12 +682,15 @@ class OwnerDaemon:
 
         # Lean start: machine-local list of plugins/servers to switch off. Before the
         # mandate on purpose (the opening line must stay the last element).
-        lean, n_plugins, n_servers = await asyncio.to_thread(
-            lean_start.plan, params.get("project"))
-        if lean:
-            argv = argv + lean
-            logger.info("fleet owner: %s lean start (%d plugins disabled, %d servers denied)",
-                        label, n_plugins, n_servers)
+        # Claude-only: emits Claude Code `--settings` keys (`enabledPlugins`,
+        # `deniedMcpServers`) that other harnesses (`agy`) do not accept.
+        if harness == HARNESS_CLAUDE:
+            lean, n_plugins, n_servers = await asyncio.to_thread(
+                lean_start.plan, params.get("project"))
+            if lean:
+                argv = argv + lean
+                logger.info("fleet owner: %s lean start (%d plugins disabled, %d servers denied)",
+                            label, n_plugins, n_servers)
 
         # The mandate travels as an ID and a KIND, never as text: the goal lives
         # in the dashboard's record and reaches the agent through the hook these
@@ -694,6 +703,7 @@ class OwnerDaemon:
                 str(mandate_id), label=label,
                 kind=str(params.get("mandate_kind") or "work"),
                 requested_by_agent=bool(params.get("requested_by")),
+                harness=harness,
             )
             env = {**(env or {}), **add_env}
             argv = argv + add_argv
@@ -738,6 +748,7 @@ class OwnerDaemon:
             # require holding what it decided.
             payload["provider"] = plan.provider
             payload["model"] = plan.model
+            payload["harness"] = plan.harness
             payload["provenance"] = dict(plan.provenance)
         return payload
 
@@ -787,6 +798,7 @@ class OwnerDaemon:
         unset: Sequence[str] = ()
         resume_argv = params.get("resume_argv")
         plan = None
+        harness = HARNESS_CLAUDE
         # Which record this resume continues. Defaults to the unit being
         # started; a restore that had to rename supplies the ORIGINAL unit,
         # because the record is keyed on what the agent was started under and a
@@ -800,32 +812,31 @@ class OwnerDaemon:
                 providers.resolve,
                 provider=recorded["provider"], model=recorded.get("model"),
             )
+            harness = plan.harness
             env, unset = plan.env, plan.unset
-            base = list(resume_argv or [
-                "claude", "--dangerously-skip-permissions",
-                "--resume", params["session_id"]])
+            base = list(resume_argv or plan.resume_argv(params["session_id"]))
             # Not guarded on `plan.args` any more: a provider may declare no args
             # and still resolve a MODEL, and the old guard skipped the whole block
             # in exactly that case — so a resume on such a provider came back on
             # the CLI's default model while the record named another.
             extra = plan.launch_args(base)
-            if extra:
-                resume_argv = base + list(extra)
+            resume_argv = base + list(extra)
             logger.info("fleet owner: recovering %s (record %s) -> %s",
                         unit, record_unit, plan.describe())
 
-        # Lean start on a resume. The project is the one the START recorded next to
-        # the provider (written for every start that named a project); a caller's
-        # `project` param is the fallback, and no project at all means the machine
+        # Lean start on a resume (claude harness only). The project is the one the START
+        # recorded next to the provider (written for every start that named a project); a
+        # caller's `project` param is the fallback, and no project at all means the machine
         # value, as before. Entries recorded before the field existed read as None.
-        lean_project = (recorded or {}).get("project") or params.get("project")
-        lean, n_plugins, n_servers = await asyncio.to_thread(lean_start.plan, lean_project)
-        if lean:
-            resume_argv = list(resume_argv or [
-                "claude", "--dangerously-skip-permissions",
-                "--resume", params["session_id"]]) + lean
-            logger.info("fleet owner: recovering %s lean (%d plugins disabled, "
-                        "%d servers denied)", unit, n_plugins, n_servers)
+        if harness == HARNESS_CLAUDE:
+            lean_project = (recorded or {}).get("project") or params.get("project")
+            lean, n_plugins, n_servers = await asyncio.to_thread(lean_start.plan, lean_project)
+            if lean:
+                resume_argv = list(resume_argv or [
+                    "claude", "--dangerously-skip-permissions",
+                    "--resume", params["session_id"]]) + lean
+                logger.info("fleet owner: recovering %s lean (%d plugins disabled, "
+                            "%d servers denied)", unit, n_plugins, n_servers)
 
         # A resumed agent keeps the mandate its session held: the id goes back
         # into the environment and the session-start carrier back onto the argv.
@@ -835,10 +846,14 @@ class OwnerDaemon:
             add_env, add_argv = mandate_delivery.launch_additions(
                 str(mandate_id), label=params.get("label") or unit,
                 kind="work", requested_by_agent=False,
+                harness=harness,
             )
-            resume_argv = list(resume_argv or [
-                "claude", "--dangerously-skip-permissions",
-                "--resume", params["session_id"]]) + add_argv
+            default_base = (
+                list(plan.resume_argv(params["session_id"]))
+                if plan is not None
+                else ["claude", "--dangerously-skip-permissions", "--resume", params["session_id"]]
+            )
+            resume_argv = list(resume_argv or default_base) + add_argv
             env = {**(env or {}), **add_env}
             logger.info("fleet owner: recovering %s with mandate %s", unit, mandate_id)
         if resume_argv:
@@ -860,6 +875,7 @@ class OwnerDaemon:
         if plan is not None:
             payload["provider"] = plan.provider
             payload["model"] = plan.model
+            payload["harness"] = plan.harness
             payload["provenance"] = dict(plan.provenance)
         return payload
 

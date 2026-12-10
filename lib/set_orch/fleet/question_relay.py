@@ -459,9 +459,20 @@ def release_on_terminal_enter(agent_pid: int, base: Optional[Path] = None,
     left alone — there the turn has ended and the typed prompt already supersedes it.
     Returns the released session id, or None.
     """
-    try:
-        data = json.loads((records / f"{int(agent_pid)}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+    data = None
+    candidates = [records / f"{int(agent_pid)}.json"]
+    if records == SESSION_RECORDS:
+        from . import discovery
+        candidates.append(discovery.agy_session_record_dir() / f"{int(agent_pid)}.json")
+    for path in candidates:
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("sessionId"):
+            data = parsed
+            break
+    if data is None:
         return None
     session_id = str(data.get("sessionId") or "") if isinstance(data, dict) else ""
     if not session_id:

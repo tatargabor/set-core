@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# set-mcp-server — Launch set-core's MCP server (kb_search, worktrees, activity, …)
+# preserving the caller's working directory as CLAUDE_PROJECT_DIR.
+#
+# Unlike `uv --directory <mcp-server> run ...`, which changes cwd away from the
+# active workspace unless CLAUDE_PROJECT_DIR is hardcoded per project, this
+# launcher lets one global MCP entry (e.g. ~/.gemini/config/mcp_config.json)
+# serve every project dynamically.
+set -euo pipefail
+
+export CLAUDE_PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+exec "$ROOT/mcp-server/.venv/bin/python" "$ROOT/mcp-server/set_mcp_server.py" "$@"

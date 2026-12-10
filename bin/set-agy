@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""set-agy — Antigravity CLI (`agy`) launched through the set-core provider resolver.
+
+Antigravity serves the operator's Google AI Ultra quota natively through its own
+first-party `agy` CLI rather than through an Anthropic-protocol endpoint. This
+command resolves the `agy` provider through `set_orch.providers` — the same
+resolver the fleet's agent owner uses — so model validation, provenance, and
+environment isolation stay in one place.
+
+Usage — the same surface as the sibling launchers:
+
+    set-agy                                 an interactive `agy` session
+    set-agy --model NAME                    a specific model from the catalogue
+    set-agy -p "prompt"                     one non-interactive call
+    set-agy -p "…" --output-format json     structured output
+    set-agy --check                         configuration plus a live probe
+    set-agy --print-env                     resolved harness, env (masked), args
+
+`--check` probes the PATH in order and names which half is broken:
+
+    1. provider config fault  -> missing or invalid `providers.agy` declaration
+    2. binary unreachable     -> `agy` not found on child PATH
+    3. probe failed           -> `agy -p` exited non-zero or returned non-SUCCESS
+    4. healthy                -> a live round trip through `agy` succeeded
+
+Everything not listed above is passed through to `agy` untouched.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+from set_orch.providers import is_secret_env_key, resolve  # noqa: E402
+from set_orch.providers.config import load_or_legacy  # noqa: E402
+from set_orch.providers.errors import ProviderError  # noqa: E402
+from set_orch.providers.resolver import merge_settings_args  # noqa: E402
+
+PROVIDER = "agy"
+
+DIM, RED, RESET = "\033[2m", "\033[31m", "\033[0m"
+
+logger = logging.getLogger("set-agy")
+
+
+def note(message: str) -> None:
+    print(f"{DIM}set-agy: {message}{RESET}", file=sys.stderr)
+
+
+def die(message: str) -> None:
+    print(f"{RED}set-agy: {message}{RESET}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def masked(token: str) -> str:
+    return f"{token[:6]}…{token[-4:]} ({len(token)} chars)"
+
+
+def _requested_model(passthrough: Sequence[str]) -> Optional[str]:
+    for i, arg in enumerate(passthrough):
+        if arg == "--model" and i + 1 < len(passthrough):
+            return passthrough[i + 1]
+        if arg.startswith("--model="):
+            value = arg.split("=", 1)[1]
+            return value or None
+    return None
+
+
+def probe_agy(plan, child_env: dict[str, str]) -> None:
+    """Verify the `agy` binary is executable and answers a minimal live prompt."""
+    binary = plan.binary
+    resolved_bin = shutil.which(binary, path=child_env.get("PATH") or "")
+    if not resolved_bin:
+        die(
+            f"the {binary!r} binary is not executable on PATH={child_env.get('PATH', '')!r}. "
+            "Install Antigravity CLI (`agy`) or add its directory (e.g. ~/.local/bin) to PATH."
+        )
+        return
+
+    wire_model = plan.model_ids.get(plan.model, plan.model)
+    cmd = [
+        resolved_bin,
+        "-p",
+        "Reply with ONE word: OK",
+        "--model",
+        wire_model,
+        "--output-format",
+        "json",
+        "--print-timeout",
+        "45s",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        die(f"{binary} probe timed out after 60s for model {wire_model!r}")
+        return
+    except OSError as exc:
+        die(f"could not execute {resolved_bin}: {exc}")
+        return
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        detail = (stderr or stdout or f"exit code {proc.returncode}").splitlines()[0][:300]
+        die(
+            f"{binary} probe failed (exit {proc.returncode}) for {wire_model!r}: {detail}. "
+            "Check `agy usage` or sign in interactively with `agy`."
+        )
+        return
+
+    try:
+        payload = json.loads(stdout)
+    except ValueError:
+        die(f"{binary} answered exit 0 with non-JSON output: {stdout[:300]!r}")
+        return
+
+    status = payload.get("status") if isinstance(payload, dict) else None
+    if status != "SUCCESS":
+        die(f"{binary} probe returned status {status!r} for {wire_model!r}: {stdout[:300]!r}")
+        return
+
+    note(f"OK — the path is live: {resolved_bin} answered for {wire_model}.")
+
+
+def main(argv: Sequence[str]) -> int:
+    passthrough = [a for a in argv if a not in ("--check", "--print-env")]
+    want_check = "--check" in argv
+    want_env = "--print-env" in argv
+
+    requested_model = _requested_model(passthrough)
+
+    try:
+        cfg, notice = load_or_legacy()
+        if notice:
+            note(notice)
+        plan = resolve(provider=PROVIDER, model=requested_model, config=cfg)
+    except ProviderError as exc:
+        die(str(exc))
+        return 1
+
+    if want_env:
+        print(f"# harness: {plan.harness} ({plan.binary})")
+        for key in sorted(plan.env):
+            value = plan.env[key]
+            print(f"{key}={masked(value) if is_secret_env_key(key) else value}")
+        print(f"# unset: {', '.join(plan.unset)}")
+        print(f"# args:  {' '.join(plan.args)}")
+        print(f"# {plan.describe()}")
+        return 0
+
+    child_env = dict(os.environ)
+    for key in plan.unset:
+        child_env.pop(key, None)
+    child_env.update(plan.env)
+
+    lost = [k for k, v in plan.env.items() if child_env.get(k) != v]
+    if lost:
+        die(f"the resolved environment did not survive: {', '.join(lost)}. Refusing to start.")
+
+    args = list(passthrough)
+    args = merge_settings_args(args + list(plan.launch_args(args)))
+
+    if want_check:
+        note(f"probe: {plan.describe()}")
+        probe_agy(plan, child_env)
+        return 0
+
+    note(plan.describe())
+    logger.info("set-agy: launching on %s", plan.describe())
+    os.execvpe(plan.binary, [plan.binary, *args], child_env)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

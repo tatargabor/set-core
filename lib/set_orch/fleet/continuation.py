@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -110,16 +111,24 @@ def _epoch(stamp: Any) -> Optional[float]:
         return None
 
 
+_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
 def moved_on(entries: List[Dict[str, Any]], armed: float) -> bool:
     """Whether the session produced an assistant entry after the continuation was armed.
 
     Catches wakes that bypass `UserPromptSubmit` (a background task finishing, another
     hook's rewake): the turn this continuation asks about is no longer the latest one.
+    Supports both Claude (`type == "assistant"`) and `agy` (`type == "PLANNER_RESPONSE"`).
     """
     for entry in reversed(entries):
-        if entry.get("type") != "assistant":
+        etype = entry.get("type")
+        if etype == "assistant":
+            at = _epoch(entry.get("timestamp"))
+        elif etype == "PLANNER_RESPONSE":
+            at = _epoch(entry.get("created_at"))
+        else:
             continue
-        at = _epoch(entry.get("timestamp"))
         if at is not None and at > armed:
             return True
     return False
@@ -151,6 +160,15 @@ def parse_goal(text: str) -> str:
 
 
 def _own_text(entry: Dict[str, Any]) -> str:
+    if entry.get("type") == "USER_INPUT":
+        if entry.get("source") != "USER_EXPLICIT":
+            return ""
+        raw = entry.get("content")
+        if not isinstance(raw, str):
+            return ""
+        m = _AGY_USER_REQUEST_RE.search(raw)
+        text = (m.group(1) if m else raw).strip()
+        return "" if not text or text.startswith(_NOT_OWN) else text
     if entry.get("type") != "user" or entry.get("isMeta"):
         return ""
     content = entry.get("message", {}).get("content") if isinstance(entry.get("message"), dict) else None
@@ -187,6 +205,33 @@ def opening_prompt(path: Any) -> Optional[str]:
     except OSError as exc:
         logger.debug("continuation: transcript head unreadable: %s", type(exc).__name__)
     return None
+
+
+def last_assistant_message(path: Any) -> str:
+    """The newest assistant text in a Claude or `agy` transcript, or ''."""
+    entries = qr.transcript_entries(path) if path else []
+    for entry in reversed(entries):
+        if not isinstance(entry, dict):
+            continue
+        etype = entry.get("type")
+        if etype == "PLANNER_RESPONSE":
+            text = entry.get("content")
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+        elif etype == "assistant":
+            msg = entry.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                parts = [
+                    str(b.get("text") or "").strip()
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip()
+                ]
+                if parts:
+                    return "\n".join(parts)
+    return ""
 
 
 def suggest(message: str, get: qr.Getter = local_config.get,

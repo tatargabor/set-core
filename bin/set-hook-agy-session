@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""set-hook-agy-session — Antigravity CLI (`agy`) lifecycle hook for set-core fleet.
+
+Wired in `~/.gemini/config/hooks.json` for `SessionStart`, `PreInvocation`,
+`PostToolUse`, and `Stop` (deliberately NOT `PreToolUse` with `*`, because
+`PreToolUse` requires an explicit permission `decision` — `{}` denies tool
+execution, while `"allow"` would bypass permission prompts; measured live
+2026-12-09).
+
+Does two things, and must NEVER fail or block an `agy` turn (always exits 0 and
+prints strict protojson on stdout):
+
+1. Writes an atomic per-PID session record under
+   `~/.local/share/set-core/agy-sessions/<pid>.json` (honouring `XDG_DATA_HOME`)
+   matching the shape `fleet/discovery.py` and `fleet/state.py` expect:
+   `pid`, `sessionId`, `transcriptPath`, `cwd`, `harness`, `status`
+   (`busy` / `waiting` / `idle`), `waitingFor`, `statusUpdatedAt`, `updatedAt`.
+2. On `SessionStart`, if `SET_FLEET_MANDATE` is set in the process environment,
+   renders the fleet mandate via `set_orch.fleet.mandate_delivery` and emits
+   `{"injectSteps": [{"systemMessage": {"systemMessage": ...}}]}` so mandates
+   reach `agy` sessions identically to Claude Code sessions.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+
+def _record_dir() -> Path:
+    root = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(root) / "set-core" / "agy-sessions"
+
+
+def _find_agy_pid(proc_root: str = "/proc", max_depth: int = 24) -> Optional[int]:
+    override = os.environ.get("SET_AGY_HOOK_PID")
+    if override and override.isdigit():
+        return int(override)
+    pid = os.getppid()
+    best: Optional[int] = None
+    for _ in range(max_depth):
+        if pid <= 1:
+            break
+        try:
+            comm = Path(proc_root, str(pid), "comm").read_text(errors="replace").strip()
+        except OSError:
+            break
+        if comm == "agy":
+            best = pid
+        try:
+            stat_text = Path(proc_root, str(pid), "stat").read_text(errors="replace")
+            after_comm = stat_text.rsplit(")", 1)[1].split()
+            ppid = int(after_comm[1])
+        except (OSError, IndexError, ValueError):
+            break
+        if ppid == pid:
+            break
+        pid = ppid
+    return best
+
+
+def _derive_status(payload: Dict[str, Any]) -> tuple[str, Optional[str]]:
+    event = str(payload.get("hookEventName") or "")
+    if event == "PreToolUse":
+        tool_call = payload.get("toolCall")
+        name = tool_call.get("name") if isinstance(tool_call, dict) else None
+        if name == "ask_question":
+            return "waiting", "ask_question"
+        return "busy", None
+    if event in ("PreInvocation", "PostToolUse", "PostInvocation"):
+        return "busy", None
+    return "idle", None
+
+
+def _write_record(record_dir: Path, pid: int, record: Dict[str, Any]) -> None:
+    record_dir.mkdir(parents=True, exist_ok=True)
+    target = record_dir / f"{pid}.json"
+    fd, tmp = tempfile.mkstemp(dir=str(record_dir), prefix=f".{pid}-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _mandate_context() -> Optional[str]:
+    mandate_id = os.environ.get("SET_FLEET_MANDATE")
+    if not mandate_id:
+        return None
+    try:
+        from set_orch.fleet import mandate as fleet_mandate
+        from set_orch.fleet import mandate_delivery
+
+        record = fleet_mandate.MandateStore().get(mandate_id)
+        if not record:
+            return None
+        return mandate_delivery.render_context(record)
+    except Exception:
+        return None
+
+
+def _is_oneshot_pid(pid: int, proc_root: str = "/proc") -> bool:
+    try:
+        raw = Path(proc_root, str(pid), "cmdline").read_bytes()
+    except OSError:
+        return False
+    argv = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+    return any(flag in argv[1:] for flag in ("-p", "--print", "--prompt"))
+
+
+def _compact_transcript(path: Optional[str]) -> Optional[str]:
+    if not path:
+        return None
+    p = Path(path)
+    if p.name == "transcript_full.jsonl":
+        compact = p.with_name("transcript.jsonl")
+        if compact.is_file():
+            return str(compact)
+    return path
+
+
+def _maybe_supersede_continuation(session_id: Optional[str]) -> None:
+    if not session_id:
+        return
+    try:
+        from set_orch.fleet import continuation
+        continuation.mark_superseded(session_id)
+    except Exception:
+        pass
+
+
+def _maybe_launch_agy_relay(
+    payload: Dict[str, Any],
+    *,
+    pid: Optional[int],
+    cwd: Optional[str],
+    proc_root: str = "/proc",
+) -> None:
+    if os.environ.get("SET_AUTO_ANSWER_WORKER") or os.environ.get("SET_WAIT_DETECT_CLASSIFIER"):
+        return
+    if str(payload.get("terminationReason") or "") not in ("", "NO_TOOL_CALL"):
+        return
+    if pid is not None and _is_oneshot_pid(pid, proc_root):
+        return
+    session_id = str(payload.get("conversationId") or "")
+    if not session_id:
+        return
+    try:
+        from set_orch.fleet import continuation as ct
+        from set_orch.fleet import question_relay as qr
+        from set_orch.fleet import relay_backfill as rb
+
+        state = qr.readiness()
+        if not (state["enabled"] and state["ready"]) or state["target"] != "command":
+            return
+        raw_cont = qr.local_config.get(ct.KEY_CONTINUE)
+        if raw_cont is not None and not qr._truthy(raw_cont):
+            return
+        label = os.environ.get("SET_FLEET_LABEL") or rb.fleet_label(session_id, rb.World())
+        if not label:
+            return
+        transcript = _compact_transcript(payload.get("transcriptPath"))
+        rb.launch_carrier({
+            "kind": rb.KIND_AGY_STOP,
+            "session_id": session_id,
+            "cwd": cwd or "",
+            "transcript": transcript or "",
+            "armed": time.time(),
+            "label": label,
+        })
+    except Exception:
+        pass
+
+
+def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, Any]:
+    if os.environ.get("SET_AUTO_ANSWER_WORKER") or os.environ.get("SET_WAIT_DETECT_CLASSIFIER"):
+        return {"decision": "allow"} if str(payload.get("hookEventName") or "") == "PreToolUse" else {}
+    event = str(payload.get("hookEventName") or "")
+    pid = _find_agy_pid(proc_root=proc_root)
+    cwd = payload.get("cwd") or None
+    if pid is not None:
+        now_ms = int(time.time() * 1000)
+        status, waiting_for = _derive_status(payload)
+        if not cwd:
+            try:
+                cwd = os.readlink(f"{proc_root}/{pid}/cwd")
+            except OSError:
+                cwd = None
+        record: Dict[str, Any] = {
+            "pid": pid,
+            "sessionId": payload.get("conversationId") or None,
+            "transcriptPath": payload.get("transcriptPath") or None,
+            "cwd": cwd,
+            "harness": "agy",
+            "status": status,
+            "statusUpdatedAt": now_ms,
+            "updatedAt": now_ms,
+        }
+        if waiting_for:
+            record["waitingFor"] = waiting_for
+        if os.environ.get("SET_FLEET_LABEL"):
+            record["name"] = os.environ["SET_FLEET_LABEL"]
+        try:
+            _write_record(_record_dir(), pid, record)
+        except OSError:
+            pass
+
+    if event == "PreInvocation":
+        if payload.get("invocationNum", 0) == 0:
+            _maybe_supersede_continuation(payload.get("conversationId"))
+    elif event == "PostToolUse":
+        if pid is not None and cwd:
+            try:
+                from set_orch.fleet import agy_ecosystem as eco
+                if eco.should_send_heartbeat(_record_dir(), pid):
+                    eco.run_sac_hook("heartbeat", session_id=payload.get("conversationId"), cwd=cwd)
+            except Exception:
+                pass
+    elif event == "Stop":
+        if cwd:
+            try:
+                from set_orch.fleet import agy_ecosystem as eco
+                eco.run_sac_hook("stop", session_id=payload.get("conversationId"), cwd=cwd)
+            except Exception:
+                pass
+        _maybe_launch_agy_relay(payload, pid=pid, cwd=cwd, proc_root=proc_root)
+
+    if event == "PreToolUse":
+        # Measured 2026-12-09: returning `{}` from PreToolUse denies the tool call.
+        # This hook is not wired on PreToolUse by default, but if scoped to a safe
+        # prompt tool (e.g. `ask_question`), return an explicit allow rather than
+        # silently denying.
+        return {"decision": "allow"}
+    if event == "SessionStart":
+        steps = []
+        try:
+            from set_orch.fleet import agy_ecosystem as eco
+            proj_ctx = eco.collect_claude_context(cwd)
+            if proj_ctx:
+                steps.append({"systemMessage": {"systemMessage": proj_ctx}})
+            sac_ctx = eco.run_sac_hook("session-start", session_id=payload.get("conversationId"), cwd=cwd)
+            if sac_ctx:
+                steps.append({"systemMessage": {"systemMessage": sac_ctx}})
+        except Exception:
+            pass
+        context = _mandate_context()
+        if context:
+            steps.append({"systemMessage": {"systemMessage": context}})
+        if steps:
+            return {"injectSteps": steps}
+    return {}
+
+
+def main() -> int:
+    try:
+        raw = sys.stdin.read().strip()
+        payload = json.loads(raw) if raw else {}
+        if not isinstance(payload, dict):
+            payload = {}
+    except Exception:
+        payload = {}
+
+    try:
+        result = handle(payload)
+    except Exception:
+        result = {}
+
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

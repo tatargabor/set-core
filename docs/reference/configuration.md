@@ -337,8 +337,44 @@ and set an explicit `Environment=PATH=…`.
 
 **Launching.** Any declared provider can be chosen when starting an agent from the fleet
 surface — the owner service resolves it through the same resolver as everything else.
-`set-glm` and `set-gemini` are per-provider convenience launchers over the same resolver;
-for anything else the fleet's provider selection (or a project override) is the shipped path.
+`set-glm`, `set-gemini` and `set-agy` are per-provider convenience launchers over the same
+resolver; for anything else the fleet's provider selection (or a project override) is the
+shipped path.
+
+### Alternative harness: Antigravity CLI (`agy`)
+
+A provider declaration may optionally set `"harness": "agy"` (default `"claude"`) to launch
+Google's native Antigravity CLI (`agy`) instead of `claude` — using the operator's Google AI
+Ultra subscription directly with no translating gateway and no AI Studio API key:
+
+```json
+"agy": {
+  "harness": "agy",
+  "models": [
+    "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-high",
+    "gemini-4-hydrogen-high", "claude-opus-5-5-high", "claude-sonnet-5-5-high"
+  ],
+  "requires_credential": false,
+  "credential": null,
+  "default_model": "gemini-4-neon-high",
+  "env": {},
+  "args": []
+}
+```
+
+For fleet session binding, mandate delivery, `.claude/` ecosystem bridging, and
+`sac` bus integration, wire `set-hook-agy-session` in `~/.gemini/config/hooks.json`
+on `SessionStart`, `PreInvocation`, `PostToolUse`, and `Stop` (do not wire
+`PreToolUse` with `*`, as `agy` requires an explicit permission decision on
+`PreToolUse`). Session records are written atomically to
+`~/.local/share/set-core/agy-sessions/<pid>.json`. Shared global MCP servers
+(`set-core` via `set-mcp-server`, `agent-comm`, `devauth`) live in
+`~/.gemini/config/mcp_config.json`; shared skills (`~/.claude/skills`,
+`aiplus-devkit`, and workspace `.claude/skills`) live in
+`~/.gemini/config/skills.json`; global rules symlink `~/.gemini/config/AGENTS.md`
+to `~/.claude/CLAUDE.md`. Verify the live path with `set-agy --check`. If the
+running `set-agent-owner` predates `harness-selection`, the fleet API refuses
+`agy` starts with HTTP 503 until you run `set-fleet-owner-restart`.
 
 **The Gemini gateway (concrete recipe).** Google serves its models over its own protocols
 only — an Anthropic-protocol route does not exist (`/v1beta/messages`: 404), and the OAuth

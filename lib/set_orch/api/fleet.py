@@ -519,6 +519,7 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
         # and the second is the one worth looking at.
         "sources_missing": agent.sources_missing,
         "kind": agent.kind,
+        "harness": getattr(agent, "harness", "claude"),
         "state": state.state,
         "tool": state.tool,
         "tool_elapsed_seconds": state.tool_elapsed,
@@ -1720,6 +1721,7 @@ def fleet_providers(project: Optional[str] = None) -> Dict[str, Any]:
         "providers": [
             {
                 "name": p.name,
+                "harness": p.harness,
                 "models": list(p.models),
                 "default_model": p.default_model,
                 "requires_credential": p.requires_credential,
@@ -1796,6 +1798,16 @@ def fleet_start_agent(body: StartAgentBody) -> Dict[str, Any]:
             detail="the agent owner service is older than this request and cannot carry a "
                    "mandate; restart it with set-fleet-owner-restart (it restores the held agents) "
                    "and try again")
+
+    # An owner predating harness-selection would silently launch `claude` with an `agy`
+    # model name rather than `agy`. Check before creating a mandate or asking the owner.
+    resolved_harness = _resolved_harness_for(provider=body.provider, model=body.model, project=project)
+    if resolved_harness != providers_config.HARNESS_CLAUDE and not _owner_supports_harness():
+        raise HTTPException(
+            status_code=503,
+            detail=f"the agent owner service is older than this request and cannot launch harness "
+                   f"{resolved_harness!r}; restart it with set-fleet-owner-restart (it restores "
+                   "the held agents) and try again")
 
     # EVERY framework start gets an id, goal or not: a mandate declared later
     # takes that id and is found by the agent's own session-start hook.
@@ -1925,6 +1937,19 @@ def fleet_tmux_view_start(pid: int, body: Optional[TmuxViewBody] = None) -> Dict
     return {"label": label, "pid": pid, "pane": pane.pane, "started": True}
 
 
+def _owner_has_feature(feature: str) -> bool:
+    """Whether the owner on the other end advertises `feature`."""
+    ask = getattr(OwnerClient(), "has_feature", None)
+    if not callable(ask):
+        return False
+    try:
+        return bool(ask(feature))
+    except OwnerUnavailable:
+        raise
+    except OwnerClientError:
+        return False
+
+
 def _owner_carries_mandates() -> bool:
     """Whether the owner on the other end understands the mandate parameter.
 
@@ -1932,15 +1957,29 @@ def _owner_carries_mandates() -> bool:
     start then goes out exactly as it always did. An owner that is DOWN is not that
     case and is raised, because the start is about to fail for the same reason.
     """
-    ask = getattr(OwnerClient(), "has_feature", None)
-    if not callable(ask):
-        return False
+    return _owner_has_feature("mandate")
+
+
+def _owner_supports_harness() -> bool:
+    """Whether the owner on the other end understands non-claude harnesses."""
+    return _owner_has_feature("harness-selection")
+
+
+def _resolved_harness_for(
+    *, provider: Optional[str], model: Optional[str], project: Optional[str],
+) -> str:
+    """The harness this start would resolve to, or `'claude'` when not resolvable here.
+
+    A provider configuration fault is left to the owner's own resolution path (so error
+    classification stays in one place); only a cleanly resolved non-claude harness triggers
+    the owner-capability guard.
+    """
+    if not (provider or model or project):
+        return providers_config.HARNESS_CLAUDE
     try:
-        return bool(ask("mandate"))
-    except OwnerUnavailable:
-        raise
-    except OwnerClientError:
-        return False
+        return providers_resolve(project=project, provider=provider, model=model).harness
+    except ProviderError:
+        return providers_config.HARNESS_CLAUDE
 
 
 def _closing_of(label: str, reason: str) -> Optional[Dict[str, Any]]:

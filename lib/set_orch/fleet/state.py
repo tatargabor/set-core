@@ -90,7 +90,21 @@ ASKING = "asking"
 #: every long-running command — a false positive on the busiest tool there is.
 #: A tool joins this set when its outstanding call means a person is being
 #: asked, never because its name sounds like it might be.
-QUESTION_TOOLS = frozenset({"AskUserQuestion", "ExitPlanMode"})
+QUESTION_TOOLS = frozenset({"AskUserQuestion", "ExitPlanMode", "ask_question"})
+
+#: Entry types written by the Antigravity CLI (`agy`) in `transcript.jsonl`.
+AGY_ENTRY_TYPES = frozenset({"USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"})
+AGY_ACTIVE_STATUSES = frozenset({"RUNNING", "PENDING", "WAITING"})
+_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_AGY_TASK_ID_RE = re.compile(r"task id:\s*([^\s\"']+)", re.IGNORECASE)
+_AGY_TASK_DONE_RE = re.compile(r'Task id\s+"([^"]+)"\s+(?:finished|was canceled|canceled)', re.IGNORECASE)
+
+
+def _agy_user_text(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    match = _AGY_USER_REQUEST_RE.search(raw)
+    return (match.group(1) if match else raw).strip()
 
 #: The hand-over an agent DECLARES at the end of a turn, in its own words.
 #:
@@ -455,7 +469,26 @@ def _last_text(lines: List[str], limit: int = EXCERPT_CHARS) -> tuple[Optional[s
             entry = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(entry, dict) or _replayed(entry):
+        if not isinstance(entry, dict):
+            continue
+        etype = entry.get("type")
+        if etype in AGY_ENTRY_TYPES:
+            if etype == "PLANNER_RESPONSE":
+                raw_text = entry.get("content")
+                if isinstance(raw_text, str):
+                    text = " ".join(raw_text.split())
+                    if text:
+                        if len(text) > limit:
+                            text = text[: limit - 1].rstrip() + "\u2026"
+                        return text, "agent"
+            elif etype == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
+                text = " ".join(_agy_user_text(entry.get("content")).split())
+                if text:
+                    if len(text) > limit:
+                        text = text[: limit - 1].rstrip() + "\u2026"
+                    return text, "user"
+            continue
+        if _replayed(entry):
             continue
         message = entry.get("message")
         if not isinstance(message, dict):
@@ -503,7 +536,24 @@ def _last_handover(lines: List[str]) -> Optional[str]:
             entry = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(entry, dict) or _replayed(entry):
+        if not isinstance(entry, dict):
+            continue
+        etype = entry.get("type")
+        if etype in AGY_ENTRY_TYPES:
+            if etype == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
+                if _agy_user_text(entry.get("content")) and not texts:
+                    return None
+                break
+            if etype == "GENERIC":
+                break
+            if etype == "PLANNER_RESPONSE":
+                if entry.get("tool_calls"):
+                    break
+                raw_text = entry.get("content")
+                if isinstance(raw_text, str) and raw_text.strip():
+                    texts.append(raw_text)
+            continue
+        if _replayed(entry):
             continue
         message = entry.get("message")
         if not isinstance(message, dict):
@@ -565,6 +615,12 @@ def _human_entry_epoch(line: str) -> Optional[float]:
         return None
     if not isinstance(entry, dict):
         return None
+    if entry.get("type") == "USER_INPUT":
+        if entry.get("source") != "USER_EXPLICIT":
+            return None
+        if not _agy_user_text(entry.get("content")):
+            return None
+        return _epoch(entry.get("created_at"))
     if entry.get("type") != "user" or entry.get("isSidechain"):
         return None
     # A tool result wears the user's clothes. It is the agent's own traffic.
@@ -752,6 +808,7 @@ def _outstanding_calls(lines: List[str]) -> tuple[Dict[str, dict], bool]:
     """
     opened: Dict[str, dict] = {}
     closed: Set[str] = set()
+    agy_task_to_key: Dict[str, str] = {}
     saw = False
 
     for line in lines:
@@ -765,6 +822,49 @@ def _outstanding_calls(lines: List[str]) -> tuple[Dict[str, dict], bool]:
         if not isinstance(entry, dict):
             continue
         saw = True
+        etype = entry.get("type")
+        if etype in AGY_ENTRY_TYPES:
+            step_key = f"agy:{entry.get('step_index', len(opened))}"
+            status = str(entry.get("status") or "").upper()
+            if etype == "SYSTEM_MESSAGE":
+                content = entry.get("content")
+                if isinstance(content, str):
+                    for match in _AGY_TASK_DONE_RE.finditer(content):
+                        key = agy_task_to_key.get(match.group(1))
+                        if key:
+                            closed.add(key)
+                continue
+            if etype == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
+                # A new human turn supersedes any historical open `agy` step.
+                for k in opened:
+                    if k.startswith("agy:"):
+                        closed.add(k)
+                continue
+            if etype == "PLANNER_RESPONSE" and status == "DONE" and not entry.get("tool_calls"):
+                # A completed final assistant reply means earlier backgrounded `GENERIC`
+                # steps from previous tool rounds (which `agy` never appends a second
+                # `DONE` line for) are no longer blocking the turn.
+                if isinstance(entry.get("content"), str) and entry["content"].strip():
+                    for k in opened:
+                        if k.startswith("agy:"):
+                            closed.add(k)
+                continue
+            if status in AGY_ACTIVE_STATUSES:
+                tool_name = None
+                calls = entry.get("tool_calls")
+                if isinstance(calls, list) and calls and isinstance(calls[0], dict):
+                    tool_name = calls[0].get("name")
+                opened[step_key] = {
+                    "name": tool_name or entry.get("tool_name") or etype.lower(),
+                    "timestamp": entry.get("created_at"),
+                }
+                if etype == "GENERIC" and isinstance(entry.get("content"), str):
+                    m = _AGY_TASK_ID_RE.search(entry["content"])
+                    if m:
+                        agy_task_to_key[m.group(1)] = step_key
+            elif step_key in opened:
+                closed.add(step_key)
+            continue
         if entry.get("isSidechain") or _replayed(entry):
             continue
         content = (entry.get("message") or {}).get("content")
@@ -865,7 +965,19 @@ def who_has_the_floor(session_log: Optional[str]) -> str:
             entry = json.loads(line)
         except (ValueError, TypeError):
             continue
-        if not isinstance(entry, dict) or _replayed(entry):
+        if not isinstance(entry, dict):
+            continue
+        etype = entry.get("type")
+        if etype in AGY_ENTRY_TYPES:
+            if etype == "USER_INPUT" or etype == "GENERIC":
+                floor = FLOOR_AGENT
+            elif etype == "PLANNER_RESPONSE":
+                if entry.get("tool_calls"):
+                    floor = FLOOR_AGENT
+                elif isinstance(entry.get("content"), str) and entry["content"].strip():
+                    floor = FLOOR_PERSON
+            continue
+        if _replayed(entry):
             continue
         if entry.get("isSidechain"):
             continue  # a subagent's turn is not the parent's floor
@@ -935,6 +1047,20 @@ def resumed_since(session_log: Optional[str], since: Optional[str]) -> str:
         except ValueError:
             continue
         if not isinstance(entry, dict) or entry.get("isSidechain"):
+            continue
+        if entry.get("type") in AGY_ENTRY_TYPES:
+            stamp = _epoch(entry.get("created_at"))
+            if stamp is None:
+                continue
+            if earliest is None or stamp < earliest:
+                earliest = stamp
+            if stamp <= point:
+                continue
+            if entry.get("type") == "PLANNER_RESPONSE":
+                if entry.get("tool_calls") or (
+                    isinstance(entry.get("content"), str) and entry["content"].strip()
+                ):
+                    return RESUMED
             continue
         stamp = _epoch(entry.get("timestamp"))
         if stamp is None:

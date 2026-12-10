@@ -152,6 +152,21 @@ MODEL_ALIASES: Dict[str, str] = {
 }
 
 
+#: Supported CLI harnesses a provider can launch on. `"claude"` is the default
+#: when omitted so every existing declaration stays valid without migration.
+HARNESS_CLAUDE = "claude"
+HARNESS_AGY = "agy"
+KNOWN_HARNESSES: Tuple[str, ...] = (HARNESS_CLAUDE, HARNESS_AGY)
+HARNESS_BINARIES: Dict[str, str] = {
+    HARNESS_CLAUDE: "claude",
+    HARNESS_AGY: "agy",
+}
+HARNESS_DEFAULT_ARGV: Dict[str, Tuple[str, ...]] = {
+    HARNESS_CLAUDE: ("claude", "--dangerously-skip-permissions"),
+    HARNESS_AGY: ("agy", "--dangerously-skip-permissions"),
+}
+
+
 @dataclass(frozen=True)
 class Provider:
     """One declared provider: how to reach it, and what it will answer to."""
@@ -185,6 +200,9 @@ class Provider:
     #: See `effective_model_ids` for the whole-block rule: a declared block
     #: replaces the default, it is never merged with it.
     model_ids: Optional[Dict[str, str]] = None
+    #: Which agent CLI runtime launches this provider (`"claude"` or `"agy"`).
+    #: Defaults to `"claude"` when omitted in providers.json.
+    harness: str = HARNESS_CLAUDE
 
     def is_usable(self) -> bool:
         """Whether an agent can actually be started on this provider right now."""
@@ -311,6 +329,13 @@ def _provider(name: str, raw: object, source: Path) -> Provider:
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         raise ConfigError(f"{where}: 'args' must be a list of strings")
 
+    harness = raw.get("harness", HARNESS_CLAUDE)
+    if not isinstance(harness, str) or harness not in KNOWN_HARNESSES:
+        raise ConfigError(
+            f"{where}: 'harness' is {harness!r}, which is not supported. "
+            f"Known harnesses: {', '.join(KNOWN_HARNESSES)}"
+        )
+
     # `model_aliases` is validated at LOAD time, against this provider's own
     # catalogue, because the alternative is silent. Setting the underlying
     # environment variable by hand accepts any string at all — measured: a
@@ -323,6 +348,11 @@ def _provider(name: str, raw: object, source: Path) -> Provider:
         isinstance(k, str) and isinstance(v, str) for k, v in aliases.items()
     ):
         raise ConfigError(f"{where}: 'model_aliases' must be an object of alias -> model name")
+    if aliases and harness != HARNESS_CLAUDE:
+        raise ConfigError(
+            f"{where}: 'model_aliases' is only supported for the {HARNESS_CLAUDE!r} harness "
+            f"(this provider declares harness {harness!r})"
+        )
     for alias, target in aliases.items():
         if alias not in MODEL_ALIASES:
             raise ConfigError(
@@ -375,6 +405,7 @@ def _provider(name: str, raw: object, source: Path) -> Provider:
         args=tuple(args),
         model_aliases={k: str(v) for k, v in aliases.items()},
         model_ids=None if raw_model_ids is None else {k: str(v) for k, v in raw_model_ids.items()},
+        harness=harness,
     )
 
 
