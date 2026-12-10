@@ -326,6 +326,8 @@ def test_discovery_finds_interactive_agy_and_skips_subcommands_and_oneshot(tmp_p
         102: ("agy", ["agy", "models"], work),
         103: ("agy", ["agy", "-p", "quick check"], work),
         104: ("claude", ["claude", "--dangerously-skip-permissions"], work),
+        105: ("agy", ["agy", "--model", "gemini-4-neon-high", "--input-format", "stream-json", "--output-format", "stream-json"], work),
+        106: ("agy", ["agy", "-p=quick"], work),
     })
 
     agy_records = tmp_path / "agy-sessions"

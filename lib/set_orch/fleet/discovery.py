@@ -63,7 +63,7 @@ AGY_SUBCOMMANDS = frozenset({
 #: Finding CB-8: the framework itself spawns these during every orchestration run, with
 #: the project as cwd — exactly what discovery enumerates — and each would otherwise get
 #: a tile, reported as waiting the moment it finished its last turn.
-NON_INTERACTIVE_FLAGS = ("-p", "--print", "--prompt")
+NON_INTERACTIVE_FLAGS = ("-p", "--print", "--prompt", "--input-format", "--output-format")
 
 
 def is_agent_comm(comm: Optional[str]) -> bool:
@@ -211,9 +211,12 @@ def _kind_of(argv: Sequence[str]) -> str:
     Split out so the fleet-wide walk can read every argument vector in one go on
     a platform where each read is a process spawn, without asking twice.
     """
-    for flag in NON_INTERACTIVE_FLAGS:
-        if flag in list(argv)[1:]:
+    for arg in list(argv)[1:]:
+        if arg in NON_INTERACTIVE_FLAGS:
             return "oneshot"
+        for flag in NON_INTERACTIVE_FLAGS:
+            if arg.startswith(f"{flag}="):
+                return "oneshot"
     return "interactive"
 
 
