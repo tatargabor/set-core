@@ -29,9 +29,11 @@ public repositories:
 | [aiplus-desktape](https://github.com/itlinekft/aiplus-desktape) | control desktop programs that have no API: an agent's clicks kept as a YAML tape, replayed and checked step by step with zero model tokens; the same tape runs as a test or a captioned video | developed in the fleet; its sessions appear on the fleet dashboard |
 | [aiplus-pilota](https://github.com/itlinekft/aiplus-pilota) | profiles that let Claude operate existing desktop programs through their own UI, driven by desktape | AI+ family; relation to set-core not measured |
 | [aiplus-plugins](https://github.com/itlinekft/aiplus-plugins) | the Claude plugin marketplace of the AI+ products | AI+ family; relation to set-core not measured |
-| [genoffice](https://github.com/itlinekft/genoffice) | an open-source AI office suite — document, spreadsheet, slide, PDF, Markdown and HTML editors with a built-in agent, plus a CLI and agent skill for creating real `.docx`/`.xlsx`/`.pptx` files locally | AI+ family; relation to set-core not measured |
-| [wordcraft](https://github.com/itlinekft/wordcraft) | an open-source, clean-room reimplementation of a word processor in pure Rust | AI+ family; relation to set-core not measured |
+| [aiplus-studio](https://github.com/itlinekft/aiplus-studio) | an open-source website and online marketing studio that your own Claude runs (Apache-2.0) | AI+ family; relation to set-core not measured |
+| [aiplus-harness](https://github.com/itlinekft/aiplus-harness) | an agent-readable AI coding harness playbook, ecosystem map, templates and starter skills for Claude Code teams (MIT) | AI+ family; relation to set-core not measured |
 | [aiplus-studio-meres](https://github.com/itlinekft/aiplus-studio-meres) | **temporary** — a measurement marketplace with an invented test plugin; its own description says it will be removed | AI+ family; listed here only, not in the README |
+
+Third-party apps that AI+ integrates, from ITLine's forks — not ITLine products: [genoffice](https://github.com/genspark-ai/genoffice) by Genspark (an AI office suite) and [wordcraft](https://github.com/storytold/wordcraft) by ArtCraft (a clean-room word processor in Rust).
 
 "Relation not measured" means only the one machine this page was written on was checked: these
 repositories have no set-core registration and no recorded sessions there. The fleet also runs on

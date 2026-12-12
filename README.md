@@ -92,8 +92,10 @@ Switching is always explicit — an absent configuration stops loudly. Details:
 | [aiplus-desktape](https://github.com/itlinekft/aiplus-desktape) | control desktop programs that have no API — an agent's clicks as a YAML tape, replayed and checked with zero model tokens |
 | [aiplus-pilota](https://github.com/itlinekft/aiplus-pilota) | profiles that let Claude operate existing desktop programs through their own UI, driven by desktape |
 | [aiplus-plugins](https://github.com/itlinekft/aiplus-plugins) | the Claude plugin marketplace of the AI+ products |
-| [genoffice](https://github.com/itlinekft/genoffice) | an open-source AI office suite with a built-in agent, plus a CLI and skill for real `.docx`/`.xlsx`/`.pptx` files |
-| [wordcraft](https://github.com/itlinekft/wordcraft) | an open-source, clean-room word processor in pure Rust |
+| [aiplus-studio](https://github.com/itlinekft/aiplus-studio) | an open-source website and online marketing studio that your own Claude runs (Apache-2.0) |
+| [aiplus-harness](https://github.com/itlinekft/aiplus-harness) | an agent-readable AI coding harness playbook, ecosystem map, templates and starter skills for Claude Code teams (MIT) |
+
+Third-party apps that AI+ integrates, from ITLine's forks — not ITLine products: [genoffice](https://github.com/genspark-ai/genoffice) by Genspark (an AI office suite) and [wordcraft](https://github.com/storytold/wordcraft) by ArtCraft (a clean-room word processor in Rust).
 
 How each one relates to set-core — measured, not assumed — is in
 [the repository family](docs/ecosystem.md).
