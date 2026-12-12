@@ -9,6 +9,9 @@ state across a context reset, and let them talk to each other.
 [![Platform: Linux & macOS (Apple Silicon)](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20(Apple%20Silicon)-lightgrey.svg)]()
 [![Website](https://img.shields.io/badge/Website-setcode.dev-22c55e)](https://setcode.dev)
 
+**Open source (MIT), free to download and use.** You bring your own coding-agent subscription.
+[ITLine](https://www.itline.hu/) helps set it up and customise it for your company, as a paid service.
+
 ---
 
 ## What it is
