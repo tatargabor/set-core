@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-382 — set-doctor's github/gh check reported an unreachable GitHub as "gh is not logged in"
+- **state:** fixed 2026-12-13 (this commit): on a failed `gh auth status` the check asks whether api.github.com answers at all; no answer (or gh timing out) is a `warn` "the token could not be validated", an answer with a failing token stays `fail`.
+- **reported:** 2026-12-13 by set-watchdog (finding `20b0b00eee4b3a6e`, doctor-delta on `github/gh`), dispatched to the set-core desk. Earlier the same finding opened and resolved by itself on 2026-12-08 (12:06 → 14:06, watchdog journal).
+- **measured:** at 16:31 the doctor said fail; minutes later `gh auth status` was rc 0 both in a shell and under `systemd-run --user` (the watchdog's environment), so the token was never invalid. `HTTPS_PROXY=http://127.0.0.1:9 gh auth status` → rc 1, "The token in keyring is invalid" — gh itself reports an outage as a bad token, and `check_github` passed that on as a logout.
+- **fail direction:** loud (false fail): it opened a watchdog finding and started a desk for a network blip. The fix moves only the no-answer case to `warn`; a reachable GitHub with a bad token still fails.
+- **fixed when:** `tests/unit/test_doctor_github.py` — `test_unreachable_github_is_a_warn_not_a_logout` fails on the pre-fix body (measured: 2 failed / 2 passed), passes with it (4 passed).
+
 ### B-380 — `set-fleet-ask` could not reach a desk whose new seat is not in the pair's project room
 - **state:** fixed 2026-12-08 (this commit): the send falls back to a room of two, as it did for `room` is required. Open on set-agent-comm's side: why the pair's room holds no member by that name.
 - **reported:** 2026-12-08 by a consumer's session over the bus: three asks refused.
