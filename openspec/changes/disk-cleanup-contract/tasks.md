@@ -11,4 +11,5 @@
 - [x] 2.1 This repository's manifest
 - [x] 2.2 Machine script lists and applies the declared groups (machine-local)
 - [x] 2.3 Docs: reference page and capability rows
-- [ ] 2.4 Batched requests to the cache-producing projects
+- [x] 2.4 Batched requests to the cache-producing projects
+- [ ] 2.5 A cache producer has adopted a manifest and `disk-clean` listed its group
