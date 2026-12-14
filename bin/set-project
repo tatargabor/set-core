@@ -716,6 +716,7 @@ Commands:
   unarchive <name>...     Undo archive for the named projects
   roles [<name>...]       Write the machine-local project role rule from
                           ~/.config/set-core/project-roles.yaml (--dry-run)
+  disk <scan|validate|init|apply>    The per-repository disk-cleanup contract (set-disk)
   migrate-rule-scope <name|path>...  Rename globs: to paths: in rules set-core shipped
                           and nobody edited (B-261; --dry-run). init runs it too
   default <name>          Set default project
@@ -1740,6 +1741,10 @@ case "$1" in
     roles)
         shift
         cmd_roles "$@"
+        ;;
+    disk)
+        shift
+        "$SET_TOOLS_ROOT/bin/set-disk" "$@"
         ;;
     migrate-rule-scope)
         shift

@@ -482,11 +482,25 @@ def check_project(ctx: Context, name: str, entry: dict, claude_projects, sac_by_
         out.append(start_load.check(name, path))
         from set_doctor import start_context
         out.append(start_context.check(name, path, home=ctx.home))
+        out += disk_manifest(name, path)
     if module_skip:
         out.append(Check("project", "kb", "skip", module_skip, module="set-kb"))
     else:
         out.append(kb_doctor(ctx, path, kb_command))
     return tag(out)
+
+
+def disk_manifest(name: str, path: str) -> list:
+    """A declared disk-cleanup manifest must load: a refused group is silently never cleaned.
+    No manifest, no record — declaring one is opt-in."""
+    from set_orch import disk_cleanup
+
+    spec = disk_cleanup.load(name, os.path.realpath(path))
+    groups, problems = spec["groups"], spec["problems"]
+    if problems:
+        return [Check("project", "disk", "warn", f"{len(problems)} manifest problem(s): {problems[0]}",
+                      sh(f"set-disk validate {path}"))]
+    return [Check("project", "disk", "ok", f"{len(groups)} cleanup group(s) declared")] if groups else []
 
 
 def role_rule(ctx: Context, name: str, path: str) -> Check:

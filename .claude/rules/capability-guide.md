@@ -24,6 +24,7 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 - deploy set-core into a project → `set-project init` (`--dry-run` first)
 - write the project role rules → `set-project roles`
 - hide a project nobody develops → `set-project archive <name>`
+- declare what of a repository's caches and run folders may be cleaned → `set-disk scan` / `set-disk validate` / `set-disk init`
 - tell every session which of this machine's tools to use → `~/.config/set-core/capabilities.yaml`,
   then `set-project roles`; `set-recall candidates` / `accept` / `audit`
 - bound the desks the fleet starts by itself → `set-config set fleet_desk_autostart bounded` is the
@@ -38,6 +39,8 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
   (GLM reads, never writes or judges; exit 3 or 4: read it yourself or use `sonnet`); jobs that can
   wait: `set-glm-night`
 - have GLM read every new commit and collect findings → `set-glm-review` (a finder, never a judge)
+- a session or one call on a Gemini model → `set-gemini`; on Antigravity CLI → `set-agy` (its fleet hooks:
+  `set-hook-agy-session`)
 - what would a push publish → `set-leakscan` (`--staged`, `--tree`)
 
 ## Questions, relay, auto-answer
