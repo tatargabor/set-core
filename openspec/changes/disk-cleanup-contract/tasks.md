@@ -12,4 +12,4 @@
 - [x] 2.2 Machine script lists and applies the declared groups (machine-local)
 - [x] 2.3 Docs: reference page and capability rows
 - [x] 2.4 Batched requests to the cache-producing projects
-- [ ] 2.5 A cache producer has adopted a manifest and `disk-clean` listed its group
+- [x] 2.5 A cache producer adopted a manifest: `set-disk scan` listed its group, no problem, no error (2026-12-14)
