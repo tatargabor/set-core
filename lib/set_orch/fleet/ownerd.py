@@ -340,6 +340,8 @@ class OwnerDaemon:
             return
         try:
             data = self.owner.read(label)
+        except BlockingIOError:
+            return                   # spurious wake-up on a non-blocking master
         except OwnerError as exc:
             # A refusal is NOT an end-of-file, and reporting it as one is what
             # made a rename look like a terminal that had finished.
@@ -882,8 +884,62 @@ class OwnerDaemon:
     async def _do_write(self, params: Dict[str, Any]) -> Dict[str, Any]:
         import base64
         data = base64.b64decode(params["data_b64"])
-        written = self.owner.write(params["label"], data)
-        return {"written": written}
+        return {"written": self._queue_write(params["label"], data)}
+
+    #: Most unwritten input held per terminal. A paste beyond this is refused
+    #: rather than buffered without bound while the agent is not reading.
+    PENDING_INPUT_MAX = 4 * 1024 * 1024
+
+    def _queue_write(self, label: str, data: bytes) -> int:
+        """Accept input without ever blocking the loop; flush as the pty drains.
+
+        Order is kept: once anything is pending for a label, new data queues
+        behind it. Raises OwnerError for an unknown label or a full queue.
+        """
+        pending = self.__dict__.setdefault("_pending_in", {})
+        buf = pending.get(label)
+        if buf is None:
+            n = self.owner.write(label, data)       # raises OwnerError if unknown
+            if n >= len(data):
+                return len(data)
+            buf = pending[label] = bytearray()
+            buf.extend(data[n:])
+        else:
+            if len(buf) + len(data) > self.PENDING_INPUT_MAX:
+                raise OwnerError(f"input queue for {label} is full; paste refused")
+            buf.extend(data)
+        if len(buf) > self.PENDING_INPUT_MAX:
+            del pending[label]
+            raise OwnerError(f"input queue for {label} is full; paste refused")
+        agent = self.owner._agents.get(label)
+        if agent is not None:
+            try:
+                asyncio.get_running_loop().add_writer(
+                    agent.master_fd, self._flush_input, agent.master_fd)
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("fleet owner: cannot queue input for %s: %s", label, exc)
+        return len(data)
+
+    def _flush_input(self, fd: int) -> None:
+        label = self.owner.label_for_fd(fd)
+        pending = self.__dict__.setdefault("_pending_in", {})
+        loop = asyncio.get_running_loop()
+        buf = pending.get(label) if label else None
+        if not buf:
+            if label:
+                pending.pop(label, None)
+            loop.remove_writer(fd)
+            return
+        try:
+            n = self.owner.write(label, bytes(buf[:4096]))
+        except OwnerError:
+            pending.pop(label, None)
+            loop.remove_writer(fd)
+            return
+        del buf[:n]
+        if not buf:
+            pending.pop(label, None)
+            loop.remove_writer(fd)
 
     async def _do_resize(self, params: Dict[str, Any]) -> Dict[str, Any]:
         self.owner.resize(params["label"], int(params["rows"]), int(params["cols"]))

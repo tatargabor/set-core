@@ -1073,3 +1073,59 @@ def test_the_tail_answer_cuts_at_the_same_boundary_as_the_ring(sock_dir):
     assert not data.startswith(b"55;1H")
     assert data.startswith(b"\x1b[55;1H")
     assert answer["truncated"] is True
+
+
+def test_a_paste_into_a_pty_nobody_reads_does_not_block_the_loop(sock_dir):
+    """2026-12-15 fleet freeze: a blocking os.write on the loop deadlocked ownerd.
+
+    A real pty whose slave side never reads: the input queue fills after a few
+    KiB. The write must return at once, the loop must keep ticking, and the
+    bytes must arrive in order once the slave drains.
+    """
+    import fcntl
+    import os
+    import pty
+    import time
+    import types
+
+    from set_orch.fleet.owner import AgentOwner as Owner
+
+    master, slave = pty.openpty()
+    import tty
+    tty.setraw(slave)            # canonical mode would hold bytes back until a newline
+    fcntl.fcntl(master, fcntl.F_SETFL, fcntl.fcntl(master, fcntl.F_GETFL) | os.O_NONBLOCK)
+    owner = Owner.__new__(Owner)
+    owner._agents = {"a": types.SimpleNamespace(label="a", master_fd=master)}
+    owner.label_for_fd = lambda fd: "a" if fd == master else None
+    daemon = _daemon(sock_dir)
+    daemon.owner = owner
+    payload = b"x" * 200_000
+    received = bytearray()
+
+    async def scenario():
+        started = time.monotonic()
+        n = daemon._queue_write("a", payload)
+        returned = time.monotonic() - started
+        ticks = 0
+        end = time.monotonic() + 1.0
+        # The slave reads slowly, as an agent mid-output would.
+        os.set_blocking(slave, False)
+        while time.monotonic() < end and len(received) < len(payload):
+            await asyncio.sleep(0.01)
+            ticks += 1
+            try:
+                received.extend(os.read(slave, 1024))
+            except BlockingIOError:
+                pass
+        return n, returned, ticks
+
+    try:
+        n, returned, ticks = _run(scenario())
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert n == len(payload)
+    assert returned < 0.5, "the write blocked the loop"
+    assert ticks > 5, "the loop did not keep running"
+    assert len(received) > 0
+    assert bytes(received) == payload[: len(received)], "input order was not kept"
