@@ -6,18 +6,17 @@
  * per question: who asks, the question with its line breaks, the options as controls, and
  * the decider's verdict with its reason.
  *
- * Per question, three things the owner asked for the same evening:
- *  - an option pick;
- *  - a note written BESIDE the pick („a választás mellé … de csak felülírni tudom") — sent as
- *    "<option> — <note>", or alone as an own answer;
+ * Per question, three things the owner asked for:
+ *  - one or several option picks — clicking toggles selection without sending (2026-12-20);
+ *  - a custom note written BESIDE the picks („a választás mellé … de csak felülírni tudom") —
+ *    sent as "<pick(s)> — <note>", or alone as an own answer;
  *  - "teach" with an optional condition, on any question of the call, not only on a
  *    single-question one („itt első kérdésre akarnék teach-et", „teach is a táblázatos
  *    formátumban kellene nem külön képernyő").
- * A single-question call is sent by the option click itself (type the note and tick teach
- * first) — UNLESS the question is multi-select (B-273): then the clicks only select, and the
- * send button posts every picked label together. A several-question call is sent by "send all"
- * once every question has an answer. Both go
- * through `…/answer`, which delivers the operator's answers and commits the ticked rules.
+ * Every question call (next step or AskUserQuestion, single or multi) is sent only when the
+ * operator clicks Send (or presses Enter in the note field on a single-question call); only
+ * permission prompts (Allow / Deny) remain one-click. Both go through `…/answer`, which
+ * delivers the operator's answers and commits the ticked rules.
  *
  * The question text lives only in the decider's record (the relay record holds none, by
  * design), so the board reads each call's detail on the panel's own cadence.
@@ -29,7 +28,7 @@ import FleetCitation from './FleetCitation'
 import { age } from '../lib/fleetAge'
 import { agentName, kindLabel } from '../lib/fleetAutoAnswer'
 import {
-  answerable, boardChoices, byPrecedence, citationLabel, composeAnswer, composeMulti, keptRules, oneClick, parseRules, rememberNote,
+  answerable, boardChoices, byPrecedence, citationLabel, composeMulti, keptRules, parseRules, rememberNote,
   PERMISSION_ANSWERS, permissionButtons, projectFileOf, readyToSend, rememberDisabled, rememberRefusal, rowStatus,
   ruleText, rulesDerived, rulesReadOnly, taughtLine, verdictSentence, type RowStatus, type TaughtResult,
 } from '../lib/fleetRelayBoard'
@@ -75,8 +74,7 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
   onAnswered: () => void
 }) {
   const [details, setDetails] = useState<Record<string, RelayDetail | string>>({})
-  const [picks, setPicks] = useState<PerQ<string>>({})
-  const [multiPicks, setMultiPicks] = useState<PerQ<string[]>>({})
+  const [picks, setPicks] = useState<PerQ<string[]>>({})
   const [notes, setNotes] = useState<PerQ<string>>({})
   const [teach, setTeach] = useState<PerQ<boolean>>({})
   const [when, setWhen] = useState<PerQ<string>>({})
@@ -267,10 +265,9 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
           )
           const status = rowStatus(w, d, !!done?.ok, decideBound)
           const tone = TONE[status.tone]
-          const single = !!d && oneClick(d)
-          const composed = qs.map((qq, i) => qq.multi
-            ? composeMulti(multiPicks[id]?.[i], boardChoices(qq).map(c => c.value), notes[id]?.[i])
-            : composeAnswer(picks[id]?.[i], notes[id]?.[i]))
+          const composed = qs.map((qq, i) =>
+            composeMulti(picks[id]?.[i], boardChoices(qq).map(c => c.value), notes[id]?.[i]))
+          const canSend = sending !== id && readyToSend(composed, qs.length)
           const agentCell = (
             <td rowSpan={Math.max(1, qs.length)} className={`border-l-4 ${tone.edge} py-2 pl-2 pr-2 align-top`}
                 data-fleet-relay-board-agent={w.session_id}>
@@ -321,18 +318,18 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
             const q = { ...q0, references: byPrecedence(q0.references) }
             const choices = boardChoices(q)
             const verdict = verdictSentence(q, d.decider?.seconds_left ?? null)
-            const multiQ = q.multi === true
-            const pick = picks[id]?.[i]
-            const mSel = multiQ ? multiPicks[id]?.[i] ?? [] : []
+            const selected = picks[id]?.[i] ?? []
             const note = notes[id]?.[i] ?? ''
             const teachOn = !!teach[id]?.[i]
             const last = i === qs.length - 1
-            const choose = (value: string) => {
-              if (single) send(id, [composeAnswer(value, note)], d)
-              else if (multiQ) setIn(setMultiPicks, id, i,
-                mSel.includes(value) ? mSel.filter(v => v !== value) : [...mSel, value])
-              else setIn(setPicks, id, i, pick === value ? '' : value)
+            const toggleChoice = (value: string) => {
+              setIn(setPicks, id, i,
+                selected.includes(value) ? selected.filter(v => v !== value) : [...selected, value])
             }
+            const summary = [
+              selected.length > 0 ? `${selected.length} selected` : '',
+              note.trim() ? (selected.length > 0 ? '+ note' : 'custom answer') : '',
+            ].filter(Boolean).join(' ')
             return (
               <tr key={`${w.session_id}-${i}`} className={`${last ? 'border-b border-surface-line/60' : ''} ${tone.row}`}
                   data-fleet-relay-row={i === 0 ? w.session_id : undefined} data-fleet-relay-board-question={q.key ?? i}>
@@ -346,21 +343,19 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
                       {choices.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">
                           {choices.map(c => {
-                            const sel = multiQ ? mSel.includes(c.value) : pick === c.value
+                            const sel = selected.includes(c.value)
                             return (
                             <button key={c.value} type="button" disabled={sending === id}
-                                    onClick={() => choose(c.value)} aria-pressed={multiQ ? sel : undefined}
+                                    onClick={() => toggleChoice(c.value)} aria-pressed={sel}
                                     className={`rounded border px-2 py-0.5 text-left ${
                                       sel ? 'border-amber-400 bg-amber-400/15 text-amber-200'
                                         : c.proposed ? 'border-sky-400/70 text-sky-200 hover:bg-sky-400/10'
                                           : 'border-surface-line text-fg-strong hover:bg-surface-panel'}`}
-                                    title={single
-                                      ? `Answer with «${composeAnswer(c.value, note)}» now${teachOn ? ', and teach it' : ''} — the agent gets it at once`
-                                      : multiQ
-                                        ? 'Select — you can pick several; Send posts them together'
-                                        : 'Pick this answer (click again to unpick)'}
+                                    title={sel
+                                      ? 'Selected — click again to unselect'
+                                      : 'Select — you can pick several, add a custom note, then send'}
                                     data-fleet-relay-board-choice={c.proposed ? 'proposed' : 'option'}>
-                              {c.label}{c.proposed && <span className="ml-1 text-xs text-sky-300/80">· proposed</span>}
+                              {sel && <span aria-hidden className="mr-1">✓</span>}{c.label}{c.proposed && <span className="ml-1 text-xs text-sky-300/80">· proposed</span>}
                             </button>
                             )
                           })}
@@ -369,13 +364,11 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
                       <input type="text" value={note}
                              onChange={e => setIn(setNotes, id, i, e.target.value)}
                              onKeyDown={e => {
-                               if (e.key === 'Enter' && single && composeAnswer(pick, note)) send(id, [composeAnswer(pick, note)], d)
+                               if (e.key === 'Enter' && qs.length === 1 && canSend) send(id, composed, d)
                              }}
-                             placeholder={single
-                               ? 'a note sent with the option you click — or your own answer, Enter sends'
-                               : multiQ
-                                 ? 'a note beside your picks — or your own answer'
-                                 : 'a note beside your pick — or your own answer'}
+                             placeholder={qs.length === 1
+                               ? 'custom note or own answer (Enter sends)'
+                               : 'custom note or own answer'}
                              className="w-full rounded border border-surface-line bg-surface-panel px-2 py-1 text-fg-strong placeholder:text-fg-ghost"
                              data-fleet-relay-board-text={i + 1} />
                       {d.teach.allowed && (
@@ -394,16 +387,25 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
                           )}
                         </div>
                       )}
-                      {!single && last && (
-                        <button type="button" disabled={sending === id || !readyToSend(composed, qs.length)}
-                                onClick={() => send(id, composed, d)}
-                                className="rounded border border-amber-400/60 px-2 py-0.5 text-amber-300 hover:bg-amber-400/10 disabled:opacity-40"
-                                title={qs.length === 1
-                                  ? 'Send the selected choices — a click alone never answers a multi question'
-                                  : undefined}
-                                data-fleet-relay-board-send={id}>
-                          {qs.length === 1 ? 'send' : `send all ${qs.length} answers`}
-                        </button>
+                      {last && (
+                        <div className="flex items-center gap-2">
+                          <button type="button" disabled={!canSend}
+                                  onClick={() => send(id, composed, d)}
+                                  className={`rounded border px-2.5 py-0.5 font-medium disabled:opacity-40 ${
+                                    canSend
+                                      ? 'border-amber-400 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
+                                      : 'border-amber-400/60 text-amber-300'
+                                  }`}
+                                  title={qs.length === 1
+                                    ? 'Send the selected option(s) and/or your custom answer'
+                                    : undefined}
+                                  data-fleet-relay-board-send={id}>
+                            {qs.length === 1 ? 'send' : `send all ${qs.length} answers`}
+                          </button>
+                          {qs.length === 1 && summary && (
+                            <span className="text-xs text-fg-muted" data-fleet-relay-board-selection-summary>{summary}</span>
+                          )}
+                        </div>
                       )}
                     </div>
                   ) : last && permBlock ? permBlock : last && done ? null : (

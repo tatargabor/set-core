@@ -43,8 +43,9 @@ describe('fleet-relay-board', () => {
     expect(boardChoices(q({ choice: null })).some(x => x.proposed)).toBe(false)
   })
 
-  it('one click answers a single-question call only', () => {
-    expect(oneClick(detail([q()]))).toBe(true)
+  it('no question row on the board sends on one click', () => {
+    expect(oneClick(detail([q()]))).toBe(false)
+    expect(oneClick(detail([q()], { kind: 'continuation' }))).toBe(false)
     expect(oneClick(detail([q(), q({ key: 'Q2' })]))).toBe(false)
     expect(oneClick(detail([q()], { kind: 'permission' }))).toBe(false)
     expect(oneClick(detail([q()], { release_requested: true }))).toBe(false)
@@ -175,15 +176,12 @@ describe('fleet-relay-board row status', () => {
   })
 })
 
-describe('fleet-relay-board: a multi-select question is collected, not sent by the first pick (B-273)', () => {
-  it('a multi question is never one-click, a single-choice one still is', () => {
+describe('fleet-relay-board: every question collects picks and custom note before Send', () => {
+  it('neither multi nor non-multi questions send on one click', () => {
     expect(oneClick(detail([q({ multi: true })]))).toBe(false)
-    expect(oneClick(detail([q()]))).toBe(true)
+    expect(oneClick(detail([q()]))).toBe(false)
+    expect(oneClick(detail([q({ multi: false })]))).toBe(false)
     expect(oneClick(detail([q({ multi: true }), q({ key: 'Q2', multi: true })]))).toBe(false)
-  })
-
-  it('an absent or false multi flag reads as single-choice', () => {
-    expect(oneClick(detail([q({ multi: false })]))).toBe(true)
   })
 
   it('the multi answer joins every pick in option order, comma-separated, with the note after', () => {
@@ -195,11 +193,18 @@ describe('fleet-relay-board: a multi-select question is collected, not sent by t
     expect(composeMulti(undefined, order, undefined)).toBe('')
   })
 
+  it('continuation picks keep → for a single pick, and strip → when combining several', () => {
+    const order = ['→ Keep going', '→ Approve CRM', '→ Update status']
+    expect(composeMulti(['→ Keep going'], order, '')).toBe('→ Keep going')
+    expect(composeMulti(['→ Update status', '→ Approve CRM'], order, 'Robi email: r@example.com'))
+      .toBe('Approve CRM, Update status — Robi email: r@example.com')
+  })
+
   it('a pick outside the option order still travels, after the ordered ones', () => {
     expect(composeMulti(['Do B instead', 'Alpha'], ['Alpha', 'Beta'], undefined)).toBe('Alpha, Do B instead')
   })
 
-  it('a one-question multi call is ready only with a pick or a note', () => {
+  it('a one-question call is ready only with a pick or a note', () => {
     expect(readyToSend([composeMulti([], ['A'], '')], 1)).toBe(false)
     expect(readyToSend([composeMulti(['A'], ['A'], '')], 1)).toBe(true)
     expect(readyToSend([composeMulti([], ['A'], 'note')], 1)).toBe(true)

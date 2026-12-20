@@ -4,8 +4,9 @@
  * Asked for by the owner (2026-11-26), from a screenshot of four truncated relay rows:
  * „vszeg egyből kellene mutatni egy nagy ablakban táblázatban hogy ne kelljen kattintani
  * tudjak dönteni és jól olvasható legyen". So the panel shows each waiting question in full,
- * its options as controls, and the decider's reason, and one click answers. Kept pure so the
- * choice list and the one-click rule are tested without a screen.
+ * its options as toggleable controls, and the decider's reason; the operator can pick one or
+ * more options, add a custom note, and submit with Send (or Enter on a single-question call).
+ * Kept pure so the choice list and answer composition are tested without a screen.
  */
 
 import type { WaitingQuestion } from './fleetRelay'
@@ -38,10 +39,15 @@ export function boardChoices(q: DetailQuestion): BoardChoice[] {
   return out
 }
 
-/** Whether a choice on this call answers the agent at once. A multi question never does (B-273). */
-export function oneClick(d: RelayDetail): boolean {
-  const qs = d.decider?.questions ?? []
-  return d.kind !== 'permission' && !d.release_requested && qs.length === 1 && qs[0].multi !== true
+/**
+ * Whether a choice click on this call answers the agent at once.
+ * Always false on the relay board (owner, 2026-12-20): every question row collects zero, one,
+ * or several option picks alongside an optional custom note, and sends only on explicit Send
+ * (or Enter in the note field for a single-question call). Permission prompts use their own
+ * Allow / Deny controls (`permissionButtons`).
+ */
+export function oneClick(_d: RelayDetail): boolean {
+  return false
 }
 
 /** The two fixed answers of a permission prompt — the hook allows only the literal first one. */
@@ -206,16 +212,22 @@ export function composeAnswer(pick: string | undefined, note: string | undefined
 }
 
 /**
- * The answer a multi question sends (B-273): every picked option, in the question's own option
- * order, comma-joined — the multi-select answer shape the agent's own terminal submits — with a
- * written note travelling after the picks as it does beside a single pick.
+ * The answer a question sends from zero, one, or several selected options plus an optional
+ * custom note: every picked option, in the question's own option order, comma-joined — with
+ * a written note travelling after the picks (`<picks> — <note>`), or the note alone when no
+ * option is picked.
+ *
+ * A single continuation option keeps its raw `→ ` prefix so downstream matching stays exact;
+ * when several `→ `-prefixed suggestions are combined, the leading mark is stripped from each
+ * so the joined instruction reads cleanly without stray arrows in the middle.
  */
 export function composeMulti(picked: readonly string[] | undefined, order: readonly string[], note: string | undefined): string {
   const set = new Set((picked ?? []).map(p => p.trim()).filter(Boolean))
   const picks = order.filter(o => set.has(o.trim()) || set.has(o))
   if (set.size > picks.length) picks.push(...[...set].filter(p => !picks.includes(p)))
+  const cleanPicks = picks.length > 1 ? picks.map(p => (MARK.test(p) ? strip(p) : p)) : picks
   const n = (note ?? '').trim()
-  const joined = picks.join(', ')
+  const joined = cleanPicks.join(', ')
   if (joined && n) return `${joined} — ${n}`
   return joined || n
 }
