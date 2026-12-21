@@ -389,6 +389,11 @@ class AgentOwner:
                 os._exit(127)
 
         self._set_window(master_fd, rows, cols)
+        # Non-blocking master: a write into a full pty input queue must return
+        # at once instead of freezing the asyncio loop that also drains this
+        # agent's output (2026-12-15 fleet freeze: paste vs. blocked output).
+        fcntl.fcntl(master_fd, fcntl.F_SETFL,
+                    fcntl.fcntl(master_fd, fcntl.F_GETFL) | os.O_NONBLOCK)
 
         # The guarantee this whole module rests on. Refuse rather than warn: an
         # agent inside the dashboard's own lifetime would give the surface a
@@ -597,6 +602,9 @@ class AgentOwner:
     def write(self, label: str, data: bytes) -> int:
         """Send keystrokes to an agent this owner started.
 
+        Never blocks: returns how many bytes the pty accepted now, possibly 0
+        or fewer than `len(data)`. The caller owns the rest.
+
         Task 5.2: a write into a terminal the framework does not own is refused.
         The check is ownership of the *handle*, not a claim about the session —
         this owner can only write to a master it is holding, so the refusal is
@@ -610,6 +618,8 @@ class AgentOwner:
             )
         try:
             return os.write(agent.master_fd, data)
+        except BlockingIOError:
+            return 0                 # pty input full: the caller queues the rest
         except OSError as exc:
             if exc.errno in (errno.EIO, errno.EBADF):
                 logger.warning("fleet owner: terminal for %s is gone (%s)", label, exc.errno)

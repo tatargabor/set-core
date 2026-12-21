@@ -75,6 +75,7 @@ test-results/
 # was refused, which is the polite version of the failure; the quiet version is a
 # project that reads as unadopted for everybody else.
 !/set/work-cycle.yaml
+!/set/disk-cleanup.yaml
 
 # Benchmark temp data
 benchmark/synthetic/.set-core/

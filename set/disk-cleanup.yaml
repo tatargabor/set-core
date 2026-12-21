@@ -1,0 +1,19 @@
+# Disk-cleanup contract (set-disk). Declares what MAY be cleaned; set-core deletes, with guards.
+# Docs: set-core docs/reference/disk-cleanup.md — check with `set-disk validate`.
+version: 1
+groups:
+  - id: playwright-output
+    title: dashboard Playwright traces and reports
+    tier: auto
+    paths: ["web/test-results/*", "web/playwright-report"]
+    older_than_days: 7
+    rebuild: "the next Playwright run writes them again"
+#  - id: e2e-runs
+#    title: end-to-end run folders
+#    tier: ask                  # auto (rebuilt by a command) | ask (the owner decides) | look (sized only)
+#    paths: ["test-results/*", "~/.cache/<project>-e2e/*"]
+#    older_than_days: 7         # required for auto and ask; measured over every file inside
+#    keep_newest: 3
+#    cited: true                # keep a folder whose name some repository mentions
+#    rebuild: ""                # required for auto
+keep: []

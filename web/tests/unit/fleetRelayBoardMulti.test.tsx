@@ -1,7 +1,8 @@
 /**
- * FleetRelayBoard with a multi-select question (B-273, change relay-board-multi-select):
- * the option clicks select and never answer; the send control posts every picked label
- * together, comma-joined; a single-choice question still answers on the click itself.
+ * FleetRelayBoard selection and send behaviour:
+ * every question row (multi, single-choice, and continuation next-step) toggles option
+ * selections without sending on click, allows combining multiple selections with a custom
+ * note, and sends only on explicit Send (or Enter in the note input for a single-question call).
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -77,13 +78,14 @@ describe('FleetRelayBoard multi-select (B-273)', () => {
   it('a note written beside the picks travels after them', async () => {
     const view = await row()
     fireEvent.click(view.getByRole('button', { name: /Mindkettő/ }))
-    fireEvent.change(view.getByPlaceholderText(/picks/), { target: { value: 'délelőtt legyen' } })
+    fireEvent.change(view.getByPlaceholderText(/custom note or own answer/), { target: { value: 'délelőtt legyen' } })
+    expect(view.getByText('1 selected + note')).toBeTruthy()
     fireEvent.click(view.getByRole('button', { name: 'send' }))
     await waitFor(() => expect(posts.length).toBe(1))
     expect(posts[0].body).toEqual({ answers: ['Mindkettő — délelőtt legyen'], teach: [] })
   })
 
-  it('a single-choice question still answers on the click itself', async () => {
+  it('a non-multi question also collects multiple picks + custom note and sends only on Send or Enter', async () => {
     detailFor = detailBody
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       if (String(url).endsWith('/detail'))
@@ -93,10 +95,75 @@ describe('FleetRelayBoard multi-select (B-273)', () => {
     }))
     const view = await row()
     const a = view.getByRole('button', { name: /A jelenlegi/ }) as HTMLButtonElement
-    expect(a.getAttribute('aria-pressed')).toBe(null)
+    const old = view.getByRole('button', { name: /A régi/ }) as HTMLButtonElement
+    const input = view.getByPlaceholderText(/custom note or own answer/) as HTMLInputElement
+
+    expect(a.getAttribute('aria-pressed')).toBe('false')
     fireEvent.click(a)
+    expect(posts).toEqual([])
+    expect(a.getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(old)
+    expect(posts).toEqual([])
+    fireEvent.change(input, { target: { value: 'és a harmadikat is' } })
+    expect(view.getByText('2 selected + note')).toBeTruthy()
+    fireEvent.keyDown(input, { key: 'Enter' })
+
     await waitFor(() => expect(posts.length).toBe(1))
-    expect(posts[0].body).toEqual({ answers: ['A jelenlegi'], teach: [] })
+    expect(posts[0].body).toEqual({ answers: ['A jelenlegi, A régi — és a harmadikat is'], teach: [] })
+  })
+
+  it('a continuation (next step) lets the operator combine several suggestions and a custom note', async () => {
+    const contDetail = {
+      id: 'relay-abc12345-deadbeef', session_id: 'sess-1', project: 'proj', root: null, kind: 'continuation', questions: 1,
+      seconds: 42, release_requested: false, waits_for: 'answer',
+      decider: {
+        state: 'forwarded', method: 'fork', seconds_left: null,
+        questions: [{
+          key: 'Q1', question: 'Finished, waiting for the next instruction',
+          options: [
+            '→ Keep going toward the original goal',
+            '→ Engedélyezd az élő CRM frissítést',
+            '→ Állítsd az Arbor Talentet dormant státuszra',
+          ],
+          multi: false, outcome: 'no-decision', reason: '', choice: null, tier: null, confidence: null, note: '', references: [],
+        }],
+      },
+      teach: { allowed: true, reason: '', prefill: '' },
+    }
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/detail'))
+        return new Response(JSON.stringify(contDetail), { status: 200 })
+      posts.push({ url: String(url), body: JSON.parse(String(init?.body ?? '{}')) })
+      return new Response(JSON.stringify({ answered: true, count: 1, teach: null }), { status: 200 })
+    }))
+    const view = render(<FleetRelayBoard waiting={[waiting({ kind: 'continuation' })]} busy={false} decideBound={120}
+                                         onRelease={() => {}} onAnswered={() => {}} />)
+    await waitFor(() => expect(view.getByRole('button', { name: /Engedélyezd/ })).toBeTruthy())
+
+    fireEvent.click(view.getByRole('button', { name: /Engedélyezd/ }))
+    fireEvent.click(view.getByRole('button', { name: /Állítsd/ }))
+    expect(posts).toEqual([])
+    fireEvent.change(view.getByPlaceholderText(/custom note or own answer/), { target: { value: 'Robi: robi@example.com' } })
+    fireEvent.click(view.getByRole('button', { name: 'send' }))
+
+    await waitFor(() => expect(posts.length).toBe(1))
+    expect(posts[0].body).toEqual({
+      answers: ['Engedélyezd az élő CRM frissítést, Állítsd az Arbor Talentet dormant státuszra — Robi: robi@example.com'],
+      teach: [],
+    })
+  })
+
+  it('custom note alone enables Send and submits without selecting any option', async () => {
+    const view = await row()
+    const send = view.getByRole('button', { name: 'send' }) as HTMLButtonElement
+    const input = view.getByPlaceholderText(/custom note or own answer/) as HTMLInputElement
+    expect(send.disabled).toBe(true)
+    fireEvent.change(input, { target: { value: 'teljesen egyedi utasítás' } })
+    expect(send.disabled).toBe(false)
+    expect(view.getByText('custom answer')).toBeTruthy()
+    fireEvent.click(send)
+    await waitFor(() => expect(posts.length).toBe(1))
+    expect(posts[0].body).toEqual({ answers: ['teljesen egyedi utasítás'], teach: [] })
   })
 })
 

@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""set-disk — the per-repository disk-cleanup contract. See docs/reference/disk-cleanup.md.
+
+  set-disk scan [--project P] [--json]   what the registered projects' manifests select now
+  set-disk apply [--dry-run]             JSON {project, group, paths} on stdin
+  set-disk validate [dir]                check a repository's set/disk-cleanup.yaml
+  set-disk init [dir]                    write an empty set/disk-cleanup.yaml
+"""
+import argparse
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+
+from set_orch import disk_cleanup as dc  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="set-disk", description=__doc__.split("\n\n")[1],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("scan")
+    s.add_argument("--project")
+    s.add_argument("--json", action="store_true")
+    sub.add_parser("apply").add_argument("--dry-run", action="store_true")
+    for name in ("validate", "init"):
+        sub.add_parser(name).add_argument("dir", nargs="?", default=".")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.WARNING, format="set-disk: %(levelname)s %(message)s", stream=sys.stderr)
+
+    if args.cmd == "apply":
+        try:
+            req = json.load(sys.stdin)
+            project, group, paths = req["project"], req["group"], list(req["paths"])
+        except (ValueError, KeyError, TypeError):
+            print("set-disk apply: expected JSON {project, group, paths} on stdin", file=sys.stderr)
+            return 2
+        res = dc.apply(project, group, paths, args.dry_run)
+        print(json.dumps(res))
+        return 1 if res["error"] or res["failed"] else 0
+
+    if args.cmd == "scan":
+        data = dc.scan(args.project)
+        if args.json:
+            print(json.dumps(data))
+            return 0
+        for g in data["groups"]:
+            kept = ", ".join(f"{n} {k}" for k, n in g["kept"].items())
+            print(f"{g['tier']:<5}{g['kb'] / 1024:8.0f}M  {g['project']}/{g['group']} — {len(g['paths'])} × "
+                  f"{g['title']}" + (f" (kept {kept})" if kept else ""))
+        for m in data["problems"]:
+            print(f"PROBLEM {m}")
+        if data["error"]:
+            print(f"WARNING {data['error']}: apply will refuse")
+        if data["blind"]:
+            print(f"WARNING {data['blind']}: apply will refuse")
+        return 0
+
+    top = dc.run(["git", "-C", args.dir, "rev-parse", "--show-toplevel"])[1].strip()
+    repo = os.path.realpath(top or args.dir)
+    path = Path(repo) / dc.MANIFEST
+    if args.cmd == "init":
+        if path.exists():
+            print(f"exists, left as it is: {path}")
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(dc.TEMPLATE)
+            print(f"wrote {path}")
+        if dc.run(["git", "-C", repo, "check-ignore", "-q", dc.MANIFEST])[0] == 0:
+            print(f"note: git ignores {dc.MANIFEST} here — add `!/{dc.MANIFEST}` to .gitignore to commit it")
+        return 0
+    name = next((n for n, r in dc.registry().items() if r == repo), os.path.basename(repo))
+    spec = dc.load(name, repo)
+    groups, problems = spec["groups"], spec["problems"]
+    for m in problems:
+        print(f"PROBLEM {m}")
+    print(f"{len(groups)} valid group(s), {len(problems)} problem(s)")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
