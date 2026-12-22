@@ -22,6 +22,7 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 - watch the fleet for quiet failures → `set-watchdog` (`status`; 🩺 in the fleet header)
 - restart the agent owner without losing the fleet → `set-fleet-owner-restart` (`--dry-run` first)
 - deploy set-core into a project → `set-project init` (`--dry-run` first)
+- bring every local repository level with upstream, clone missing allowlisted ones → `set-sync` (`--dry-run` first; skill `repo-sync`)
 - write the project role rules → `set-project roles`
 - hide a project nobody develops → `set-project archive <name>`
 - declare what of a repository's caches and run folders may be cleaned → `set-disk scan` / `set-disk validate` / `set-disk init`
