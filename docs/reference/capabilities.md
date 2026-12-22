@@ -24,6 +24,7 @@ fails when a command in this table is missing from the index.
 | Check the machine and every project | `set-doctor` | After an install, a pull, or when something looks off |
 | Watch the fleet all day | `set-watchdog` (`status`, timer every 5 min; 🩺 badge in the fleet header) | Probes for quiet failures, GLM triage, hands real ones to the owning project |
 | Restart the agent owner without losing the fleet | `set-fleet-owner-restart` (`--dry-run` first, `--status` after) | A fix must reach fleet-started agents; it restores exactly the held sessions once and wakes each at its prompt |
+| Start a new fleet terminal agent | `set-fleet-start <label> --goal "<what>" [--cwd <dir>] [--provider agy\|anthropic\|glm\|default] [--model <name>] [--path <p>] [--change <c>] [--done-when <text>] [--bare]` | Posts to `POST /api/fleet/agents` so location guard, provider resolution and mandate tracking all apply. Inside an `agy` session (`ANTIGRAVITY_AGENT`), inherits `--provider agy` unless `--provider default` or another provider is given; auto-fills `requested_by` from `SET_FLEET_LABEL` so the new agent begins on its mandate at once |
 | Deploy set-core into a project | `set-project init` (`--dry-run` first) | New project, or after set-core changed |
 | Write the project role rules | `set-project roles` (`--check`, `--dry-run`) | After editing the machine-local role file |
 | Hide a project nobody develops | `set-project archive <name>` | The doctor skips it; its role rule says "do not develop" |

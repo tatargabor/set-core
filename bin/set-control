@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 # set-control - Launch the Worktree Control Center GUI
 
+case "${1:-}" in
+    -h|--help)
+        cat <<'EOF'
+Usage: set-control
+
+Launch the Worktree Control Center desktop GUI (PySide6).
+This is a desktop window, not a fleet agent launcher — to start a fleet
+agent from the terminal, use `set-fleet-start`.
+EOF
+        exit 0
+        ;;
+esac
+
 # Source user profile for desktop entry launches (Alt+F2)
 # This ensures PATH includes conda, pyenv, etc.
 if [[ -z "${WT_CONTROL_PROFILE_SOURCED:-}" ]]; then
