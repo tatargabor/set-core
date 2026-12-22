@@ -5742,3 +5742,15 @@ consumer's name, path, or content.
 - **measured:** on the first host, the checkout a consumer's gate reads its family rules from was at a commit of 2026-12-05 (devkit-v0.28.1) while upstream was at devkit-v0.28.10; offloaded gate runs failed on the rules check. Fast-forwarded by hand on 2026-12-22; both machines then named the same release.
 - **fail direction:** offloaded runs fail with a verdict about the tree that is really about the host.
 - **fixed when:** the host copy is brought up to date by the runner or a sync step, shown by a host that was behind passing the next offloaded run.
+
+### B-387 — `set-run-heavy` under `prefer remote` falls back to local immediately when a remote host is momentarily above `max_load_per_core`
+- **reported:** 2026-12-22 by this session, while diagnosing a local load spike (load 62, 49 runnable processes).
+- **measured:** in `lib/set_orch/heavy_runs.py` (`_host_decision` lines 618–621 and `decide` lines 667–670), a host with a free slot whose 1-minute load per core exceeds `max_load_per_core` is NOT added to `reasons.full`. Right after a prior remote run finished (load per core 2.68 decaying on the remote host), the next heavy run waited only `0.7 s` and fell back to `local`, running an 8-way parallel test loop (80 concurrent processes) on the desktop and driving local load to 62.
+- **fail direction:** fail-local — defeats `heavy_runs.prefer remote` whenever a remote host's 1-minute load average is still decaying from the previous run, dumping heavy runs onto the desktop without waiting up to `max_wait_s`.
+- **fixed when:** under `heavy_runs.prefer remote`, a reachable host rejected solely for transient load (`load > max_load_per_core`) is treated as busy (waited on up to `max_wait_s`) before falling back to local, proven by a unit test that fails without the fix.
+
+### B-388 — concurrent `set-run-heavy` runs from the same worktree race on remote `prepare` in the shared host directory
+- **reported:** 2026-12-22 by this session, while diagnosing two stuck `set-run-heavy` runners.
+- **measured:** two parallel `set-run-heavy` calls from the same worktree both targeted the same remote directory on the offload host and triggered `prepare` simultaneously; one failed with `npm error code ENOTEMPTY` (`exit 217`) and the other with `sh: 1: tsc: not found` (`exit 127`), causing both to fail offload with `TransportError` and fall back to local.
+- **fail direction:** offloaded runs corrupt each other's remote `node_modules` and fall back to local.
+- **fixed when:** remote `sync`/`prepare` for the same `(host, remote_dir)` is serialized (per-directory lock on the host or runner) so concurrent runs from the same tree wait for an in-flight prepare instead of running two installs in the same directory.
