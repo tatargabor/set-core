@@ -70,7 +70,7 @@ def main(argv: list[str]) -> int:
     title = "set-sync" + (" (dry run — nothing changed)" if s.dry_run else "")
     print(f"{title} — roots: {', '.join(str(r) for r in s.roots)}")
     for section, label in (("repositories", "REPOSITORIES"), ("missing", "MISSING LOCALLY"),
-                           ("redeploy", "REDEPLOY")):
+                           ("redeploy", "REDEPLOY"), ("services", "SERVICES")):
         rows = report[section]
         shown = [r for r in rows if args.all or r["kind"] != OK]
         ups = len(rows) - len(shown)

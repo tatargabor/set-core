@@ -358,6 +358,47 @@ def hand_authored_hashes(project: Path) -> dict[str, str]:
     return hashes
 
 
+def _hook_entries(settings: dict) -> list[tuple[str, str, str]]:
+    out = []
+    for event, groups in (settings.get("hooks") or {}).items():
+        for g in groups or []:
+            for h in (g or {}).get("hooks") or []:
+                out.append((event, str((g or {}).get("matcher", "")), json.dumps(h, sort_keys=True)))
+    return out
+
+
+def settings_change_is_set_core_only(before_text: str | None, after_text: str | None) -> bool:
+    """True when `.claude/settings.json` only GAINED set-core's own hooks.
+
+    `set-project init` legitimately merges `set-hook-*` entries into a project's settings.
+    Anything else — a removed or edited entry, another changed key, a hook that is not
+    set-core's, an unparsable file — is not set-core's to make, and stays a failure.
+    """
+    if before_text is None or after_text is None:
+        return False
+    try:
+        before, after = json.loads(before_text), json.loads(after_text)
+    except ValueError:
+        return False
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    if {k: v for k, v in before.items() if k != "hooks"} != {k: v for k, v in after.items() if k != "hooks"}:
+        return False
+    remaining = list(_hook_entries(after))
+    for entry in _hook_entries(before):
+        if entry not in remaining:
+            return False                      # an existing hook was removed or edited
+        remaining.remove(entry)
+    return all("set-hook-" in json.loads(cmd).get("command", "") for _, _, cmd in remaining)
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+
+
 def active_projects(registry: Path, days: int) -> list[tuple[str, Path]]:
     """Registered, deployable, not archived, with a commit in the last `days` days."""
     try:
@@ -379,6 +420,7 @@ def redeploy(project_name: str, path: Path, s: Settings, runner=None) -> Result:
     if s.dry_run:
         return Result(project_name, INFO, "would run set-project init", str(path))
     before = hand_authored_hashes(path)
+    settings_before = _read_text(path / ".claude" / "settings.json")
     wiring_before = capture_hook_wiring(path)
     if not wiring_before:
         return Result(project_name, SKIP, "cannot fingerprint the git hook wiring — not deployed", str(path))
@@ -387,6 +429,12 @@ def redeploy(project_name: str, path: Path, s: Settings, runner=None) -> Result:
     r = run(path)
     after = hand_authored_hashes(path)
     changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+    if ".claude/settings.json" in changed and settings_change_is_set_core_only(
+            settings_before, _read_text(path / ".claude" / "settings.json")):
+        changed.remove(".claude/settings.json")
+        note = "; set-core hooks merged into .claude/settings.json (additive only)"
+    else:
+        note = ""
     changed += hook_wiring_changes(wiring_before, capture_hook_wiring(path))
     if changed:
         logger.error("set-project init in %s changed hand-authored files: %s", path, changed)
@@ -395,7 +443,62 @@ def redeploy(project_name: str, path: Path, s: Settings, runner=None) -> Result:
     if r.returncode != 0:
         return Result(project_name, FAIL, f"set-project init exited {r.returncode}: "
                                           f"{_first_line(r.stderr or r.stdout)}", str(path))
-    return Result(project_name, UPDATED, "set-core redeployed; hand-authored files unchanged", str(path))
+    return Result(project_name, UPDATED, f"set-core redeployed; hand-authored files unchanged{note}", str(path))
+
+
+# ── long-lived services ──────────────────────────────────────────────────────
+# A pulled commit is not a running system: a service holds the code it started with.
+# set-web is only the dashboard, so a stale one is restarted. set-agent-owner holds every
+# fleet terminal, and a plain restart would kill them — it is flagged with its safe path.
+
+SERVICES = (
+    ("set-web.service", "restart"),
+    ("set-agent-owner.service", "flag"),
+)
+
+
+def _systemctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=60)
+
+
+def _unit_start_epoch(unit: str) -> int | None:
+    r = _systemctl("show", unit, "-p", "ActiveState", "-p", "ExecMainStartTimestamp")
+    props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    if r.returncode != 0 or props.get("ActiveState") != "active" or not props.get("ExecMainStartTimestamp"):
+        return None
+    d = subprocess.run(["date", "-d", props["ExecMainStartTimestamp"], "+%s"], capture_output=True, text=True)
+    return int(d.stdout.strip()) if d.returncode == 0 and d.stdout.strip().isdigit() else None
+
+
+def services(core_repo: Path, s: Settings, systemctl=_systemctl, start_epoch=_unit_start_epoch) -> list[Result]:
+    head = _out(core_repo, "log", "-1", "--format=%ct")
+    if not head.isdigit():
+        return [Result("services", FAIL, "cannot read set-core's HEAD commit time")]
+    head_time, out = int(head), []
+    for unit, action in SERVICES:
+        started = start_epoch(unit)
+        if started is None:
+            out.append(Result(unit, INFO, "not running as a user service — nothing to do"))
+            continue
+        if started >= head_time:
+            out.append(Result(unit, OK, "running the current set-core"))
+            continue
+        if action == "flag":
+            out.append(Result(unit, INFO, "running set-core older than HEAD — restart it without losing the "
+                                          "fleet: set-fleet-owner-restart --dry-run, then set-fleet-owner-restart"))
+            continue
+        if s.dry_run:
+            out.append(Result(unit, INFO, "running set-core older than HEAD — would restart"))
+            continue
+        r = systemctl("restart", unit)
+        if r.returncode != 0 or systemctl("is-active", unit).stdout.strip() != "active":
+            logger.error("restart of %s failed: %s", unit, _first_line(r.stderr))
+            out.append(Result(unit, FAIL, f"restart failed: {_first_line(r.stderr)} — "
+                                          f"systemctl --user status {unit}"))
+            continue
+        logger.info("restarted %s (started before set-core HEAD)", unit)
+        out.append(Result(unit, UPDATED, "restarted onto the current set-core"))
+    return out
 
 
 # ── the run ──────────────────────────────────────────────────────────────────
@@ -438,7 +541,9 @@ def run(s: Settings, registry: Path, core_repo: Path | None = None) -> dict:
             except (OSError, UnicodeError) as e:
                 deploys.append(Result(name, FAIL, f"set-project init could not run: {e}", str(path)))
 
-    sections = {"repositories": repos, "missing": missing, "redeploy": deploys}
+    svc = services(core_repo, s) if core_repo and s.redeploy else []
+
+    sections = {"repositories": repos, "missing": missing, "redeploy": deploys, "services": svc}
     bad = any(r.kind in (SKIP, FAIL) for rs in sections.values() for r in rs)
     return {
         "schema": "set-sync/1",

@@ -50,3 +50,20 @@ the last `sync.active_days` days, and SHALL report a failure if `.claude/setting
 #### Scenario: Dry run on a behind checkout
 - **WHEN** `--dry-run` meets a checkout that is behind
 - **THEN** it reports "would fast-forward" and HEAD is unchanged
+
+### Requirement: A stale dashboard is restarted, the agent owner only flagged
+After a run, `set-sync` SHALL restart `set-web.service` when it started before set-core's HEAD
+commit and verify it is active again, and SHALL only report a stale `set-agent-owner.service`
+with the `set-fleet-owner-restart` path, never restart it (owner, 2026-12-22).
+
+#### Scenario: Both services stale
+- **WHEN** both user services started before set-core's HEAD commit
+- **THEN** set-web is restarted and the agent owner is reported, not restarted
+
+### Requirement: set-core's own hooks may be merged into settings
+A redeploy that only ADDS `set-hook-*` entries to `.claude/settings.json` SHALL pass; a removed
+or edited entry, another changed key, or an added non-set-core hook SHALL fail.
+
+#### Scenario: Project hook removed
+- **WHEN** `.claude/settings.json` loses a project's own hook during the redeploy
+- **THEN** the project is reported failed

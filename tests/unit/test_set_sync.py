@@ -355,3 +355,97 @@ def test_archived_and_nodeploy_projects_are_not_active(pair, tmp_path):
     reg.write_text('{"projects": {"a": {"path": "%s", "archived": true}, '
                    '"b": {"path": "%s", "deploy": false}, "c": {"path": "%s"}}}' % (local, local, local))
     assert [n for n, _ in core.active_projects(reg, 3650)] == ["c"]
+
+
+# ── settings.json: set-core may ADD its own hooks, nothing else ─────────────
+
+def _settings(*cmds, extra=None):
+    d = {"hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": c} for c in cmds]}]}}
+    d.update(extra or {})
+    return __import__("json").dumps(d)
+
+
+@pytest.mark.parametrize("before,after,ok", [
+    (_settings("mine"), _settings("mine", "set-hook-rule-refresh"), True),
+    (_settings("mine"), _settings("mine", "other-tool"), False),
+    (_settings("mine"), _settings("set-hook-x"), False),
+    (_settings("mine"), _settings("mine", extra={"permissions": {}}), False),
+    (_settings("mine"), "{not json", False),
+])
+def test_settings_change_is_set_core_only(before, after, ok):
+    assert core.settings_change_is_set_core_only(before, after) is ok
+
+
+def test_redeploy_accepts_additive_set_core_hooks(tmp_path):
+    p = gitproj(tmp_path)
+    (p / ".claude").mkdir()
+    (p / ".claude" / "settings.json").write_text(_settings("mine"))
+
+    def runner(path):
+        (path / ".claude" / "settings.json").write_text(_settings("mine", "set-hook-post-tool"))
+        return _Done()
+
+    r = core.redeploy("proj", p, settings(tmp_path), runner=runner)
+    assert r.kind == UPDATED and "additive" in r.detail
+
+
+def test_redeploy_rejects_removed_project_hook(tmp_path):
+    p = gitproj(tmp_path)
+    (p / ".claude").mkdir()
+    (p / ".claude" / "settings.json").write_text(_settings("mine"))
+
+    def runner(path):
+        (path / ".claude" / "settings.json").write_text(_settings("set-hook-post-tool"))
+        return _Done()
+
+    assert core.redeploy("proj", p, settings(tmp_path), runner=runner).kind == FAIL
+
+
+# ── services ─────────────────────────────────────────────────────────────────
+
+class _Ctl:
+    def __init__(self, active="active", rc=0):
+        self.calls, self.active, self.rc = [], active, rc
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        r = _Done(self.rc if args[0] == "restart" else 0)
+        r.stdout = self.active + "\n"
+        return r
+
+
+def _core(tmp_path):
+    p = gitproj(tmp_path)
+    commit(p, "x", "1")
+    return p, int(sh(p, "log", "-1", "--format=%ct"))
+
+
+def test_stale_set_web_is_restarted_owner_only_flagged(tmp_path):
+    core_repo, t = _core(tmp_path)
+    ctl = _Ctl()
+    out = core.services(core_repo, settings(tmp_path), systemctl=ctl, start_epoch=lambda u: t - 100)
+    kinds = {r.name: r.kind for r in out}
+    assert kinds == {"set-web.service": UPDATED, "set-agent-owner.service": INFO}
+    assert ("restart", "set-web.service") in ctl.calls
+    assert not any("set-agent-owner.service" in c for c in ctl.calls)
+
+
+def test_current_services_are_not_restarted(tmp_path):
+    core_repo, t = _core(tmp_path)
+    ctl = _Ctl()
+    out = core.services(core_repo, settings(tmp_path), systemctl=ctl, start_epoch=lambda u: t + 5)
+    assert all(r.kind == OK for r in out) and ctl.calls == []
+
+
+def test_dry_run_does_not_restart(tmp_path):
+    core_repo, t = _core(tmp_path)
+    ctl = _Ctl()
+    core.services(core_repo, settings(tmp_path, dry_run=True), systemctl=ctl, start_epoch=lambda u: t - 100)
+    assert ctl.calls == []
+
+
+def test_failed_restart_is_fail(tmp_path):
+    core_repo, t = _core(tmp_path)
+    out = core.services(core_repo, settings(tmp_path), systemctl=_Ctl(active="failed"),
+                        start_epoch=lambda u: t - 100)
+    assert out[0].kind == FAIL

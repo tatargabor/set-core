@@ -9,4 +9,5 @@
 
 - [x] 2.1 Skill `.claude/skills/repo-sync/SKILL.md`
 - [x] 2.2 Capability row and capability-guide line
-- [ ] 2.3 Owner's allowlist set in machine-local config; a real run on this machine, report read back
+- [x] 2.3 Allowlist set (machine-local); real run 2026-12-22: 14 checkouts pulled, 8 skipped for overlapping uncommitted work, 8 repositories cloned, 12 projects redeployed. Its two FAILs were set-core merging its own hooks into settings.json — the guard was narrowed to accept additive `set-hook-*` entries only (checked against both real diffs: True)
+- [x] 2.4 Service step (owner, 2026-12-22): stale set-web restarted (12:40:23, HTTP 200), set-agent-owner flagged only
