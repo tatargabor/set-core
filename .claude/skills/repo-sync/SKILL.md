@@ -33,7 +33,11 @@ The owner does this every few days to stay level with the shared GitHub organisa
 - Redeploys (`set-project init`) the registered projects with commits in the last
   `sync.active_days` days, except a checkout it just skipped; FAIL if `CLAUDE.md`,
   `.claude/settings.json` or any git hook (`.githooks`, `.husky`, `.git/hooks`, `core.hooksPath`)
-  changed.
+  changed. An edit to `.claude/settings.json` that only ADDS `set-hook-*` entries is set-core's
+  own merge and passes.
+- Services: a `set-web` that started before set-core's HEAD commit is restarted and checked;
+  a stale `set-agent-owner` is only reported — it holds every fleet terminal, so its restart is
+  `set-fleet-owner-restart --dry-run`, then `set-fleet-owner-restart`, and the owner's call.
 
 ## Reading the report back
 
