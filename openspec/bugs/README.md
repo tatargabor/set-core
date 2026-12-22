@@ -5708,3 +5708,9 @@ consumer's name, path, or content.
 - **measured:** `set-run-heavy -- .venv/bin/python -m pytest tests/unit/test_heavy_runs.py` → `Ignored build scripts: esbuild@0.27.4`, `prepare on itldev1 failed (exit 1)`, then the run fell back to this machine.
 - **fail direction:** capacity lost, the run still happens here.
 - **fixed when:** the same command runs on the host.
+
+### B-386 — nothing keeps a heavy-run host's checkout of a shared dependency current
+- **reported:** 2026-12-22 by a consumer project's session, over the bus.
+- **measured:** on the first host, the checkout a consumer's gate reads its family rules from was at a commit of 2026-12-05 (devkit-v0.28.1) while upstream was at devkit-v0.28.10; offloaded gate runs failed on the rules check. Fast-forwarded by hand on 2026-12-22; both machines then named the same release.
+- **fail direction:** offloaded runs fail with a verdict about the tree that is really about the host.
+- **fixed when:** the host copy is brought up to date by the runner or a sync step, shown by a host that was behind passing the next offloaded run.
