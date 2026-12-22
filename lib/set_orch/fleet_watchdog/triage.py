@@ -1,4 +1,4 @@
-"""GLM triage of the findings a tick opened — one bounded call, shape-only input (D4, D7).
+"""Bulk-model triage of the findings a tick opened — one bounded call, shape-only input (D4, D7).
 
 What goes into the prompt is exactly: each new finding's probe, severity, subject, summary
 and evidence (all shape-only by construction, see `probe.py`), and the TITLES of the open
@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .. import local_config
+from .. import bulk_call, local_config
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -85,6 +85,20 @@ def register_titles(tree: str, limit: int = 60) -> List[str]:
 def _registry() -> Dict[str, Any]:
     from .probes import _registry as reg
     return reg(None)
+
+
+def run_bulk(prompt: str, timeout: float = TIMEOUT_S, get=local_config.get) -> Optional[str]:
+    """The triage call on the configured bulk model: agy with no tool at all, or GLM."""
+    if bulk_call.provider(get) == bulk_call.GLM:
+        return run_glm(prompt, timeout)
+    t0 = time.monotonic()
+    got = bulk_call.call_agy(prompt, reads=False, timeout=timeout, get=get)
+    took = time.monotonic() - t0
+    if got.status != "ok":
+        logger.warning("watchdog triage: agy %s after %.1fs (%s)", got.status, took, got.detail)
+        return None
+    logger.info("watchdog triage: agy answered in %.1fs (%d chars)", took, len(got.text))
+    return got.text
 
 
 def run_glm(prompt: str, timeout: float = TIMEOUT_S) -> Optional[str]:
@@ -232,7 +246,7 @@ def triage_new(store: Store, fps: List[str], *, now: float, get=local_config.get
         logger.warning("watchdog triage: one finding alone exceeds %d chars; left untriaged", max_chars)
         return 0
     store.bump(COUNTER, now)
-    answer = parse_answer((runner or run_glm)(prompt))
+    answer = parse_answer(runner(prompt) if runner else run_bulk(prompt, get=get))
     done = 0
     for rec in recs:
         verdict = answer.get(rec["fp"])

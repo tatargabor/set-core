@@ -12,6 +12,9 @@ from set_orch import glm_read as gr
 
 
 def cfg(**values):
+    # This file holds the GLM path, still a supported setting; agy is in test_bulk_call.py.
+    values.setdefault("bulk_model.provider", "glm")
+
     def get(key, project=None, default=None):
         return values.get(key, default)
     return get

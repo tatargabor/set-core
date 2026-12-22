@@ -38,9 +38,9 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 - search a project's knowledge before answering from memory → `set-kb search` / MCP `kb_search`
 - a heavy command (tests, coverage, build) → `set-run-heavy -- <command>` (`--status`)
 - read many files, logs or test output without filling your context → `set-glm-read "<question>" [paths]`
-  (GLM reads, never writes or judges; exit 3 or 4: read it yourself or use `sonnet`); jobs that can
+  (Gemini Neon reads, never writes or judges; exit 3 or 4: read it yourself or use `sonnet`); jobs that can
   wait: `set-glm-night`
-- have GLM read every new commit and collect findings → `set-glm-review` (a finder, never a judge)
+- have Neon read every new commit and collect findings → `set-glm-review` (a finder, never a judge)
 - a session or one call on a Gemini model → `set-gemini`; on Antigravity CLI → `set-agy` (its fleet hooks:
   `set-hook-agy-session`)
 - what would a push publish → `set-leakscan` (`--staged`, `--tree`)

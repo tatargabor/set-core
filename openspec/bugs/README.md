@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-392 — `test_ac28_a_candidate_whose_change_was_archived_closes_on_the_next_scan` fails on main
+- **state:** open
+- **reported:** 2026-12-22 by this session, while running the thread tests for another change.
+- **measured:** `pytest tests/unit/test_threads_cli.py -k ac28` fails on an unmodified worktree of c1ddbf29: the scan reports `closed 0 · still-open 0 · hint 1` where the test expects `closed 1 · hint 0`. The test archives its change under the fixed name `2026-12-07-copper-kettle`; that the fixed date against today's session date is the cause is an assumption, not checked.
+- **fail direction:** unknown until the cause is: either a dated test, or an archived change that no longer closes its thread.
+- **fixed when:** the cause is named and the test passes on any day.
+
 ### B-391 — `set-glm --check` could become autonomous work in the project it was run in
 - **state:** closed 2026-12-22, in the commit that adds this entry
 - **reported:** 2026-12-22 by the owner („látom volt ami glm-et használt"), while the GLM callers were being listed.

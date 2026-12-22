@@ -1078,7 +1078,7 @@ def test_a_well_formed_candidate_is_stored_with_every_field(tmp_path):
     assert rec["pointer_kind"] == "session" and rec["session"] == "sess-g"
     assert rec["quote"] == GATE_QUOTE and rec["state_word"] == "started-not-finished"
     assert rec["trace"] == "openspec change brass-gate"
-    assert rec["model"] == "glm-5.3"
+    assert rec["model"] == "gemini-4-neon-high"
     assert rec["title"] == "fix gate"
     assert rec["later_until"] is None and rec["closed"] is None
     assert rec["source_key"] == tfinder._source_key("sess-g", GATE_QUOTE)
@@ -1902,7 +1902,7 @@ def test_a_json_error_body_with_a_credit_code_reads_as_no_credit(tmp_path):
     so a provider's JSON error body with exit 0 and a 1113 code inside read as ok."""
     fake = FakeRun(result=SimpleNamespace(
         returncode=0, stdout='{"error": {"code": "1113", "message": "x"}}', stderr=""))
-    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    reader = tfinder.default_reader(Store({"bulk_model.provider": "glm"}), tmp_path, run=fake)
     assert reader("glm", "x").status == "no-credit"
 
 
@@ -1925,7 +1925,7 @@ class FakeRun:
 
 def test_the_default_reader_passes_the_prompt_on_stdin_and_never_in_argv(tmp_path):
     fake = FakeRun()
-    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    reader = tfinder.default_reader(Store({"bulk_model.provider": "glm"}), tmp_path, run=fake)
     outcome = reader("glm", "SECRET DIGEST WORDS")
     assert outcome.status == "ok"
     argv, kwargs = fake.seen[0]
@@ -1946,13 +1946,13 @@ def test_the_default_reader_turns_a_timeout_into_a_timeout_outcome(tmp_path):
 def test_the_default_reader_turns_a_credit_error_into_no_credit(tmp_path):
     fake = FakeRun(result=SimpleNamespace(returncode=1, stdout="",
                                           stderr="Error [1113] credit exhausted"))
-    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    reader = tfinder.default_reader(Store({"bulk_model.provider": "glm"}), tmp_path, run=fake)
     assert reader("glm", "x").status == "no-credit"
 
 
 def test_the_default_reader_turns_a_nonzero_exit_into_failed(tmp_path):
     fake = FakeRun(result=SimpleNamespace(returncode=2, stdout="short", stderr="boom"))
-    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    reader = tfinder.default_reader(Store({"bulk_model.provider": "glm"}), tmp_path, run=fake)
     assert reader("glm", "x").status == "failed"
 
 
@@ -2009,14 +2009,14 @@ def test_a_session_id_containing_1113_is_not_read_as_no_credit(tmp_path):
     between its hyphens, so a legitimate short answer read as out of credit."""
     fake = FakeRun(result=SimpleNamespace(
         returncode=0, stdout='{"session": "0f1e2d3c-1113-4b5a", "none": true}', stderr=""))
-    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    reader = tfinder.default_reader(Store({"bulk_model.provider": "glm"}), tmp_path, run=fake)
     assert reader("glm", "x").status == "ok"
 
 
 def test_an_error_text_with_a_credit_code_and_no_json_line_is_no_credit(tmp_path):
     fake = FakeRun(result=SimpleNamespace(
         returncode=0, stdout="API Error [1302] credit exhausted, try later", stderr=""))
-    reader = tfinder.default_reader(Store(), tmp_path, run=fake)
+    reader = tfinder.default_reader(Store({"bulk_model.provider": "glm"}), tmp_path, run=fake)
     assert reader("glm", "x").status == "no-credit"
 
 
@@ -2191,7 +2191,7 @@ def test_the_glm_reader_passes_a_known_effort_and_nothing_else(tmp_path, value, 
     the CLI would refuse the call and every session of the night would read as
     failed; it falls back to the default. Only the word `default` passes nothing."""
     fake = FakeRun()
-    reader = tfinder.default_reader(Store({"threads.find.glm_effort": value}), tmp_path, run=fake)
+    reader = tfinder.default_reader(Store({"threads.find.glm_effort": value, "bulk_model.provider": "glm"}), tmp_path, run=fake)
     assert reader("glm", "x").status == "ok"
     argv, _kwargs = fake.seen[0]
     if expected is None:

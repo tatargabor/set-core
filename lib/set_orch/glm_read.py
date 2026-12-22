@@ -1,4 +1,9 @@
-"""The GLM reader and the night queue (change glm-reader-sonnet-control).
+"""The bulk reader and the night queue (change glm-reader-sonnet-control).
+
+Since 2026-12-22 the reader runs on Gemini Neon on agy (change agy-neon-bulk-model);
+`bulk_model.provider glm` puts it back on GLM. The commands, the `glm_read.*` and `glm_night.*`
+settings and this module keep their names, so nothing that calls them breaks: read "glm" in
+them as "the bulk reader". `glm_read.deny` holds for both providers.
 
 Measured 2026-12-05/06 over 24 h of every session on the owner's machine: ~918M input-token
 equivalents on Opus, ~201M on Sonnet, ~0.1M on GLM, and 75-78 % of the Opus cost was cache
@@ -25,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from . import local_config
+from . import bulk_call, local_config
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +115,7 @@ def max_words(get: Getter = local_config.get) -> int:
         return DEFAULT_MAX_WORDS
 
 
-def build_prompt(question: str, paths: Sequence[str], words: int) -> str:
+def build_prompt(question: str, paths: Sequence[str], words: int, *, shell: bool = True) -> str:
     lines = [
         "You are a READER for another agent. You read this repository and answer one question.",
         "Rules:",
@@ -120,6 +125,8 @@ def build_prompt(question: str, paths: Sequence[str], words: int) -> str:
         "- You give NO verdict (no PASS/FAIL, no approve, no 'ready'): report what is there.",
         "- You write nothing and change nothing. You only read.",
     ]
+    if not shell:
+        lines.append("- You have no shell and no git. If the answer needs them, say so and stop.")
     if paths:
         lines.append("Read these first: " + ", ".join(paths))
     lines += ["", "Question:", question.strip()]
@@ -152,7 +159,7 @@ def read(question: str, paths: Sequence[str] = (), *, cwd: Optional[str] = None,
          get: Getter = local_config.get, run: Runner = subprocess.run,
          project_of: Optional[Callable[[str], str]] = None,
          timeout: float = 1800.0) -> ReadResult:
-    """Ask GLM one question about the repository at `cwd`. Never raises for a GLM failure."""
+    """Ask the bulk model one question about the repository at `cwd`. Never raises for its failure."""
     root = repo_root(cwd, run=run)
     if project_of is None:
         from .heavy_runs import project_name
@@ -161,8 +168,10 @@ def read(question: str, paths: Sequence[str] = (), *, cwd: Optional[str] = None,
     entry = denied_by(project, get)
     if entry:
         logger.info("glm read: refused in %s (glm_read.deny %s)", project, entry)
-        return ReadResult(EXIT_REFUSED, "", f"GLM is not allowed in {project} (glm_read.deny: {entry}); "
+        return ReadResult(EXIT_REFUSED, "", f"the bulk reader is not allowed in {project} (glm_read.deny: {entry}); "
                                             "read it yourself or ask a Sonnet subagent")
+    if bulk_call.provider(get) == bulk_call.AGY:
+        return _read_agy(question, paths, root, project, get, run, timeout)
     model = str(get("glm_read.model", default=DEFAULT_MODEL) or DEFAULT_MODEL)
     args = build_args(build_prompt(question, paths, max_words(get)), model)
     began = time.monotonic()
@@ -183,6 +192,32 @@ def read(question: str, paths: Sequence[str] = (), *, cwd: Optional[str] = None,
     logger.info("glm read: %s answered, exit %d, %.0f s, %d chars", project, out.returncode, took, len(text))
     note = "" if out.returncode == 0 else (out.stderr or "").strip()[-400:]
     return ReadResult(out.returncode, text, note)
+
+
+def _read_agy(question: str, paths: Sequence[str], root: str, project: str, get: Getter,
+              run: Runner, timeout: float) -> ReadResult:
+    if not os.path.exists(os.path.join(root, ".git")):
+        return ReadResult(EXIT_REFUSED, "", f"{root} is not a git repository; the bulk reader reads one project")
+    here = os.path.realpath(root)
+    for path in paths:
+        # Outside the repository the file does not exist for the reader, and "I could not
+        # find it" would come back as an answer.
+        full = os.path.realpath(os.path.join(root, path))
+        if not os.path.exists(full) or os.path.commonpath([here, full]) != here:
+            return ReadResult(1, "", f"{path} is not in {root}; the bulk reader sees only the repository "
+                                     "(paths count from its root)")
+    began = time.monotonic()
+    got = bulk_call.call_agy(build_prompt(question, paths, max_words(get), shell=False),
+                             reads=True, cwd=root, timeout=timeout, get=get, run=run)
+    logger.info("bulk read: %s %s on agy, %.0f s, %d chars", project, got.status,
+                time.monotonic() - began, len(got.text))
+    if got.status == "ok":
+        return ReadResult(0, got.text)
+    if got.status == "refused":
+        return ReadResult(EXIT_REFUSED, "", got.detail)
+    if got.status == "no-credit":
+        return ReadResult(EXIT_NO_CREDIT, "", f"the agy quota is used up ({got.detail}); use Sonnet instead")
+    return ReadResult(1, "", f"the bulk read did not answer: {got.status}, {got.detail}")
 
 
 # --------------------------------------------------------------------------- the night queue
@@ -265,7 +300,7 @@ def night(*, get: Getter = local_config.get, reader: Callable[..., ReadResult] =
         out_dir = Path(root) / ".set" / "glm-night" / date
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / f"{name}.md"
-        path.write_text(f"<!-- glm-night {date} job {name}: a GLM digest, a lead, never a verdict -->\n\n"
+        path.write_text(f"<!-- glm-night {date} job {name}: a bulk-model digest, a lead, never a verdict -->\n\n"
                         + result.text, encoding="utf-8")
         outcomes.append(JobOutcome(name, "ok", took, str(path)))
         logger.info("glm night: %s ok in %.0f s -> %s", name, took, path)
@@ -276,18 +311,23 @@ def main_read(argv: Sequence[str]) -> int:
     import argparse
     ap = argparse.ArgumentParser(
         prog="set-glm-read",
-        description="Ask GLM one question about this repository; prints a short digest with path:line "
-                    "references. Read-only, no verdicts. Exit 3: GLM not allowed here; exit 4: GLM out "
-                    "of credit (use Sonnet).")
+        description="Ask the bulk model (Gemini Neon on agy; `set-config set bulk_model.provider glm` for "
+                    "GLM) one question about this repository; prints a short digest with path:line "
+                    "references. Read-only, no verdicts. Exit 3: not allowed here; exit 4: out of "
+                    "quota or credit (use Sonnet).")
     ap.add_argument("question")
     ap.add_argument("paths", nargs="*", help="files or directories to read first")
-    ap.add_argument("--print-args", action="store_true", help="print the set-glm arguments and stop")
+    ap.add_argument("--print-args", action="store_true", help="print the arguments of the model call and stop")
     ns = ap.parse_args(list(argv))
+    on_agy = bulk_call.provider() == bulk_call.AGY
+    if ns.print_args and on_agy:
+        print("\n".join(["agy", *bulk_call.agy_args(bulk_call.agy_model(), reads=True)]))
+        return 0
     if ns.print_args:
         for a in build_args(build_prompt(ns.question, ns.paths, max_words())):
             print(a)
         return 0
-    if not shutil.which("set-glm"):
+    if not on_agy and not shutil.which("set-glm"):
         print("set-glm-read: set-glm is not on PATH", file=sys.stderr)
         return 1
     result = read(ns.question, ns.paths)
@@ -302,7 +342,7 @@ def main_night(argv: Sequence[str]) -> int:
     import argparse
     ap = argparse.ArgumentParser(
         prog="set-glm-night",
-        description="Run the configured GLM read jobs (set-config glm_night.jobs) one at a time; each "
+        description="Run the configured bulk read jobs (set-config glm_night.jobs) one at a time; each "
                     "digest goes to <project>/.set/glm-night/<date>/<name>.md.")
     ap.parse_args(list(argv))
     code, outcomes = night()

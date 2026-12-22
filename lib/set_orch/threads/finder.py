@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from .. import glm_read
+from .. import bulk_call, glm_read
 from . import digest as tdigest
 from . import evalsample
 from . import ledger as th
@@ -84,6 +84,8 @@ STATE_WORDS = ("never-started", "started-not-finished", "waiting-on-person",
 #: The upper bound of a stored quote, on the normalised text.
 MAX_QUOTE_CHARS = 600
 
+#: The bulk reader's name in the cursor and the run report. Since 2026-12-22 it runs on agy
+#: unless `bulk_model.provider` is `glm`; the word stays so stored cursors keep their meaning.
 READER_GLM = "glm"
 READER_SONNET = "sonnet"
 
@@ -185,16 +187,25 @@ class Settings:
     glm_effort: str = DEFAULT_GLM_EFFORT
     asks: bool = False
     asks_reader: str = DEFAULT_ASKS_READER
+    bulk_provider: str = bulk_call.GLM
+
+
+#: Bytes / 3, as `_batch` counts them for agy: 135 000 bytes, which leaves room for the prompt. A larger batch would be refused every night.
+MAX_AGY_BATCH_TOKENS = 45_000.0
 
 
 def settings(get: Getter) -> Settings:
+    on_agy = bulk_call.provider(get) == bulk_call.AGY
     return Settings(
+        bulk_provider=bulk_call.AGY if on_agy else bulk_call.GLM,
         settle_s=_num(get, "threads.find.settle_hours", DEFAULT_SETTLE_HOURS) * 3600.0,
         window_s=_num(get, "threads.find.window_days", DEFAULT_WINDOW_DAYS) * 86400.0,
-        batch_tokens=_num(get, "threads.find.batch_tokens", DEFAULT_BATCH_TOKENS),
+        batch_tokens=min(_num(get, "threads.find.batch_tokens", DEFAULT_BATCH_TOKENS),
+                         MAX_AGY_BATCH_TOKENS if on_agy else float("inf")),
         max_calls=max(1, int(_num(get, "threads.find.max_calls", DEFAULT_MAX_CALLS))),
         timeout_s=_num(get, "threads.find.timeout_s", DEFAULT_TIMEOUT_S),
-        glm_model=_str(get, "threads.find.glm_model", DEFAULT_GLM_MODEL),
+        glm_model=bulk_call.agy_model(get) if on_agy else
+        _str(get, "threads.find.glm_model", DEFAULT_GLM_MODEL),
         sonnet_model=_str(get, "threads.find.sonnet_model", DEFAULT_SONNET_MODEL),
         digest_chars=int(_num(get, "threads.find.digest_chars", DEFAULT_DIGEST_CHARS)),
         markers=_markers(get),
@@ -267,6 +278,13 @@ def default_reader(get: Getter, directory: Path,
                            type(exc).__name__)
             return ReadOutcome("failed", "")
         env: Optional[Dict[str, str]] = None
+        if kind == READER_GLM and conf.bulk_provider == bulk_call.AGY:
+            got = bulk_call.call_agy(prompt, reads=False, timeout=conf.timeout_s,
+                                     model=conf.glm_model, get=get, run=run)
+            if got.status != "ok":
+                logger.warning("threads find: agy %s (%s)", got.status, got.detail)
+            return ReadOutcome({"missing": "reader-missing", "too-large": "failed"}.get(got.status, got.status),
+                               got.text)
         if kind == READER_GLM:
             model = conf.glm_model
             argv = ["set-glm", "-p", "--model", model, *_READER_FLAGS]
@@ -535,15 +553,16 @@ def _select_project(w: Any, conf: Settings, directory: Path, resolved: Path, nam
     return out, auto, unreadable
 
 
-def _batch(plan: List[SessionRead], batch_tokens: float) -> List[List[SessionRead]]:
+def _batch(plan: List[SessionRead], batch_tokens: float, *, in_bytes: bool = False) -> List[List[SessionRead]]:
     """Digests of one project and one reader packed in plan order while the estimated
     tokens (characters / 3, rounded up) stay within the budget; a digest that alone
-    exceeds it goes alone."""
+    exceeds it goes alone. `in_bytes` counts UTF-8 bytes: the agy call's limit is in bytes."""
     batches: List[List[SessionRead]] = []
     current: List[SessionRead] = []
     tokens = 0
     for session in plan:
-        cost = -(-len(session.digest.text) // 3)
+        size = len(session.digest.text.encode("utf-8")) if in_bytes else len(session.digest.text)
+        cost = -(-size // 3)
         if current and tokens + cost > batch_tokens:
             batches.append(current)
             current, tokens = [], 0
@@ -1343,7 +1362,8 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
         for session in project.plan:
             by_reader.setdefault(session.reader, []).append(session)
         for reader in (READER_GLM, READER_SONNET):
-            project.batches.extend(_batch(by_reader.get(reader, []), conf.batch_tokens))
+            project.batches.extend(_batch(
+                by_reader.get(reader, []), conf.batch_tokens, in_bytes=conf.bulk_provider == bulk_call.AGY))
         projects.append(project)
 
     if dry:
