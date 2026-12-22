@@ -49,6 +49,8 @@ ANTHROPIC_MODEL_NAMES: tuple[str, ...] = (
     # The older releases stay reachable as explicit pins, as `opus-5` does for Opus.
     "sonnet-5-5", "sonnet-5-5-1m", "haiku-5-5",
     "sonnet-4-6", "sonnet-4-6-1m", "haiku-4-5",
+    # Opus 5.6 — the `opus` default since 2026-12-22; explicit pins alongside `opus-5-5`.
+    "opus-5-6", "opus-5-6-1m",
 )
 
 #: The shipped-default id mapping for the Anthropic catalogue: short name ->
@@ -57,8 +59,8 @@ ANTHROPIC_MODEL_NAMES: tuple[str, ...] = (
 DEFAULT_MODEL_IDS: Dict[str, str] = {
     "haiku": "claude-haiku-5-5",
     "sonnet": "claude-sonnet-5-5",
-    "opus": "claude-opus-5-5",
-    "opus-1m": "claude-opus-5-5[1m]",
+    "opus": "claude-opus-5-6",
+    "opus-1m": "claude-opus-5-6[1m]",
     "sonnet-1m": "claude-sonnet-5-5[1m]",
     # Explicit version pins — bypass the shorthand default.
     "opus-4-6": "claude-opus-4-6",
@@ -66,10 +68,12 @@ DEFAULT_MODEL_IDS: Dict[str, str] = {
     "opus-4-8": "claude-opus-4-8",
     "opus-5": "claude-opus-5",
     "opus-5-5": "claude-opus-5-5",
+    "opus-5-6": "claude-opus-5-6",
     "opus-4-6-1m": "claude-opus-4-6[1m]",
     "opus-4-7-1m": "claude-opus-4-7[1m]",
     "opus-5-1m": "claude-opus-5[1m]",
     "opus-5-5-1m": "claude-opus-5-5[1m]",
+    "opus-5-6-1m": "claude-opus-5-6[1m]",
     "sonnet-5-5": "claude-sonnet-5-5",
     "sonnet-5-5-1m": "claude-sonnet-5-5[1m]",
     "haiku-5-5": "claude-haiku-5-5",
@@ -91,8 +95,8 @@ PREVIOUSLY_SHIPPED_IDS: Dict[str, tuple] = {
     "haiku": ("claude-haiku-4-5-20251001",),
     "sonnet": ("claude-sonnet-4-6",),
     "sonnet-1m": ("claude-sonnet-4-6[1m]",),
-    "opus": ("claude-opus-4-6", "claude-opus-4-7", "claude-opus-5"),
-    "opus-1m": ("claude-opus-4-6[1m]", "claude-opus-4-7[1m]", "claude-opus-5[1m]"),
+    "opus": ("claude-opus-4-6", "claude-opus-4-7", "claude-opus-5", "claude-opus-5-5"),
+    "opus-1m": ("claude-opus-4-6[1m]", "claude-opus-4-7[1m]", "claude-opus-5[1m]", "claude-opus-5-5[1m]"),
 }
 
 #: Which provider name the default mapping belongs to. A provider whose

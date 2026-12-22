@@ -259,7 +259,7 @@ def test_the_derived_regex_is_byte_identical_to_the_literal_it_replaced():
         r"^(haiku|sonnet|opus|sonnet-1m|opus-1m"
         r"|opus-4-6|opus-4-7|opus-4-8|opus-5|opus-4-6-1m|opus-4-7-1m|opus-5-1m"
         r"|opus-5-5|opus-5-5-1m|fable|sonnet-5-5|sonnet-5-5-1m|haiku-5-5"
-        r"|sonnet-4-6|sonnet-4-6-1m|haiku-4-5)$"
+        r"|sonnet-4-6|sonnet-4-6-1m|haiku-4-5|opus-5-6|opus-5-6-1m)$"
     )
 
 

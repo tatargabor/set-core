@@ -776,21 +776,23 @@ except Exception:
     case "$name" in
         haiku)        echo "${prefix}claude-haiku-5-5" ;;
         sonnet)       echo "${prefix}claude-sonnet-5-5" ;;
-        # `opus` alias resolves to 5.5 (the current release, 2026-09-24). Pin
-        # `opus-5`, `opus-4-6` or `opus-4-7` explicitly for older versions. Mirrors
+        # `opus` alias resolves to 5.6 (the current release, 2026-12-22). Pin
+        # `opus-5-5`, `opus-5`, `opus-4-6` or `opus-4-7` explicitly for older versions. Mirrors
         # DEFAULT_MODEL_IDS in lib/set_orch/providers/defaults.py.
-        opus)         echo "${prefix}claude-opus-5-5" ;;
-        opus-1m)      echo "${prefix}claude-opus-5-5[1m]" ;;
+        opus)         echo "${prefix}claude-opus-5-6" ;;
+        opus-1m)      echo "${prefix}claude-opus-5-6[1m]" ;;
         sonnet-1m)    echo "${prefix}claude-sonnet-5-5[1m]" ;;
         opus-4-6)     echo "${prefix}claude-opus-4-6" ;;
         opus-4-7)     echo "${prefix}claude-opus-4-7" ;;
         opus-4-8)     echo "${prefix}claude-opus-4-8" ;;
         opus-5)       echo "${prefix}claude-opus-5" ;;
         opus-5-5)     echo "${prefix}claude-opus-5-5" ;;
+        opus-5-6)     echo "${prefix}claude-opus-5-6" ;;
         opus-4-6-1m)  echo "${prefix}claude-opus-4-6[1m]" ;;
         opus-4-7-1m)  echo "${prefix}claude-opus-4-7[1m]" ;;
         opus-5-1m)    echo "${prefix}claude-opus-5[1m]" ;;
         opus-5-5-1m)  echo "${prefix}claude-opus-5-5[1m]" ;;
+        opus-5-6-1m)  echo "${prefix}claude-opus-5-6[1m]" ;;
         # `sonnet` / `haiku` resolve to 5.5 since 2026-11-22; the older releases are pins.
         sonnet-5-5)    echo "${prefix}claude-sonnet-5-5" ;;
         sonnet-5-5-1m) echo "${prefix}claude-sonnet-5-5[1m]" ;;

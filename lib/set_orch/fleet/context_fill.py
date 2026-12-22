@@ -98,6 +98,7 @@ _WINDOWS: Dict[str, int] = {
     "gpt-5.4": 272_000,
     "glm-": 900_000,
     "gemini-": 1_000_000,
+    "claude-opus-5-6": 1_000_000,
     "claude-opus-5-5": 1_000_000,
     "claude-": 200_000,
 }

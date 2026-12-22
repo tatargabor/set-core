@@ -98,8 +98,8 @@ _RATES: dict[str, _Rates] = {
     "claude-mythos-5": _rates(input=10.00, output=50.00),
     # Opus 5 and the current 4.x line — all $5/$25, NOT the $15/$75 this
     # table carried for them until 2026-08-27.
-    # Opus 5.5 — the `opus` default; until 2026-11-22 it was priced through
-    # the `claude-opus-5` prefix at $5/$25, 25 % high.
+    # Opus 5.6 and 5.5 — $4/$20, cache reads at 0.05x (Anthropic models overview, 2026-12-22).
+    "claude-opus-5-6": _rates(input=4.00, output=20.00, cache_read_multiplier=0.05),
     "claude-opus-5-5": _rates(input=4.00, output=20.00, cache_read_multiplier=0.05),
     "claude-opus-5": _rates(input=5.00, output=25.00),
     "claude-opus-4-8": _rates(input=5.00, output=25.00),

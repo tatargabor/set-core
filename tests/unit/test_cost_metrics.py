@@ -422,6 +422,7 @@ def test_cache_figures_are_derived_from_the_input_price():
 # The rows added 2026-11-22, read from the pricing page that day: base input,
 # output, and the cache-hit price the page states in dollars.
 @pytest.mark.parametrize("model,inp,out,hit", [
+    ("claude-opus-5-6", 4.00, 20.00, 0.20),
     ("claude-opus-5-5", 4.00, 20.00, 0.20),
     ("claude-sonnet-5-5", 2.00, 10.00, 0.10),
     ("claude-haiku-5-5", 0.10, 0.50, 0.01),
