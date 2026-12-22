@@ -287,6 +287,36 @@ def _load_session_records(
     return records
 
 
+#: Flags that explicitly name the resumed session/conversation id on a process's argv.
+_RESUME_SESSION_FLAGS = ("--resume", "--conversation", "-r")
+
+
+def _resumed_session_from_argv(argv: Sequence[str]) -> Optional[str]:
+    """Explicit session/conversation id passed via `--resume` / `--conversation` / `-r`.
+
+    Measured 2026-12-22 after `set-fleet-owner-restart`: `agy --resume <uuid>`
+    does not fire `SessionStart` until the user sends a turn, so no per-PID
+    record exists under `agy-sessions/` yet. Without reading the explicit id
+    from the process's own argv, every resumed `agy` agent showed `state=unknown`,
+    `last_human_input_seconds=None` (breaking `latest` mode order), and `? ?`
+    (unmeasured cache + unconfirmed binding). A live session record always takes
+    precedence (e.g. after `/clear` switches the session id on the same PID).
+    """
+    args = list(argv)[1:]
+    for i, tok in enumerate(args):
+        if tok in _RESUME_SESSION_FLAGS:
+            if i + 1 < len(args):
+                val = args[i + 1].strip()
+                if val and not val.startswith("-"):
+                    return val
+        for flag in ("--resume=", "--conversation="):
+            if tok.startswith(flag):
+                val = tok[len(flag):].strip()
+                if val:
+                    return val
+    return None
+
+
 def _agy_session_log_for(
     session_id: Optional[str],
     record: Optional[dict],
@@ -518,10 +548,16 @@ def discover_agents(
             or procsource.comm(pid, root=proc_root) == "agy"
             else "claude"
         )
+        resumed_from_argv = False
         if record is not None:
             sources.append("session-record")
             session_id = record.get("sessionId")
             name = record.get("name")
+        else:
+            resumed_id = _resumed_session_from_argv(argv)
+            if resumed_id:
+                session_id = resumed_id
+                resumed_from_argv = True
         if pid in registry:
             sources.append("registry")
 
@@ -545,7 +581,7 @@ def discover_agents(
                 kind=kind,
                 harness=exe_harness,
                 sources=sources,
-                binding_confirmed=record is not None,
+                binding_confirmed=(record is not None) or (resumed_from_argv and session_log is not None),
                 record=record,
             )
         )
@@ -742,7 +778,13 @@ def discover_agent(
         return None
 
     record = _load_session_records(record_dir).get(pid)
-    session_id = record.get("sessionId") if record else None
+    argv = _proc_argv(pid, proc_root)
+    resumed_from_argv = False
+    if record is not None:
+        session_id = record.get("sessionId")
+    else:
+        session_id = _resumed_session_from_argv(argv)
+        resumed_from_argv = session_id is not None
     sources = ["process"] + (["session-record"] if record else [])
     root, project_name = resolve_project(cwd) if resolve_git else (None, None)
     exe_harness = harness_of_comm(procsource.comm(pid, root=proc_root))
@@ -765,7 +807,7 @@ def discover_agent(
         kind=_classify_kind(pid, proc_root),
         harness=exe_harness,
         sources=sources,
-        binding_confirmed=record is not None,
+        binding_confirmed=(record is not None) or (resumed_from_argv and session_log is not None),
         record=record,
     )
 

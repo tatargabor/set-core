@@ -682,3 +682,70 @@ def test_the_discovery_summary_is_info_only_when_it_changes_b310(caplog):
             _d._log_summary(count, unbound)
     levels = [r.levelname for r in caplog.records if "fleet discovery:" in r.getMessage()]
     assert levels == ["INFO", "DEBUG", "DEBUG", "INFO", "DEBUG", "INFO"]
+
+
+def test_resumed_session_from_argv_parses_all_forms():
+    from set_orch.fleet.discovery import _resumed_session_from_argv
+    assert _resumed_session_from_argv(["agy", "--dangerously-skip-permissions", "--resume", "abc-123", "--model", "m"]) == "abc-123"
+    assert _resumed_session_from_argv(["agy", "--resume=abc-123"]) == "abc-123"
+    assert _resumed_session_from_argv(["agy", "--conversation", "conv-9"]) == "conv-9"
+    assert _resumed_session_from_argv(["agy", "--conversation=conv-9"]) == "conv-9"
+    assert _resumed_session_from_argv(["agy", "-r", "short-1"]) == "short-1"
+    assert _resumed_session_from_argv(["agy", "--resume", "--model", "m"]) is None
+    assert _resumed_session_from_argv(["agy", "--dangerously-skip-permissions"]) is None
+
+
+def test_resumed_agy_binds_transcript_before_session_record_exists(tmp_path, monkeypatch):
+    """Measured 2026-12-22: `agy --resume <uuid>` writes no per-PID record until a turn runs,
+    leaving every resumed agy agent with state=unknown, lhi=None and '? ?' on the tab strip."""
+    from set_orch.fleet import discovery as disc
+
+    brain = tmp_path / "brain"
+    tr_ok = brain / "conv-resumed" / ".system_generated" / "logs" / "transcript.jsonl"
+    tr_ok.parent.mkdir(parents=True)
+    tr_ok.write_text('{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hi","created_at":"2026-12-22T08:00:00Z"}\n')
+    tr_new = brain / "conv-after-clear" / ".system_generated" / "logs" / "transcript.jsonl"
+    tr_new.parent.mkdir(parents=True)
+    tr_new.write_text('{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"cleared","created_at":"2026-12-22T09:00:00Z"}\n')
+    monkeypatch.setattr(disc, "AGY_LOG_ROOT", brain)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+
+    proc = tmp_path / "proc"
+    # 101: resumed agy with NO session record, existing transcript -> confirmed binding
+    # 102: resumed agy whose session record switched via /clear -> record wins
+    # 103: resumed agy naming a missing transcript -> unconfirmed
+    for pid, argv in (
+        (101, b"/usr/bin/agy\x00--resume\x00conv-resumed\x00--model\x00gemini-4-neon-high\x00"),
+        (102, b"/usr/bin/agy\x00--resume\x00conv-resumed\x00"),
+        (103, b"/usr/bin/agy\x00--resume\x00conv-missing\x00"),
+    ):
+        d = proc / str(pid)
+        d.mkdir(parents=True)
+        (d / "comm").write_text("agy\n")
+        (d / "cmdline").write_bytes(argv)
+        (d / "cwd").symlink_to(tmp_path)
+
+    records = tmp_path / "records"
+    records.mkdir()
+    (records / "102.json").write_text(json.dumps({
+        "pid": 102, "sessionId": "conv-after-clear", "harness": "agy", "transcriptPath": str(tr_new),
+    }))
+
+    found = {a.pid: a for a in disc.discover_agents(proc_root=str(proc), record_dir=records, log_root=tmp_path)}
+    assert found[101].session_id == "conv-resumed"
+    assert found[101].session_log == str(tr_ok)
+    assert found[101].binding_confirmed is True
+
+    assert found[102].session_id == "conv-after-clear"
+    assert found[102].session_log == str(tr_new)
+    assert found[102].binding_confirmed is True
+
+    assert found[103].session_id == "conv-missing"
+    assert found[103].session_log is None
+    assert found[103].binding_confirmed is False
+
+    single = disc.discover_agent(101, proc_root=str(proc), record_dir=records, log_root=tmp_path)
+    assert single is not None
+    assert single.session_id == "conv-resumed"
+    assert single.session_log == str(tr_ok)
+    assert single.binding_confirmed is True
