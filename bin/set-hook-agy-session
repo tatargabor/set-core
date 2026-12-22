@@ -111,7 +111,7 @@ def _write_record(record_dir: Path, pid: int, record: Dict[str, Any]) -> None:
         raise
 
 
-def _mandate_context() -> Optional[str]:
+def _mandate_context(session_id: Optional[str] = None) -> Optional[str]:
     mandate_id = os.environ.get("SET_FLEET_MANDATE")
     if not mandate_id:
         return None
@@ -119,9 +119,13 @@ def _mandate_context() -> Optional[str]:
         from set_orch.fleet import mandate as fleet_mandate
         from set_orch.fleet import mandate_delivery
 
-        record = fleet_mandate.MandateStore().get(mandate_id)
+        store = fleet_mandate.MandateStore()
+        record = store.get(mandate_id)
         if not record:
             return None
+        if isinstance(session_id, str) and session_id:
+            store.observe_session(mandate_id, session_id)
+        store.mark_delivered(mandate_id)
         return mandate_delivery.render_context(record)
     except Exception:
         return None
@@ -326,7 +330,7 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
                     steps.append({"systemMessage": {"systemMessage": reinject}})
         except Exception:
             pass
-        context = _mandate_context()
+        context = _mandate_context(session_id=session_id)
         if context:
             steps.append({"systemMessage": {"systemMessage": context}})
         if steps:

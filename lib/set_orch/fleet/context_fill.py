@@ -90,6 +90,9 @@ _MILLION_MARKERS = ("[1m]", "-1m", "_1m", "(1m)")
 #:     line reads `Ctx: 13% (135270/1000k)` for an Opus 5.5 session whose transcript
 #:     records the bare `claude-opus-5-5`, and every live Opus 5.5 agent carried
 #:     241k–366k tokens — past the 200k row, so all of them rendered "unmeasured".
+#:   - `claude-opus-5-6` and `claude-sonnet-5-6` 1 000 000 — verified 2026-12-22
+#:     against Anthropic models overview (`1M tokens`) and live `claude -p
+#:     --output-format json --model claude-sonnet-5-6` (`contextWindow: 1000000`).
 _WINDOWS: Dict[str, int] = {
     "gpt-6-astra": 272_000,
     "gpt-reserve": 272_000,
@@ -98,7 +101,9 @@ _WINDOWS: Dict[str, int] = {
     "gpt-5.4": 272_000,
     "glm-": 900_000,
     "gemini-": 1_000_000,
+    "claude-opus-5-6": 1_000_000,
     "claude-opus-5-5": 1_000_000,
+    "claude-sonnet-5-6": 1_000_000,
     "claude-": 200_000,
 }
 

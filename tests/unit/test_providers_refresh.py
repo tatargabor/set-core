@@ -87,9 +87,9 @@ def test_a_pure_copy_is_removed_and_the_default_then_applies(machine):
     changed, lines = mg.refresh(write=True, now="T")
     assert changed
     assert "model_ids" not in anthropic(p)
-    assert launch_id("sonnet") == DEFAULT_MODEL_IDS["sonnet"] == "claude-sonnet-5-5"
+    assert launch_id("sonnet") == DEFAULT_MODEL_IDS["sonnet"] == "claude-sonnet-5-6"
     assert launch_id("haiku") == "claude-haiku-5-5"
-    assert any("sonnet: claude-sonnet-4-6 -> claude-sonnet-5-5" in line for line in lines)
+    assert any("sonnet: claude-sonnet-4-6 -> claude-sonnet-5-6" in line for line in lines)
     backup = p.with_name("providers.json.bak-T")
     assert json.loads(backup.read_text())["providers"]["anthropic"]["model_ids"] == OLD_COPY
     assert stat.S_IMODE(p.stat().st_mode) == 0o600 == stat.S_IMODE(backup.stat().st_mode)
@@ -113,7 +113,7 @@ def test_a_real_override_survives_and_only_stale_copies_move(machine):
     changed, lines = mg.refresh(write=True, now="T")
     block = anthropic(p)["model_ids"]
     assert block["opus"] == "claude-opus-9-9-experimental"
-    assert block["sonnet"] == "claude-sonnet-5-5" and block["haiku"] == "claude-haiku-5-5"
+    assert block["sonnet"] == "claude-sonnet-5-6" and block["haiku"] == "claude-haiku-5-5"
     assert block["opus-4-6"] == "claude-opus-4-6"          # a current pin, untouched
     assert set(DEFAULT_MODEL_IDS) <= set(block)              # the lacking shipped names filled in
     assert any("kept" in line and "opus" in line for line in lines)
@@ -159,10 +159,10 @@ def test_a_migrated_machine_carries_no_id_table():
 def test_the_check_reports_a_stale_copy_as_behind(machine):
     # The catalogue is complete, so the stale pins are the ONLY reason for `behind`.
     machine(models=list(ANTHROPIC_MODEL_NAMES))
-    page = ("| Claude API ID | `claude-opus-5-5` | `claude-sonnet-5-5` | `claude-haiku-5-5` |\n")
+    page = ("| Claude API ID | `claude-opus-5-6` | `claude-sonnet-5-6` | `claude-haiku-5-5` |\n")
     r = up.check(fetch=lambda url: page)
     assert r.verdict == up.BEHIND
-    assert {"name": "sonnet", "copied": "claude-sonnet-4-6", "current": "claude-sonnet-5-5"} in r.stale_pins
+    assert {"name": "sonnet", "copied": "claude-sonnet-4-6", "current": "claude-sonnet-5-6"} in r.stale_pins
     text = "\n".join(up.advice(r))
     assert "set-providers refresh" in text and "claude-sonnet-4-6" in text
 
@@ -170,7 +170,7 @@ def test_the_check_reports_a_stale_copy_as_behind(machine):
 def test_the_check_is_current_after_the_refresh(machine):
     machine()
     mg.refresh(write=True, now="T")
-    page = ("| Claude API ID | `claude-opus-5-5` | `claude-sonnet-5-5` | `claude-haiku-5-5` |\n")
+    page = ("| Claude API ID | `claude-opus-5-6` | `claude-sonnet-5-6` | `claude-haiku-5-5` |\n")
     r = up.check(fetch=lambda url: page)
     assert r.stale_pins == [] and r.verdict == up.CURRENT
 

@@ -50,7 +50,7 @@ def box(tmp_path):
     (home / ".claude").mkdir(parents=True)
     (home / ".claude" / "settings.json").write_text(json.dumps({
         "model": "opus", "autoCompactWindow": 600000,
-        "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 550000}}}))
+        "modelSettings": {"claude-opus-5-6": {"autoCompactWindow": 550000}}}))
     (home / ".config" / "systemd" / "user").mkdir(parents=True)
     unit(home, "proj-auto-clear.service", tree, "")
 
@@ -142,7 +142,7 @@ def test_a_pinned_threshold_in_the_unit_is_named(box):
     assert c.status == "warn"
     assert "proj-auto-clear.service passes --compact-threshold 500000" in c.detail
     assert "above the package default 400000" in c.detail
-    assert "native compaction trigger ~495000" in c.detail, "opus resolves to claude-opus-5-5: 0.9 x 550000"
+    assert "native compaction trigger ~495000" in c.detail, "opus resolves to claude-opus-5-6: 0.9 x 550000"
     assert "--compact-threshold 500000" in c.fix and "proj-auto-clear.service" in c.fix
 
 
