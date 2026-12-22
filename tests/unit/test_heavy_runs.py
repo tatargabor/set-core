@@ -1967,3 +1967,31 @@ def test_a_worktree_of_a_registered_project_is_not_a_built_tree(tmp_path):
     registry.write_text(json.dumps({"projects": {"p": {"path": str(main)}}}))
     assert hr.derived_from(str(wt), registry) is None and hr.derived_from(str(main), registry) is None
     assert hr.project_name(str(wt), registry) == "p"
+
+
+def test_a_new_copy_takes_its_git_directory_from_a_sibling_copy(tmp_path):
+    """A new slot must not receive the whole git directory over the network."""
+    sib = tmp_path / "proj" / ".git"
+    sib.mkdir(parents=True)
+    (sib / "pack").write_text("data")
+    (sib / "index.lock").write_text("")
+    (sib / "worktrees" / "w").mkdir(parents=True)
+    (tmp_path / "projx" / ".git").mkdir(parents=True)  # another project, same prefix
+    (tmp_path / "projx" / ".git" / "other").write_text("no")
+    new = tmp_path / "proj--abc123"
+    new.mkdir()
+    subprocess.run(["sh", "-c", hr.seed_command(str(tmp_path), "proj", str(new))], check=True)
+    assert sorted(p.name for p in (new / ".git").iterdir()) == ["pack"]
+
+    (new / ".git" / "pack").write_text("own")  # a copy that already has one is left alone
+    subprocess.run(["sh", "-c", hr.seed_command(str(tmp_path), "proj", str(new))], check=True)
+    assert (new / ".git" / "pack").read_text() == "own"
+
+
+def test_seeding_survives_a_login_shell_that_rejects_an_unmatched_glob(tmp_path):
+    (tmp_path / "proj" / ".git").mkdir(parents=True)  # no `proj--*` sibling exists
+    new = tmp_path / "other-root"
+    new.mkdir()
+    shell = shutil.which("zsh") or "sh"
+    subprocess.run([shell, "-c", hr.seed_command(str(tmp_path), "proj", str(new)) + " && true"], check=True)
+    assert (new / ".git").is_dir()

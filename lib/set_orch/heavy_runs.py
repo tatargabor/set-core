@@ -940,13 +940,30 @@ def _rsync(host: Host, cmd: List[str], run) -> None:
         raise TransportError(f"rsync to {host.name} failed (exit {res.returncode})")
 
 
+def seed_command(base: str, project: str, rdir: str) -> str:
+    """Shell that gives a copy with no `.git` the `.git` of another copy of the same project.
+
+    A new slot otherwise receives the whole git directory over the network: measured
+    2026-12-17, 191 MB of 1.4 GB after 15 minutes, with no output. The rsync that follows
+    makes the seeded directory match this tree, so a failed or partial copy costs only the
+    time it would have saved."""
+    b, p, q = shlex.quote(base.rstrip("/")), shlex.quote(project), shlex.quote(rdir)
+    # Run by sh: zsh, a macOS host's login shell, aborts the whole line on a glob with no match.
+    # The sibling's worktree list is dropped here: the later rsync excludes it from --delete.
+    script = (f"if [ ! -e {q}/.git ]; then for s in {b}/{p} {b}/{p}--*; do "
+            f"[ -d \"$s/.git\" ] || continue; cp -a \"$s/.git\" {q}/.git; "
+            f"find {q}/.git -name '*.lock' -type f -delete; rm -rf {q}/.git/worktrees; break; done; fi")
+    return "sh -c " + shlex.quote(script)
+
+
 def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
     rdir = remote_dir(host, project, root)
     worktree = _worktree_git_dirs(root, run=run)
     q = shlex.quote(rdir)
     # A worktree's copy gets a real `.git` directory; an older sync may have left the pointer FILE.
-    prep = f"mkdir -p {q}" + (f" && {{ [ ! -f {q}/.git ] || rm -f {q}/.git; }} && mkdir -p {q}/.git" if worktree else "")
-    made = run(_ssh(host, prep), capture_output=True, text=True, timeout=30)
+    prep = f"mkdir -p {q}" + (f" && {{ [ ! -f {q}/.git ] || rm -f {q}/.git; }}" if worktree else "")
+    prep += f" && {{ {seed_command(host.root, project, rdir)}; true; }}" + (f" && mkdir -p {q}/.git" if worktree else "")
+    made = run(_ssh(host, prep), capture_output=True, text=True, timeout=600)
     if made.returncode != 0:
         raise TransportError(f"could not create {rdir} on {host.name} (exit {made.returncode})")
     ssh_e = ["-e", "ssh " + " ".join(SSH_OPTS)]

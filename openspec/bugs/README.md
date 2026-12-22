@@ -5690,3 +5690,21 @@ consumer's name, path, or content.
 - **measured:** `set-run-heavy -- python3 -m pytest tests/unit/test_set_glm_cli.py … -q` was decided onto `itldev1` (`heavy_runs.prefer remote`) and failed there in seconds with `/usr/bin/python3: No module named pytest`. This repo's test recipe runs `.venv/bin/pytest` — a uv venv created at this tree's path (`pyvenv.cfg`: uv 0.9.24, CPython 3.14.3) — which the host copy does not have, and nothing in the offload provisions it, skips on its absence, or hands the run to a host that can take the project. The runner itself reported the command's exit faithfully; the exit-0 the session first saw came from its own `| tail` pipe, not from the runner.
 - **fail direction:** capacity lost, not a wrong verdict — the workaround (`--local --because "the tree-local .venv"`) keeps set-core's suites off the host's 8 free slots, and every future session rediscovers the gap the slow way.
 - **fixed when:** `set-run-heavy -- python3 -m pytest tests/unit/test_set_glm_cli.py -q` (or `.venv/bin/pytest …`) goes green ON a host — the host copy gets the project env (provisioned by the sync, a host `before` hook, or a persistent host-side venv) — and the same command no longer needs `--local --because` to run.
+
+### B-383 — a slow first sync of `set-run-heavy` prints nothing, so it looks hung
+- **reported:** 2026-12-17 by a consumer project's session, over the bus.
+- **measured:** their run: 191 MB of a 1.4 GB git directory moved in ~15 min with empty output. In `heavy_runs._rsync` the rsync runs with `capture_output=True`, so no progress reaches the caller. The cause of the long transfer (a new slot receiving the whole `.git`) is handled by `seed_command`; the silence is not.
+- **fail direction:** a working run reads as a hang and is killed.
+- **fixed when:** a sync that takes more than a minute prints what it is doing to stderr.
+
+### B-384 — a `node_modules` symlink in a worktree is not handled on the host
+- **reported:** 2026-12-17 by a consumer project's session, over the bus.
+- **measured:** relayed, not re-measured here: the synced worktree kept a symlink pointing to a path on this machine; removing it let the host run its own install.
+- **fail direction:** the run fails or uses nothing on the host.
+- **fixed when:** a worktree with a `node_modules` symlink offloads and installs on the host.
+
+### B-385 — set-core's own offload fails at prepare on `ERR_PNPM_IGNORED_BUILDS`
+- **reported:** 2026-12-22 by this session.
+- **measured:** `set-run-heavy -- .venv/bin/python -m pytest tests/unit/test_heavy_runs.py` → `Ignored build scripts: esbuild@0.27.4`, `prepare on itldev1 failed (exit 1)`, then the run fell back to this machine.
+- **fail direction:** capacity lost, the run still happens here.
+- **fixed when:** the same command runs on the host.
