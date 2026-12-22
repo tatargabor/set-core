@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-391 — `set-glm --check` could become autonomous work in the project it was run in
+- **state:** closed 2026-12-22, in the commit that adds this entry
+- **reported:** 2026-12-22 by the owner („látom volt ami glm-et használt"), while the GLM callers were being listed.
+- **measured:** the check ran `claude -p "Reply with ONE word: OK"` in the caller's folder with hooks and tools on and no time limit. One project's Stop hook answered the "OK" with its next OpenSpec task and "run it now without asking"; the probe then ran for over 97 minutes on `glm-5.3-flash`: 1133 model messages, 158 edits and several commits, in a project whose name `glm_read.deny` matches. Two earlier probes there had started the same way.
+- **fail direction:** silent and unsafe: the caller sees a check that is still waiting, while an unreviewed model writes and commits.
+- **fixed by:** the probe runs in a temporary folder with `disableAllHooks`, no settings sources, no tools, no MCP and a 90 s limit; `set-agy --check` also moved to a temporary folder. `test_the_check_cannot_become_work_in_the_project_it_is_run_in` and `test_a_check_that_gets_no_answer_ends_and_fails` both fail on the old launcher. Live after the fix: `set-glm --check` 2 s, `set-agy --check` 5 s.
+- **not covered:** any other headless `claude -p` started inside a project still runs that project's Stop hooks.
+
 ### B-390 — the usage probes pass provider credentials on curl's command line
 - **state:** open
 - **reported:** 2026-12-22 by this session, seen in a process sample taken for a cost analysis.

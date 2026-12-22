@@ -31,6 +31,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
@@ -41,6 +42,10 @@ from set_orch.providers.resolver import merge_settings_args  # noqa: E402
 from set_orch.providers.errors import ProviderError  # noqa: E402
 
 PROVIDER = "glm"
+
+PROBE_TIMEOUT_S = 90
+PROBE_ISOLATION = ("--settings", '{"disableAllHooks": true}', "--setting-sources", "",
+                   "--strict-mcp-config", "--tools", "", "--no-session-persistence")
 
 DIM, RED, RESET = "\033[2m", "\033[31m", "\033[0m"
 
@@ -154,10 +159,20 @@ def main(argv):
 
     if want_check:
         note(f"probe: {plan.describe()}")
-        probe = subprocess.run(
-            ["claude", *args, "-p", "Reply with ONE word: OK", "--output-format", "json"],
-            env=child_env, capture_output=True, text=True,
-        )
+        # The probe asks for one word, so it gets nothing it could work with: no hooks, no
+        # settings files, no tools, no MCP, a neutral folder, a time limit. Measured
+        # 2026-12-22: started in a project, that project's Stop hook answered the "OK" with
+        # its next task, and the health check developed there for 97 minutes, with commits.
+        with tempfile.TemporaryDirectory(prefix="set-glm-check-") as neutral:
+            try:
+                probe = subprocess.run(
+                    ["claude", *merge_settings_args([*args, *PROBE_ISOLATION]),
+                     "-p", "Reply with ONE word: OK", "--output-format", "json"],
+                    env=child_env, capture_output=True, text=True, cwd=neutral,
+                    stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_S,
+                )
+            except subprocess.TimeoutExpired:
+                die(f"the probe FAILED — no answer within {PROBE_TIMEOUT_S} s.")
         sys.stdout.write(probe.stdout[:2000] + "\n")
         if probe.returncode != 0:
             sys.stderr.write(probe.stderr)

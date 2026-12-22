@@ -4,6 +4,8 @@ Run as a subprocess, because what is being asserted is what an operator sees and
 what the child process receives — neither of which an in-process import measures.
 """
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
@@ -145,3 +147,51 @@ def test_a_repo_env_is_never_used_as_a_credential_source(tmp_path):
 
     r = run(empty, "--print-env", cwd=repo)
     assert "in-the-repo" not in r.stdout
+
+
+def _fake_claude(tmp_path, body):
+    """A `claude` on PATH that records how it was started, then runs `body`."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    record = tmp_path / "record.json"
+    exe = bindir / "claude"
+    exe.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys, time\n"
+        f"json.dump({{'argv': sys.argv[1:], 'cwd': os.getcwd()}}, open({str(record)!r}, 'w'))\n"
+        f"{body}\n")
+    exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+    return {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}, record
+
+
+def test_the_check_cannot_become_work_in_the_project_it_is_run_in(cfgdir, tmp_path):
+    """2026-12-22: a project's Stop hook turned the one-word probe into 97 minutes of
+    development there. The probe runs outside the project, with no hooks and no tools."""
+    project = tmp_path / "project"
+    project.mkdir()
+    env, record = _fake_claude(tmp_path, "print('{\"result\": \"OK\"}')")
+    r = run(cfgdir, "--check", cwd=project, extra_env=env)
+    assert r.returncode == 0, r.stderr
+    seen = json.loads(record.read_text())
+    argv = seen["argv"]
+    assert pathlib.Path(seen["cwd"]).resolve() != project.resolve()
+    assert argv.count("--settings") == 1
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings["disableAllHooks"] is True
+    assert settings["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "glm-5.3-flash"
+    assert argv[argv.index("--tools") + 1] == ""
+    assert argv[argv.index("--setting-sources") + 1] == ""
+
+
+def test_a_check_that_gets_no_answer_ends_and_fails(cfgdir, tmp_path, monkeypatch, capsys):
+    loader = importlib.machinery.SourceFileLoader("set_glm_cli", str(SET_GLM))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("set_glm_cli", loader))
+    loader.exec_module(mod)
+    env, _ = _fake_claude(tmp_path, "time.sleep(30)")
+    monkeypatch.setenv("PATH", env["PATH"])
+    monkeypatch.setenv("SET_CONFIG_DIR", str(cfgdir))
+    monkeypatch.setattr(mod, "PROBE_TIMEOUT_S", 1)
+    with pytest.raises(SystemExit) as ended:
+        mod.main(["--check"])
+    assert ended.value.code == 1
+    assert "no answer within 1 s" in capsys.readouterr().err

@@ -34,6 +34,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -98,13 +99,18 @@ def probe_agy(plan, child_env: dict[str, str]) -> None:
         "45s",
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            env=child_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        # A neutral folder: in a project, that project's hooks and rules can turn a
+        # one-word probe into work there (measured on `set-glm --check`, 2026-12-22).
+        with tempfile.TemporaryDirectory(prefix="set-agy-check-") as neutral:
+            proc = subprocess.run(
+                cmd,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=neutral,
+                stdin=subprocess.DEVNULL,
+            )
     except subprocess.TimeoutExpired:
         die(f"{binary} probe timed out after 60s for model {wire_model!r}")
         return
