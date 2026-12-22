@@ -68,6 +68,34 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-390 — the usage probes pass provider credentials on curl's command line
+- **state:** open
+- **reported:** 2026-12-22 by this session, seen in a process sample taken for a cost analysis.
+- **measured:** `lib/set_orch/usage/glm.py:183`, `usage/astra.py:161` and `usage/client.py:186` (and the session-cookie branch below it) build `-H "Authorization: …"` as a curl argument; `/proc/<pid>/cmdline` shows the value to every local user while the call runs, about once a minute from set-web.
+- **fail direction:** silent: any process listing, log or transcript that samples the command line keeps a live key.
+- **fixed when:** no credential is in the argument list (headers on stdin, `curl -H @-`), held by a test that inspects the argv each transport builds.
+
+### B-389 — every idle set-core MCP server wakes about 100 times a second
+- **state:** open
+- **reported:** 2026-12-22 by this session (cost analysis asked for by the user).
+- **measured:** fastmcp 2.14.4 starts a Docket worker in `_docket_lifespan` for background tasks this server does not use. Two copies side by side for 30 s: as is 0.97 % CPU and 102 wakeups/s; with that lifespan replaced by an empty one 0.00 % and 0, both listing the same 9 tools. 14 servers were live.
+- **fail direction:** cost only, about 1 % of a core per open session, for as long as it is open.
+- **fixed when:** an idle server shows 0 voluntary context switches/s over 30 s and still lists 9 tools.
+
+### B-388 — nothing removes an `agy-sessions` record when its process is gone
+- **state:** open
+- **reported:** 2026-12-22 by this session (cost analysis asked for by the user).
+- **measured:** 113 of 115 records in `~/.local/share/set-core/agy-sessions` named a dead pid, the oldest 12 days old; `bin/set-hook-agy-session` writes them and has no removal. Each auto-clear watcher new enough to read that directory starts at least two `jq` per record per minute: a replica of that prefix took 4.7 s of CPU with the records and 1.0 s without. Only the few watchers running the newer script pay it today; a restart or a reboot moves more of them to it.
+- **fail direction:** cost only; it grows with every agy session ever started.
+- **fixed when:** a record whose pid is dead (or is no longer an agy process) is gone after the next hook run, held by a unit test, and a live one is kept.
+
+### B-387 — the fleet listing costs about 2 s of CPU per computation, and `GET /api/fleet/roster` about 3 s
+- **state:** open; the inner cause of the listing is not isolated yet.
+- **reported:** 2026-12-22 by this session (cost analysis asked for by the user).
+- **measured:** cgroup CPU around one request each: `agents` 2.0 s, `roster` 2.9 s, `now` 1.4 s, `idle-close` 1.0 s, `waiters` 1.0 s, `map` 0.9 s, the rest under 0.6 s (other requests ran at the same time, so these are upper bounds). set-web as a whole took 33 to 61 % of a core. Discovery, state and cache reads together were only about 0.3 s of the listing. `fleet_roster_projects` calls `roster.read()` per project, and each call re-reads the 448 kB roster file and re-scans the transcript index (`api/fleet.py`, `fleet/roster.py:438`).
+- **fail direction:** cost and a slow screen (`the agent listing took N s to compute` warnings).
+- **fixed when:** the roster route reads the file and the index once per request, and one listing computation is under 0.5 s of CPU on the same machine.
+
 ### B-382 — set-doctor's github/gh check reported an unreachable GitHub as "gh is not logged in"
 - **state:** fixed 2026-12-13 (this commit): on a failed `gh auth status` the check asks whether api.github.com answers at all; no answer (or gh timing out) is a `warn` "the token could not be validated", an answer with a failing token stays `fail`.
 - **reported:** 2026-12-13 by set-watchdog (finding `20b0b00eee4b3a6e`, doctor-delta on `github/gh`), dispatched to the set-core desk. Earlier the same finding opened and resolved by itself on 2026-12-08 (12:06 → 14:06, watchdog journal).
