@@ -424,6 +424,7 @@ def test_cache_figures_are_derived_from_the_input_price():
 @pytest.mark.parametrize("model,inp,out,hit", [
     ("claude-opus-5-6", 4.00, 20.00, 0.20),
     ("claude-opus-5-5", 4.00, 20.00, 0.20),
+    ("claude-sonnet-5-6", 2.00, 10.00, 0.10),
     ("claude-sonnet-5-5", 2.00, 10.00, 0.10),
     ("claude-haiku-5-5", 0.10, 0.50, 0.01),
     ("claude-fable-5-2", 8.00, 40.00, 0.20),

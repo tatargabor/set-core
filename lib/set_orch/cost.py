@@ -110,7 +110,8 @@ _RATES: dict[str, _Rates] = {
     # figures above looked plausible for so long.
     "claude-opus-4-1": _rates(input=15.00, output=75.00),
     "claude-opus-4": _rates(input=15.00, output=75.00),
-    # Sonnet
+    # Sonnet — 5.6 and 5.5 are $2/$10, cache reads at 0.05x (Anthropic models overview, 2026-12-22).
+    "claude-sonnet-5-6": _rates(input=2.00, output=10.00, cache_read_multiplier=0.05),
     "claude-sonnet-5-5": _rates(input=2.00, output=10.00, cache_read_multiplier=0.05),
     "claude-sonnet-5": _rates(input=2.00, output=10.00),
     "claude-sonnet-4-6": _rates(input=3.00, output=15.00),

@@ -179,6 +179,7 @@ def test_opus_5_5_has_the_million_window_its_status_line_shows():
     from set_orch.fleet.context_fill import resolve_window, context_payload
     assert resolve_window("claude-opus-5-6") == 1_000_000
     assert resolve_window("claude-opus-5-5") == 1_000_000
+    assert resolve_window("claude-sonnet-5-6") == 1_000_000
     assert resolve_window("claude-sonnet-5-5") == 200_000
     p = context_payload({"tokens": 366_193, "model": "claude-opus-5-5"})
     assert p["context"]["state"] != "unmeasured", p
