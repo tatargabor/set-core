@@ -13,16 +13,14 @@ choose the model for the WORK, not by habit:
 | bulk mechanical steps whose output a command or Claude checks — gathering, condensing, scans, first drafts, test vectors | GLM-5.3 (`set-glm -p --model glm-5.3`) |
 | **reading in bulk** — many files, a log, test output, a large diff, a bus history — inside an Anthropic session | `set-glm-read "<question>" [paths]`: GLM reads, only a short digest with `path:line` references enters your context. Exit 3 = GLM not allowed in this project, exit 4 = GLM out of credit → read it yourself or use a `sonnet` subagent. A digest is a lead: check the one line you rely on |
 | steering — a desk, a coordinating session, a bus answer | `sonnet` at `medium` effort — the machine default for a new session and for a fleet start since 2026-12-06 (owner: „sonnet vezérlésre”; „betettem sonnet 5.5 medium defaultba”). Call a `fable` subagent for the hard code, and every commit gets a `sonnet` review |
-| a hard or cross-cutting fix, design | `fable`, chosen explicitly for that piece of work — never the default. Measured 2026-12-06 on the account's usage page: Fable draws on the same weekly limit (capped at half of it), and 18 M price-weighted Fable tokens in 35 minutes moved its bar by 9 %, while the 327 M Opus and Sonnet tokens of the 21 hours before moved the weekly bar by at most 39 % (`docs/research/token-usage-2026-12-06.md` in set-core) |
+| a hard or cross-cutting fix, design | `opus` or `fable`, chosen explicitly for that piece of work — never the default. Measured 2026-12-06 on the account's usage page: Fable draws on the same weekly limit (capped at half of it), and 18 M price-weighted Fable tokens in 35 minutes moved its bar by 9 %, while the 327 M Opus and Sonnet tokens of the 21 hours before moved the weekly bar by at most 39 % (`docs/research/token-usage-2026-12-06.md` in set-core) |
 
-- **No Opus, anywhere** (owner, 2026-12-06: „fontos hogy opus high ne hasznaáljunk mert azt nem
-  tudom resetelnim azért van fable”): no session, subagent, headless run or agent definition names
-  `opus`. An agent definition with `model: opus` starts on Opus whatever the machine default is —
-  on 2026-12-06 a grep found 25 of them in 13 trees after every session had already been moved
-  off Opus. Where the work needs more than `sonnet`, the explicit choice is `fable` — decided per
-  piece of work by the level of ability it needs („a mi milyne modellre megy a tudásszinet alapján
-  kell eldönteni”), with the reason written next to the choice, never as a blanket. Check a tree
-  with `grep -rlE '^model: *(opus|claude-opus)' .claude/agents .claude/skills .claude/commands`.
+- **Opus is allowed again** (owner, 2026-12-22: „engedelyeze ismét az opus fejlesztést”,
+  „mindenhol engedélyezd az opust”), lifting the 2026-12-06 ban on it in every project. It is an
+  explicit choice for development work that needs more than `sonnet`, never the default: the
+  default model and the effort level are unchanged. Name it on the piece of work that needs it,
+  with the reason next to the choice, never as a blanket. An agent definition with `model: opus`
+  starts on Opus whatever the machine default is.
 - **Why reading goes to GLM** (measured 2026-12-05/06, 24 h, every session on the owner's
   machine): 75–78 % of the Opus cost was re-reading context, at 215–245k tokens per call, while
   GLM carried 0.1 % of the volume. What a session reads stays in its context for every later

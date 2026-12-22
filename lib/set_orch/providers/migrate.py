@@ -39,7 +39,8 @@ _ANTHROPIC_DECL = {
     "requires_credential": False,
     "credential": None,
     # sonnet, not opus: the machine default for a session since 2026-12-06
-    # (.claude/rules/model-routing.md). A migrated setup must not fall back to Opus.
+    # (.claude/rules/model-routing.md). Opus is allowed as an explicit choice, not as
+    # what a migrated setup falls back to.
     "default_model": "sonnet",
     "env": {},
     "args": [],
