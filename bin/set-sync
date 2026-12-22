@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""set-sync — fetch and safely pull every local checkout, clone allowlisted missing ones,
+redeploy set-core into the active projects. See openspec/changes/repo-sync.
+"""
+import os
+import sys
+
+_LIB = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib")
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+from set_sync.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
