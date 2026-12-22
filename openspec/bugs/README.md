@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-393 — a desk that went through `/clear` has no bus seat for the fleet, so a request to it fails `desk-not-ready`
+- **state:** open
+- **reported:** 2026-12-23 by this session, when two `set-fleet-ask` calls to one project were refused about two minutes apart.
+- **measured:** the desk process was live for 8.5 hours and had finished a turn 8 minutes before. `/api/fleet/agents` gave its row `session_id` = the id after the clear and `seat: null`; `sac agents --json` listed its seat as `live` under the id from before the clear. Both ids stand in the mandate's `session_ids`. `_wait_for_seat` (`lib/set_orch/fleet/desk.py`) needs `row["seat"]`, so it waited 60 s and failed (engagements `e-ecd136f20252`, `e-a293cae71b0f`, `started=False`). The same text sent with `sac send … --to <the old seat>` was accepted for that seat. B-260 is the asker's side of the same id change; that fix does not cover the desk.
+- **fail direction:** refuses loudly and delivers nothing. Auto-clear makes a cleared desk routine, so a project with a working desk looks unreachable.
+- **not measured:** whether the two refused calls used up the hourly desk-start cap; a third project's request was refused with `autostart-cap` minutes later, although only one start by this session was reported as such.
+- **fixed when:** a request to a desk that was cleared resolves to its live seat, held by a test in which the seat's session id is an earlier one of the mandate's `session_ids`.
+
 ### B-392 — `test_ac28_a_candidate_whose_change_was_archived_closes_on_the_next_scan` fails on main
 - **state:** open
 - **reported:** 2026-12-22 by this session, while running the thread tests for another change.
