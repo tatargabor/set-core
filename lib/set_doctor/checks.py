@@ -705,7 +705,33 @@ def check_provider(ctx: Context) -> list:
     return out
 
 
-def check_github(ctx: Context) -> list:
+def github_reachable(env: dict, timeout: int = 10) -> bool:
+    """True when api.github.com answers at all (any HTTP status), through the env's proxy.
+
+    B-382: `gh auth status` validates the token over the network and reports an unreachable
+    GitHub exactly like a revoked token ("The token in keyring is invalid", rc 1), so the
+    doctor cannot tell the two apart from gh's own answer.
+    """
+    import urllib.error
+    import urllib.request
+
+    proxies = {}
+    for scheme in ("https", "http"):
+        val = env.get(f"{scheme}_proxy") or env.get(f"{scheme.upper()}_PROXY")
+        if val:
+            proxies[scheme] = val
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+    try:
+        opener.open("https://api.github.com/", timeout=timeout).close()
+        return True
+    except urllib.error.HTTPError:
+        return True  # an HTTP status (403 rate limit, 5xx) is an answer: the network is there
+    except Exception as e:  # URLError, timeout, TLS: no answer
+        logger.info("github: api.github.com unreachable (%s)", type(e).__name__)
+        return False
+
+
+def check_github(ctx: Context, reachable=github_reachable) -> list:
     gh = ctx.which("gh")
     if not gh:
         return [Check("github", "gh", "fail", "the GitHub CLI is not on PATH", "sudo apt install gh")]
@@ -715,6 +741,12 @@ def check_github(ctx: Context) -> list:
     if rc == 0:
         who = ", ".join(f"{a} on {h}" for h, a in accounts) or "logged in"
         return [Check("github", "gh", "ok", who)]
+    # B-382: a network outage is not a logout. Fail only when GitHub answered and gh still
+    # could not log in; an unreachable GitHub leaves the token unvalidated, which is a warn.
+    if rc is None or not reachable(ctx.env):
+        why = (se or "").strip() if rc is None else "api.github.com did not answer"
+        return [Check("github", "gh", "warn", f"the token could not be validated: {why}",
+                      sh("gh auth status"))]
     return [Check("github", "gh", "fail", "gh is not logged in (or a token is invalid)", sh("gh auth login"))]
 
 
