@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-396 — `set-disk scan --json` does not finish within minutes
+- **state:** open
+- **reported:** 2026-12-23 by another project's session, over the bus (over 6 minutes at 01:50).
+- **measured:** `timeout -s INT 60 set-disk scan --json` → no output; interrupted inside a group's `list` command (`lib/set_orch/disk_cleanup.py`, `run`, 120 s limit per command). Which group is slow is not measured.
+- **fail direction:** the cleanup gives nothing exactly when the disk is nearly full.
+- **fixed when:** the scan prints its result on this machine within the skill's stated minute, a slow group reported as not measured.
+
+### B-395 — `set-usage` gives nothing within minutes
+- **state:** open
+- **reported:** 2026-12-23 by another project's session, over the bus.
+- **measured:** `timeout 110 set-usage` → exit 124, no figure. Interrupted at 45 s it was still parsing transcripts line by line (`gui/usage_calculator.py`, `calculate_usage`); `~/.claude/projects` holds 28 GB. `GET /api/usage/accounts` answered in time.
+- **fail direction:** loud (no answer), and a caller with a short bound reads no budget.
+- **fixed when:** the default window is answered in seconds on this transcript store.
+
 ### B-394 — the desk sweep stops a desk whose background task is still running
 - **state:** open
 - **reported:** 2026-12-22 by a consumer project's session, over the bus.
