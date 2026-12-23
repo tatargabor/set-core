@@ -344,11 +344,12 @@ external booking says it is free) belongs to the host, not to set-core.
 runner SHALL decide as it always has: this machine first while it has room, then a host. With
 `remote`, for a project that opted in and a tree that may leave, the runner SHALL try the
 registered hosts first in their order, with the same qualification, slots and load limits. When
-a host is full (all slots held, reachable, within its load limit) the runner SHALL wait for it,
-re-evaluating the hosts on every poll, for at most `heavy_runs.max_wait_s`, and SHALL NOT take a
-local slot meanwhile. When no host could take the run (none registered, unreachable, overloaded,
-platform mismatch, refused) or the wait has ended, it SHALL run on this machine, still bounded by
-`heavy_runs.local_slots` and the saturation limits; otherwise it SHALL wait. A project that has not
+a host is busy (reachable, with all its slots held or its load per core over its limit) the runner
+SHALL wait for it, re-evaluating the hosts on every poll, for at most `heavy_runs.max_wait_s`, and
+SHALL NOT take a local slot meanwhile. When no host could take the run (none registered,
+unreachable, platform mismatch, refused) or the wait has ended, it SHALL run on this machine, still
+bounded by `heavy_runs.local_slots` and the saturation limits; otherwise it SHALL wait. A project
+that has not
 opted in and a tree that cannot leave SHALL be decided exactly as with `local`; a `--local` run
 that is honoured SHALL skip the hosts (when it is honoured is its own requirement).
 The runner's notice SHALL say which rule sent the run out.
@@ -417,12 +418,12 @@ with a reason that starts with `--`, SHALL exit 2. The gate's refusal SHALL say 
 - **THEN** it exits 2, because `--local` is not a reason
 
 ### Requirement: A wait for a full host is bounded
-Under `heavy_runs.prefer` `remote`, a host counts as full only when all its slots are held AND it
-is reachable and within its `max_load_per_core`; a host that is held and unreachable or overloaded
-SHALL NOT cause a wait. A run waiting for a full host SHALL wait at most `heavy_runs.max_wait_s`
+Under `heavy_runs.prefer` `remote`, a host counts as full when it is reachable and either all its
+slots are held or its load per core is over its `max_load_per_core`; an unreachable host SHALL NOT
+cause a wait. A run waiting for a full host SHALL wait at most `heavy_runs.max_wait_s`
 (machine-local, default 600 seconds, 0 = not at all), counted from the first such wait, across a
 failed offload to another host too; the bound is on the time spent waiting, so an offload's own runtime does not count. After that it SHALL take a local slot when this machine has
-room, the ledger `why` saying it waited N seconds for a full host, and otherwise keep waiting.
+room, the ledger `why` saying it waited N seconds for a busy host, and otherwise keep waiting.
 `--no-wait` SHALL still exit with code 75 against a full host.
 
 #### Scenario: a full host that is unreachable
@@ -430,12 +431,12 @@ room, the ledger `why` saying it waited N seconds for a full host, and otherwise
 - **THEN** the run takes a local slot when there is room and does not wait
 
 #### Scenario: a full host over its load limit
-- **WHEN** the only host has its slots held and a load per core above its limit
-- **THEN** the run takes a local slot when there is room
+- **WHEN** the only host is reachable with a load per core above its limit, with or without a free slot
+- **THEN** the run waits for it for at most `max_wait_s` and takes no local slot meanwhile
 
 #### Scenario: the wait ends
 - **WHEN** a run has waited 700 seconds for a full host, `max_wait_s` is 600 and this machine has room
-- **THEN** it takes a local slot and the ledger `why` says it waited 700 s for a full host
+- **THEN** it takes a local slot and the ledger `why` says it waited 700 s for a busy host
 
 #### Scenario: a failed offload then a full host
 - **WHEN** the first host fails with a transport error and the second host is full

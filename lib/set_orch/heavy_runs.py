@@ -584,8 +584,8 @@ def prefers_remote(get: Getter = local_config.get) -> bool:
 
 
 class _Reasons(list):
-    """The skip reasons as prose, plus `full`: the hosts skipped ONLY because every slot is held
-    (a structured marker, so nothing matches prose)."""
+    """The skip reasons as prose, plus `full`: the hosts that are only BUSY — reachable, but every
+    slot held or the load over the limit (a structured marker, so nothing matches prose)."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -606,21 +606,23 @@ def _host_decision(rules: "ProjectRules", why: str, get: Getter, probe: Callable
             continue
         slot = take_slot(base / "hosts" / host.name, host.slots)
         if slot is None:
-            # Full counts only for a host that is reachable and within its load limit; a hung or
-            # overloaded host with held slots will not take this run when a slot frees.
             load = probe(host)
             reasons.append(f"{host.name}: its {host.slots} slots are held")
             if load is None:
                 reasons[-1] += " and it is unreachable"
-            elif load > host.max_load_per_core:
-                reasons[-1] += f" and its load per core is {load:.2f}"
             else:
+                if load > host.max_load_per_core:
+                    reasons[-1] += f" and its load per core is {load:.2f}"
                 reasons.full.append(host.name)
             continue
         load = probe(host)
         if load is None or load > host.max_load_per_core:
             slot.release()
             reasons.append(f"{host.name}: " + ("unreachable" if load is None else f"load per core {load:.2f}"))
+            if load is not None:
+                # B-387: a load over the limit passes (often the last run still decaying). Falling
+                # back at once put that run on this machine; wait for the host instead.
+                reasons.full.append(host.name)
             continue
         return Decision("host", why=why, slot=slot, host=host), reasons
     return None, reasons
@@ -672,15 +674,15 @@ def decide(*, project: str, local_only: bool, get: Getter = local_config.get,
             if d is not None:
                 return d
             if reasons.full and waited_s < _num(get, "max_wait_s"):
-                # A full host is busy, not gone: wait for its slot instead of loading this machine,
+                # A busy host is not gone: wait for it instead of loading this machine,
                 # but only up to max_wait_s.
                 return Decision("wait", full=True,
-                                why="; ".join(reasons) + " (waiting for a slot there; heavy_runs.prefer remote)")
+                                why="; ".join(reasons) + " (waiting for room there; heavy_runs.prefer remote)")
             if waited_s > 0:
                 # The note states a wait that HAPPENED: not a full host that was never waited for
                 # (max_wait_s 0), and not silence when the host has since stopped being full.
                 still_full = f" ({', '.join(reasons.full)})" if reasons.full else ""
-                full_wait = f"waited {int(waited_s)} s for a full host{still_full}; "
+                full_wait = f"waited {int(waited_s)} s for a busy host{still_full}; "
     m = machine()
     why = pressure(m, get)
     blind = False
@@ -1374,7 +1376,7 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
     told = False
     blind_told = False
     skipped: List[str] = []
-    waited = 0.0  # seconds spent WAITING for a full host or a blind table, summed over the call; an offload's runtime is not wait
+    waited = 0.0  # seconds spent WAITING for a busy host or a blind table, summed over the call; an offload's runtime is not wait
     wait_mark: Optional[float] = None
     while True:
         if wait_mark is not None:

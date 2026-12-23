@@ -1464,11 +1464,11 @@ def test_a_full_host_that_is_unreachable_does_not_cause_a_wait(tmp_path):
     d.slot.release(); held.release()
 
 
-def test_a_full_host_over_its_load_limit_does_not_cause_a_wait(tmp_path):
+def test_a_full_host_over_its_load_limit_is_waited_for(tmp_path):
     held = hr.take_slot(tmp_path / "hosts" / "mini", 1)
     d = decide(tmp_path, cfg(hosts=[HOST], **PREFER), probe=lambda h: 0.95)
-    assert d.where == "local"
-    d.slot.release(); held.release()
+    assert d.where == "wait"
+    held.release()
 
 
 def test_the_wait_for_a_full_host_is_bounded_by_max_wait_s(tmp_path):
@@ -1479,7 +1479,7 @@ def test_the_wait_for_a_full_host_is_bounded_by_max_wait_s(tmp_path):
     assert d.where == "wait"
     d = hr.decide(project="proj", local_only=False, get=get, machine=roomy, probe=lambda h: 0.1, base=tmp_path,
                   waited_s=700)
-    assert d.where == "local" and "waited 700 s for a full host" in d.why
+    assert d.where == "local" and "waited 700 s for a busy host" in d.why
     d.slot.release(); held.release()
 
 
@@ -1498,7 +1498,7 @@ def test_the_wait_note_survives_a_host_that_stopped_being_full(tmp_path):
     # 400 s were spent waiting; the host then went unreachable, so it is no longer "full".
     d = hr.decide(project="proj", local_only=False, get=get, machine=roomy, probe=lambda h: None, base=tmp_path,
                   waited_s=400)
-    assert d.where == "local" and "waited 400 s for a full host" in d.why
+    assert d.where == "local" and "waited 400 s for a busy host" in d.why
     d.slot.release(); held.release()
 
 
@@ -1516,7 +1516,7 @@ def test_a_run_waiting_for_a_full_host_goes_local_after_max_wait_s(tmp_path):
                  local=lambda *a, **k: ran.append("local") or 0, remote=lambda *a, **k: ran.append("host") or 0)
     assert ran == ["local"]
     [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
-    assert "for a full host" in entry["why"]
+    assert "for a busy host" in entry["why"]
     held.release()
 
 
@@ -1607,7 +1607,7 @@ def test_an_offloads_own_runtime_does_not_count_against_the_wait_bound(tmp_path)
     # waited 5 s, then 400 s, then 400 s more: 805 s >= 600 s at the third decision; the 3000 s offload is not wait
     assert ran == ["mini", "local@3805"]
     [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
-    assert "waited 805 s for a full host" in entry["why"]
+    assert "waited 805 s for a busy host" in entry["why"]
 
 
 def test_no_wait_against_a_full_host_exits_75(tmp_path):
@@ -2002,3 +2002,22 @@ def test_seeding_survives_a_login_shell_that_rejects_an_unmatched_glob(tmp_path)
     shell = shutil.which("zsh") or "sh"
     subprocess.run([shell, "-c", hr.seed_command(str(tmp_path), "proj", str(new)) + " && true"], check=True)
     assert (new / ".git").is_dir()
+
+
+@pytest.mark.parametrize("held_slot", [False, True])
+def test_a_loaded_host_is_waited_for_under_prefer_remote(tmp_path, held_slot):
+    """B-387: a host just over its load limit sent the next run to this machine at once."""
+    held = hr.take_slot(tmp_path / "hosts" / "mini", 1) if held_slot else None
+    get = cfg(hosts=[HOST], max_wait_s=600, **PREFER)
+
+    def at(waited):
+        return hr.decide(project="proj", local_only=False, get=get, machine=roomy, probe=lambda h: 2.4,
+                         base=tmp_path, waited_s=waited)
+    d = at(0)
+    assert d.where == "wait" and d.full and "2.40" in d.why
+    assert hr.held_slots(tmp_path / "local", 2) == 0
+    d = at(601)
+    assert d.where == "local" and "waited 601 s for a busy host" in d.why
+    d.slot.release()
+    if held:
+        held.release()
