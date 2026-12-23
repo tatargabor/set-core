@@ -2021,3 +2021,9 @@ def test_a_loaded_host_is_waited_for_under_prefer_remote(tmp_path, held_slot):
     d.slot.release()
     if held:
         held.release()
+
+
+def test_a_project_can_skip_a_host(tmp_path):
+    get = cfg(hosts=[HOST], offload="true", platforms="darwin", skip_hosts=["mini"])
+    d = decide(tmp_path, get, machine=busy)
+    assert d.where == "wait" and "skips this host" in d.why

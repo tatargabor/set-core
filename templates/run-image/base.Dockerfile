@@ -16,3 +16,5 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python \
     UV_LINK_MODE=copy
 # A tree synced from another machine is owned by the caller's uid; git must not call it dubious.
 RUN git config --system --add safe.directory '*'
+# The run's uid has no home of its own: without an identity, a test that commits fails.
+RUN git config --system user.name set-run && git config --system user.email set-run@localhost

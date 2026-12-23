@@ -222,6 +222,8 @@ class ProjectRules:
     prepare_key: List[str]
     #: The project's own run-image Dockerfile, relative to the tree root, when it exists there.
     dockerfile: str = ""
+    #: Hosts this project never uses (one that lacks what its prepare needs).
+    skip_hosts: List[str] = field(default_factory=list)
 
 
 def this_platform() -> str:
@@ -241,6 +243,7 @@ def project_rules(project: str, get: Getter = local_config.get, root: Optional[s
         prepare=str(get(K + "prepare", project=project, default="") or "").strip(),
         prepare_key=_list(get(K + "prepare_key", project=project, default=None)),
         dockerfile=dockerfile,
+        skip_hosts=_list(get(K + "skip_hosts", project=project, default=None)),
     )
 
 
@@ -569,6 +572,8 @@ def host_qualifies(host: Host, rules: ProjectRules) -> Optional[str]:
     """Why the project may not use this host, or None. Configuration only — no measurement."""
     if not rules.offload:
         return "the project has not opted in (heavy_runs.offload)"
+    if host.name in rules.skip_hosts:
+        return "the project skips this host (heavy_runs.skip_hosts)"
     if host.platform not in rules.platforms:
         return f"platform {host.platform} not in the project's {','.join(rules.platforms)}"
     if host.executor == "docker" and not (rules.dockerfile or rules.image):
