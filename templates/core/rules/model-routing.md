@@ -45,5 +45,10 @@ choose the model for the WORK, not by habit:
   reviewer agent. Say in a worker's brief where it stops and what its report must hold. A subagent whose
   context passes 200k is told by the read-run hook to finish its step and report: start a fresh one from
   that report, do not send the old one on.
-- Without `model`, a subagent takes its definition's model or inherits yours; an agent
+- Without `model`, a subagent takes its definition's model. A definition without one gets the
+  configured default subagent model (`CLAUDE_CODE_SUBAGENT_MODEL`) when the machine sets it, and
+  inherits yours only when it does not. A 48 h check of 2026-12-23, on a machine that sets it to
+  `sonnet`: 20 of 20 `general-purpose` runs with no `model` ran on Sonnet, plan writers of Opus sessions
+  among them; an explicit `model: "opus"` ran on Opus.
+  **A plan, design, migration or security-fix subagent therefore names `model: "opus"`.** An agent
   definition with its own `model:` already decides, so leave it.
