@@ -285,7 +285,7 @@ Based on test results:
 EOF
 
     # Create latest symlink
-    ln -sf "$RESULT_FILE" "$LATEST_LINK" 2>/dev/null || cp "$RESULT_FILE" "$LATEST_LINK"
+    ln -sf "$(basename "$RESULT_FILE")" "$LATEST_LINK" 2>/dev/null || cp "$RESULT_FILE" "$LATEST_LINK"
 
     log "Benchmark complete: $RESULT_FILE"
     cat "$RESULT_FILE"

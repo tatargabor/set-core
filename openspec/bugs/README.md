@@ -133,6 +133,16 @@ consumer's name, path, or content.
 - **fail direction:** cost only; it grows with every agy session ever started.
 - **fixed when:** a record whose pid is dead (or is no longer an agy process) is gone after the next hook run, held by a unit test, and a live one is kept.
 
+
+- **state:** fixed 2026-12-23 (change `heavy-wait-for-loaded-host`): a reachable host over its load limit is waited for up to `max_wait_s`; `tests/unit/test_heavy_runs.py::test_a_loaded_host_is_waited_for_under_prefer_remote`.
+
+### B-388 — nothing removes an `agy-sessions` record when its process is gone
+- **state:** open
+- **reported:** 2026-12-22 by this session (cost analysis asked for by the user).
+- **measured:** 113 of 115 records in `~/.local/share/set-core/agy-sessions` named a dead pid, the oldest 12 days old; `bin/set-hook-agy-session` writes them and has no removal. Each auto-clear watcher new enough to read that directory starts at least two `jq` per record per minute: a replica of that prefix took 4.7 s of CPU with the records and 1.0 s without. Only the few watchers running the newer script pay it today; a restart or a reboot moves more of them to it.
+- **fail direction:** cost only; it grows with every agy session ever started.
+- **fixed when:** a record whose pid is dead (or is no longer an agy process) is gone after the next hook run, held by a unit test, and a live one is kept.
+
 ### B-387 — the fleet listing costs about 2 s of CPU per computation, and `GET /api/fleet/roster` about 3 s
 - **state:** open; the inner cause of the listing is not isolated yet.
 - **reported:** 2026-12-22 by this session (cost analysis asked for by the user).
@@ -5780,6 +5790,7 @@ consumer's name, path, or content.
 - **measured:** `set-run-heavy -- .venv/bin/python -m pytest tests/unit/test_heavy_runs.py` → `Ignored build scripts: esbuild@0.27.4`, `prepare on itldev1 failed (exit 1)`, then the run fell back to this machine.
 - **fail direction:** capacity lost, the run still happens here.
 - **fixed when:** the same command runs on the host.
+- **state:** fixed 2026-12-24 in this machine's set-core prepare (`--config.strict-dep-builds=false`, local config): a run prepared and passed on the host, 404 tests.
 
 ### B-386 — nothing keeps a heavy-run host's checkout of a shared dependency current
 - **reported:** 2026-12-22 by a consumer project's session, over the bus.
@@ -5806,3 +5817,18 @@ consumer's name, path, or content.
 - **fail direction:** fail-closed — a gate fails with no test having failed.
 - **change:** alive probes (15 s, 8 unanswered) on every ssh and rsync call; a 255 now prints that the code is ssh's own and not a test result. The exit code is unchanged.
 - **fixed when:** a quiet offloaded run longer than the ones that dropped ends with its own exit code. Not yet seen: the unit tests show only that the options and the notice are there.
+
+### B-398 — the leak gate reported `ok` on content it never read
+- **reported:** 2026-12-23 by a consumer project's session, over the bus, from a review that reproduced each with fake tokens.
+- **measured:** one finding per line (a deny term hid a token, then was dropped in a private repo); the pre-push hook took another remote's ref as base; quoted paths, `diff.noprefix`, `mnemonicPrefix` and a `-diff` attribute hid changes; staged and range mode read the working tree; UTF-16/32, after a NUL, past character 4000 and symlink targets were skipped; only the net diff of a push was read; no credential check on commit or tag messages; `sk-proj-` keys did not match.
+- **fail direction:** pass.
+- **state:** fixed 2026-12-23 in `bin/set-leakscan`; the new tests in `tests/unit/test_leakscan.py` fail against the old scanner. A repository's installed pre-push hook keeps the old base until `set-leakscan --install-hooks` is re-run there.
+- **fixed when:** every registered repository's pre-push hook names `refs/remotes/${remote_name`.
+
+### B-399 — the agent leak gate does not scan everything a command commits or pushes
+- **reported:** 2026-12-23 by the review of the B-398 fix (read from the code, not run).
+- **measured:** `bin/set-hook-leakscan` scans before the command runs, so `git add x && git commit --no-verify` and `git commit --no-verify -a` are judged on the index as it was; `git push <remote> <other-branch>` is judged on HEAD.
+- **fail direction:** pass, only where the git hooks are skipped or absent.
+- **fixed when:** tests drive both commands through the agent hook and it refuses them.
+- also open: a `literal:` allow entry on a line's first match hides a later match of the same category.
+

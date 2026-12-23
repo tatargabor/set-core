@@ -902,6 +902,13 @@ class TestASyntheticPhoneNumberIsNotSomebodysNumber:
             assert not mod._looks_synthetic(digits), digits
 
 
+def _hook_env(home):
+    """The installed hook calls `set-leakscan` by name: put the scanner under test
+    first on PATH, or the hook tests measure whatever this machine has installed."""
+    return dict(os.environ, HOME=str(home),
+                PATH=f"{SCANNER.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+
+
 class TestThePushGateScansWhatThePushPublishes:
     """Two holes measured on 2026-09-08, both failing in the publish direction:
 
@@ -942,7 +949,7 @@ class TestThePushGateScansWhatThePushPublishes:
             [str(repo / ".git" / "hooks" / "pre-push")],
             cwd=repo, input="".join(line + "\n" for line in lines),
             capture_output=True, text=True,
-            env=dict(os.environ, HOME=str(home)))
+            env=_hook_env(home))
 
     def _commit(self, repo, name, body, msg):
         # The hook bypass is deliberate, not a workaround being smuggled in:
@@ -965,13 +972,11 @@ class TestThePushGateScansWhatThePushPublishes:
         assert r.returncode == 1, r.stdout + r.stderr
         assert "env-marker" in r.stderr
 
-    def test_a_new_branch_with_no_common_history_is_announced_blind_not_silent(
+    def test_a_new_branch_with_no_common_history_scans_every_commit(
             self, identity_repo):
-        # No remote ref to merge-base against: the whole-tree checks still run
-        # and still block, but the env-marker category is line-addition-based
-        # and has no base to measure. The one thing it may not do is fold that
-        # gap into a clean result — a leak the size of one word must not ride
-        # on a warning nobody printed.
+        # No ref of the target remote to take a base from: the range starts at
+        # the empty tree, so the env-marker category has the whole history to
+        # measure instead of being blind.
         r = run_scan(identity_repo, "--install-hooks")
         assert r.returncode == 0, r.stderr
         self._commit(identity_repo, "leak.md", "as Ada Lovelace noted\n",
@@ -980,7 +985,32 @@ class TestThePushGateScansWhatThePushPublishes:
         r = self._pre_push(
             identity_repo,
             f"refs/heads/main {lsha} refs/heads/main {self.ZEROS}")
-        assert "blind for this push" in r.stderr, r.stdout + r.stderr
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "env-marker" in r.stderr
+
+    def test_another_remotes_history_is_not_the_base_for_a_new_target(self, push_repo):
+        # The leak is already on origin; the push goes to a second remote that
+        # has none of it. Taking origin's ref as base scanned 0 files.
+        self._commit(push_repo, "leak.md", "noted by Ada Lovelace\n", msg="add")
+        # what a push to origin leaves behind (origin here is non-bare and refuses one)
+        git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=push_repo)
+        lsha = git("rev-parse", "HEAD", cwd=push_repo).stdout.strip()
+        r = subprocess.run(
+            [str(push_repo / ".git" / "hooks" / "pre-push"), "mirror", PUBLIC_URL],
+            cwd=push_repo, input=f"refs/heads/main {lsha} refs/heads/main {self.ZEROS}\n",
+            capture_output=True, text=True,
+            env=_hook_env(push_repo.parent / "home"))
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "env-marker" in r.stderr
+
+    def test_the_pushed_commit_is_read_not_the_working_tree(self, push_repo):
+        rsha = git("rev-parse", "HEAD", cwd=push_repo).stdout.strip()
+        self._commit(push_repo, "k.md", "key: " + FAKE_TOKEN + "\n", msg="add")
+        lsha = git("rev-parse", "HEAD", cwd=push_repo).stdout.strip()
+        (push_repo / "k.md").write_text("clean\n")
+        r = self._pre_push(push_repo, f"refs/heads/main {lsha} refs/heads/main {rsha}")
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "secret:github" in r.stderr
 
     def test_an_ordinary_push_keeps_its_exact_range(self, push_repo):
         self._commit(push_repo, "leak.md", "noted by Ada Lovelace\n", msg="add")
@@ -1704,3 +1734,189 @@ class TestPushModeJudgesTheRemoteThePushTargets:
         self._track_origin(r)
         allowed = _hook(r, "git push", home)
         assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+
+
+# ─── 2026-12-24: content a commit or push carried and the scan never read ─
+
+FAKE_TOKEN = "ghp_" + "Q7x" * 12
+
+
+def _staged(repo, *args):
+    return run_scan(repo, "--staged", "--json", *args)
+
+
+def _categories(result):
+    return {f["category"] for f in json.loads(result.stdout)["blocking"]}
+
+
+class TestEveryCategoryOfALineIsReported:
+    def test_a_deny_term_does_not_hide_a_token_in_a_private_repo(self, repo, tmp_path):
+        home = _gate_home(tmp_path, deny=DENY_A + "\n", vis={PRIVATE_URL: "private"})
+        _set_remote(repo, PRIVATE_URL)
+        stage(repo, "n.md", f"{DENY_A} deploy k={FAKE_TOKEN}\n")
+        r = _scan(repo, home, "--staged", "--json")
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert _categories(r) == {"secret:github token"}
+
+
+class TestADiffIsReadWhateverGitIsConfiguredToPrint:
+    @pytest.mark.parametrize("name", ["\u00e1rak.md", "a b.md", 'q"u.md', "plain.md"])
+    @pytest.mark.parametrize("setting", [None, "diff.noprefix", "diff.mnemonicPrefix", "-diff"])
+    def test_a_token_added_to_a_tracked_file(self, identity_repo, name, setting):
+        commit(identity_repo, name, "one\n")
+        if setting == "-diff":
+            (identity_repo / ".git" / "info" / "attributes").write_text("*.md -diff\n")
+        elif setting:
+            git("config", setting, "true", cwd=identity_repo)
+        stage(identity_repo, name, f"one\nk={FAKE_TOKEN}\n")
+        r = _staged(identity_repo)
+        assert r.returncode == 1, r.stdout + r.stderr
+
+    @pytest.mark.parametrize("sep", ["\r", "\u2028"])
+    def test_text_after_a_line_separator_in_an_added_line(self, identity_repo, sep):
+        commit(identity_repo, "s.md", "one\n")
+        (identity_repo / "s.md").write_bytes(f"one\nx{sep}k={FAKE_TOKEN}\n".encode())
+        git("add", "s.md", cwd=identity_repo)
+        assert _staged(identity_repo).returncode == 1
+
+
+class TestTheIndexIsWhatIsCommitted:
+    @pytest.mark.parametrize("after", ["clean\n", None])
+    def test_a_new_file_cleaned_or_deleted_after_staging(self, identity_repo, after):
+        stage(identity_repo, "n.md", f"k={FAKE_TOKEN}\n")
+        if after is None:
+            (identity_repo / "n.md").unlink()
+        else:
+            (identity_repo / "n.md").write_text(after)
+        r = _staged(identity_repo)
+        assert r.returncode == 1, r.stdout + r.stderr
+
+
+class TestUnusualContentIsNotCleanByDefault:
+    @pytest.mark.parametrize("body", [
+        f"k={FAKE_TOKEN}\n".encode("utf-16"),
+        f"k={FAKE_TOKEN}\n".encode("utf-16-le"),
+        b"a\0b\nk=" + FAKE_TOKEN.encode() + b"\n",
+        b"x " * 4000 + b"k=" + FAKE_TOKEN.encode() + b"\n",
+        f"k={FAKE_TOKEN}\n".encode("utf-32"),
+        b"\xff\xfe then k=" + FAKE_TOKEN.encode() + b"\n",
+        ("k=sk-" + "proj-" + "aB3-_" * 8 + "\n").encode(),
+    ], ids=["utf16", "utf16-no-bom", "after-nul", "deep-in-line", "utf32", "false-bom", "project-key"])
+    @pytest.mark.parametrize("tracked", [False, True])
+    def test_a_token_in_it_is_found(self, identity_repo, body, tracked):
+        if tracked:
+            commit(identity_repo, "f.txt", "one\n")
+        (identity_repo / "f.txt").write_bytes(body)
+        git("add", "f.txt", cwd=identity_repo)
+        r = _staged(identity_repo)
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert any(c.startswith("secret:") for c in _categories(r))
+
+    def test_a_binary_file_is_named_in_the_report(self, identity_repo):
+        (identity_repo / "i.bin").write_bytes(b"\0\1\2")
+        git("add", "i.bin", cwd=identity_repo)
+        r = _staged(identity_repo)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert any("i.bin" in n for n in json.loads(r.stdout)["gate_notes"])
+
+    def test_a_symlink_target_is_scanned(self, identity_repo):
+        target = f"/home/{getpass.getuser()}/nowhere/file"
+        os.symlink(target, identity_repo / "ln")
+        git("add", "ln", cwd=identity_repo)
+        r = _staged(identity_repo)
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "home-path" in _categories(r)
+
+
+class TestOnlyGitHubIsGitHub:
+    @pytest.mark.parametrize("url", [
+        "https://notgithub.com/o/r", "https://git.example.org/github.com/o/r",
+        "git@github.com.example.org:o/r"])
+    def test_a_lookalike_host_is_not_asked_about(self, url):
+        rx = _scanner_module().GITHUB_URL_RX
+        assert not rx.match(url)
+
+    @pytest.mark.parametrize("url", [
+        "https://github.com/o/r.git", "git@github.com:o/r.git",
+        "ssh://git@ssh.github.com:443/o/r", "https://x:t@github.com/o/r"])
+    def test_github_is_recognised(self, url):
+        assert _scanner_module().GITHUB_URL_RX.match(url)
+
+
+def _scanner_module():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+    loader = SourceFileLoader("set_leakscan_under_test", str(SCANNER))
+    mod = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+class TestAPushPublishesEveryCommitAndMessage:
+    def _ranged(self, repo):
+        return run_scan(repo, "--range", "HEAD~2..HEAD", "--json")
+
+    def _seed(self, repo):
+        commit(repo, "seed.md", "seed\n")
+
+    def test_a_token_added_and_removed_inside_the_range(self, identity_repo):
+        self._seed(identity_repo)
+        commit(identity_repo, "k.md", f"k={FAKE_TOKEN}\n")
+        commit(identity_repo, "k.md", "gone\n")
+        r = self._ranged(identity_repo)
+        assert r.returncode == 1 and "secret:github token" in _categories(r), r.stdout
+
+    def test_a_token_in_a_commit_message_and_in_a_tag_message(self, identity_repo):
+        self._seed(identity_repo)
+        commit(identity_repo, "a.md", "a\n", msg=f"deploy {FAKE_TOKEN}")
+        commit(identity_repo, "b.md", "b\n")
+        assert "secret:github token" in _categories(self._ranged(identity_repo))
+        git("tag", "-a", "v1", "-m", f"sk-ant-api03-{'A' * 24}", cwd=identity_repo)
+        assert "secret:anthropic key" in _categories(self._ranged(identity_repo))
+
+    def test_a_named_target_without_a_range_is_not_measured_against_upstream(self, tmp_path, identity_repo):
+        commit(identity_repo, "k.md", f"k={FAKE_TOKEN}\n")
+        commit(identity_repo, "k.md", "gone\n")
+        git("remote", "add", "origin", "https://example.org/o.git", cwd=identity_repo)
+        git("remote", "add", "public", "https://example.org/p.git", cwd=identity_repo)
+        git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=identity_repo)
+        git("config", "branch.main.remote", "origin", cwd=identity_repo)
+        r = run_scan(identity_repo, "--push-url", "https://example.org/p.git", "--json")
+        assert r.returncode == 1 and "secret:github token" in _categories(r), r.stdout
+
+
+class TestAnIntermediateCommitIsReadLikeTheTip:
+    def _two(self, repo, name, body: bytes):
+        commit(repo, "seed.md", "seed\n")
+        (repo / name).write_bytes(body)
+        git("add", "-f", name, cwd=repo)
+        git("commit", "-q", "-m", "add", cwd=repo)
+        git("rm", "-q", name, cwd=repo)
+        git("commit", "-q", "-m", "remove", cwd=repo)
+        return run_scan(repo, "--range", "HEAD~2..HEAD", "--json")
+
+    @pytest.mark.parametrize("name,body,category", [
+        ("m.md", b"noted by Ada Lovelace\n", "env-marker"),
+        ("u.txt", f"k={FAKE_TOKEN}\n".encode("utf-16"), "secret:github token"),
+        (".env", b"A=1\n", "env-file"),
+    ], ids=["env-marker", "utf16", "env-file"])
+    def test_what_was_removed_again_is_still_found(self, identity_repo, name, body, category):
+        r = self._two(identity_repo, name, body)
+        assert category in _categories(r), r.stdout
+
+    def test_a_binary_file_is_judged_for_credentials_only(self, identity_repo):
+        r = self._two(identity_repo, "i.png", b'\x89PNG\0 "12345678901" Ada Lovelace \0\n')
+        assert r.returncode == 0, r.stdout
+
+
+def test_an_allowed_literal_does_not_hide_a_later_token(identity_repo):
+    allowed = "ghp_" + "EXAMPLE" * 4
+    stage(identity_repo, "l.md", f"{allowed} {'x ' * 200}{FAKE_TOKEN}\n")
+    r = run_scan(identity_repo, "--staged", "--json", allow=f"literal:{allowed.lower()}\n")
+    assert r.returncode == 1, r.stdout
+
+
+def test_a_placeholder_number_does_not_hide_the_real_one_after_it(identity_repo):
+    real = "+36 70 " + "829 " + "4613"            # assembled: the gate reads this file
+    stage(identity_repo, "p.md", f'"+36301234567" or {real}\n')
+    assert "phone" in _categories(_staged(identity_repo))

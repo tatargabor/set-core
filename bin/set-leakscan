@@ -106,7 +106,7 @@ BUILTIN_ALLOW = {
 
 SECRET_PATTERNS = [
     ("anthropic key",  r"sk-ant-[A-Za-z0-9_\-]{16,}"),
-    ("openai key",     r"sk-[A-Za-z0-9]{32,}"),
+    ("openai key",     r"sk-[A-Za-z0-9]{32,}|sk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{20,}"),
     ("github token",   r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"),
     ("aws key id",     r"AKIA[0-9A-Z]{16}"),
     ("slack token",    r"xox[baprs]-[A-Za-z0-9-]{10,}"),
@@ -440,11 +440,8 @@ class _PhoneCheck:
     _rx = re.compile(PHONE_PATTERN)
 
     def search(self, line):
-        m = self._rx.search(line)
-        if not m:
-            return None
-        digits = re.sub(r"\D", "", m.group(0))
-        return None if _looks_synthetic(digits) else m
+        return next((m for m in self._rx.finditer(line)
+                     if not _looks_synthetic(re.sub(r"\D", "", m.group(0)))), None)
 
 
 def sh(args, cwd=None):
@@ -680,10 +677,15 @@ def unknown_note(unknown, deny_terms):
 # credential in a private repository too, and a file that is gitignored yet
 # tracked is a mistake wherever it lives — that exact shape shipped a real phone
 # number for weeks from a repo whose author believed the ignore rule had worked.
-ALWAYS_ENFORCED = ("secret:", "ignored-but-tracked")
+ALWAYS_ENFORCED = ("secret:", "ignored-but-tracked", "unreadable-content")
 
 VIS_CACHE = os.path.join(HOME, ".cache", "set-core", "leakscan-visibility.json")
 VIS_TTL = 86400               # a cached remote verdict is asked again after a day
+
+
+# The HOST must be GitHub: `https://git.example.org/github.com/o/r` is not.
+GITHUB_URL_RX = re.compile(
+    r"^(?:[a-z][a-z0-9+.-]*://)?(?:[^/@]+@)?(?:ssh\.)?github\.com(?::\d+(?=/))?(?=[:/])")
 
 
 def _url_verdict(url, cache, now):
@@ -702,8 +704,9 @@ def _url_verdict(url, cache, now):
             and ent.get("v") in ("public", "private", "unknown"):
         return ent["v"], False
     v = "unknown"
-    if "github.com" in url:
-        slug = url.split("github.com")[-1].lstrip(":/").removesuffix(".git")
+    m = GITHUB_URL_RX.match(url)
+    if m:
+        slug = url[m.end():].lstrip(":/").removesuffix(".git")
         out = sh(["gh", "repo", "view", slug, "--json", "visibility",
                   "-q", ".visibility"]).strip().lower()
         if out in ("public", "private", "internal"):
@@ -779,30 +782,56 @@ def remote_visibility(cwd, url=None):
     return "unknown"
 
 
+def target_range(cwd, push_url, push_remote):
+    """`base..HEAD` for a push whose target is known: the base comes from the
+    TARGET remote's refs, as in the pre-push hook. `@{u}` is another remote's
+    state, and scanned nothing on a push of a level branch to a second one."""
+    names = [n for n in sh(["git", "remote"], cwd=cwd).split()
+             if n == push_remote or (push_url and push_url in sh(
+                 ["git", "remote", "get-url", "--push", "--all", n], cwd=cwd).split())]
+    refs = [r for n in names for r in sh(
+        ["git", "for-each-ref", "--format=%(refname)", f"refs/remotes/{n}/"], cwd=cwd).split()]
+    base = sh(["git", "merge-base", "HEAD", *refs], cwd=cwd).strip() if refs else ""
+    base = base or sh(["git", "hash-object", "-t", "tree", os.devnull], cwd=cwd).strip()
+    return f"{base}..HEAD"
+
+
 def tracked_files(cwd):
-    out = sh(["git", "ls-files", "-z"], cwd=cwd)
-    return [f for f in out.split("\0") if f]
+    return git_names(cwd, ["ls-files", "-z"])
 
 
 # How far around a match a `literal:` allow entry is looked for (B-315).
 # Line-local on purpose: on a long line the whole line would let one allowed
 # name silence an unrelated finding thousands of characters away.
 ALLOW_WINDOW = 160
+#: The `literal:` entries of the allow file, filled by main().
+ALLOW_LITERALS = set()
 
 
 def _scan_pairs(pairs, path, checks, findings):
     """Match every check against (line number, text) pairs of one path.
 
-    The shared inner loop of whole-file and added-line scanning. One finding
-    per line, first matching category wins — the same shape the whole-file
-    scanner has always had.
+    The shared inner loop of whole-file and added-line scanning. EVERY category
+    that matches a line is reported. It used to be one finding per line, first
+    match wins: a deny-list term beside a token was the only finding, and a
+    private repository then dropped it, token and all (2026-12-24).
     """
     for lineno, line in pairs:
-        if len(line) > 4000:
-            line = line[:4000]
         for label, rx in checks:
-            m = rx.search(line)
-            if m:
+            # The whole line, however long: it used to be cut at 4000 characters
+            # and the rest skipped without a word. The advisory price shape alone
+            # is still cut, it backtracks badly on long digit runs.
+            scanned = line[:4000] if label in ADVISORY_ONLY else line
+            pos = 0
+            while pos < len(scanned):
+                m = rx.search(scanned[pos:])
+                if not m:
+                    break
+                window = scanned[max(0, pos + m.start() - ALLOW_WINDOW):
+                                 pos + m.end() + ALLOW_WINDOW]
+                if any(a in window.lower() for a in ALLOW_LITERALS):
+                    pos += max(m.end(), 1)          # allowed: look further along
+                    continue
                 # `context` is the window a `literal:` allow entry is matched
                 # in. `text` is only the line's head, so on a long line an
                 # allowed name next to a match deep in the line was never seen
@@ -810,8 +839,7 @@ def _scan_pairs(pairs, path, checks, findings):
                 findings.append({
                     "category": label, "file": path, "line": lineno,
                     "value": m.group(0), "text": line.strip()[:160],
-                    "context": line[max(0, m.start() - ALLOW_WINDOW):
-                                    m.end() + ALLOW_WINDOW],
+                    "context": window,
                 })
                 break
 
@@ -820,31 +848,121 @@ def _scan_text(lines, path, checks, findings):
     _scan_pairs(enumerate(lines, 1), path, checks, findings)
 
 
-def scan_blob(cwd, path, checks, findings, self_paths):
+def git_bytes(cwd, args):
+    """git's raw stdout, or None when git failed. Bytes, not text: universal
+    newlines turn a lone CR into a line break, and a decoded blob hides what
+    encoding it was in."""
+    try:
+        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def git_names(cwd, args):
+    """A NUL-separated name list, decoded the way the filesystem names them."""
+    out = git_bytes(cwd, args) or b""
+    return [os.fsdecode(f) for f in out.split(b"\0") if f]
+
+
+def read_content(cwd, path, rev):
+    """The bytes to scan: of `rev` (`:0` is the index), or of the working tree
+    when `rev` is None. A symlink yields its target, which is what git stores.
+    b"" for a submodule link, None when the content could not be read."""
+    if rev is not None:
+        data = git_bytes(cwd, ["cat-file", "blob", f"{rev}:{path}"])
+        if data is not None:
+            return data
+        entry = git_bytes(cwd, ["ls-files", "-s", "--", path] if rev == ":0"
+                          else ["ls-tree", rev, "--", path]) or b""
+        return b"" if entry.startswith(b"160000") else None
+    full = os.path.join(cwd, path)
+    try:
+        if os.path.islink(full):
+            return os.fsencode(os.readlink(full))
+        if os.path.isdir(full):
+            return b""                      # a submodule checkout
+        with open(full, "rb") as bh:
+            return bh.read()
+    except FileNotFoundError:
+        return b""                          # tracked, deleted in the working tree
+    except OSError:
+        return None
+
+
+def _is_utf16(data):
+    """Carries a UTF-16 or UTF-32 byte-order mark."""
+    return data[:2] in (b"\xff\xfe", b"\xfe\xff") or data[:4] == b"\0\0\xfe\xff"
+
+
+def decode_content(data):
+    """(text, is_binary). UTF-16/32 with a byte-order mark is text."""
+    if data[:4] in (b"\xff\xfe\0\0", b"\0\0\xfe\xff"):
+        return data.decode("utf-32", errors="replace"), False
+    if _is_utf16(data):
+        return data.decode("utf-16", errors="replace"), False
+    return data.decode("utf-8", errors="replace"), b"\0" in data
+
+
+def scan_blob(cwd, path, checks, findings, self_paths, rev=None, binary=None):
+    """Scan one file. A binary file is searched for credentials only — the loose
+    shapes match byte soup (a GIF matched the phone shape twice here) — and its
+    path is collected in `binary`, so the report says what it did not check."""
     if path in self_paths:
         return  # the scanner's own patterns are not findings — see module docstring
-    full = os.path.join(cwd, path)
-    # Binary files produce byte soup that matches loose patterns — a GIF matched
-    # the phone-number shape twice here. Noise is not harmless in a gate: it is
-    # how the gate stops being read. A NUL byte in the first block is the same
-    # heuristic git itself uses to call a file binary.
-    try:
-        with open(full, "rb") as bh:
-            if b"\0" in bh.read(8000):
-                return
-    except OSError:
+    data = read_content(cwd, path, rev)
+    if data is None:
+        findings.append({"category": "unreadable-content", "file": path,
+                         "line": 0, "value": None, "text": path})
         return
-    try:
-        with open(full, encoding="utf-8", errors="replace") as fh:
-            _scan_text(fh, path, checks, findings)
-    except (OSError, UnicodeError):
-        pass
+    text, is_binary = decode_content(data)
+    secrets = [c for c in checks if c[0].startswith("secret:")]
+    if not is_binary:
+        _scan_text(text.split("\n"), path, checks, findings)
+        if not _is_utf16(data):
+            return
+        # bytes that only LOOK like a byte-order mark must not hide a token
+    else:
+        if binary is not None:
+            binary.add(path)
+        _scan_text(text.split("\n"), path, secrets, findings)
+    # NULs removed as well: UTF-16 without a byte-order mark, or a spliced token.
+    stripped, seen = [], {f["category"] for f in findings if f["file"] == path}
+    _scan_text(data.replace(b"\0", b"").decode("utf-8", errors="replace").split("\n"),
+               path, secrets, stripped)
+    findings.extend(f for f in stripped if f["category"] not in seen)
 
 
 HUNK_RX = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
 
 
-def diff_added_lines(cwd, diff_args):
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13,
+              '"': 34, "\\": 92}
+
+
+def _header_path(raw):
+    """The path of a `+++ ` header, or None for /dev/null. Git C-quotes a name
+    holding a quote, backslash or control byte, and ends a name holding a space
+    with a tab."""
+    raw = raw.rstrip(b"\t")
+    if raw.startswith(b'"') and raw.endswith(b'"'):
+        out, i, body = bytearray(), 0, raw[1:-1]
+        while i < len(body):
+            if body[i:i + 1] != b"\\":
+                out.append(body[i])
+                i += 1
+            elif body[i + 1:i + 2].isdigit():
+                out.append(int(body[i + 1:i + 4], 8) & 0xFF)
+                i += 4
+            else:
+                key = chr(body[i + 1])
+                out.append(_C_ESCAPES.get(key, ord(key)))
+                i += 2
+        raw = bytes(out)
+    return os.fsdecode(raw[2:]) if raw.startswith(b"b/") else None
+
+
+def diff_added_lines(cwd, diff_args, command=("diff",)):
     """Added lines per path as (FILE line number, text), from ONE diff run.
 
     The env-marker category's line source in staged and range modes. One
@@ -856,34 +974,45 @@ def diff_added_lines(cwd, diff_args):
     number, and a finding that names the wrong line is a false value — the
     whole-file scanner reports true file lines, and this one must not lie
     where it points.
+
+    Every setting that changes the shape of a diff is pinned. With git's own
+    configuration (`diff.noprefix`, `diff.mnemonicPrefix`, a quoted accented
+    name, a `-diff` attribute, a textconv) a changed file yielded no added line
+    at all and passed as clean (2026-12-24). Returns None when git fails.
     """
-    out = sh(["git", "diff", *diff_args, "-U0"], cwd=cwd)
-    result, current, lineno = {}, None, 0
-    for line in out.splitlines():
-        if line.startswith("+++ b/"):
-            current = line[len("+++ b/"):]
-            lineno = 0
-        elif line.startswith("+++ "):
-            current = None            # /dev/null — a deletion adds nothing
-        elif line.startswith("@@"):
-            m = HUNK_RX.match(line)
-            lineno = int(m.group(1)) if (m and current) else 0
-        elif line.startswith("+") and current:
-            result.setdefault(current, []).append((lineno, line[1:]))
+    out = git_bytes(cwd, ["-c", "core.quotePath=false", "-c", "diff.noprefix=false",
+                          "-c", "diff.mnemonicPrefix=false",
+                          "-c", "diff.suppressBlankEmpty=false",
+                          *command, "--no-color", "--no-ext-diff", "--no-textconv",
+                          "--text", "--src-prefix=a/", "--dst-prefix=b/",
+                          "--inter-hunk-context=0", *diff_args, "-U0"])
+    if out is None:
+        return None
+    result, current, lineno, in_hunk = {}, None, 0, False
+    # split on LF only: a CR or U+2028 inside an added line is part of it
+    for line in out.split(b"\n"):
+        if line.startswith(b"diff --git "):
+            current, in_hunk = None, False
+        elif line.startswith(b"@@"):
+            m = HUNK_RX.match(line.decode("utf-8", errors="replace"))
+            lineno, in_hunk = (int(m.group(1)) if m else 0), True
+        elif not in_hunk:
+            if line.startswith(b"+++ "):
+                current = _header_path(line[4:])
+        elif line.startswith(b"+") and current:
+            result.setdefault(current, []).append(
+                (lineno, line[1:].decode("utf-8", errors="replace")))
             lineno += 1
     return result
 
 
 def staged_entries(cwd):
     """(path, status-letter) pairs for the staged diff, NUL-safe."""
-    fields = sh(["git", "diff", "--cached", "--name-status", "-z"], cwd=cwd).split("\0")
+    fields = git_names(cwd, ["diff", "--cached", "--name-status", "-z"])
     entries, i = [], 0
     while i < len(fields):
         f = fields[i]
-        if not f:
-            i += 1
-            continue
-        if f and f[0] in "RC":          # R100 <old> <new> / CNN <old> <new>
+        if f[0] in "RC":                # R100 <old> <new> / CNN <old> <new>
             if i + 2 < len(fields):
                 entries.append((fields[i + 2], f[0]))
             i += 3
@@ -951,18 +1080,15 @@ while read -r lref lsha rref rsha; do
   [ "$lsha" = "0000000000000000000000000000000000000000" ] && continue
   if [ "${rsha:-0000000000000000000000000000000000000000}" = "0000000000000000000000000000000000000000" ]; then
     # New remote ref: everything unique to the local side is being published.
-    # Scan from the merge-base with any remote-tracking ref; with no common
-    # history at all, fall back to the whole-tree scan — it still enforces
-    # every whole-file category, and the scanner announces loudly that the
-    # env-marker check has no base there. Announced blindness, never a
-    # silent zero.
-    anyremote="$(git for-each-ref --format='%(refname)' refs/remotes | head -n 1)"
-    base="$(git merge-base "$lsha" "$anyremote" 2>/dev/null || true)"
-    if [ -n "$base" ]; then
-      ranges="$ranges ${base}..${lsha}"
-    else
-      ranges="$ranges ALL"
-    fi
+    # The base comes from the TARGET remote's refs only: what another remote
+    # already holds is still new to this one (a private origin as base scanned
+    # nothing on the first push to a public remote). No common history with the
+    # target: scan from the empty tree, so every commit is in the range.
+    refs="$(git for-each-ref --format='%(refname)' "refs/remotes/${remote_name:-.none}/" 2>/dev/null)"
+    base=""
+    [ -z "$refs" ] || base="$(git merge-base "$lsha" $refs 2>/dev/null || true)"
+    [ -n "$base" ] || base="$(git hash-object -t tree /dev/null)"
+    ranges="$ranges ${base}..${lsha}"
   else
     ranges="$ranges ${rsha}..${lsha}"
   fi
@@ -975,11 +1101,7 @@ if [ -z "$ranges" ]; then
   exec set-leakscan              # no stdin at all — scan the whole tree
 fi
 for r in $ranges; do
-  if [ "$r" = "ALL" ]; then
-    set-leakscan --push-remote "$remote_name" --push-url "$remote_url" || rc=1
-  else
-    set-leakscan --range "$r" --push-remote "$remote_name" --push-url "$remote_url" || rc=1
-  fi
+  set-leakscan --range "$r" --push-remote "$remote_name" --push-url "$remote_url" || rc=1
 done
 exit $rc
 ''',
@@ -1315,6 +1437,7 @@ def main():
     deny_terms = {t for t in deny_terms if t not in own}
     deny_check = _TermCheck(deny_terms, deny_rxs) or None
     allow = load_allow()
+    ALLOW_LITERALS.update(a[len("literal:"):] for a in allow if a.startswith("literal:"))
     set_names, set_unknown = private_set_names()
     set_notes = unknown_note(set_unknown, deny_terms)
     set_names = {n for n in set_names if n not in own and n not in allow
@@ -1347,6 +1470,8 @@ def main():
 
     findings = []
     added = {}                     # path -> added lines (staged / range modes)
+    binary = set()                 # searched for credentials only
+    tip = None                     # range mode: the commit being published
 
     # B-206: declared build output skips the env-marker CONTENT category, and nothing
     # else. Counted and announced below — an exemption that is used silently is a blind
@@ -1380,20 +1505,32 @@ def main():
     elif mode == "staged":
         entries = staged_entries(cwd)
         added = diff_added_lines(cwd, ["--cached"])
-        new_paths = {p for p, s in entries if s in "AC"}
-        for f in sorted(new_paths):
-            scan_blob(cwd, f, checks_for(f), findings, self_paths)
-        for path, pairs in added.items():
-            if path in new_paths:
-                continue           # already scanned whole
-            _scan_pairs(pairs, path, checks_for(path), findings)
+        if added is None:
+            print("set-leakscan: the staged diff could not be read — refusing blind",
+                  file=sys.stderr)
+            return 2
+        # What is committed is the INDEX, never the working copy: a token staged
+        # and then removed from the file passed as clean (2026-12-24).
+        for f, status in entries:
+            if status == "D" or f in self_paths:
+                continue
+            if status not in "AC":
+                data = read_content(cwd, f, ":0")
+                if data is not None and not _is_utf16(data) and b"\0" not in data:
+                    _scan_pairs(added.get(f, []), f, checks_for(f), findings)
+                    continue
+            # new, binary, UTF-16 or unreadable: the whole staged blob
+            scan_blob(cwd, f, checks_for(f), findings, self_paths, rev=":0", binary=binary)
         files = [p for p, _ in entries]
     elif mode == "tree":
         files = tracked_files(cwd)
         for f in files:
-            scan_blob(cwd, f, checks, findings, self_paths)
+            scan_blob(cwd, f, checks, findings, self_paths, binary=binary)
     else:
         rng = args.rev_range
+        if not rng and (args.push_url or args.push_remote) \
+                and sh(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=cwd).strip():
+            rng = target_range(cwd, push_url, args.push_remote)
         if not rng:
             up = sh(["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
                     cwd=cwd).strip()
@@ -1423,27 +1560,64 @@ def main():
                 print("          A scan that cannot see its range must not report clean.",
                       file=sys.stderr)
                 return 2
-            files = [f for f in sh(["git", "diff", "--name-only", "-z", rng],
-                                   cwd=cwd).split("\0") if f]
+            files = git_names(cwd, ["diff", "--name-only", "-z", rng])
             added = diff_added_lines(cwd, [rng])
+            if added is None:
+                print(f"set-leakscan: the diff of {rng} could not be read — refusing blind",
+                      file=sys.stderr)
+                return 2
+            # `a..b` publishes b, whatever is checked out. A bare revision is a
+            # comparison with the working tree and reads that.
+            if ".." in rng:
+                tip = rng.split("..")[-1].lstrip(".") or "HEAD"
         else:
             files = tracked_files(cwd)
         args.rev_range = rng
+        at_tip = (set(git_names(cwd, ["ls-tree", "-r", "-z", "--name-only", tip]))
+                  if tip else None)
         for f in files:
-            scan_blob(cwd, f, checks, findings, self_paths)
+            if at_tip is not None and f not in at_tip:
+                continue                    # deleted by the range
+            scan_blob(cwd, f, checks, findings, self_paths, rev=tip, binary=binary)
         if env_check:
             # Range mode: whole-file scanning above carries the pre-existing
             # categories; the env-marker category measures ONLY what the range
             # adds. Old contamination the range does not touch must not block.
             for path, pairs in added.items():
-                if path in self_paths:
+                if path in self_paths or path in binary:
                     continue
+                pairs = [(n, line.replace("\0", "")) for n, line in pairs]
                 if checks_for(path) is generated_checks:
                     # declared build output: the short tokens are not matched, the long are
                     if env_check_long:
                         _scan_pairs(pairs, path, [("env-marker", env_check_long)], findings)
                     continue
                 _scan_pairs(pairs, path, [("env-marker", env_check)], findings)
+        if rng and ".." in rng:
+            history = diff_added_lines(cwd, [rng], command=("log", "-p", "-m", "--format="))
+            if history is None:
+                print(f"set-leakscan: the history of {rng} could not be read — refusing blind",
+                      file=sys.stderr)
+                return 2
+            seen = {(f["category"], f["file"], f["value"]) for f in findings}
+            earlier = []
+            for path, pairs in history.items():
+                if path in self_paths:
+                    continue
+                # NUL: binary or UTF-16. Credentials only, as for a blob.
+                nul = any("\0" in text for _n, text in pairs)
+                wanted = [c for c in checks_for(path) if c[0] not in ADVISORY_ONLY
+                          and (not nul or c[0].startswith("secret:"))]
+                _scan_pairs([(n, text.replace("\0", "")) for n, text in pairs],
+                            path, wanted, earlier)
+            for f in earlier:
+                key = (f["category"], f["file"], f["value"])
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(f)
+            if rng.startswith(sh(["git", "hash-object", "-t", "tree", os.devnull], cwd=cwd).strip()):
+                gate_notes.append("no commit shared with the push target: the whole history "
+                                  "was measured as added")
 
     if gen_refused:
         gate_notes.append(
@@ -1471,8 +1645,14 @@ def main():
         elif mode == "staged":
             present = [p for p, st in entries if st != "D"]
         else:
-            tracked = set(tracked_files(cwd))
+            tracked = at_tip if at_tip is not None else set(tracked_files(cwd))
             present = [f for f in files if f in tracked]
+            if rng and ".." in rng:
+                # added by some commit of the range, even if a later one removed it;
+                # a pure deletion adds nothing and stays the repair
+                present = sorted(set(present) | set(git_names(
+                    cwd, ["log", "-m", "--diff-filter=ACR", "--name-only", "--format=",
+                          "-z", rng])))
         for f in present:
             for label, rx in name_checks:
                 m = rx.search(f)
@@ -1492,7 +1672,8 @@ def main():
     # A message is in no diff and in no tree, so the content checks above are
     # structurally blind to it. (Staged and message modes are excluded: staged
     # is the pre-commit fast path, and message mode IS the message scan.)
-    if name_rxs and mode in ("range", "tree"):
+    message_rxs = name_rxs + [c for c in checks if c[0].startswith("secret:")]
+    if mode in ("range", "tree"):
         rng = args.rev_range
         log_args = ["git", "log", "--format=%H%x1f%s%n%b%x1e"]
         log_args.append(rng if rng else "--all")
@@ -1500,14 +1681,13 @@ def main():
             if "\x1f" not in entry:
                 continue
             sha, msg = entry.split("\x1f", 1)
-            for cat, rx in name_rxs:
+            for cat, rx in message_rxs:
                 m = rx.search(msg)
                 if m:
-                    findings.append({"category": f"{cat}:commit-message",
+                    findings.append({"category": f"{cat}:commit-message" if cat in dict(name_rxs) else cat,
                                      "file": sha.strip()[:12], "line": 0,
                                      "value": m.group(0),
                                      "text": msg.strip().splitlines()[0][:160] if msg.strip() else ""})
-                    break
         # ANNOTATED tags only. `git tag -n` shows a lightweight tag's COMMIT
         # message, which the commit-message scan above already owns — and,
         # measured 2026-10-18, a long-published lightweight tag whose commit
@@ -1521,13 +1701,12 @@ def main():
             if len(parts) != 3 or parts[0] != "tag":
                 continue
             _t, tagname, body = parts
-            for cat, rx in name_rxs:
+            for cat, rx in message_rxs:
                 m = rx.search(body) or rx.search(tagname)
                 if m:
-                    findings.append({"category": f"{cat}:tag-message",
+                    findings.append({"category": f"{cat}:tag-message" if cat in dict(name_rxs) else cat,
                                      "file": tagname, "line": 0,
                                      "value": m.group(0), "text": body[:160]})
-                    break
 
     # --- ignored BUT tracked -------------------------------------------------
     # A path listed in .gitignore that is nevertheless tracked was added before
@@ -1635,6 +1814,12 @@ def main():
         return {"category": f["category"], "file": shown, "line": f["line"],
                 "excerpt": mask(val) if val else "",
                 "length": len(val.strip()) if val else 0}
+
+    if binary:
+        shown = ", ".join(redact_path(p) for p in sorted(binary)[:5])
+        more = f" and {len(binary) - 5} more" if len(binary) > 5 else ""
+        gate_notes.append(f"{len(binary)} binary file(s) searched for credentials only, "
+                          f"their content not checked for names: {shown}{more}")
 
     findings_out = [public_view(f) for f in findings]
     blocking_out = [public_view(f) for f in blocking]

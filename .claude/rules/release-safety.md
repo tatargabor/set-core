@@ -91,6 +91,13 @@ These categories **block only when the remote is not private** — in `--staged`
 `--message` too, where visibility is consulted lazily, only when one of them fired. A private
 repo that coordinates its clients must be able to name them.
 
+**What is read** (B-398, 2026-12-23): the content that will be published, not the working copy (the
+index for a commit, the pushed commit for a range); every commit in a pushed range and its message,
+not only the net difference; every category on a line. A binary file is searched for credentials
+only, and the output names it. The pre-push base comes from the TARGET remote's refs; with none, the
+whole history is the base. A change to the hook text reaches a repository only when
+`set-leakscan --install-hooks` is re-run there.
+
 **In push mode the remote judged is the one the push targets** (B-271, measured 2026-11-28:
 a private GitHub origin plus one non-GitHub remote cached "unknown" made the aggregate
 "unknown" and blocked a push to the private origin). The pre-push hook passes the URL git
