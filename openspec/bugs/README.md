@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-394 — the desk sweep stops a desk whose background task is still running
+- **state:** open
+- **reported:** 2026-12-22 by a consumer project's session, over the bus.
+- **measured:** the reporter: a desk was stopped at 23:19 with `desk-quiet` while an apply-cycle run it had started in the background was going, and the run died with it (12 minutes of a build lost). Checked here: `_keep_reason` (`lib/set_orch/fleet/desk.py`) reads engagements, own open requests, state and last movement, and nothing about background tasks, child processes or declared focus. Also reported, not checked here: an interim answer "started" closed the engagement.
+- **fail direction:** silent loss of running work.
+- **fixed when:** a quiet desk with a live background task is kept, held by a sweep test; and an answer that only says the work started does not close its engagement.
+
 ### B-393 — a desk that went through `/clear` has no bus seat for the fleet, so a request to it fails `desk-not-ready`
 - **state:** open
 - **reported:** 2026-12-23 by this session, when two `set-fleet-ask` calls to one project were refused about two minutes apart.
@@ -5764,6 +5771,7 @@ consumer's name, path, or content.
 - **reported:** 2026-12-22 by a consumer project's session, over the bus.
 - **measured:** on the first host, the checkout a consumer's gate reads its family rules from was at a commit of 2026-12-05 (devkit-v0.28.1) while upstream was at devkit-v0.28.10; offloaded gate runs failed on the rules check. Fast-forwarded by hand on 2026-12-22; both machines then named the same release.
 - **fail direction:** offloaded runs fail with a verdict about the tree that is really about the host.
+- **again:** 2026-12-23, a consumer project: offloaded gate runs failed (host at `devkit-v0.28.10-19`, the reporter's machine at `v0.28.11`). Fast-forwarded by hand again, to `devkit-v0.28.11-8`. Second hand fix in two days.
 - **fixed when:** the host copy is brought up to date by the runner or a sync step, shown by a host that was behind passing the next offloaded run.
 
 ### B-387 — `set-run-heavy` under `prefer remote` falls back to local immediately when a remote host is momentarily above `max_load_per_core`
