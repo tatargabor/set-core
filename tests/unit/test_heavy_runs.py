@@ -504,7 +504,7 @@ def test_a_finished_remote_run_leaves_no_record_and_keeps_its_code(tmp_path, mon
     assert list((tmp_path / "offload" / hr.RUN_GROUPS).iterdir()) == []
 
 
-def test_a_lost_connection_stops_the_remote_run(tmp_path, monkeypatch):
+def test_a_lost_connection_stops_the_remote_run(tmp_path, monkeypatch, capsys):
     """ssh's own exit 255 can mean the command still runs there: the stop is sent anyway."""
     stops = []
     monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
@@ -517,6 +517,13 @@ def test_a_lost_connection_stops_the_remote_run(tmp_path, monkeypatch):
     code = hr.run_remote(hr.Host(name="mini", ssh="x"), "proj", str(tmp_path), ".", ["npm test"], rules,
                          run=lambda *a, **k: None, popen=lambda *a, **k: P(), limit=30)
     assert code == 255 and len(stops) == 1 and stops[0].startswith("set-heavy-proj-")
+    assert "the connection to mini dropped" in capsys.readouterr().err  # B-397: not read as a failed test
+
+
+def test_ssh_sends_alive_probes_so_a_quiet_run_is_not_cut():
+    """B-397: a test with no output for minutes lost its connection (`Broken pipe`, exit 255)."""
+    argv = hr._ssh(hr.Host(name="mini", ssh="x"), "true")
+    assert "ServerAliveInterval=15" in argv and "ServerAliveCountMax=8" in argv
 
 
 def test_a_docker_run_is_named_and_has_an_init_so_a_stop_reaches_it():

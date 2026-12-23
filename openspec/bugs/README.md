@@ -5799,3 +5799,10 @@ consumer's name, path, or content.
 - **measured:** two parallel `set-run-heavy` calls from the same worktree both targeted the same remote directory on the offload host and triggered `prepare` simultaneously; one failed with `npm error code ENOTEMPTY` (`exit 217`) and the other with `sh: 1: tsc: not found` (`exit 127`), causing both to fail offload with `TransportError` and fall back to local.
 - **fail direction:** offloaded runs corrupt each other's remote `node_modules` and fall back to local.
 - **fixed when:** remote `sync`/`prepare` for the same `(host, remote_dir)` is serialized (per-directory lock on the host or runner) so concurrent runs from the same tree wait for an in-flight prepare instead of running two installs in the same directory.
+
+### B-397 — an offloaded run with a quiet stretch loses its ssh connection, and exit 255 reads as a failed run
+- **reported:** 2026-12-23 by a consumer project's session, over the bus.
+- **measured:** `client_loop: send disconnect: Broken pipe`, exit 255, twice on 2026-12-23 (a DB suite, `npm test` in a release gate) and once the night before; `SSH_OPTS` in `lib/set_orch/heavy_runs.py` had no `ServerAliveInterval`.
+- **fail direction:** fail-closed — a gate fails with no test having failed.
+- **change:** alive probes (15 s, 8 unanswered) on every ssh and rsync call; a 255 now prints that the code is ssh's own and not a test result. The exit code is unchanged.
+- **fixed when:** a quiet offloaded run longer than the ones that dropped ends with its own exit code. Not yet seen: the unit tests show only that the options and the notice are there.

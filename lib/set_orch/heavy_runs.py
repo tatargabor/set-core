@@ -100,7 +100,10 @@ BASE_DIR = ".set-heavy-base"
 #: stop reaches the whole remote tree. Measured 2026-12-05: killing the local runner left every
 #: remote test worker running — an ssh without a terminal does not pass the signal on.
 RUN_GROUPS = ".set-heavy-runs"
-SSH_OPTS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+#: The alive probes: a long test with no output was cut as idle and ssh ended with 255
+#: (B-397, measured 2026-12-23). 8 unanswered probes, 15 s apart, before ssh gives up.
+SSH_OPTS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=8", "-o", "TCPKeepAlive=yes")
 #: rsync exits that mean "something changed while copying" (partial transfer / vanished files).
 RSYNC_RETRY = (23, 24)
 #: The runner's notice, and the gate's reason, while `heavy_runs.prefer` is `remote`.
@@ -1167,6 +1170,11 @@ def run_grouped(host: Host, tag: str, cmd: str, *, run=subprocess.run, popen=sub
             proc.wait()
         raise
     if code == 255:
+        # ssh's own code: nothing here says the command failed (B-397).
+        print(f"set-run-heavy: exit 255 is ssh's own: the connection to {host.name} dropped, or the command "
+              f"itself exited 255. Unless its output above shows a failure, this is not a test result",
+              file=sys.stderr)
+        logger.warning("heavy runs: run %s on %s ended with ssh exit 255", tag, host.name)
         stop_remote(host, tag, run=run)
     return code
 
