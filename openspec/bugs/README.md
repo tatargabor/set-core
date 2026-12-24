@@ -5867,3 +5867,9 @@ consumer's name, path, or content.
 - **fail direction:** fail-closed.
 - **state:** fixed 2026-12-24: the line is in the new `info_notes` field and still printed on stderr.
 - **fixed when:** `test_a_binary_file_is_named_in_the_report` passes (it fails on the old scanner) and the reporter's release scan of the same tree exits 0.
+
+### B-405 — two runs of one fresh tree prepare the same offload folder at the same time
+- **reported:** 2026-12-24 by a consumer project's session, over the bus.
+- **measured:** two runs of one fresh worktree started together both ran `npm ci` in the same host folder and broke each other (`Cannot find module …/esbuild/install.js`, exit 1); the runner then fell back to the local machine and ran in the live working tree. In the code, `sync` and `prepare` in `lib/set_orch/heavy_runs.py` take no lock (read, not reproduced here).
+- **fail direction:** fail-closed, plus a run on a tree that is being edited.
+- **fixed when:** a test starts two runs of one tree and prepare runs once, the second waiting for it.

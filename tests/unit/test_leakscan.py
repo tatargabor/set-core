@@ -616,7 +616,9 @@ class TestDeliberateExceptionsAreRecorded:
 
 class TestAGapInTheEnvironmentIsAnnounced:
     def test_unset_git_identity_is_a_loud_partial_blindness_not_a_clean(
-            self, tmp_path):
+            self, tmp_path, monkeypatch):
+        # a run image may name an identity system-wide
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
         repo = tmp_path / "proj"
         repo.mkdir()
         git("init", "-q", cwd=repo)          # no user.email / user.name set
