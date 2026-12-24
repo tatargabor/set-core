@@ -58,7 +58,7 @@ DEFAULTS: Dict[str, Any] = {
     "max_run_s": 3600,
 }
 HOST_DEFAULTS: Dict[str, Any] = {"root": "set-offload", "executor": "native", "slots": 2,
-                                 "max_load_per_core": 0.7}
+                                 "max_load_per_core": 0.7, "min_free_gb": 3.0}
 EXECUTORS = ("native", "docker")
 LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "uv.lock", "poetry.lock",
              "requirements.txt", "requirements-dev.txt", "Pipfile.lock")
@@ -176,10 +176,14 @@ class Host:
     #: SET_HEAVY_HOST and SET_HEAVY_SSH, and reach the host themselves. Meant for a host with one slot.
     before: str = ""
     after: str = ""
+    #: A host with less free than this where the copies go, or on /tmp, takes no run (0 = no
+    #: check). Measured 2026-12-24: a host at 319 MB free failed every run sent to it with ENOSPC.
+    min_free_gb: float = HOST_DEFAULTS["min_free_gb"]
 
 
 def hosts(get: Getter = local_config.get) -> List[Host]:
-    """`heavy_runs.hosts`: a JSON list of {name, ssh, root, executor, platform, slots, max_load_per_core}."""
+    """`heavy_runs.hosts`: a JSON list of {name, ssh, root, executor, platform, slots, max_load_per_core,
+    min_free_gb}."""
     raw = get(K + "hosts", default=None)
     if raw in (None, ""):
         return []
@@ -207,7 +211,9 @@ def hosts(get: Getter = local_config.get) -> List[Host]:
                             env={str(k): str(v) for k, v in (item.get("env") or {}).items()
                                  if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))},
                             before=str(item.get("before") or "").strip(),
-                            after=str(item.get("after") or "").strip()))
+                            after=str(item.get("after") or "").strip(),
+                            min_free_gb=float(HOST_DEFAULTS["min_free_gb"] if item.get("min_free_gb") in (None, "")
+                                              else item["min_free_gb"])))
         except (TypeError, ValueError):
             logger.warning("heavy runs: host %s has a bad number; skipped", item.get("name"))
     return out
@@ -1291,9 +1297,33 @@ def _remove_copy(host: Host, project: str, rdir: str, run=subprocess.run) -> boo
     return not failed
 
 
+def check_free_space(host: Host, run=subprocess.run) -> None:
+    """TransportError when the host's copies or its /tmp have less than `min_free_gb` free, which
+    sends the run to the next host. An answer that cannot be read refuses nothing: a host that is
+    really unreachable fails at the sync, with its own message."""
+    if host.min_free_gb <= 0:
+        return
+    # df prints a line for every path that exists, so a missing copy root does not hide the others.
+    cmd = f'df -Pk "{_home_path(host.root)}" "$HOME" /tmp 2>/dev/null'
+    try:
+        res = run(_ssh(host, cmd), capture_output=True, text=True, timeout=PROBE_TIMEOUT_S)
+        out = str(getattr(res, "stdout", "") or "")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("heavy runs: free space on %s not read (%s)", host.name, type(exc).__name__)
+        return
+    free = [int(f[3]) for f in (line.split() for line in out.splitlines()) if len(f) >= 6 and f[3].isdigit()]
+    if not free:
+        logger.warning("heavy runs: free space on %s not read", host.name)
+        return
+    gb = min(free) / (1024 * 1024)
+    if gb < host.min_free_gb:
+        raise TransportError(f"{host.name} has only {gb:.1f} GB free (needs {host.min_free_gb:g} GB)")
+
+
 def _run_remote_inner(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
                       run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
     sweep_copies(host, run=run)
+    check_free_space(host, run=run)
     with passing_copy(host, project, root, run=run):
         return _run_on_copy(host, project, root, rel, argv, rules, run=run, popen=popen, limit=limit)
 

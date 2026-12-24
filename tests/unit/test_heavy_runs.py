@@ -2027,3 +2027,28 @@ def test_a_project_can_skip_a_host(tmp_path):
     get = cfg(hosts=[HOST], offload="true", platforms="darwin", skip_hosts=["mini"])
     d = decide(tmp_path, get, machine=busy)
     assert d.where == "wait" and "skips this host" in d.why
+
+
+def _df(avail_home_kb, avail_tmp_kb):
+    out = ("Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+           f"/dev/sda2 100 1 {avail_home_kb} 1% /\ntmpfs 100 1 {avail_tmp_kb} 1% /tmp\n")
+    return lambda argv, **kw: subprocess.CompletedProcess(argv, 0, out, "")
+
+
+@pytest.mark.parametrize("home_kb,tmp_kb", [(319_000, 50_000_000), (50_000_000, 319_000)])
+def test_a_host_short_of_space_takes_no_run(tmp_path, monkeypatch, home_kb, tmp_kb):
+    ran = []
+    monkeypatch.setattr(hr, "_run_on_copy", lambda *a, **k: ran.append(1) or 0)
+    rules = hr.ProjectRules(True, ["linux"], "", "", [])
+    with pytest.raises(hr.TransportError, match="lx has only 0.3 GB free"):
+        hr.run_remote(_hook_host(), "p", str(tmp_path), ".", ["npm test"], rules, run=_df(home_kb, tmp_kb))
+    assert not ran
+
+
+def test_space_check_lets_a_roomy_or_unreadable_host_through_and_zero_turns_it_off():
+    hr.check_free_space(_hook_host(), run=_df(50_000_000, 50_000_000))
+    hr.check_free_space(_hook_host(), run=lambda argv, **kw: subprocess.CompletedProcess(argv, 255, "", "no route"))
+    off = hr.Host(name="lx", ssh="x", min_free_gb=0)
+    hr.check_free_space(off, run=_df(1, 1))
+    raw = [{"name": "a", "ssh": "x", "min_free_gb": 0}, {"name": "b", "ssh": "y"}]
+    assert [h.min_free_gb for h in hr.hosts(lambda key, **kw: raw)] == [0.0, 3.0]

@@ -81,6 +81,7 @@ consumer's name, path, or content.
 - **measured:** `~/set-offload` held 30 copies, 12 GB, 220 MB to 1.7 GB each; 5 belonged to worktrees that no longer exist here. Copies deleted by hand had left their mark in `.set-heavy-prepared`, and a mark without its copy makes a later run of the same path skip the install.
 - **careful:** a copy can hold the only trace of a deleted worktree's uncommitted work. One of the five had 26 changed files; they were compared with a release tag before it was deleted.
 - **fail direction:** loud but misleading: a full disk shows up as failing tests of whichever project runs next.
+- **progress 2026-12-24:** the free-space refusal is in (`check_free_space`, change `heavy-run-host-free-space`). The same day the other host filled up (319 MB free) and 36 copies were removed by hand. Still open: the runner does not remove the copies of worktrees that are gone.
 - **fixed when:** the runner removes the copy and the mark of a worktree that is gone from this machine, refuses a host whose free space is under a set bound and says so, both held by tests.
 
 ### B-418 — answering an agent's question is not counted as the person writing into it
