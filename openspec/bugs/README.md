@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-403 — an agent that was renamed starts others under its old name
+- **state:** open
+- **reported:** 2026-12-24 by this session, before renaming live agents at the user's request.
+- **measured:** by reading, not by a run: `default_requester` (`lib/set_orch/fleet/start_cli.py`) takes the requester from `SET_FLEET_LABEL`, which is fixed in the agent's environment at its start. `fleet_rename_agent` (`lib/set_orch/api/fleet.py`) updates the owner, the agent's own mandate, the roster and the layout; it does not touch mandates that name the old label as `requested_by`.
+- **fail direction:** the relation silently disappears, for agents started before the rename and after it.
+- **fixed when:** an agent started before or after its requester's rename still resolves to that requester, held by a test of both orders. Same family as B-401.
+
+### B-402 — `set-fleet-mandate done` is refused when the requester is a label and not a seat, so a finished agent cannot end itself
+- **state:** open
+- **reported:** 2026-12-24 by this session; four finished agents had said so in their last message.
+- **measured:** the transcripts of four work agents started by a desk hold the same answer: the bus refuses the done line because the agent is in several rooms and none was named, then "Nothing was ended or stopped." Their mandates have `requested_by` = the desk's label. `_pair_room` (`lib/set_orch/fleet/mandate_cli.py`) returns None for a requester without `#`, so the line goes out without a room. `default_requester` (`start_cli.py`) records the label whenever `SET_FLEET_LABEL` is set, so every start through `set-fleet-start` is affected. B-207 fixed the seat form only.
+- **fail direction:** loud to the agent and invisible to the person: the finished agent stays open, and B-400 then disables the safety net that should close it.
+- **fixed when:** a work agent whose requester is a label ends itself with `done`, with the requester live and with it asleep, held by a test of each.
+
 ### B-401 — an agent's recorded requester stops resolving once that requester goes through `/clear`
 - **state:** open
 - **reported:** 2026-12-24 by this session, while measuring why the relation map does not show who started what.
