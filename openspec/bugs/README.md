@@ -68,6 +68,21 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-420 — what a heavy run leaves running on a host stays there after the run
+- **state:** open.
+- **reported:** 2026-12-24 by a consumer project's session, over the bus, as 1787 leftover login sessions on the Linux host.
+- **measured:** 1814 sessions in state `closing`, of which 14 still have a scope with processes; the others are only logind's records. The 14 hold node processes started by test runs (a preview server, a capture command) up to 48 hours old, under runner copies. The host had 25 GB of memory available, so nothing was failing for it.
+- **fail direction:** quiet: memory and ports of the host are used up slowly by runs that reported their result long ago.
+- **fixed when:** a run whose command leaves a detached child behind ends with no process of that run on the host, held by a test; and a run stopped on the way does the same (see B-412).
+
+### B-419 — the runner never removes its copies from a host, so the host's disk fills up
+- **state:** open. Cleaned by hand twice on 2026-12-24: 9 copies in the morning, 5 more and 8 old images in the afternoon.
+- **reported:** 2026-12-24 by a consumer project's session, over the bus: two test suites had failed there with 1 GB free of 109 GB, and the host was taken out of the list.
+- **measured:** `~/set-offload` held 28 copies, 12 GB, 220 MB to 1.7 GB each; 5 belonged to worktrees that no longer exist here. Copies deleted by hand had left their mark in `.set-heavy-prepared`, and a mark without its copy makes a later run of the same path skip the install.
+- **careful:** a copy can hold the only trace of a deleted worktree's uncommitted work. One of the five had 26 changed files; they were compared with a release tag before it was deleted.
+- **fail direction:** loud but misleading: a full disk shows up as failing tests of whichever project runs next.
+- **fixed when:** the runner removes the copy and the mark of a worktree that is gone from this machine, refuses a host whose free space is under a set bound and says so, both held by tests.
+
 ### B-418 — answering an agent's question is not counted as the person writing into it
 - **state:** open. The screen side is eased (this entry's commit): among agents nobody wrote into, the "latest" view puts the one started last first, and the column's name filter finds an agent by its own name.
 - **reported:** 2026-12-24 by the user: an agent started half an hour earlier, whose question he had answered, was not in the "latest" view.
