@@ -34,7 +34,7 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 - bound the desks the fleet starts by itself → `set-config set fleet_desk_autostart bounded` is the
   default and stays; `off` starts nothing; `on` is unbounded and is set only on the owner's word
 - change how much memory one fleet agent may use before the kernel stops its largest process →
-  `set-config set fleet.agent_slice.agent_memory_max <12G>`
+  `set-config set fleet.agent_slice.agent_memory_max <16G>`
 - a remote host's token usage in the fleet chart → `set-config set usage_history.hosts '[…]'`
 
 ## Reading, searching, running

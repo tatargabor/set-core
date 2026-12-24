@@ -73,15 +73,17 @@ KEY_SLICE_ENABLED = "fleet.agent_slice.enabled"
 #: The bound of ONE agent (B-411). The slice above only slows its members down together, so one
 #: runaway process stalled every agent, and systemd-oomd then killed an uninvolved one. At this
 #: bound the kernel kills the largest process of that one scope and the rest of it goes on.
-#: Measured 2026-12-24 at a tenth of these figures: the runaway process was gone after 1.0 s, its
-#: parent lived, and a neighbour's slowest pass over its memory took 0.03 s. The swap bound is
+#: Measured 2026-12-24 at a tenth of these figures: the runaway process was gone after 0.9 s, its
+#: parent lived, and a neighbour's slowest pass over its memory took 0.01 s. NOT BELOW 15G: node
+#: sizes its heap from this bound, and under 15G its default drops from 4.3 GB to 2.2 GB, which
+#: ended a web build the same afternoon the bound was 12G. The swap bound is
 #: needed too: without it a scope at its memory bound keeps growing into swap. Page cache counts
 #: towards the bound and is dropped first, so reading many files kills nothing.
 #:
 #: A drop-in for the name prefix, not a property on the start command: systemd applies it to scopes
 #: that already run, so neither the agents nor the owner that holds them has to be restarted.
-AGENT_LIMITS = (("MemoryMax", "fleet.agent_slice.agent_memory_max", "12G"),
-                ("MemorySwapMax", "fleet.agent_slice.agent_swap_max", "4G"))
+AGENT_LIMITS = (("MemoryMax", "fleet.agent_slice.agent_memory_max", "16G"),
+                ("MemorySwapMax", "fleet.agent_slice.agent_swap_max", "2G"))
 
 
 def _cfg(key: str, default: str) -> str:

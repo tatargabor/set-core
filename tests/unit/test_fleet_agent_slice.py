@@ -41,7 +41,7 @@ def test_each_agent_gets_a_bound_of_its_own_in_the_same_reload(calls, tmp_path):
     sd.ensure_agent_slice()
     path = tmp_path / "systemd" / "user" / "set-agent-.scope.d" / "50-memory.conf"
     assert sd.limits_path() == str(path)
-    assert path.read_text().splitlines()[-3:] == ["[Scope]", "MemoryMax=12G", "MemorySwapMax=4G"]
+    assert path.read_text().splitlines()[-3:] == ["[Scope]", "MemoryMax=16G", "MemorySwapMax=2G"]
     assert calls == [("daemon-reload",)]
 
 
