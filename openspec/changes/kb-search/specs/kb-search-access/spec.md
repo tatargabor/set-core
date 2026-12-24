@@ -66,8 +66,9 @@ full heading paths instead of choosing one.
 
 The set-core MCP server SHALL offer `kb_search` (query, limit, and optional root, channel,
 scope and excluded path) and `kb_get` (path and optional section). Both SHALL run `set-kb` with
-`--json` in the project directory the server was registered for, and SHALL return its error
-text when the command fails rather than an empty result.
+`--json` in the project directory the server was registered for, or in the registered project
+their `project` argument names (see `kb-linked-projects`), and SHALL return its error text
+when the command fails rather than an empty result.
 
 #### Scenario: Agent in a project calls the tool
 - **WHEN** an agent in an initialized project calls `kb_search` with a query

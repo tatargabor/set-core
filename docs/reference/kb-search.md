@@ -6,7 +6,8 @@ Section-level full-text search over a project's own markdown: plans, decisions, 
 notes, saved recordings. One engine for every project (`lib/set_kb/`, stdlib Python on
 `sqlite3` + FTS5, BM25F ranking), one command line as its single implementation surface.
 The `set-core` MCP server's `kb_search` / `kb_get` tools and the `set:kb` skill call the
-same code.
+same code. The MCP tools also take `project`, any registered project's name, and then run in
+that project.
 
 ## Commands
 

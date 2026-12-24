@@ -603,12 +603,42 @@ def get_inbox(since: str = None) -> str:
 _KB_TIMEOUT_S = 600
 
 
-def _run_set_kb(args: list[str], timeout: int = _KB_TIMEOUT_S) -> tuple[int, str, str]:
-    """Run `bin/set-kb` in THIS project. The project is CLAUDE_PROJECT_DIR —
-    the directory this server was registered for — so an agent in any
-    initialized project gets hits from its OWN index (AC: agent in a project
-    calls the tool)."""
-    project_dir = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+def _kb_project(name: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """(registry name, directory, None) for a loosely given project name, else
+    (None, None, why). Matched as `fleet_project` matches it, archived ones out."""
+    brief = _fleet_brief()
+    from set_kb.lifecycle import ProjectError, registry_path, registry_project_root
+    from set_kb.project import resolve_root
+
+    try:
+        with open(registry_path(), encoding="utf-8") as f:
+            entries = json.load(f).get("projects") or {}
+        names = sorted(n for n, e in entries.items() if not (isinstance(e, dict) and e.get("archived")))
+    except (OSError, ValueError, AttributeError) as e:
+        return None, None, f"the project registry could not be read: {e}"
+    found = brief.match_projects(name, names)
+    if not found:
+        return None, None, f"no registered project matches {name!r}"
+    if len(found) > 1:
+        return None, None, f"{len(found)} projects match {name!r}, say which one: {', '.join(found)}"
+    try:
+        root = registry_project_root(found[0])
+        top = resolve_root(root)
+    except ProjectError as e:
+        return None, None, str(e)
+    # set-kb serves the whole repository around its cwd: a folder registered
+    # inside another repository would answer with the parent's documents.
+    if os.path.realpath(top) != os.path.realpath(root):
+        return None, None, f"{found[0]} is a folder inside the repository {top}, not a repository of its own"
+    return found[0], root, None
+
+
+def _run_set_kb(args: list[str], timeout: int = _KB_TIMEOUT_S, project_dir: Optional[str] = None) -> tuple[int, str, str]:
+    """Run `bin/set-kb` in one project: `project_dir` when given, else
+    CLAUDE_PROJECT_DIR — the directory this server was registered for — so an
+    agent in any initialized project gets hits from its OWN index (AC: agent in
+    a project calls the tool)."""
+    project_dir = project_dir or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     exe = str(SCRIPT_DIR / "set-kb")
     try:
         result = subprocess.run(
@@ -636,6 +666,23 @@ def _kb_result(code: int, out: str, err: str, what: str) -> str:
     return f"set-kb {what} failed (exit {code}): {detail}"
 
 
+def _kb_call(args: list[str], project: Optional[str], what: str) -> str:
+    """One set-kb call. With `project`, the answer names the project the loose
+    name resolved to, so a wrong match cannot pass for the intended one."""
+    if not project:
+        return _kb_result(*_run_set_kb(args), what)
+    name, root, why = _kb_project(project)
+    if why:
+        return f"set-kb {what} failed: {why}"
+    code, out, err = _run_set_kb(args, project_dir=root)
+    if code != 0:
+        return f"{_kb_result(code, out, err, what)} (project {name})"
+    try:
+        return json.dumps({"project": name, **json.loads(out)}, ensure_ascii=False, indent=2)
+    except (ValueError, TypeError):
+        return out
+
+
 @mcp.tool(annotations=READ_ONLY)
 def kb_search(
     query: str,
@@ -645,6 +692,7 @@ def kb_search(
     scope: Optional[str] = None,
     exclude_path: Optional[str] = None,
     linked: bool = True,
+    project: Optional[str] = None,
 ) -> str:
     """Search this project's knowledge base (markdown, section-level BM25),
     and the linked projects its kb.json names (`linked`), each in its own index.
@@ -664,6 +712,8 @@ def kb_search(
         scope: Restrict to one captured scope (name=value).
         exclude_path: A path fragment to exclude from the page.
         linked: Also search the linked projects (default True).
+        project: Search this registered project instead of the current one (a
+            name `fleet_overview` lists; a part of it is enough).
     """
     args = ["search", query, "--limit", str(int(limit)), "--json"]
     if not linked:
@@ -676,8 +726,7 @@ def kb_search(
         args += ["--scope", scope]
     if exclude_path:
         args += ["--exclude-path", exclude_path]
-    code, out, err = _run_set_kb(args)
-    return _kb_result(code, out, err, "search")
+    return _kb_call(args, project, "search")
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -692,15 +741,13 @@ def kb_get(path: str, section: Optional[str] = None, project: Optional[str] = No
     Args:
         path: Repository-relative path, exactly as a hit carried it.
         section: Optional heading path / unambiguous leaf heading.
-        project: A linked project's name, for a hit that carried `project`.
+        project: The registered project to read from: the one you searched, or
+            the `project` a linked hit carried.
     """
     args = ["get", path, "--json"]
     if section:
         args += ["--section", section]
-    if project:
-        args += ["--project", project]
-    code, out, err = _run_set_kb(args)
-    return _kb_result(code, out, err, "get")
+    return _kb_call(args, project, "get")
 
 
 # ============================================================================

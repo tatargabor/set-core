@@ -109,13 +109,19 @@ and SHALL refuse to write it when it is not.
 Every search SHALL first bring the index up to date with the corpus: unchanged files skipped by
 modification time and size, then by content hash; changed files re-chunked; deleted files
 removed. The first build SHALL be atomic, so an interrupted build leaves no index file at the
-final path. A change to the schema version, the SQLite version, or any configuration that
-affects what is indexed or how rows are classified SHALL force a full rebuild. A caller SHALL
+final path. A change to the schema version, a newer SQLite than any that has written the
+index, or any configuration that affects what is indexed or how rows are classified SHALL
+force a full rebuild. An older SQLite SHALL refresh the index incrementally and SHALL NOT
+lower the recorded version. A caller SHALL
 be able to skip the refresh explicitly.
 
 #### Scenario: A new note is found immediately
 - **WHEN** a markdown note is saved and a search for its words runs right after
 - **THEN** the note is on the result page without any separate index command
+
+#### Scenario: Two runtimes share one index
+- **WHEN** searches alternate between two Pythons linking different SQLite versions
+- **THEN** only the first search by the newer one rebuilds, and every later one is incremental
 
 #### Scenario: Interrupted first build
 - **WHEN** the first build is killed before it finishes

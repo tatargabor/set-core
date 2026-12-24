@@ -40,8 +40,20 @@ project, otherwise.
 ### Requirement: The MCP tools pass linked search through
 
 `kb_search` SHALL accept `linked` (default true), and `false` SHALL behave as `--no-linked`.
-`kb_get` SHALL accept `project`, passed as `--project`.
+`kb_search` and `kb_get` SHALL accept `project`, a registered project's name matched as
+`fleet_project` matches it, and SHALL run in that project instead of the current one. The
+MCP surface reads any registered project; the `linked` permission binds `set-kb get
+--project` on the command line. An unknown or ambiguous name SHALL return an error text,
+never an empty page.
 
 #### Scenario: MCP parameters
 - **WHEN** an agent calls `kb_search(query)`, `kb_search(query, linked=False)` and `kb_get(path, project="B")`
 - **THEN** the first carries B's block, the second an empty `linked`, and the third B's section
+
+#### Scenario: Searching another registered project
+- **WHEN** an agent in A calls `kb_search(query, project="C")` and A does not link C
+- **THEN** the page holds C's hits, and `kb_get(path, project="C")` returns C's section
+
+#### Scenario: A name no project has
+- **WHEN** `project` matches no registered project, or more than one
+- **THEN** the tool returns an error naming the matches, not a result page

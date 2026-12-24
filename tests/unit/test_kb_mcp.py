@@ -102,6 +102,27 @@ def test_kb_search_missing_project_is_not_an_empty_hit_list(tmp_path, monkeypatc
     assert "no project" in out and '"hits"' not in out
 
 
+def test_project_parameter_searches_and_reads_a_registered_project(tmp_path, monkeypatch):
+    """AC: WHEN kb_search names another registered project THEN the hits are
+    that project's, and kb_get with the same name reads them."""
+    other = indexed_project(tmp_path)
+    here = make_repo(tmp_path, "here")
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({"projects": {"shop-mcpproj": {"path": other}, "shop-other": {"path": str(here)}, "old-shop": {"path": str(here), "archived": True}, "sub": {"path": str(Path(other) / "notes")}}}))
+    monkeypatch.setenv("SET_CORE_REGISTRY", str(registry))
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(here))
+    mod = load_server()
+    page = json.loads(mod.kb_search("mcpword", project="mcpproj"))
+    assert page["project"] == "shop-mcpproj"
+    hit = page["hits"][0]
+    assert hit["path"] == "notes/team.md"
+    assert "mcpword content" in mod.kb_get(hit["path"], project="mcpproj")
+    assert "no registered project" in mod.kb_search("mcpword", project="nothing")
+    ambiguous = mod.kb_get("notes/team.md", project="shop")
+    assert "say which one" in ambiguous and "old-shop" not in ambiguous
+    assert "not a repository of its own" in mod.kb_search("mcpword", project="sub")
+
+
 def test_kb_get_accepts_a_hit_path_unchanged(tmp_path, monkeypatch):
     root = indexed_project(tmp_path)
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", root)

@@ -37,5 +37,8 @@ there, then quit Claude Desktop completely and start it again. Claude Desktop do
 The `PATH` line matters: without the folder of the `sac` command the bus is not read, and the
 answers then say `Not read: bus-owner`.
 
-The server also offers the other set-core tools (worktrees, knowledge search). Those that
-look at "the current project" have none under Claude Desktop.
+The server also offers the other set-core tools. `kb_search` and `kb_get` take `project`, any
+registered project's name or a part of it; without it they read the current project, which
+under Claude Desktop is set-core itself. A project that was never indexed builds its index on
+the first search, which can take a minute or more. The worktree tools see only the current
+project.

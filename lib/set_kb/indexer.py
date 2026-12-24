@@ -582,6 +582,14 @@ def sweep_orphan_temps(db_path: str) -> None:
             pass
 
 
+def _sqlite_key(version: str) -> tuple:
+    """A version string as comparable numbers; an unreadable stamp sorts lowest."""
+    try:
+        return tuple(int(p) for p in version.split("."))
+    except ValueError:
+        return ()
+
+
 def run_index_atomic(opts: RunIndexAtomicOpts) -> dict:
     """Run an atomic index over all sources. Returns the merged stats plus the
     store counts. See the module docstring for the atomicity guarantee."""
@@ -602,6 +610,7 @@ def run_index_atomic(opts: RunIndexAtomicOpts) -> dict:
     sweep_orphan_temps(db_path)
     preexisting = os.path.exists(db_path)
     eff_opts = opts.index_opts or IndexOptions()
+    stored_sqlite = None
 
     # Schema-version / facet-config gate. The two stale states need DIFFERENT
     # treatments:
@@ -624,13 +633,14 @@ def run_index_atomic(opts: RunIndexAtomicOpts) -> dict:
         if ver < SCHEMA_VERSION:
             logger.info("kb index: schema version changed (%s < %s) — rebuilding from scratch", ver, SCHEMA_VERSION)
             preexisting = False  # → build into a temp path and rename over the old DB
-        elif stored_sqlite is not None and stored_sqlite != sqlite3.sqlite_version:
-            # The index is per machine (design D2); a different SQLite builds a
-            # different FTS index, so the old file is not reusable. Recorded,
-            # not assumed: an index stamped by another SQLite must not be
-            # silently served (nor silently kept without its stamp).
+        elif stored_sqlite is not None and _sqlite_key(sqlite3.sqlite_version) > _sqlite_key(stored_sqlite):
+            # Only a NEWER SQLite rebuilds. Two runtimes on one machine share this
+            # file (the shell's python3 and the MCP server's venv), and rebuilding on
+            # any difference rebuilt it on every alternation (80 s measured). The FTS5
+            # format is readable by older SQLite as long as no opt-in such as
+            # secure-delete is used, and the store uses none.
             logger.info(
-                "kb index: SQLite version changed (%s → %s) — rebuilding from scratch",
+                "kb index: newer SQLite (%s → %s) — rebuilding from scratch",
                 stored_sqlite,
                 sqlite3.sqlite_version,
             )
@@ -640,6 +650,12 @@ def run_index_atomic(opts: RunIndexAtomicOpts) -> dict:
         ):
             logger.info("kb index: corpus configuration changed — re-indexing every file")
             eff_opts = IndexOptions(**{**eff_opts.__dict__, "force": True})
+
+    # The stamp is the newest SQLite that has written this file: an older runtime
+    # must not lower it, or the next newer one rebuilds again.
+    sqlite_stamp = sqlite3.sqlite_version
+    if stored_sqlite and _sqlite_key(stored_sqlite) > _sqlite_key(sqlite_stamp):
+        sqlite_stamp = stored_sqlite
 
     target = db_path if preexisting else f"{db_path}.tmp-{os.getpid()}"
     if not preexisting:
@@ -688,7 +704,7 @@ def run_index_atomic(opts: RunIndexAtomicOpts) -> dict:
         # next open. The design adds the SQLite + schema versions to kb_meta.
         store.set_user_version(SCHEMA_VERSION)
         store.set_meta("schema_version", str(SCHEMA_VERSION))
-        store.set_meta("sqlite_version", sqlite3.sqlite_version)
+        store.set_meta("sqlite_version", sqlite_stamp)
         if opts.facet_config_hash is not None:
             store.set_meta("facetConfigHash", opts.facet_config_hash)
         if opts.stored_row_config_hash is not None:

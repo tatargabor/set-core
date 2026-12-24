@@ -118,7 +118,9 @@ the fixture queries). The consumer-side re-measure gate (D12) then checks the re
 **SQLite variance.** Python's `sqlite3` links the platform's SQLite, so versions differ
 between machines. `bm25()` and the `porter unicode61` tokenizer are stable across the
 versions in use; the index records `sqlite_version` and the engine's schema version in
-`kb_meta`, and a mismatch forces a rebuild — the index is per machine anyway (D5).
+`kb_meta`. A newer SQLite than the recorded one forces a rebuild; an older one reads and
+refreshes the file and keeps the stamp, because two runtimes on one machine share the index
+(the shell's `python3` and the MCP server's venv).
 
 **Path identity across machines.** Paths are stored repository-relative, POSIX-separated, and
 NFC-normalised before indexing, so an accented file name walked on macOS and on Linux yields
@@ -128,8 +130,8 @@ the same key and the same searchable path text.
 
 - `set-kb` is the only implementation surface: `index`, `search`, `get`, `sources`,
   `eval`, `findability`, `doctor`. `--json` on every reading command.
-- **MCP:** `kb_search(query, limit, root?, channel?, scope?, exclude_path?)` and
-  `kb_get(path, section?)` on the existing set-core MCP server. They run `set-kb … --json`
+- **MCP:** `kb_search(query, limit, root?, channel?, scope?, exclude_path?, project?)` and
+  `kb_get(path, section?, project?)` on the existing set-core MCP server. They run `set-kb … --json`
   as a subprocess with `cwd = CLAUDE_PROJECT_DIR`. One code path; the MCP server's `uv`
   environment needs nothing new; an engine bug is fixed once.
 - **Skill:** `set:kb`, deployed with the other set skills — when to search, how to read a
@@ -204,7 +206,7 @@ With no config the corpus is every `**/*.md` under the repository root, and:
   binary churn on every note, and client text in a committed artifact.
 - **Refresh:** incremental on every `search` (layered mtime+size, then sha256; deleted files
   removed), `index --full` on demand, atomic first build (temp + rename). A changed schema
-  version, SQLite version, or corpus-affecting config hash forces a full rebuild with a
+  version, a newer SQLite, or corpus-affecting config hash forces a full rebuild with a
   one-line notice. `--no-reindex` for measurement runs.
 - **No hook.** A SessionStart warm-up would cost every session of every project for a tool
   not every session uses; the incremental refresh is cheap on a warm index.

@@ -355,3 +355,59 @@ def test_meta_chunk_makes_frontmatter_searchable(tmp_path):
     hits = search(store, "findable title", SearchOpts(lane_quota=0))
     assert [h.path for h in hits] == ["titled.md"], "the synthetic :meta chunk carries the title"
     store.close()
+
+
+@pytest.mark.parametrize(
+    "stored,rebuilt,stamp_after",
+    [("0.1.0", True, None), ("999.0.0", False, "999.0.0")],
+)
+def test_only_a_newer_sqlite_rebuilds_and_the_stamp_never_drops(tmp_path, stored, rebuilt, stamp_after):
+    """AC: WHEN two runtimes with different SQLite share an index THEN the older
+    one refreshes incrementally and keeps the stamp."""
+    import sqlite3
+
+    from set_kb.indexer import AtomicIndexSource, RunIndexAtomicOpts, run_index_atomic
+    from set_kb.store import SqliteFtsStore
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text("# Title\n\n" + "word " * 30 + "\n")
+    db = str(tmp_path / "idx.db")
+    opts = RunIndexAtomicOpts(db_path=db, sources=[AtomicIndexSource(id="docs", dir=str(tmp_path / "docs"))])
+    run_index_atomic(opts)
+    store = SqliteFtsStore(db)
+    store.init()
+    store.set_meta("sqlite_version", stored)
+    store.close()
+
+    stats = run_index_atomic(opts)
+
+    assert (stats["changed"] == 1) is rebuilt
+    store = SqliteFtsStore(db)
+    store.init()
+    assert store.get_meta("sqlite_version") == (stamp_after or sqlite3.sqlite_version)
+    store.close()
+
+
+def test_a_schema_rebuild_by_an_older_sqlite_keeps_the_newer_stamp(tmp_path):
+    """AC: WHEN an older runtime rebuilds for a schema change THEN the recorded
+    SQLite version does not drop."""
+    from set_kb.indexer import AtomicIndexSource, RunIndexAtomicOpts, run_index_atomic
+    from set_kb.store import SqliteFtsStore
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text("# Title\n\n" + "word " * 30 + "\n")
+    db = str(tmp_path / "idx.db")
+    opts = RunIndexAtomicOpts(db_path=db, sources=[AtomicIndexSource(id="docs", dir=str(tmp_path / "docs"))])
+    run_index_atomic(opts)
+    store = SqliteFtsStore(db)
+    store.init()
+    store.set_meta("sqlite_version", "999.0.0")
+    store.set_user_version(0)
+    store.close()
+
+    run_index_atomic(opts)
+
+    store = SqliteFtsStore(db)
+    store.init()
+    assert store.get_meta("sqlite_version") == "999.0.0"
+    store.close()
