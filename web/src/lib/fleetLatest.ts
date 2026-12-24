@@ -87,8 +87,10 @@ export function recencyOf(agent: Pick<FleetAgent, 'last_human_input_seconds'>): 
 }
 
 /**
- * Most recent first; unmeasured after every measured agent. Ties fall back to
- * the pid so the order is deterministic — two polls that measure the same
+ * Most recent first; unmeasured after every measured agent, and among those the
+ * one started last first: an agent another agent has just started for the reader
+ * was behind older desks because its pid was higher (2026-12-24). Ties fall back
+ * to the pid so the order is deterministic — two polls that measure the same
  * thing must not produce two different screens.
  */
 export function byRecency(a: FleetAgent, b: FleetAgent): number {
@@ -97,6 +99,10 @@ export function byRecency(a: FleetAgent, b: FleetAgent): number {
   if (ra === null && rb !== null) return 1
   if (rb === null && ra !== null) return -1
   if (ra !== null && rb !== null && ra !== rb) return ra - rb
+  if (ra === null && rb === null) {
+    const newer = (b.process_started_at ?? 0) - (a.process_started_at ?? 0)
+    if (newer !== 0) return newer
+  }
   return a.pid - b.pid
 }
 

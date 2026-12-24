@@ -24,6 +24,19 @@ const map = (...ps: FleetProject[]) => new Map(ps.map(p => [p.name, p]))
 const GROUPS = { mode: 'arrangement', query: '' } as const
 const LIVE = { mode: 'live', query: '' } as const
 
+describe('the name filter', () => {
+  const driver = { ...proj('alpha', 0), agents: [{ pid: 7, name: 'a7', terminal_label: 'the-driver' }] as never }
+  const byName = map(driver, proj('beta', 1), proj('driver-docs', 0))
+  const names = (mode: 'arrangement' | 'live', query: string) =>
+    buildColumnView(['alpha', 'beta', 'driver-docs'], byName, { mode, query }).rows.map(r => r.name)
+
+  it('finds a project by the name of an agent in it', () => {
+    expect(names('arrangement', 'Driver')).toEqual(['alpha', 'driver-docs'])
+    expect(names('live', 'the-dri')).toEqual(['alpha'])
+    expect(names('arrangement', 'nothing')).toEqual([])
+  })
+})
+
 describe('the live mode', () => {
   const byName = map(proj('alpha', 2), proj('beta', 0), proj('gamma', 1))
   const order = ['alpha', 'beta', 'gamma']

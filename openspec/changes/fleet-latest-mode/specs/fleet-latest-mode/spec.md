@@ -33,8 +33,8 @@ to the project and arrangement they had before turning it on.
 While latest mode is on, the agent area SHALL show the N agents with the smallest
 `last_human_input_seconds`, drawn from every project the fleet lists. N SHALL be set by a number
 control beside the toggle, SHALL default to 10, and SHALL be remembered per browser. Agents with no
-measured human input SHALL be placed after every measured agent and SHALL be shown as *no message
-from you found*, never as a long silence. When fewer agents exist than N, the mode SHALL show the
+measured human input SHALL be placed after every measured agent, the one started last first, and SHALL
+be shown as *no message from you found*, never as a long silence. When fewer agents exist than N, the mode SHALL show the
 agents that exist and SHALL NOT render empty slots.
 
 #### Scenario: Agents from different projects share one screen
@@ -45,6 +45,10 @@ agents that exist and SHALL NOT render empty slots.
 - **WHEN** one agent's human-input age is absent and N is larger than the number of measured agents
 - **THEN** that agent is placed after every measured agent
 - **AND** its tile says no message from the reader was found, not a duration
+
+#### Scenario: An agent was just started by another agent
+- **WHEN** nobody has written into two agents, and one of them was started half an hour ago and the other yesterday
+- **THEN** the one started half an hour ago is placed before the other
 
 #### Scenario: The count is honoured
 - **WHEN** the reader sets the count to 5 and 12 agents exist

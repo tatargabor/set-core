@@ -156,7 +156,11 @@ export function buildColumnView(
 
   const base = mode === 'live' ? live : present
   const q = query.trim().toLowerCase()
-  const kept = q ? base.filter(n => n.toLowerCase().includes(q)) : base
+  // An agent's name finds its project too: the reader knows what the agent is called, not always
+  // which project it was started in.
+  const hit = (n: string) => n.toLowerCase().includes(q)
+    || (byName.get(n)!.agents ?? []).some(a => [a.terminal_label, a.name].some(w => w?.toLowerCase().includes(q)))
+  const kept = q ? base.filter(hit) : base
 
   const flat = mode === 'live' || q !== ''
   const sorted = flat && sort === 'recent'

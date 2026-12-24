@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-418 — answering an agent's question is not counted as the person writing into it
+- **state:** open. The screen side is eased (this entry's commit): among agents nobody wrote into, the "latest" view puts the one started last first, and the column's name filter finds an agent by its own name.
+- **reported:** 2026-12-24 by the user: an agent started half an hour earlier, whose question he had answered, was not in the "latest" view.
+- **measured:** its transcript holds an `AskUserQuestion` at 14:26 and "The user answered: …" at 14:33; the listing gave `last_human_input_seconds: null`. The answer is a `tool_result`, and the reader counts typed turns only.
+- **not to be fixed blindly:** the auto-answer decider answers through the same call and leaves no mark (B-362), and the idle close, the work close and the takeover read the same field. Counting every answer would make a decider's answer look like a person's.
+- **fail direction:** the agent the person has just dealt with is ranked as never written into, and the work close does not know that he took it over.
+- **fixed when:** an answer given by the person sets the field and one given by the decider does not, held by a test of each.
+
 ### B-417 — a project's record that failed to load once stays unreadable in the "Reopen recorded sessions" window
 - **state:** open.
 - **reported:** 2026-12-24 by the user, with a screenshot: "this project's record could not be read", asked as "where did the projects go".
@@ -83,7 +91,7 @@ consumer's name, path, or content.
 - **fixed when:** the test above passes and fails without the fix.
 
 ### B-411 — one runaway process of one agent stalls the whole fleet, and the screen does not say so
-- **state:** fixed 2026-12-24 (this entry's commit), on the owner's go: each agent scope carries `MemoryMax=12G` and `MemorySwapMax=4G` of its own, by a drop-in for the name prefix that also reaches the scopes already running, and a memory kill is read from the user journal and shown as the reason of a close, or on the row of an agent that survived it. Measured at a tenth of the figures, in a throwaway slice: the runaway process was killed after 1.0 s, its parent lived, a neighbour's slowest pass took 0.03 s. **Not covered:** the kernel picks the LARGEST process of the scope, so an agent with many small workers can lose its own process instead of one of them (the largest agent process measured that day was 479 MB); that agent is then reported as killed. The watchdog still does not name a kill. Several agents together can still press on the shared 22 GiB, each below its own bound.
+- **state:** fixed 2026-12-24 (this entry's commit), on the owner's go: each agent scope carries `MemoryMax=16G` and `MemorySwapMax=2G` of its own (12G and 4G for the first half hour: node sizes its heap from the bound, and below 15G its default fell from 4288 to 2240 MB, which ended a web build), by a drop-in for the name prefix that also reaches the scopes already running, and a memory kill is read from the user journal and shown as the reason of a close, or on the row of an agent that survived it. Measured at a tenth of the figures, in a throwaway slice: the runaway process was killed after 0.9 s, its parent lived, a neighbour's slowest pass took 0.01 s. **Not covered:** the kernel picks the LARGEST process of the scope, so an agent with many small workers can lose its own process instead of one of them (the largest agent process measured that day was 479 MB); that agent is then reported as killed. The watchdog still does not name a kill. Several agents together can still press on the shared 22 GiB, each below its own bound.
 - **reported:** 2026-12-24 by the user, who noticed that the developments seemed to have stopped.
 - **measured:** the journal: `systemd-oomd` killed two agent scopes at 14:08-14:09, with the user service at 85-90 % memory pressure. All agents share one slice with `MemoryHigh=22G` (B-258) and no scope has a bound of its own; the slice's `memory.events` counts 44558 `high` events and no `oom_kill`. The agent that started it reported one process of 17.8 GB from an endless loop. In the minute 14:08 one session on the machine wrote to its transcript, against 3 to 11 in the minutes around it. The second agent killed was not the one with the runaway process.
 - **fail direction:** quiet: every agent slows down together, an uninvolved one can be killed, and neither the fleet screen nor the watchdog names the kill.

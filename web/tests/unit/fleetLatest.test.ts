@@ -35,6 +35,13 @@ describe('the selection', () => {
     expect(initial(agents, 10)).toEqual([3, 2, 1])
   })
 
+  it('puts the one started last first among agents nobody wrote into', () => {
+    const at = (pid: number, started: number | null) => ({ ...agent(pid, null), process_started_at: started })
+    const agents = [at(1, 100), at(2, 300), at(3, null), at(4, 200), agent(5, 9000)]
+    expect(initial(agents, 10)).toEqual([5, 2, 4, 1, 3])
+    expect(update([5, 1], agents, 2)).toEqual([5, 2])
+  })
+
   it('crosses projects', () => {
     const projects = [
       { name: 'p', root: '/p', sources: [], archived: false, agents: [agent(1, 3, 'p')] },

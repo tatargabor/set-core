@@ -1664,7 +1664,7 @@ export default function FleetProjectColumn({
               <div data-fleet-column-empty className="px-2 py-1.5 text-xs text-fg-muted">
                 {mode === 'live' && colView.totalLive === 0
                   ? 'No project holds a live agent session right now.'
-                  : `No project name matches \u201C${query}\u201D.`}
+                  : `No project or agent name matches \u201C${query}\u201D.`}
                 {' '}
                 <button
                   type="button"

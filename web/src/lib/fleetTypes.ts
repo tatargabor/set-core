@@ -198,6 +198,8 @@ export interface FleetAgent {
    * agent inside tmux while the owner holds a viewer on it (`tmux.viewer`).
    */
   terminal_label?: string | null
+  /** When its process started, in epoch seconds; null where that could not be read. */
+  process_started_at?: number | null
   /**
    * Present only for a `foreign` agent measured to run inside a tmux pane. The
    * agent stays foreign; what the owner can hold is a VIEWER (`tmux attach`),
