@@ -3633,7 +3633,7 @@ def _idle_close_status() -> Dict[str, Any]:
         threshold_h, threshold_error = idle_close.DEFAULT_HOURS, str(exc)
     listing = fleet_agents(include_oneshot=False)
     answer = idle_close.status(
-        idle_close.listed_agents(listing),
+        idle_close.across_clears(idle_close.listed_agents(listing)),
         threshold_s=threshold_h * 3600,
         timer=idle_close.timer_state(),
         closed=idle_close.read_log(),

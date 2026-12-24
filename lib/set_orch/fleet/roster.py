@@ -80,7 +80,11 @@ NO_SESSION_KEY_PREFIX = "no-session:"
 #: Exactly what an entry may carry. The normaliser builds from this list rather
 #: than copying an input dict, so a field added upstream — a record, a socket
 #: path, a name someone chose — cannot reach the file by being passed along.
-ENTRY_FIELDS = ("session_id", "label", "cwd", "project", "kind", "first_seen", "last_seen")
+#:
+#: `former_labels` are the names this session had before a rename, oldest first. An agent the
+#: session started recorded the name of that day as its requester (B-409).
+ENTRY_FIELDS = ("session_id", "label", "cwd", "project", "kind", "first_seen", "last_seen",
+                "former_labels")
 
 #: The document-level fact this record gained on 2026-08-26: **when the fleet was
 #: last observed**, stamped by the write that also stamps every entry that round
@@ -166,7 +170,17 @@ def _entry_from(agent: Any, *, now: float,
         "kind": kind,
         "first_seen": now,
         "last_seen": now,
+        "former_labels": [],
     }
+
+
+def _set_label(entry: Dict[str, Any], label: str) -> None:
+    """Give an entry its present name and keep the one it had."""
+    held = entry.get("label")
+    former = [name for name in entry.get("former_labels") or [] if name != label]
+    if held and held != label and held not in former:
+        former.append(held)
+    entry["label"], entry["former_labels"] = label, former
 
 
 def _normalise_entry(key: str, raw: Any) -> Optional[Dict[str, Any]]:
@@ -187,6 +201,8 @@ def _normalise_entry(key: str, raw: Any) -> Optional[Dict[str, Any]]:
         except (TypeError, ValueError):
             return None
     entry["kind"] = str(entry.get("kind") or "interactive")
+    former = entry.get("former_labels")
+    entry["former_labels"] = [n for n in former if isinstance(n, str) and n] if isinstance(former, list) else []
     entry["session_id"] = None if key.startswith(NO_SESSION_KEY_PREFIX) else (
         str(entry["session_id"]) if entry.get("session_id") else None
     )
@@ -404,9 +420,11 @@ def record(
             # first_seen is the fact that does not move. Only what we learned
             # this time may overwrite what we knew, and only when we learned it.
             existing["last_seen"] = now
-            for name in ("label", "cwd", "kind", "session_id"):
+            for name in ("cwd", "kind", "session_id"):
                 if entry[name]:
                     existing[name] = entry[name]
+            if entry["label"]:
+                _set_label(existing, entry["label"])
             updated += 1
         else:
             entries[key] = entry
@@ -567,7 +585,7 @@ def ensure_entry(project: str, session_id: str, *, label: Optional[str], cwd: Op
     seen = float(last_seen if last_seen is not None else _now())
     entries[session_id] = {"session_id": session_id, "label": label, "cwd": cwd,
                            "project": project, "kind": "interactive",
-                           "first_seen": seen, "last_seen": seen}
+                           "first_seen": seen, "last_seen": seen, "former_labels": []}
     _write_atomically(document, path)
     logger.info("fleet roster: put back %s under %s (from a closing record)", session_id, project)
     return True
@@ -625,7 +643,7 @@ def relabel(key: str, new_label: str, *, project: Optional[str] = None,
             continue
         logger.info("fleet roster: %s in %s relabelled %r -> %r",
                     key, name, entry.get("label"), new_label)
-        entry["label"] = new_label
+        _set_label(entry, new_label)
         changed += 1
     if changed:
         _write_atomically(document, path)

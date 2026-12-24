@@ -52,6 +52,9 @@ def config_dir() -> Path:
 #: job, with its own ownership check and file lock.
 LIVE_CC_STORE = Path.home() / ".claude" / ".credentials.json"
 
+#: Where the CLI records WHO is logged in. The credential store itself names nobody.
+LIVE_CC_IDENTITY = Path.home() / ".claude.json"
+
 
 @dataclass
 class Account:
@@ -122,7 +125,8 @@ def _web_accounts(data) -> List[Account]:
     return []
 
 
-def _cc_accounts(data, live_token: Optional[str] = None) -> List[Account]:
+def _cc_accounts(data, live_token: Optional[str] = None,
+                 live_email: Optional[str] = None) -> List[Account]:
     """OAuth-token accounts written by the CLI account manager.
 
     The stored access token is a SNAPSHOT of a credential the CLI keeps
@@ -133,17 +137,22 @@ def _cc_accounts(data, live_token: Optional[str] = None) -> List[Account]:
     discovery time. The poller re-discovers on every refresh, so the figure
     rides the rotation instead of chasing it.
 
-    Matching is by the `active` name, deliberately not by token shape: a
-    rotated token shares nothing with its predecessor. If the live file is
-    actually holding a different account, the result is a 403 and an
-    `unreachable` minute — a wrong figure is not possible, only a missing one,
-    and the next poll re-reads.
+    The live token belongs to whoever is logged in, and `live_email` says who that is.
+    B-410: it used to be given to the store's `active` name, on the belief that a
+    different login could only produce a 403. Measured 2026-12-24: the store named
+    one account since August while the CLI was logged in as another, so the second
+    one's figures were drawn under the first one's name and counted twice in the
+    Claude pool. The `active` name decides only where the CLI does not say who it is.
+    Matching is never by token shape: a rotated token shares nothing with its predecessor.
     """
     if not isinstance(data, dict):
         return []
 
     active_name = data.get("active")
     out: List[Account] = []
+    if live_token and live_email:
+        active_name = live_email
+        out.append(Account(name=live_email, kind=KIND_CC, credential=live_token, active=True))
     for entry in data.get("accounts") or []:
         if not isinstance(entry, dict):
             continue
@@ -153,6 +162,8 @@ def _cc_accounts(data, live_token: Optional[str] = None) -> List[Account]:
             continue
         name = entry.get("email") or entry.get("name") or "unknown"
         if live_token and name == active_name:
+            if live_email:
+                continue  # already listed, with the token in use
             token = live_token
         out.append(
             Account(
@@ -165,23 +176,32 @@ def _cc_accounts(data, live_token: Optional[str] = None) -> List[Account]:
     return out
 
 
+def logged_in_email(identity_path: Path | None = None) -> Optional[str]:
+    """Who the CLI says is logged in, or None when it does not say."""
+    identity = _load_json(identity_path or LIVE_CC_IDENTITY)
+    owner = identity.get("oauthAccount") if isinstance(identity, dict) else None
+    return (owner.get("emailAddress") if isinstance(owner, dict) else None) or None
+
+
 def discover_accounts(directory: Path | None = None,
-                      live_path: Path | None = None) -> List[Account]:
+                      live_path: Path | None = None,
+                      identity_path: Path | None = None) -> List[Account]:
     """Every account with a usable credential, browser-derived ones first.
 
     An entry with no credential is not an account: reporting it would make the
     list longer without making anything measurable, and a row that can never
     carry a figure is indistinguishable on screen from one that failed today.
 
-    `live_path` exists for tests: the live CLI store is machine state, and a
-    fixture must be able to stand in for it the same way `directory` stands in
-    for the owned stores.
+    `live_path` and `identity_path` exist for tests: the live CLI store is machine state,
+    and a fixture must be able to stand in for it the same way `directory` stands in
+    for the owned stores. A stand-in store or directory never gets this machine's own identity.
     """
     base = directory or config_dir()
     live = _load_json(live_path or LIVE_CC_STORE)
     live_token = (live or {}).get("claudeAiOauth", {}).get("accessToken") or None
+    live_email = logged_in_email(identity_path) if identity_path or not (directory or live_path) else None
     web = _web_accounts(_load_json(base / "claude-session.json"))
-    cc = _cc_accounts(_load_json(base / "cc-accounts.json"), live_token)
+    cc = _cc_accounts(_load_json(base / "cc-accounts.json"), live_token, live_email)
     logger.debug("discovered %d account(s): %d web, %d cc", len(web) + len(cc), len(web), len(cc))
     return web + cc
 
@@ -232,7 +252,8 @@ def _purge_web(path: Path, name: str) -> Dict[str, Any]:
     return {"outcome": "removed", "removed": dropped}
 
 
-def purge_accounts(targets, directory: Path | None = None, pool=None) -> Dict[str, Any]:
+def purge_accounts(targets, directory: Path | None = None, pool=None,
+                   identity_path: Path | None = None) -> Dict[str, Any]:
     """Remove named accounts from this machine's credential stores.
 
     `targets` is a list of `{kind, name}` — the same identity the usage
@@ -242,6 +263,8 @@ def purge_accounts(targets, directory: Path | None = None, pool=None) -> Dict[st
     removal is exactly the moment a secret is in hand.
     """
     base = directory or config_dir()
+    # A fixture directory never gets this machine's own identity, as in `discover_accounts`.
+    live_email = logged_in_email(identity_path) if identity_path or directory is None else None
     results: List[Dict[str, Any]] = []
 
     for target in targets:
@@ -272,7 +295,8 @@ def purge_accounts(targets, directory: Path | None = None, pool=None) -> Dict[st
                 from set_router import AccountPool  # local: keeps the CLI import off this module's load
                 pool = AccountPool()
             try:
-                detail = pool.remove(name)
+                # Only the account in use may move the CLI to another one when it goes.
+                detail = pool.forget(name) if live_email and live_email != name else pool.remove(name)
             except KeyError:
                 results.append({"kind": kind, "name": name, "outcome": "refused",
                                 "reason": f"no CLI account named {name!r}"})

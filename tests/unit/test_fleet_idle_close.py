@@ -242,3 +242,87 @@ def test_the_api_answers_status_and_refuses_a_silly_threshold(monkeypatch, tmp_p
     assert client.post("/api/fleet/idle-close", json={"bogus": 1}).status_code == 422
     d = client.post("/api/fleet/idle-close", json={"hours": 72}).json()
     assert d["threshold_hours"] == 72.0 and d["upcoming"] == []
+
+
+# --- B-408: the hours without the owner go on across a `/clear` ------------------------------
+
+NOW = 1_000_000.0
+
+
+def _cleared(label="lead", started_h=100, session_h=1):
+    """An agent whose running session is one hour old and holds nobody's line."""
+    row = agent(label, None)
+    return {**row, "process_started_at": NOW - started_h * H, "session_age_seconds": session_h * H}
+
+
+def _was(session_id, label, *, seen_h=1, former=()):
+    return ic.requester.RecordedSession(session_id, label, NOW - seen_h * H, NOW - 200 * H, tuple(former))
+
+
+def _typed(**hours):
+    def last_input(session_id):
+        if session_id not in hours:
+            raise FileNotFoundError(session_id)
+        return None if hours[session_id] is None else NOW - hours[session_id] * H
+    return last_input
+
+
+def _verdict(row, sessions, last_input):
+    [out] = ic.across_clears([row], now=NOW, sessions=sessions, last_input=last_input)
+    return ic.classify(out, 48 * H), out.get("unattended_seconds")
+
+
+def test_a_clear_does_not_restart_the_hours_without_the_owner():
+    assert ic.classify(_cleared(), 48 * H) == ic.KEEP_RECENT  # what it said before
+    assert _verdict(_cleared(), [_was("s0", "lead")], _typed(s0=50)) == (ic.CLOSE, 50 * H)
+    assert _verdict(_cleared(), [_was("s0", "lead"), _was("s1", "lead")], _typed(s0=50, s1=5)) == (ic.KEEP_RECENT, 5 * H)
+    # Nobody typed since the process started: the start is when somebody was last there.
+    assert _verdict(_cleared(started_h=20), [_was("s0", "lead")], _typed(s0=50)) == (ic.KEEP_RECENT, 20 * H)
+    assert _verdict(_cleared(), [_was("s0", "lead")], _typed(s0=None)) == (ic.CLOSE, 100 * H)
+
+
+def test_a_rename_between_two_clears_is_followed():
+    sessions = [_was("s0", "old"), _was("s1", "lead", former=["old"])]
+    assert _verdict(_cleared(), sessions, _typed(s0=5, s1=60)) == (ic.KEEP_RECENT, 5 * H)
+
+
+def test_doubt_about_an_earlier_session_keeps_the_agent():
+    # A transcript that is gone, somebody else's session, one from before this process, no start time.
+    assert _verdict(_cleared(), [_was("gone", "lead")], _typed()) == (ic.KEEP_RECENT, None)
+    assert _verdict(_cleared(), [_was("s0", "other")], _typed(s0=50)) == (ic.KEEP_RECENT, None)
+    assert _verdict(_cleared(), [_was("s0", "lead", seen_h=150)], _typed(s0=160)) == (ic.KEEP_RECENT, None)
+    assert _verdict({**_cleared(), "process_started_at": None}, [_was("s0", "lead")], _typed(s0=50)) == (ic.KEEP_RECENT, None)
+
+
+def test_a_running_session_nobody_could_look_into_is_not_closed():
+    for unread in ({"session_id": None}, {"session_age_seconds": None}):
+        verdict, unattended = _verdict({**_cleared(), **unread}, [_was("s0", "lead")], _typed(s0=50))
+        assert verdict != ic.CLOSE and unattended is None
+
+
+def test_a_transcript_that_cannot_be_read_is_not_an_empty_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(ic, "_session_log_for", lambda sid: str(tmp_path))  # opens as a directory
+    monkeypatch.setattr(ic, "_ended_logs", {})
+    [out] = ic.across_clears([_cleared()], now=NOW, sessions=[_was("s0", "lead")])
+    assert "unattended_seconds" not in out and ic._ended_logs == {}
+
+
+def test_a_line_in_the_running_session_is_still_the_answer():
+    row = {**_cleared(), "last_human_input_seconds": 3 * H}
+    assert _verdict(row, [_was("s0", "lead")], _typed(s0=50)) == (ic.KEEP_RECENT, None)
+
+
+def test_the_run_reads_the_earlier_transcript(fleet, tmp_path, monkeypatch):
+    now = ic.time.time()
+    iso = lambda h: ic.time.strftime("%Y-%m-%dT%H:%M:%SZ", ic.time.gmtime(now - h * H))  # noqa: E731
+    log = tmp_path / "s0.jsonl"
+    log.write_text(json.dumps({"type": "user", "timestamp": iso(50), "message": {"content": "please go on"}}) + "\n"
+                   + json.dumps({"type": "assistant", "timestamp": iso(2), "message": {"content": []}}) + "\n")
+    fleet.agents = [{**_cleared(), "process_started_at": now - 100 * H}]
+    monkeypatch.setattr(ic, "_session_log_for", lambda sid: str(log) if sid == "s0" else None)
+    monkeypatch.setattr(ic, "_ended_logs", {})
+    monkeypatch.setattr(ic.requester, "recorded_sessions",
+                        lambda: [ic.requester.RecordedSession("s0", "lead", now - 2 * H, now - 90 * H)])
+    result = ic.run(fleet.url, threshold_s=48 * H, log_file=tmp_path / "log.jsonl")
+    assert [r["label"] for r in result["closed"]] == ["lead"] and fleet.stopped == ["lead"]
+    assert result["closed"][0]["idle_hours"] == 50.0

@@ -782,7 +782,7 @@ _human_cache_lock = threading.Lock()
 deep_search_bytes_read = 0
 
 
-def _search_backwards(path: str, lower: int, upper: int) -> Optional[float]:
+def _search_backwards(path: str, lower: int, upper: int, *, strict: bool = False) -> Optional[float]:
     """The newest human entry between byte offsets `lower` and `upper`.
 
     Read backwards in `TAIL_BYTES` chunks and stopped at the first hit. A line
@@ -820,6 +820,8 @@ def _search_backwards(path: str, lower: int, upper: int) -> Optional[float]:
             return None
     except OSError as exc:
         logger.debug("fleet state: deep human search cannot read %s: %s", path, exc)
+        if strict:
+            raise
         return None
     finally:
         deep_search_bytes_read += read
@@ -902,6 +904,14 @@ def _session_started_epoch(path: str) -> Optional[float]:
     except OSError as exc:
         logger.debug("fleet state: cannot read the head of %s: %s", path, exc)
     return None
+
+
+def last_human_epoch(path: str) -> Optional[float]:
+    """When a person last wrote into this transcript, or None when nobody did.
+
+    Raises OSError where it cannot be read: "nobody wrote" and "nobody could look" are two answers.
+    """
+    return _search_backwards(path, 0, os.path.getsize(path), strict=True)
 
 
 def attended_seconds(row: Dict) -> Optional[float]:

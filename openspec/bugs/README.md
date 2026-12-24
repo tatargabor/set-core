@@ -68,15 +68,29 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-411 — one runaway process of one agent stalls the whole fleet, and the screen does not say so
+- **state:** open.
+- **reported:** 2026-12-24 by the user, who noticed that the developments seemed to have stopped.
+- **measured:** the journal: `systemd-oomd` killed two agent scopes at 14:08-14:09, with the user service at 85-90 % memory pressure. All agents share one slice with `MemoryHigh=22G` (B-258) and no scope has a bound of its own; the slice's `memory.events` counts 44558 `high` events and no `oom_kill`. The agent that started it reported one process of 17.8 GB from an endless loop. In the minute 14:08 one session on the machine wrote to its transcript, against 3 to 11 in the minutes around it. The second agent killed was not the one with the runaway process.
+- **fail direction:** quiet: every agent slows down together, an uninvolved one can be killed, and neither the fleet screen nor the watchdog names the kill.
+- **fixed when:** a process that grows without end inside one agent's scope is stopped inside that scope while the other agents go on, and a killed agent is reported on the fleet screen with the reason.
+
+### B-410 — the CLI's Claude account is shown under the name of an account that is not logged in
+- **state:** fixed 2026-12-24 (this entry's commit): the live token is named by the CLI's own record of who is logged in; the account store's `active` mark decides only where that record says nothing. Purging an account that is not logged in no longer moves the CLI to another stored login.
+- **reported:** 2026-12-24 by this session: the pooled Claude number moved between 12 % and 19 % on two screenshots taken seconds apart.
+- **measured:** the CLI account carried the same weekly share and the same reset minute as another subscription's browser session, and not those of the browser session with its own name. The store's `active` name was written in August; the CLI's identity file names the other account. `_cc_accounts` (`lib/set_orch/usage/accounts.py`) gave the live token to the `active` name and its comment said a wrong figure was not possible. When that read failed for a minute, the browser session's figure took its place, hence the jump.
+- **fail direction:** a confident wrong number: one subscription counted twice, another one hidden.
+- **fixed when:** `test_the_live_token_is_named_by_who_is_logged_in` passes and fails without the fix.
+
 ### B-409 — a renamed agent that is resumed after a reboot no longer resolves as the requester of what it started
-- **state:** open. Split out of B-403, which fixed the case without a reboot.
+- **state:** fixed 2026-12-24 (this entry's commit): the roster keeps the names a session had before a rename, and a requester is also looked up by them. Split out of B-403, which fixed the case without a reboot.
 - **reported:** 2026-12-24 by this session, while fixing B-403.
 - **measured:** by reading, not by a run: `_by_name` (`lib/set_orch/fleet/requester.py`) matches a requester label against the scope unit first, because the unit keeps the name the agent was started under. A restore makes the unit from the label the roster holds, which is the new name (`lib/set_orch/fleet/restore.py`), so nothing live carries the old name any more.
 - **fail direction:** the relation silently disappears, as in B-401 and B-403.
 - **fixed when:** a test renames an agent, resumes it in a new unit, and a mandate naming the old label still resolves to it.
 
 ### B-408 — the idle close counts its 48 hours from the last `/clear`, not from the person's last line
-- **state:** open. Split out of B-400, which fixed the work-agent side.
+- **state:** fixed 2026-12-24 (this entry's commit): the idle close reads the earlier sessions of the same process, and an earlier transcript that cannot be read keeps the agent. The two readers that type into a session still use the session's own age, which is the careful answer for them. Split out of B-400, which fixed the work-agent side.
 - **reported:** 2026-12-24 by this session, while fixing B-400.
 - **measured:** by reading, not by a run: `classify` (`lib/set_orch/fleet/idle_close.py`) compares the threshold with `attended_seconds(agent)`, taken from the current session log. A `/clear` starts a new log, so an earlier line of the person is not in it and the session's own age is used. The docstring there calls that the careful answer, so a fix is a decision about it and not only a repair.
 - **fail direction:** keeps the agent. One that clears itself more often than every 48 hours is never closed as idle.
@@ -5901,3 +5915,9 @@ consumer's name, path, or content.
 - **measured:** two runs of one fresh worktree started together both ran `npm ci` in the same host folder and broke each other (`Cannot find module …/esbuild/install.js`, exit 1); the runner then fell back to the local machine and ran in the live working tree. In the code, `sync` and `prepare` in `lib/set_orch/heavy_runs.py` take no lock (read, not reproduced here).
 - **fail direction:** fail-closed, plus a run on a tree that is being edited.
 - **fixed when:** a test starts two runs of one tree and prepare runs once, the second waiting for it.
+
+### B-412 — a run stopped while its host does not answer keeps its workers there
+- **reported:** 2026-12-24 by a consumer project's session, over the bus: 8 test workers of a stopped local run held a rented host's memory until a session stopped them by hand.
+- **measured:** read in the code, not reproduced: `stop_remote` in `lib/set_orch/heavy_runs.py` makes one ssh attempt; on failure it prints that the process group is recorded in the run-groups file on the host and returns False, and no caller of it retries.
+- **fail direction:** fail-open: the run reads as ended while it still uses the host.
+- **fixed when:** a test stops a run while the host is unreachable, and the next run that reaches the host kills the recorded group.

@@ -182,3 +182,26 @@ def test_a_non_active_cc_entry_keeps_its_stored_token(tmp_path):
     by_name = {a.name: a for a in accounts if a.kind == KIND_CC}
     assert by_name["beta@example.invalid"].credential == "tok-rotated"
     assert by_name["gamma@example.invalid"].credential == "tok-stored-gamma"
+
+
+def test_the_live_token_is_named_by_who_is_logged_in(tmp_path):
+    # B-410: the store still named the account of August while the CLI was logged in as another,
+    # so the second one's figures were shown under the first one's name.
+    (tmp_path / "cc-accounts.json").write_text(json.dumps({"active": "old@example.invalid", "accounts": [
+        {"email": "old@example.invalid", "credentials": {"claudeAiOauth": {"accessToken": "stored-old"}}},
+        {"email": "now@example.invalid", "credentials": {"claudeAiOauth": {"accessToken": "stored-now"}}},
+    ]}))
+    live, who = tmp_path / "live.json", tmp_path / "claude.json"
+    live.write_text(json.dumps({"claudeAiOauth": {"accessToken": "live"}}))
+    who.write_text(json.dumps({"oauthAccount": {"emailAddress": "now@example.invalid"}}))
+
+    found = discover_accounts(tmp_path, live_path=live, identity_path=who)
+    assert [(a.name, a.credential, a.active) for a in found] == [
+        ("now@example.invalid", "live", True), ("old@example.invalid", "stored-old", False)]
+
+    # Where the CLI does not say who it is, the store's own mark still decides.
+    for nobody in ("{}", '{"oauthAccount": null}', "not json"):
+        who.write_text(nobody)
+        found = discover_accounts(tmp_path, live_path=live, identity_path=who)
+        assert [(a.name, a.credential, a.active) for a in found] == [
+            ("old@example.invalid", "live", True), ("now@example.invalid", "stored-now", False)]

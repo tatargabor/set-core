@@ -206,6 +206,50 @@ def test_an_agent_given_the_name_later_is_not_the_requester():
     assert d.resolve("foo", 5500.0)["pid"] == 9
 
 
+def test_an_agent_renamed_and_then_resumed_answers_to_its_old_name(tmp_path):
+    # B-409: the resumed process has a unit of the NEW name; only its session knows the old one.
+    from set_orch.fleet import roster
+    path = str(tmp_path / "fleet-roster.json")
+    roster.ensure_entry("p", OLD, label="set-core-1409", cwd="/x", last_seen=900.0, path=path)
+    assert roster.relabel(OLD, "disk-cleanup", path=path) == 1
+    resumed = R.LiveAgent(pid=3, label="disk-cleanup", unit=unit_name("disk-cleanup"), session_id=OLD,
+                          started_at=5000.0)
+    d = R.Directory([resumed], {}, R.recorded_sessions(path))
+    assert d.resolve("set-core-1409", 1000.0) == {"state": "live", "pid": 3, "label": "disk-cleanup"}
+    assert OLD in d.sessions_of("set-core-1409", 1000.0)
+    # An agent that never had the name does not get it, and with nobody live it has ended.
+    other = R.LiveAgent(pid=4, label="other", unit=unit_name("other"), session_id=NEW)
+    assert R.Directory([other], {}, R.recorded_sessions(path)).resolve("set-core-1409", 1000.0)["state"] == "ended"
+
+
+def test_an_old_name_follows_its_agent_and_nobody_else():
+    S = R.RecordedSession
+    renamed = S(OLD, "x", 6000.0, 900.0, ("lead",))
+    # Resumed at 5000 and cleared at 6000: the running session never had the old name.
+    cleared = R.LiveAgent(pid=3, label="x", unit=unit_name("x"), session_id=NEW, started_at=5000.0)
+    assert R.Directory([cleared], {}, [S(NEW, "x", 7000.0, 6000.0), renamed]).resolve("lead", 1000.0)["pid"] == 3
+    # Another agent was given the name and asked: the first holder does not answer for it.
+    later = [renamed, S("c" * 8, "lead", 3000.0, 2000.0)]
+    assert R.Directory([cleared], {}, later).resolve("lead", 2500.0)["state"] == "ended"
+    assert R.Directory([cleared], {}, later).resolve("lead", 1000.0)["pid"] == 3
+    # The label was free again and went to a new agent, long after the renamed session ended.
+    stranger = R.LiveAgent(pid=5, label="x", unit=unit_name("x"), session_id=NEW, started_at=9000.0)
+    assert R.Directory([stranger], {}, [renamed]).resolve("lead", 1000.0)["state"] == "ended"
+    # A desk's label is an address.
+    desk = S(OLD, "x", 6000.0, 900.0, ("p-desk",))
+    assert R.Directory([cleared], {}, [desk]).resolve("p-desk", 1000.0)["state"] == "ended"
+
+
+def test_the_roster_keeps_the_names_a_session_had(tmp_path):
+    from set_orch.fleet import roster
+    path = str(tmp_path / "fleet-roster.json")
+    roster.ensure_entry("p", OLD, label="a", cwd="/x", path=path)
+    for name in ("b", "b", "c", "a"):
+        roster.relabel(OLD, name, path=path)
+    [row] = R.recorded_sessions(path)
+    assert (row.label, row.former) == ("a", ("b", "c"))
+
+
 def test_a_desk_and_a_restored_agent_are_still_the_requester():
     desk = R.LiveAgent(pid=1, label="p-desk", unit=unit_name("p-desk"), session_id=NEW, started_at=5000.0)
     assert R.Directory([desk]).resolve("p-desk", 1000.0)["pid"] == 1

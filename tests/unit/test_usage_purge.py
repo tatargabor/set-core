@@ -150,6 +150,26 @@ def test_the_last_cc_account_is_refused_by_the_store_rule(tmp_path):
     assert "last" in answer["results"][0]["reason"].lower() or "only" in answer["results"][0]["reason"]
 
 
+def test_purging_an_account_that_is_not_logged_in_leaves_the_login_alone(tmp_path, monkeypatch):
+    # B-410: the store's active mark is old. Moving the CLI to "another" account would replace the
+    # login in use with a stored one.
+    import set_router
+    live, store, who = tmp_path / "live.json", tmp_path / "cc-accounts.json", tmp_path / "claude.json"
+    monkeypatch.setattr(set_router, "CC_CREDENTIALS_FILE", live)
+    monkeypatch.setattr(set_router, "CC_ACCOUNTS_FILE", store)
+    login = json.dumps({"claudeAiOauth": {"accessToken": "in-use"}})
+    who.write_text(json.dumps({"oauthAccount": {"emailAddress": "now@x.invalid"}}))
+    entry = lambda n: {"email": n, "credentials": {"claudeAiOauth": {"accessToken": f"stored-{n}"}}}  # noqa: E731
+    for names in (["old@x.invalid", "third@x.invalid"], ["old@x.invalid"]):  # the last one can go too
+        live.write_text(login)
+        store.write_text(json.dumps({"active": "old@x.invalid", "accounts": [entry(n) for n in names]}))
+        answer = purge_accounts([{"kind": KIND_CC, "name": "old@x.invalid"}], directory=tmp_path, identity_path=who)
+        assert answer["removed"] == 1
+        assert live.read_text() == login
+        left = json.loads(store.read_text())
+        assert left["active"] is None and [a["email"] for a in left["accounts"]] == names[1:]
+
+
 def test_a_cc_account_the_pool_does_not_know_is_refused(tmp_path):
     pool = FakePool(["a@x.invalid"])
 

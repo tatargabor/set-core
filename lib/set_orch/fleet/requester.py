@@ -76,6 +76,8 @@ class RecordedSession:
     label: str
     last_seen: float
     first_seen: float = 0.0
+    #: Names the session had before a rename.
+    former: Tuple[str, ...] = ()
 
 
 _cache: Dict[str, Tuple[tuple, List[RecordedSession]]] = {}
@@ -102,7 +104,8 @@ def recorded_sessions(path: Optional[str] = None) -> List[RecordedSession]:
                 if entry.get("session_id") and entry.get("label"):
                     out.append(RecordedSession(str(entry["session_id"]), str(entry["label"]),
                                                float(entry.get("last_seen") or 0.0),
-                                               float(entry.get("first_seen") or 0.0)))
+                                               float(entry.get("first_seen") or 0.0),
+                                               tuple(entry.get("former_labels") or ())))
     except Exception as exc:  # noqa: BLE001 — an unreadable roster narrows the answer, never breaks a listing
         logger.warning("fleet requester: the roster could not be read (%s)", type(exc).__name__)
         return []
@@ -149,11 +152,35 @@ class Directory:
         for agent in self._live:
             if agent.label == name and self._was_there(agent, name, since):
                 return agent
+        return self._by_former_name(name, since)
+
+    def _by_former_name(self, name: str, since: Optional[float]) -> Optional[LiveAgent]:
+        """The agent that had this name before a rename and was resumed since (B-409).
+
+        The resumed process has a unit of the new name, so only the session that was renamed
+        still knows the old one. After a `/clear` the agent runs a later session: it is the
+        same one when that renamed session was still seen while this process ran. A desk's
+        label is an address, not a name, and does not follow its old holder.
+        """
+        if name.endswith("-desk"):
+            return None
+        for was in self._sessions:
+            if name not in was.former or (since is not None and was.first_seen > since + _SLACK_SECONDS):
+                continue
+            # Somebody else was given the name after this one, and before the request.
+            if any(s.label == name and s.first_seen > was.first_seen
+                   and (since is None or s.first_seen <= since + _SLACK_SECONDS) for s in self._sessions):
+                continue
+            for agent in self._live:
+                if agent.session_id == was.session_id or (
+                        agent.label == was.label and agent.started_at is not None
+                        and was.last_seen >= agent.started_at):
+                    return agent
         return None
 
     def _known_name(self, name: str) -> bool:
         return (any(r.get("label") == name for r in self._mandates)
-                or any(s.label == name for s in self._sessions))
+                or any(s.label == name or name in s.former for s in self._sessions))
 
     def resolve(self, ref: Optional[str], since: Optional[float] = None) -> Dict[str, Any]:
         """`{"state", "pid", "label"}` for one recorded requester, asked for at `since`."""

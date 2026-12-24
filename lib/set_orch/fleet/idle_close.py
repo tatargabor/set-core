@@ -34,7 +34,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .. import local_config
-from .state import attended_seconds
+from . import requester
+from .discovery import _session_log_for
+from .state import attended_seconds, last_human_epoch
 
 logger = logging.getLogger(__name__)
 
@@ -71,11 +73,77 @@ def _is_busy(agent: Dict[str, Any]) -> bool:
     return bool(agent.get("tool")) or agent.get("runtime_status") == "busy"
 
 
+def _idle_seconds(agent: Dict[str, Any]) -> Optional[float]:
+    """Seconds without the owner: across a `/clear` where that was measured, else this session's."""
+    value = agent.get("unattended_seconds")
+    return float(value) if isinstance(value, (int, float)) else attended_seconds(agent)
+
+
+#: `{session id: (path, size, epoch)}` for sessions a `/clear` ended: their logs grow no more.
+_ended_logs: Dict[str, tuple] = {}
+
+
+def _last_input_in(session_id: str) -> Optional[float]:
+    """When a person last typed into an ended session. Raises OSError when its log is not there."""
+    held = _ended_logs.get(session_id)
+    path = held[0] if held else _session_log_for(session_id)
+    if path is None:
+        raise FileNotFoundError("no transcript for an earlier session")
+    size = os.path.getsize(path)
+    if held is None or held[1] != size:
+        held = _ended_logs[session_id] = (path, size, last_human_epoch(path))
+    return held[2]
+
+
+def across_clears(agents: List[Dict[str, Any]], *, now: Optional[float] = None,
+                  sessions: Optional[List[requester.RecordedSession]] = None,
+                  last_input: Callable[[str], Optional[float]] = _last_input_in) -> List[Dict[str, Any]]:
+    """The same rows, with `unattended_seconds` where a `/clear` hid the person's last line.
+
+    B-408. A `/clear` starts a new transcript in the same process. Counting from it kept every
+    agent that clears itself more often than the threshold. The person was last there at their
+    newest line in any session of this process, or when the process started. The earlier sessions
+    are the roster's entries of the same name, seen since then. An earlier session that cannot be
+    read leaves the row as it was: doubt keeps the agent.
+    """
+    now = time.time() if now is None else now
+    out: List[Dict[str, Any]] = []
+    for row in agents:
+        label, started = row.get("terminal_label"), row.get("process_started_at")
+        if (not label or row.get("last_human_input_seconds") is not None
+                or not isinstance(started, (int, float))
+                # Nobody could look into the running session, so nothing is known about it.
+                or not row.get("session_id") or row.get("session_age_seconds") is None):
+            out.append(row)
+            continue
+        if sessions is None:
+            sessions = requester.recorded_sessions()
+        seen = [s for s in sessions if s.last_seen >= started]
+        names = {label}
+        for _ in seen:  # a rename between two clears: follow the names back
+            more = names | {n for s in seen if s.label in names for n in s.former}
+            if more == names:
+                break
+            names = more
+        earlier = [s.session_id for s in seen if s.label in names and s.session_id != row.get("session_id")]
+        if not earlier:
+            out.append(row)
+            continue
+        try:
+            typed = [at for at in map(last_input, earlier) if at is not None]
+        except OSError as exc:
+            logger.info("fleet idle-close: %s keeps its session's age (%s)", label, type(exc).__name__)
+            out.append(row)
+            continue
+        out.append({**row, "unattended_seconds": max(0.0, now - max([started, *typed]))})
+    return out
+
+
 def classify(agent: Dict[str, Any], threshold_s: float) -> str:
     """One agent's verdict. Order matters: the reasons to KEEP are checked before the one to close."""
     if agent.get("kind") != "interactive":
         return NOT_INTERACTIVE
-    idle = attended_seconds(agent)
+    idle = _idle_seconds(agent)
     if idle is None:
         return KEEP_UNMEASURED
     if idle <= threshold_s:
@@ -117,7 +185,7 @@ def log_path() -> Path:
 
 
 def _record(agent: Dict[str, Any], now: float) -> Dict[str, Any]:
-    idle = attended_seconds(agent)
+    idle = _idle_seconds(agent)
     return {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
         "label": agent.get("terminal_label"),
@@ -153,7 +221,7 @@ def run(base_url: str = DEFAULT_BASE_URL, *, threshold_s: float, dry_run: bool =
     base = base_url.rstrip("/")
     # `fresh=1`: the listing decides which agents are STOPPED, so it is never a reused answer.
     listing = http("GET", f"{base}/api/fleet/agents?fresh=1")
-    groups = select(listed_agents(listing or {}), threshold_s)
+    groups = select(across_clears(listed_agents(listing or {}), now=now), threshold_s)
 
     closed: List[Dict[str, Any]] = []
     failed: List[Dict[str, Any]] = []
@@ -238,7 +306,7 @@ def upcoming(agents: List[Dict[str, Any]], threshold_s: float, until_next_s: Opt
     ahead = max(0.0, until_next_s or 0.0)
     out: List[Dict[str, Any]] = []
     for a in agents:
-        idle = attended_seconds(a)
+        idle = _idle_seconds(a)
         if a.get("kind") != "interactive" or not a.get("terminal_label") or _viewer_only(a):
             continue
         if idle is None:

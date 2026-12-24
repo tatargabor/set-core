@@ -130,6 +130,22 @@ class AccountPool:
         self._save()
         return f"Removed account '{email}'"
 
+    def forget(self, email: str) -> str:
+        """Remove an account the CLI is NOT logged in to. The live login is left alone.
+
+        `remove` moves the CLI to another account when the removed one was active, which is
+        right only while the active mark is true. Somebody who logged in elsewhere since would
+        lose that login to a stored, older one (B-410). Nothing is swapped here, so the last
+        stored account can go too.
+        """
+        if not self.get(email):
+            raise KeyError(f"Account '{email}' not found")
+        self._data["accounts"] = [a for a in self.accounts if self._email(a) != email]
+        if self._data.get("active") == email:
+            self._data["active"] = None
+        self._save()
+        return f"Removed account '{email}'. The CLI's own login was not touched"
+
     def switch(self, email: str) -> str:
         """Switch active CC account. Returns status message.
 
