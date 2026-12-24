@@ -340,7 +340,7 @@ _PROMPT_STAMP_SLACK_S = 2.0
 def _open_prompt(record: Optional[Dict], call_started: Optional[str], reference: float) -> Optional[str]:
     """What the runtime waits for a person about while a call is open, or None.
 
-    B-404. A permission prompt ALWAYS has an outstanding call: the log has the `tool_use`, and the
+    B-406. A permission prompt ALWAYS has an outstanding call: the log has the `tool_use`, and the
     result comes only after somebody allows it. So `waiting` beside an open call was read as a
     stale record, and an agent stopped for eleven hours was shown as working.
 

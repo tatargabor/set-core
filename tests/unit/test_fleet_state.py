@@ -212,7 +212,7 @@ def test_a_record_claiming_waiting_while_a_call_is_outstanding_is_ignored(tmp_pa
 
 @pytest.mark.parametrize("stamp_after_call_s, expected", [(0.2, "asking"), (-1.0, "asking"), (-60.0, "working")])
 def test_a_permission_prompt_is_asking_and_an_older_record_is_not(tmp_path, stamp_after_call_s, expected):
-    """B-404: a permission prompt always has its call open, so the stamp decides, not the open call."""
+    """B-406: a permission prompt always has its call open, so the stamp decides, not the open call."""
     now = time.time()
     called = datetime.fromtimestamp(now - 3600, timezone.utc).isoformat().replace("+00:00", "Z")
     log = _log(tmp_path, [_assistant("t1", "Bash", called)])

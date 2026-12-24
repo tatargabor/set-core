@@ -68,36 +68,36 @@ consumer's name, path, or content.
 
 ## Open
 
-### B-404 — an agent stopped at a permission prompt is shown as working, so nobody sees that it waits for a decision
-- **state:** fixed 2026-12-24 (this commit): a `waiting` record that is not older than the open call makes the agent `asking`, which every existing mark, counter and jump already reads.
+### B-406 — an agent stopped at a permission prompt is shown as working, so nobody sees that it waits for a decision
+- **state:** fixed 2026-12-24 (`48405da6`, `cc189116`; both messages say B-404, a number another entry already had): a `waiting` record that is not older than the open call makes the agent `asking`, which every existing mark, counter and jump already reads.
 - **reported:** 2026-12-24 by the user: agents had stopped on tool-use questions and the icon for a needed decision did not appear.
 - **measured:** three live sessions with `status: waiting`. Two held an open `Bash` call and were reported `state: working`, `declaration_ignored: waiting`, one of them for 40176 s. The record's stamp was 0.1-0.2 s after the call's. `lib/set_orch/fleet/state.py` ignored `waiting` beside any open call, and a permission prompt always has one.
 - **fail direction:** calm. The longer the agent waited, the more it looked like a long command; the work view said "one command has been running for 11 h".
 - **fixed when:** `test_a_permission_prompt_is_asking_and_an_older_record_is_not` passes and fails without the fix.
 
 ### B-403 — an agent that was renamed starts others under its old name
-- **state:** fixed 2026-12-24 (this commit): a requester label is matched against the scope unit first, which keeps the name the agent was started under. Not covered: a renamed agent that is resumed after a reboot gets a new unit.
+- **state:** fixed 2026-12-24 (`b5c70698`): a requester label is matched against the scope unit first, which keeps the name the agent was started under. Not covered: a renamed agent that is resumed after a reboot gets a new unit.
 - **reported:** 2026-12-24 by this session, before renaming live agents at the user's request.
 - **measured:** by reading, not by a run: `default_requester` (`lib/set_orch/fleet/start_cli.py`) takes the requester from `SET_FLEET_LABEL`, which is fixed in the agent's environment at its start. `fleet_rename_agent` (`lib/set_orch/api/fleet.py`) updates the owner, the agent's own mandate, the roster and the layout; it does not touch mandates that name the old label as `requested_by`.
 - **fail direction:** the relation silently disappears, for agents started before the rename and after it.
 - **fixed when:** an agent started before or after its requester's rename still resolves to that requester, held by a test of both orders. Same family as B-401.
 
 ### B-402 — `set-fleet-mandate done` is refused when the requester is a label and not a seat, so a finished agent cannot end itself
-- **state:** fixed 2026-12-24 (this commit): the done step looks up the seat of a requester recorded by label.
+- **state:** fixed 2026-12-24 (`b5c70698`): the done step looks up the seat of a requester recorded by label.
 - **reported:** 2026-12-24 by this session; four finished agents had said so in their last message.
 - **measured:** the transcripts of four work agents started by a desk hold the same answer: the bus refuses the done line because the agent is in several rooms and none was named, then "Nothing was ended or stopped." Their mandates have `requested_by` = the desk's label. `_pair_room` (`lib/set_orch/fleet/mandate_cli.py`) returns None for a requester without `#`, so the line goes out without a room. `default_requester` (`start_cli.py`) records the label whenever `SET_FLEET_LABEL` is set, so every start through `set-fleet-start` is affected. B-207 fixed the seat form only.
 - **fail direction:** loud to the agent and invisible to the person: the finished agent stays open, and B-400 then disables the safety net that should close it.
 - **fixed when:** a work agent whose requester is a label ends itself with `done`, with the requester live and with it asleep, held by a test of each.
 
 ### B-401 — an agent's recorded requester stops resolving once that requester goes through `/clear`
-- **state:** fixed 2026-12-24 (this commit): `fleet/requester.py` resolves a requester through the mandates and the roster; the listing carries `started_by` with `live`, `ended` or `unresolved`.
+- **state:** fixed 2026-12-24 (`b5c70698`): `fleet/requester.py` resolves a requester through the mandates and the roster; the listing carries `started_by` with `live`, `ended` or `unresolved`.
 - **reported:** 2026-12-24 by this session, while measuring why the relation map does not show who started what.
 - **measured:** 21 of 37 live agents carry a requester. By exact seat or label, 17 resolve to a live agent; 2 name a seat whose session id was rotated by a clear (the roster lists both old ids under the label of an agent that is still live), 1 names a label that is no longer live, 1 names only a project. Over the 706 recorded work mandates of 30 days, the roster and the mandates' `session_ids` resolve 455 requesters by session id and 35 by label; 206 session ids are no longer in either.
 - **fail direction:** the relation silently disappears, so a started agent looks like one nobody started.
 - **fixed when:** a requester seat whose session id is an earlier one of a live label resolves to that agent, and one that has ended is shown as ended instead of missing; held by a test. Sibling of B-393 (the desk side of the same id change).
 
 ### B-400 — the auto-clear continuation counts as a person typing, so the safety net never closes a finished work agent
-- **state:** fixed 2026-12-24 (this commit): text the framework types is recognised by how it begins, and a takeover by a person is kept on the mandate, so a later `/clear` cannot hide it. Not covered: `idle_close` still counts its 48 hours from the last `/clear`.
+- **state:** fixed 2026-12-24 (`b5c70698`): text the framework types is recognised by how it begins, and a takeover by a person is kept on the mandate, so a later `/clear` cannot hide it. Not covered: `idle_close` still counts its 48 hours from the last `/clear`.
 - **reported:** 2026-12-24 by the user, who could not tell which agents are finished; cause found by this session.
 - **measured:** `work_close.decision` on the live listing returned `operator-took-over` for 14 of 18 work agents. The transcript entry behind `last_human_input_seconds` was the auto-clear watcher's own text for 9 of them ("IDLE WAIT RELOADED", "Autopilot continue"), which the runtime records as `origin.kind: human`, `promptSource: typed`; `_human_entry_epoch` (`lib/set_orch/fleet/state.py`) trusts that. One of the 14 was a person. For two more it was the start prompt itself, delivered over 3 minutes after the mandate was recorded, past `BRIEF_GRACE_SECONDS` (120 s). `idle_close` reads the same field.
 - **fail direction:** keeps every such agent, which then costs a context re-read on each wake. Agents whose last line was `ALL DONE:` stood open 10 to 22 hours after their start; the 30-day median life of a work agent is 11 minutes.

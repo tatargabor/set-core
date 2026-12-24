@@ -962,7 +962,7 @@ def test_permission_park_tells_the_live_requester_once_per_call():
 
 
 def test_permission_park_reads_the_state_a_dated_prompt_has_now():
-    """B-404: such an agent is `asking` since the state reader learned to recognise a prompt."""
+    """B-406: such an agent is `asking` since the state reader learned to recognise a prompt."""
     out, sent = _park(_parked(state="asking", waiting_for="permission prompt"))
     assert out == [] and len(sent["seat"]) == 1
     # A question tool is the question relay's to carry, not this probe's.
