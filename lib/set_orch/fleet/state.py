@@ -929,6 +929,44 @@ def prune_human_cache(live_paths) -> None:
             del _human_cache[path]
 
 
+def _open_agy_calls(entry: dict, status: str, opened: Dict[str, dict]) -> Set[str]:
+    """Open the calls an `agy` reply makes, each under the step its result will have.
+
+    B-407. `agy` writes the reply as `DONE` the moment it is generated, calls included, and the
+    result of call i as a `GENERIC` step numbered reply + 1 + i. Nothing in the log ever says
+    `WAITING`. Measured 2026-12-24 over 400 transcripts: 6857 of 6857 `DONE` replies with calls
+    follow that numbering, and the three replies without results were `ERROR` or `CANCELED`.
+    """
+    step, calls = entry.get("step_index"), entry.get("tool_calls")
+    if status != "DONE" or not isinstance(step, int) or not isinstance(calls, list):
+        return set()
+    keys: Set[str] = set()
+    for offset, call in enumerate(calls):
+        if isinstance(call, dict):
+            key = f"agy:{step + 1 + offset}"
+            opened[key] = {"name": call.get("name"), "timestamp": entry.get("created_at"),
+                           "unanswered": True}
+            keys.add(key)
+    return keys
+
+
+def _without_abandoned_agy_calls(outstanding: Dict[str, dict], record: Optional[Dict]) -> Dict[str, dict]:
+    """Drop the `agy` calls nobody will answer: the session went idle after they were made.
+
+    An agent stopped at a prompt and then resumed in a new process has such a call at the end of
+    its log for ever. A background command is not one of them: it goes on in an idle session.
+    """
+    if not record or record.get("harness") != "agy" or record.get("status") != STATUS_IDLE:
+        return outstanding
+    idle_ms = record.get("statusUpdatedAt")
+    if not isinstance(idle_ms, (int, float)):
+        return outstanding
+    return {
+        key: meta for key, meta in outstanding.items()
+        if not (meta.get("unanswered") and (_epoch(meta.get("timestamp")) or 0.0) <= idle_ms / 1000)
+    }
+
+
 def _outstanding_calls(lines: List[str]) -> tuple[Dict[str, dict], bool]:
     """Tool calls in the tail with no matching result.
 
@@ -941,6 +979,7 @@ def _outstanding_calls(lines: List[str]) -> tuple[Dict[str, dict], bool]:
     opened: Dict[str, dict] = {}
     closed: Set[str] = set()
     agy_task_to_key: Dict[str, str] = {}
+    agy_calls: Set[str] = set()
     saw = False
 
     for line in lines:
@@ -957,6 +996,7 @@ def _outstanding_calls(lines: List[str]) -> tuple[Dict[str, dict], bool]:
         etype = entry.get("type")
         if etype in AGY_ENTRY_TYPES:
             step_key = f"agy:{entry.get('step_index', len(opened))}"
+            agy_calls.discard(step_key)  # its result is here; a RUNNING one stays open below
             status = str(entry.get("status") or "").upper()
             if etype == "SYSTEM_MESSAGE":
                 content = entry.get("content")
@@ -996,6 +1036,11 @@ def _outstanding_calls(lines: List[str]) -> tuple[Dict[str, dict], bool]:
                         agy_task_to_key[m.group(1)] = step_key
             elif step_key in opened:
                 closed.add(step_key)
+            if etype == "PLANNER_RESPONSE":
+                # The next reply comes only after every call was answered, so an older
+                # unanswered one is not open any more.
+                closed.update(agy_calls)
+                agy_calls = _open_agy_calls(entry, status, opened)
             continue
         if entry.get("isSidechain") or _replayed(entry):
             continue
@@ -1414,6 +1459,10 @@ def read_state(
     human_age = None if human_epoch is None else max(0.0, reference - human_epoch)
 
     outstanding, saw_entry = _outstanding_calls(lines)
+    outstanding = _without_abandoned_agy_calls(outstanding, record)
+    if record and record.get("harness") == "agy" and record.get("status") == STATUS_WAITING and not outstanding:
+        # An `agy` prompt always belongs to an open call. Without one the mark is left over.
+        record = {**record, "status": STATUS_BUSY}
     if not saw_entry:
         return measured(
             AgentState(
@@ -1479,6 +1528,8 @@ def read_state(
         )
 
     first = ordered[0]
+    # An `agy` command in the background is open too, and it is not what the person is asked about.
+    first = next((m for m in ordered if m.get("unanswered")), first)
     prompt = _open_prompt(record, first.get("timestamp"), reference)
     if prompt:
         # ASKING, not WAITING: a turn is open and the next key answers a question. Whatever acts
@@ -1491,11 +1542,12 @@ def read_state(
                 last_human_input_age=human_age,
                 tool=first.get("name"),
                 tool_elapsed=_age_seconds(first.get("timestamp"), reference),
-                other_tools=[m.get("name") for m in ordered[1:] if m.get("name")],
+                other_tools=[m.get("name") for m in ordered if m is not first and m.get("name")],
                 excerpt=excerpt,
                 excerpt_from=excerpt_from,
             )
         )
+    first = ordered[0]
     # A record claiming the prompt is FREE while a call is outstanding is
     # describing a moment that has passed. The measurement wins; the
     # disagreement is carried rather than dropped, and the value it disagreed

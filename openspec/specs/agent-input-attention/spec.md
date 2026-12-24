@@ -125,6 +125,36 @@ person allows it. Reading the open call as proof of work hides every permission 
 - **WHEN** the record's `waiting` stamp is a minute older than the outstanding call
 - **THEN** the measured `working` state SHALL win and the disagreement SHALL be carried
 
+### Requirement: An `agy` agent that waits for the person is reported the same way
+
+For an `agy` session the framework SHALL treat each call of a finished reply as outstanding until the
+step that answers it, and SHALL correct the hook's record from the runtime's own row for the same
+conversation where that row is not older than the record. An open prompt in the row SHALL win over
+a `busy` record of any age, unless no call is outstanding or the call is newer than the row. A row that cannot be read SHALL leave the
+record as it is.
+
+No `agy` hook reports a question or a permission prompt, and none runs when a person refuses one.
+
+#### Scenario: An open `agy` question
+
+- **WHEN** the last reply calls `ask_question` and no later step answers it
+- **THEN** the agent's state SHALL be `asking`
+
+#### Scenario: An `agy` command waits for permission
+
+- **WHEN** a call is outstanding and the runtime's row says the conversation has a waiting step
+- **THEN** the agent's state SHALL be `asking`, naming the permission prompt
+
+#### Scenario: A parallel call finishes beside the prompt
+
+- **WHEN** one of two calls waits for permission and the other one's hook then records `busy`
+- **THEN** the agent's state SHALL still be `asking`
+
+#### Scenario: A prompt refused with Esc
+
+- **WHEN** the record says `busy` and a newer row says the conversation is idle
+- **THEN** the agent SHALL NOT be reported as working
+
 ### Requirement: The escalation thresholds are declared once and carried to the surface
 
 The framework SHALL declare the input-wait escalation as two thresholds — **15 seconds** to

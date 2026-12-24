@@ -24,8 +24,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import sqlite3
 import subprocess
+from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -47,6 +51,9 @@ def agy_session_record_dir() -> Path:
 
 #: Where `agy` writes per-conversation transcripts (`<id>/.system_generated/logs/transcript.jsonl`).
 AGY_LOG_ROOT = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+
+#: Where `agy` keeps one summary row per conversation, its own "needs you" mark included.
+AGY_SUMMARY_DB = AGY_LOG_ROOT.parent / "conversation_summaries.db"
 
 #: `comm` is truncated to 15 characters by the kernel, so match on that basis.
 AGENT_COMM = "claude"
@@ -317,6 +324,55 @@ def _resumed_session_from_argv(argv: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _with_agy_runtime_status(record: Optional[dict], db_path: Optional[Path] = None) -> Optional[dict]:
+    """The `agy` hook's record, corrected by what the runtime says about the same conversation.
+
+    B-407. No hook tells of a permission prompt or a question, and none runs when a person refuses
+    one with Esc: the record says `busy` through the wait and for ever after the refusal. The
+    runtime's own row has both. Measured 2026-12-24 (agy 1.6.4): `has_waiting_steps` is 1 while a
+    prompt or a question is open and 0 once it is answered; after an Esc the status is `IDLE`.
+
+    The row wins where it is not older than the record, and an open prompt wins over `busy` at any
+    age: a call made in parallel with the one that waits finishes, and its hook writes `busy` after
+    the prompt opened (measured: 34 ms after). A mark left over from an earlier turn is caught in
+    `state.py`, which knows when the open call was made. Any failure to read it leaves the
+    record as it was: this is a second source, never a precondition.
+    """
+    if not record or record.get("harness") != "agy" or not record.get("sessionId"):
+        return record
+    path = AGY_SUMMARY_DB if db_path is None else db_path
+    if not path.is_file():
+        return record
+    try:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.2)) as db:
+            row = db.execute(
+                "SELECT has_waiting_steps, status, last_modified_time FROM conversation_summaries"
+                " WHERE conversation_id = ?",
+                (record["sessionId"],),
+            ).fetchone()
+        if row is None:
+            return record
+        waiting, status = bool(row[0]), str(row[1])
+        # Nine decimals in the runtime's stamp, fewer when it ends in zeros; six always parse.
+        stamp = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), str(row[2]), count=1)
+        changed_ms = int(datetime.fromisoformat(stamp).timestamp() * 1000)
+    except (sqlite3.Error, ValueError) as exc:
+        logger.debug("fleet discovery: agy summary not readable: %s", type(exc).__name__)
+        return record
+    recorded_ms = record.get("statusUpdatedAt")
+    older = isinstance(recorded_ms, (int, float)) and changed_ms < recorded_ms
+    if older and not (waiting and record.get("status") == "busy"):
+        return record
+    if waiting:
+        return {**record, "status": "waiting", "waitingFor": "permission prompt",
+                "statusUpdatedAt": changed_ms}
+    if status == "CASCADE_RUN_STATUS_IDLE" and record.get("status") != "idle":
+        corrected = {**record, "status": "idle", "statusUpdatedAt": changed_ms}
+        corrected.pop("waitingFor", None)
+        return corrected
+    return record
+
+
 def _agy_session_log_for(
     session_id: Optional[str],
     record: Optional[dict],
@@ -538,7 +594,7 @@ def discover_agents(
             continue
 
         sources = ["process"]
-        record = records.get(pid)
+        record = _with_agy_runtime_status(records.get(pid))
         session_id = None
         name = None
         exe_harness = (
@@ -777,7 +833,7 @@ def discover_agent(
         logger.debug("fleet discovery: pid %s has no readable cwd", pid)
         return None
 
-    record = _load_session_records(record_dir).get(pid)
+    record = _with_agy_runtime_status(_load_session_records(record_dir).get(pid))
     argv = _proc_argv(pid, proc_root)
     resumed_from_argv = False
     if record is not None:

@@ -15,6 +15,8 @@ prints strict protojson on stdout):
    matching the shape `fleet/discovery.py` and `fleet/state.py` expect:
    `pid`, `sessionId`, `transcriptPath`, `cwd`, `harness`, `status`
    (`busy` / `waiting` / `idle`), `waitingFor`, `statusUpdatedAt`, `updatedAt`.
+   No wired event tells of a question or a permission prompt, so this record says
+   `busy` through one; `fleet/discovery.py` corrects it from the runtime (B-407).
 2. On `SessionStart`, if `SET_FLEET_MANDATE` is set in the process environment,
    renders the fleet mandate via `set_orch.fleet.mandate_delivery` and emits
    `{"injectSteps": [{"systemMessage": {"systemMessage": ...}}]}` so mandates

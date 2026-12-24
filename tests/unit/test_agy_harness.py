@@ -7,7 +7,9 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -1147,4 +1149,143 @@ def test_agy_session_hook_arms_handoff_and_reinjects_after_clear(tmp_path: Path,
     assert "clearedFrom" not in rec_after
 
 
+# --- B-407: an agy agent that waits for the person ------------------------------------------
+# Entry and row shapes recorded 2026-12-24 from live agy 1.6.4 sessions stopped at a question and
+# at a permission prompt.
 
+def _agy_reply(step, *names, status="DONE", at="2026-12-24T11:26:29Z"):
+    return {"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": status,
+            "created_at": at, "tool_calls": [{"name": n, "args": {}} for n in names]}
+
+
+def _agy_result(step, status="DONE", at="2026-12-24T11:26:34Z"):
+    return {"step_index": step, "source": "MODEL", "type": "GENERIC", "status": status,
+            "created_at": at, "content": "Command exited with code 0."}
+
+
+def _open_names(*entries):
+    calls, _ = state._outstanding_calls([json.dumps(e) for e in entries])
+    return sorted(m["name"] for m in calls.values())
+
+
+def _summary_db(path: Path, session_id: str, waiting: int, status: str, at: str) -> Path:
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, status text,"
+               " has_waiting_steps numeric, last_modified_time datetime)")
+    db.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?)", (session_id, status, waiting, at))
+    db.commit()
+    db.close()
+    return path
+
+
+def _ms(iso: str) -> int:
+    return int(datetime.fromisoformat(iso).timestamp() * 1000)
+
+
+def test_an_open_agy_question_is_asking_though_its_reply_says_done(tmp_path: Path):
+    log = tmp_path / "transcript.jsonl"
+    log.write_text(json.dumps(_agy_reply(4, "ask_question")) + "\n")
+    now = _ms("2026-12-24T11:30:00+00:00") / 1000
+    st = state.read_state(str(log), now=now, record={"status": "busy"})
+    assert (st.state, st.tool) == (state.ASKING, "ask_question")
+
+    log.write_text("\n".join(json.dumps(e) for e in (_agy_reply(4, "ask_question"), _agy_result(5))) + "\n")
+    assert state.read_state(str(log), now=now, record={"status": "idle"}).state != state.ASKING
+
+
+def test_an_agy_call_is_open_until_the_step_that_answers_it():
+    assert _open_names(_agy_reply(4, "read_file", "run_command")) == ["read_file", "run_command"]
+    assert _open_names(_agy_reply(4, "read_file", "run_command"), _agy_result(5)) == ["run_command"]
+    assert _open_names(_agy_reply(4, "run_command"), _agy_result(5, "CANCELED")) == []
+    # A reply that failed or was cancelled made no call.
+    assert _open_names(_agy_reply(4, "run_command", status="ERROR")) == []
+    # A later reply means the earlier call is over; a command sent to the background is not.
+    assert _open_names(_agy_reply(4, "read_file"), _agy_reply(7, "edit_file")) == ["edit_file"]
+    assert _open_names(_agy_reply(4, "run_command"), _agy_result(5, "RUNNING"),
+                       _agy_reply(6, "edit_file")) == ["edit_file", "generic"]
+
+
+def test_an_agy_permission_prompt_is_asking(tmp_path: Path):
+    log = tmp_path / "transcript.jsonl"
+    log.write_text(json.dumps(_agy_reply(5, "run_command", at="2026-12-24T11:27:20Z")) + "\n")
+    db = _summary_db(tmp_path / "s.db", "s1", 1, "CASCADE_RUN_STATUS_RUNNING",
+                     "2026-12-24 11:27:26.156355209+00:00")
+    hook = {"harness": "agy", "sessionId": "s1", "status": "busy",
+            "statusUpdatedAt": _ms("2026-12-24T11:27:20.942+00:00")}
+    record = discovery._with_agy_runtime_status(hook, db)
+    assert record["status"] == "waiting" and hook["status"] == "busy"
+    now = _ms("2026-12-24T11:30:26+00:00") / 1000
+    st = state.read_state(str(log), now=now, record=record)
+    assert (st.state, st.waiting_for, st.tool) == (state.ASKING, "permission prompt", "run_command")
+    # The same open call without the runtime's mark is a running command.
+    assert state.read_state(str(log), now=now, record=hook).state == state.WORKING
+
+
+def test_a_prompt_beside_a_background_agy_command_names_the_call_that_waits(tmp_path: Path):
+    log = tmp_path / "transcript.jsonl"
+    entries = (_agy_reply(4, "run_command", at="2026-12-24T11:00:00Z"),
+               _agy_result(5, "RUNNING", at="2026-12-24T11:00:10Z"),
+               _agy_reply(6, "edit_file", at="2026-12-24T11:27:20Z"))
+    log.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+    now = _ms("2026-12-24T11:30:20+00:00") / 1000
+    rec = {"harness": "agy", "status": "waiting", "waitingFor": "permission prompt",
+           "statusUpdatedAt": _ms("2026-12-24T11:27:26+00:00")}
+    st = state.read_state(str(log), now=now, record=rec)
+    assert (st.state, st.tool, round(st.tool_elapsed)) == (state.ASKING, "edit_file", 180)
+    # A stamp from before that call is not about it, however old the background command is.
+    rec["statusUpdatedAt"] = _ms("2026-12-24T11:20:00+00:00")
+    assert state.read_state(str(log), now=now, record=rec).state == state.WORKING
+
+
+@pytest.mark.parametrize("tool", ["ask_question", "run_command"])
+def test_an_agy_call_left_behind_by_a_killed_process_is_not_open(tmp_path: Path, tool: str):
+    log = tmp_path / "transcript.jsonl"
+    log.write_text(json.dumps(_agy_reply(4, tool, at="2026-12-24T11:27:20Z")) + "\n")
+    now = _ms("2026-12-24T11:30:20+00:00") / 1000
+    rec = {"harness": "agy", "status": "idle", "statusUpdatedAt": _ms("2026-12-24T11:29:00+00:00")}
+    assert state.read_state(str(log), now=now, record=rec).state not in (state.ASKING, state.WORKING)
+    # Idle from before the call says nothing about it.
+    rec["statusUpdatedAt"] = _ms("2026-12-24T11:27:00+00:00")
+    assert state.read_state(str(log), now=now, record=rec).state in (state.ASKING, state.WORKING)
+
+
+def test_the_agy_summary_corrects_only_an_older_record(tmp_path: Path):
+    changed = "2026-12-24 11:28:47.151155336+00:00"
+    db = _summary_db(tmp_path / "idle.db", "s1", 0, "CASCADE_RUN_STATUS_IDLE", changed)
+    before, after = _ms("2026-12-24T11:28:38+00:00"), _ms("2026-12-24T11:28:50+00:00")
+    rec = {"harness": "agy", "sessionId": "s1", "status": "busy", "statusUpdatedAt": before}
+    # A prompt refused with Esc runs no hook, so only the runtime's row ends the turn.
+    assert discovery._with_agy_runtime_status(rec, db)["status"] == "idle"
+    # A turn that began after the row was written is not ended by it.
+    newer = {**rec, "statusUpdatedAt": after}
+    assert discovery._with_agy_runtime_status(newer, db) is newer
+    waiting = _summary_db(tmp_path / "wait.db", "s1", 1, "CASCADE_RUN_STATUS_RUNNING", changed)
+    # A parallel call's hook writes `busy` after the prompt opened; the prompt is still open.
+    assert discovery._with_agy_runtime_status(newer, waiting)["status"] == "waiting"
+    # A session that went idle since then has no prompt open.
+    idle = {**newer, "status": "idle"}
+    assert discovery._with_agy_runtime_status(idle, waiting) is idle
+
+
+def test_a_leftover_agy_waiting_mark_does_not_make_a_working_agent_ask(tmp_path: Path):
+    log = tmp_path / "transcript.jsonl"
+    now = _ms("2026-12-24T11:30:20+00:00") / 1000
+    rec = {"harness": "agy", "status": "waiting", "waitingFor": "permission prompt",
+           "statusUpdatedAt": _ms("2026-12-24T11:20:00+00:00")}
+    answered = (_agy_reply(4, "run_command"), _agy_result(5))
+    for entries in (answered, answered + (_agy_reply(6, "edit_file", at="2026-12-24T11:30:00Z"),)):
+        log.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
+        assert state.read_state(str(log), now=now, record=rec).state not in (state.ASKING, state.WAITING)
+
+
+def test_an_unreadable_agy_summary_leaves_the_record(tmp_path: Path):
+    rec = {"harness": "agy", "sessionId": "s1", "status": "busy", "statusUpdatedAt": 1}
+    garbage = tmp_path / "bad.db"
+    garbage.write_text("not a database, and long enough to be read as one" * 40)
+    empty = tmp_path / "empty.db"
+    sqlite3.connect(empty).close()
+    other = _summary_db(tmp_path / "other.db", "s2", 1, "X", "2026-12-24 11:28:47+00:00")
+    for path in (tmp_path / "none.db", garbage, empty, other):
+        assert discovery._with_agy_runtime_status(rec, path) is rec
+    claude = {"sessionId": "s1", "status": "busy"}
+    assert discovery._with_agy_runtime_status(claude, other) is claude
