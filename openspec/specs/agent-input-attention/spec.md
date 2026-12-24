@@ -105,6 +105,26 @@ speak, the one that names a specific outstanding call is the more specific claim
 - **THEN** the measured `working` state SHALL win
 - **AND** the payload SHALL name that the record disagreed
 
+### Requirement: An open permission prompt is a question to the person
+
+Where the record says `waiting`, a non-question tool call is outstanding, and the record's stamp is
+not older than that call, the framework SHALL report the agent as `asking`, name what it waits for,
+and carry the class `prompt`. A stamp older than the call SHALL stay a carried contradiction.
+
+A permission prompt always has its call outstanding, because the result is written only after a
+person allows it. Reading the open call as proof of work hides every permission prompt.
+
+#### Scenario: A command waits for permission
+
+- **WHEN** the log holds an outstanding `Bash` call and the record turned to `waiting` with it
+- **THEN** the agent's state SHALL be `asking`, with the attention class `prompt`
+- **AND** the wait SHALL be counted from the record's stamp
+
+#### Scenario: The record is from before the call
+
+- **WHEN** the record's `waiting` stamp is a minute older than the outstanding call
+- **THEN** the measured `working` state SHALL win and the disagreement SHALL be carried
+
 ### Requirement: The escalation thresholds are declared once and carried to the surface
 
 The framework SHALL declare the input-wait escalation as two thresholds — **15 seconds** to

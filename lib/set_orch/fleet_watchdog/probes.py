@@ -544,8 +544,9 @@ def probe_permission_park(ctx: Context, home: Optional[str] = None, *, liveness=
                           to_seat=tell_seat, to_owner=tell_owner, what=pending_call) -> List[Finding]:
     """A fleet agent held on a permission prompt past a bound wakes the seat that started it.
 
-    Parked = the log has one outstanding non-question tool call (`state` working) and the
-    runtime's own record says `waiting` — the shape of a permission prompt. The notice goes
+    Parked = the runtime's own record says `waiting` while a non-question tool call is open:
+    `asking` with a `waiting_for`, or `working` where the state reader could not date the record.
+    The notice goes
     once per parked call: an addressed FACT to the agent's `parent` seat when that seat is
     live, else the owner's question relay. Only a notice that reached nobody is a finding.
     """
@@ -560,7 +561,8 @@ def probe_permission_park(ctx: Context, home: Optional[str] = None, *, liveness=
         sid = str(agent["session_id"])
         live.add(sid)
         elapsed = agent.get("tool_elapsed_seconds")
-        if (agent.get("runtime_status") != "waiting" or agent.get("state") != "working"
+        parked = agent.get("state") == "working" or (agent.get("state") == "asking" and agent.get("waiting_for"))
+        if (agent.get("runtime_status") != "waiting" or not parked
                 or not isinstance(elapsed, (int, float)) or elapsed < bound):
             continue
         started = ctx.now - float(elapsed)

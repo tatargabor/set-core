@@ -346,10 +346,12 @@ function StateLine({ agent, humanShown = false }: { agent: FleetAgent; humanShow
       <span
         className="inline-flex items-center gap-1.5 text-xs text-sky-300 font-semibold whitespace-nowrap"
         data-fleet-attention={ATT_PROMPT}
-        title={`This agent has ${agent.tool ?? 'a question tool'} open — it is stopped in front of a person. Measured from the session log, not declared.`}
+        title={agent.waiting_for
+          ? `Stopped at a prompt (${agent.waiting_for}) for ${agent.tool ?? 'a tool'}: it goes on when you allow or refuse it in its terminal.`
+          : `This agent has ${agent.tool ?? 'a question tool'} open — it is stopped in front of a person. Measured from the session log, not declared.`}
       >
         <span className="w-1.5 h-1.5 rounded-full bg-sky-300 animate-pulse shrink-0" />
-        asking you
+        {agent.waiting_for ? 'needs your permission' : 'asking you'}
         {agent.tool && <span className="text-fg-muted font-normal">{agent.tool}</span>}
         {agent.tool_elapsed_seconds !== null && (
           <span className="text-fg-muted tabular-nums font-normal">{age(agent.tool_elapsed_seconds)}</span>

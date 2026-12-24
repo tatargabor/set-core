@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-404 — an agent stopped at a permission prompt is shown as working, so nobody sees that it waits for a decision
+- **state:** fixed 2026-12-24 (this commit): a `waiting` record that is not older than the open call makes the agent `asking`, which every existing mark, counter and jump already reads.
+- **reported:** 2026-12-24 by the user: agents had stopped on tool-use questions and the icon for a needed decision did not appear.
+- **measured:** three live sessions with `status: waiting`. Two held an open `Bash` call and were reported `state: working`, `declaration_ignored: waiting`, one of them for 40176 s. The record's stamp was 0.1-0.2 s after the call's. `lib/set_orch/fleet/state.py` ignored `waiting` beside any open call, and a permission prompt always has one.
+- **fail direction:** calm. The longer the agent waited, the more it looked like a long command; the work view said "one command has been running for 11 h".
+- **fixed when:** `test_a_permission_prompt_is_asking_and_an_older_record_is_not` passes and fails without the fix.
+
 ### B-403 — an agent that was renamed starts others under its old name
 - **state:** fixed 2026-12-24 (this commit): a requester label is matched against the scope unit first, which keeps the name the agent was started under. Not covered: a renamed agent that is resumed after a reboot gets a new unit.
 - **reported:** 2026-12-24 by this session, before renaming live agents at the user's request.

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -207,6 +208,23 @@ def test_a_record_claiming_waiting_while_a_call_is_outstanding_is_ignored(tmp_pa
     state = read_state(_mid_call(tmp_path), record={"status": "waiting"})
     assert state.state == "working"
     assert state.declaration_ignored == "waiting"
+
+
+@pytest.mark.parametrize("stamp_after_call_s, expected", [(0.2, "asking"), (-1.0, "asking"), (-60.0, "working")])
+def test_a_permission_prompt_is_asking_and_an_older_record_is_not(tmp_path, stamp_after_call_s, expected):
+    """B-404: a permission prompt always has its call open, so the stamp decides, not the open call."""
+    now = time.time()
+    called = datetime.fromtimestamp(now - 3600, timezone.utc).isoformat().replace("+00:00", "Z")
+    log = _log(tmp_path, [_assistant("t1", "Bash", called)])
+    record = {"status": "waiting", "waitingFor": "permission prompt",
+              "statusUpdatedAt": (now - 3600 + stamp_after_call_s) * 1000}
+    state = read_state(log, now=now, record=record)
+    assert (state.state, state.tool) == (expected, "Bash")
+    if expected == "asking":
+        assert state.waiting_for == "permission prompt" and state.attention == "prompt"
+        assert state.declaration_ignored is None and state.input_wait_seconds == pytest.approx(3600, abs=2)
+    else:
+        assert state.declaration_ignored == "waiting" and state.waiting_for is None
 
 
 def test_no_record_is_not_the_same_as_not_waiting(tmp_path):

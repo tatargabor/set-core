@@ -121,6 +121,12 @@ def test_a_command_cut_off_by_the_close_is_not_running_after_a_resume():
                        process_started_at=time.time() - 60))["counts"]["work"] == 1
 
 
+def test_a_permission_prompt_is_on_top_and_names_the_tool():
+    out = arrange(row(1, "a", state="asking", attention="prompt", waiting_for="permission prompt", tool="Bash"))
+    agent = out["groups"][0]["agents"][0]
+    assert (agent["state"], agent["line"], out["counts"]["need"]) == ("need", "permission prompt: Bash", 1)
+
+
 def _log(tmp_path, text):
     path = tmp_path / "s.jsonl"
     path.write_text(json.dumps({"type": "assistant", "timestamp": "2026-12-24T08:00:00Z", "message": {

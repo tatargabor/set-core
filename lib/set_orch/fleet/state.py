@@ -333,6 +333,29 @@ def _status_age(record: Optional[Dict], reference: float) -> Optional[float]:
     return age
 
 
+#: How far a `waiting` stamp may lie before the call it belongs to. Two clocks write them.
+_PROMPT_STAMP_SLACK_S = 2.0
+
+
+def _open_prompt(record: Optional[Dict], call_started: Optional[str], reference: float) -> Optional[str]:
+    """What the runtime waits for a person about while a call is open, or None.
+
+    B-404. A permission prompt ALWAYS has an outstanding call: the log has the `tool_use`, and the
+    result comes only after somebody allows it. So `waiting` beside an open call was read as a
+    stale record, and an agent stopped for eleven hours was shown as working.
+
+    The stamp tells the two apart. Measured 2026-12-24 on three live prompts: `statusUpdatedAt` is
+    0.1-0.2 s after the call's own timestamp. A stamp from before the call describes an earlier
+    moment, and stays the contradiction it was.
+    """
+    if not record or record.get("status") != STATUS_WAITING:
+        return None
+    since, open_for = _status_age(record, reference), _age_seconds(call_started, reference)
+    if since is None or open_for is None or since > open_for + _PROMPT_STAMP_SLACK_S:
+        return None
+    return str(record.get("waitingFor") or "permission prompt")
+
+
 @dataclass
 class AgentState:
     """The measured state of one agent.
@@ -1279,8 +1302,9 @@ def _apply_declared_wait(state: AgentState, record: Optional[Dict]) -> AgentStat
 
     So the two are composed rather than ranked: the measurement decides the
     state, and the declaration may refine a QUIET one into `waiting`. A record
-    claiming `waiting` while a call is outstanding is contradicted and ignored,
-    with the disagreement carried (see `declaration_ignored`).
+    claiming `waiting` while a call is outstanding is a permission prompt when its
+    stamp is not older than the call (`_open_prompt`); an older one is contradicted
+    and ignored, with the disagreement carried (see `declaration_ignored`).
 
     **The task asked for a freshness check on the record's timestamps, and there
     is none to make.** Measured 2026-08-19 on 25 live records: `updatedAt` equals
@@ -1455,6 +1479,23 @@ def read_state(
         )
 
     first = ordered[0]
+    prompt = _open_prompt(record, first.get("timestamp"), reference)
+    if prompt:
+        # ASKING, not WAITING: a turn is open and the next key answers a question. Whatever acts
+        # on agents by itself leaves an asking one alone, and an Esc here would refuse the call.
+        return measured(
+            AgentState(
+                state=ASKING,
+                waiting_for=prompt,
+                last_movement_age=movement,
+                last_human_input_age=human_age,
+                tool=first.get("name"),
+                tool_elapsed=_age_seconds(first.get("timestamp"), reference),
+                other_tools=[m.get("name") for m in ordered[1:] if m.get("name")],
+                excerpt=excerpt,
+                excerpt_from=excerpt_from,
+            )
+        )
     # A record claiming the prompt is FREE while a call is outstanding is
     # describing a moment that has passed. The measurement wins; the
     # disagreement is carried rather than dropped, and the value it disagreed
