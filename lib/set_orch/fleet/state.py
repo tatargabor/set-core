@@ -403,6 +403,10 @@ class AgentState:
     #: surface, because the same sentence means different things depending on
     #: which end of the conversation it came from.
     excerpt_from: Optional[str] = None
+    #: When the AGENT said the last thing of a turn that is over, epoch seconds. None while a turn
+    #: runs (what it says on the way is not a message to read yet) and when a person spoke last.
+    #: The surface compares it with what the reader has already looked at.
+    said_at: Optional[float] = None
     #: Is a person needed here — see the ATTENTION axis above. Defaults to
     #: `unmeasured`, so an agent nothing could be read for never arrives at the
     #: surface claiming to be waiting for somebody.
@@ -484,7 +488,17 @@ EXCERPT_CHARS = 240
 
 
 def _last_text(lines: List[str], limit: int = EXCERPT_CHARS) -> tuple[Optional[str], Optional[str]]:
-    """The last thing actually SAID in this session, and by whom.
+    """`_last_said` without the time."""
+    return _last_said(lines, limit)[:2]
+
+
+def _last_said(
+    lines: List[str], limit: int = EXCERPT_CHARS, *, people_only: bool = False,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """The last thing actually SAID in this session, by whom, and its timestamp as written.
+
+    With `people_only` a user turn the runtime or the framework wrote (a task notification, a stop
+    hook's feedback) is passed over: it is not somebody who has read what the agent said before it.
 
     Read backwards from the tail the state pass already loaded, so this costs
     no extra I/O — the file is read once for both answers.
@@ -495,7 +509,7 @@ def _last_text(lines: List[str], limit: int = EXCERPT_CHARS) -> tuple[Optional[s
     already get from the state line, and a tile showing a thinking block shows
     something the conversation never contained.
 
-    Returns `(None, None)` when nothing qualifies. That is deliberately not
+    Returns three `None`s when nothing qualifies. That is deliberately not
     `("", ...)`: a tail made entirely of tool traffic means *nothing was said
     recently*, and an empty string on the tile would read as *nothing was ever
     said* — the false-absence class this module already refuses for state.
@@ -511,6 +525,8 @@ def _last_text(lines: List[str], limit: int = EXCERPT_CHARS) -> tuple[Optional[s
         if not isinstance(entry, dict):
             continue
         etype = entry.get("type")
+        if people_only and etype in ("user", "USER_INPUT") and _human_entry_epoch(line) is None:
+            continue
         if etype in AGY_ENTRY_TYPES:
             if etype == "PLANNER_RESPONSE":
                 raw_text = entry.get("content")
@@ -519,13 +535,13 @@ def _last_text(lines: List[str], limit: int = EXCERPT_CHARS) -> tuple[Optional[s
                     if text:
                         if len(text) > limit:
                             text = text[: limit - 1].rstrip() + "\u2026"
-                        return text, "agent"
+                        return text, "agent", entry.get("created_at")
             elif etype == "USER_INPUT" and entry.get("source") == "USER_EXPLICIT":
                 text = " ".join(_agy_user_text(entry.get("content")).split())
                 if text:
                     if len(text) > limit:
                         text = text[: limit - 1].rstrip() + "\u2026"
-                    return text, "user"
+                    return text, "user", entry.get("created_at")
             continue
         if _replayed(entry):
             continue
@@ -551,8 +567,8 @@ def _last_text(lines: List[str], limit: int = EXCERPT_CHARS) -> tuple[Optional[s
                 continue
             if len(text) > limit:
                 text = text[: limit - 1].rstrip() + "\u2026"
-            return text, ("agent" if role == "assistant" else "user")
-    return None, None
+            return text, ("agent" if role == "assistant" else "user"), entry.get("timestamp")
+    return None, None, None
 
 
 def _last_handover(lines: List[str]) -> Optional[str]:
@@ -1433,8 +1449,13 @@ def read_state(
         started = _session_started_epoch(session_log) if session_log else None
         if started is not None:
             state.session_age = max(0.0, reference - started)
-        return _compose_attention(state, record, reference)
+        state = _compose_attention(state, record, reference)
+        # A question or a permission prompt is the middle of a turn, and has marks of its own.
+        if spoke == "agent" and state.state not in (WORKING, ASKING) and state.attention != ATTENTION_WORKING:
+            state.said_at = _epoch(said)
+        return state
 
+    spoke = said = None
     if session_log is None:
         return measured(
             AgentState(state=UNKNOWN, reason="no session log is bound to this agent")
@@ -1463,6 +1484,7 @@ def read_state(
         )
 
     excerpt, excerpt_from = _last_text(lines)
+    _, spoke, said = _last_said(lines, people_only=True)
     # The tail first; beyond it only when the tail held no person, and from the
     # cache whenever the file has only grown.
     human_epoch = _deep_human_epoch(session_log, _newest_human_epoch(lines))

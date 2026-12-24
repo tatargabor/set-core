@@ -380,7 +380,7 @@ export default function FleetAgentLog({ pid, onClose }: { pid: number; onClose?:
   return (
     <div
       className="border-t border-surface-line mt-3 pt-2 flex-1 min-h-0 flex flex-col"
-      data-fleet-own-surface="log"
+      data-fleet-own-surface="log" data-fleet-log={pid}
     >
       <div className="flex items-baseline gap-2 mb-1.5 flex-wrap" role="tablist" aria-label="log views">
         {LOG_TABS.map(tab => (

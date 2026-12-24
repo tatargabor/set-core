@@ -42,6 +42,14 @@ describe('the selection', () => {
     expect(update([5, 1], agents, 2)).toEqual([5, 2])
   })
 
+  it('brings in an agent whose text waits for the reader, and moves nothing to the front for it', () => {
+    const agents = [agent(1, 10), agent(2, 500), agent(3, 9000), agent(4, null)]
+    const text = (a: FleetAgent) => (a.pid === 4 ? 60 : null)
+    expect(initial(agents, 3, text)).toEqual([1, 2, 4])
+    expect(update([1, 2, 3], agents, 3, text)).toEqual([1, 2, 4])
+    expect(update([1, 2, 3], agents, 3)).toEqual([1, 2, 3])
+  })
+
   it('crosses projects', () => {
     const projects = [
       { name: 'p', root: '/p', sources: [], archived: false, agents: [agent(1, 3, 'p')] },

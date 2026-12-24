@@ -196,6 +196,31 @@ def line_of(row: Mapping[str, Any], state: str) -> str:
     return _short(row.get("excerpt")) if row.get("excerpt_from") == "agent" else ""
 
 
+_CLOCK = re.compile(r"(?<![\d:.-])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])")
+
+
+def brief_of(row: Mapping[str, Any], state: str) -> Optional[str]:
+    """What a one-line row says beside the title, or None where the state and its age say it all.
+
+    Only what is measured or named in a form the framework knows. A clock time counts only beside
+    the scheduler's own name: other times in the text say when something happened.
+    """
+    if state == WORK:
+        elapsed = row.get("tool_elapsed_seconds")
+        if isinstance(elapsed, (int, float)) and elapsed > LONG_COMMAND_SECONDS:
+            return f"one command, {_hours(elapsed)}"
+    if state == WAIT:
+        text = str(row.get("handover_text") or "")
+        clocks = {m.group(0) for m in _CLOCK.finditer(text)}
+        if "ScheduleWakeup" in text and len(clocks) == 1:
+            return f"until {clocks.pop()}"
+        if _AGENT_CHECK.search(text):
+            return "for an agent"
+        if row.get("background_running"):
+            return "for its command"
+    return None
+
+
 def _project_of(row: Mapping[str, Any]) -> str:
     """The project, also for an agent whose checkout is gone (`<name> (deleted)`)."""
     name = str((row.get("mandate") or {}).get("project") or row.get("project") or "unknown")
@@ -287,6 +312,7 @@ def arrange(
             "goal": mandate.get("goal"), "done_when": mandate.get("done_when"),
             "desk": is_desk(row), "state": state,
             "line": line if line is not None else line_of(row, state),
+            "brief": brief_of(row, state), "said_at": row.get("said_at"),
             "started_by": row.get("started_by"),
             "context_tokens": (row.get("context") or {}).get("tokens"),
             "last_movement_seconds": row.get("last_movement_seconds"),

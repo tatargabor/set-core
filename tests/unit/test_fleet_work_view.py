@@ -371,3 +371,40 @@ def test_a_closed_agent_carries_its_measured_cause():
     unmeasured = {**close, "id": "d", "label": "y", "cause": {"unmeasured": "cause-unmeasured"}}
     answer = arrange(closes=[close, unmeasured], closed_since=0.0)
     assert {c["label"]: c["cause"] for g in answer["groups"] for c in g["closed"]} == {"x": "memory-kill", "y": None}
+
+
+@pytest.mark.parametrize("over, state, brief", [
+    ({"handover_text": "the next round at 15:28 (`ScheduleWakeup`)."}, V.WAIT, "until 15:28"),
+    ({"handover_text": "a request; the one of 11:22:08 is closed"}, V.WAIT, None),
+    ({"handover_text": "the run started at 14:39"}, V.WAIT, None),       # when it began, not when it ends
+    ({"handover_text": "ScheduleWakeup 15:28, since 14:57"}, V.WAIT, None),
+    ({"handover_text": "check: agent:lead-2"}, V.WAIT, "for an agent"),
+    ({"handover_text": "the tests", "background_running": True}, V.WAIT, "for its command"),
+    ({"tool_elapsed_seconds": 3 * 3600}, V.WORK, "one command, 3 h"),
+    ({"tool_elapsed_seconds": 60}, V.WORK, None),
+])
+def test_the_word_beside_the_title_claims_only_what_is_known(over, state, brief):
+    assert V.brief_of(row(1, "a", **over), state) == brief
+
+
+def _said(tmp_path, *entries, **record):
+    log = tmp_path / "s.jsonl"
+    log.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    return S.read_state(str(log), record={"status": "idle", **record})
+
+
+def test_when_the_agent_spoke_last_is_told_only_for_a_turn_that_is_over(tmp_path):
+    def entry(role, stamp, *blocks):
+        return {"type": role, "timestamp": stamp, "message": {"role": role, "content": list(blocks)}}
+    text = {"type": "text", "text": "report"}
+    report = entry("assistant", "2026-12-24T13:57:12Z", text)
+    assert _said(tmp_path, report).said_at == 1798120632.0
+    # The person wrote after it: nothing waits for them.
+    assert _said(tmp_path, report, entry("user", "2026-12-24T13:58:00Z", text)).said_at is None
+    # A notification of the runtime is nobody who read it.
+    notice = {**entry("user", "2026-12-24T13:58:00Z", text), "origin": {"kind": "task-notification"}}
+    assert _said(tmp_path, report, notice).said_at == 1798120632.0
+    call = entry("assistant", "2026-12-24T13:58:00Z", {"type": "tool_use", "id": "t", "name": "Bash", "input": {}})
+    assert _said(tmp_path, report, call, status="busy").said_at is None
+    asking = entry("assistant", "2026-12-24T13:58:00Z", {"type": "tool_use", "id": "q", "name": "AskUserQuestion", "input": {}})
+    assert _said(tmp_path, report, asking, status="waiting").said_at is None

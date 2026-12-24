@@ -602,6 +602,7 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
         # log line, a cache, a memory or a committed artifact.
         "excerpt": state.excerpt,
         "excerpt_from": state.excerpt_from,
+        "said_at": getattr(state, "said_at", None),
         # Which population this agent belongs to, as a CARRIED fact rather than
         # something the surface infers (task 5.1). A terminal is attachable only
         # for `started-here`, and only under the label named here.

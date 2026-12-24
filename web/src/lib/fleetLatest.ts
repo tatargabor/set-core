@@ -120,9 +120,25 @@ export function allAgents(projects: readonly FleetProject[]): FleetAgent[] {
   return out
 }
 
-/** The slots when the mode is turned on: the `n` most recent, in order. */
-export function initial(agents: readonly FleetAgent[], n: number): number[] {
-  return [...agents].sort(byRecency).slice(0, Math.max(0, n)).map(a => a.pid)
+/** Seconds since an agent's text last concerned the reader, or null — `lib/fleetSeen.ts`. */
+export type TextRecency = (agent: FleetAgent) => number | null
+const noText: TextRecency = () => null
+
+/**
+ * Who belongs in the view: where the reader wrote last, or where text waits for them or was just
+ * read, whichever is nearer. An agent that reports on its own and that nobody types into was never
+ * in it (2026-12-24). It decides only WHO is shown: the order stays by what the reader wrote, so a
+ * report arriving moves no tile to the front.
+ */
+const byAttention = (text: TextRecency) => (a: FleetAgent, b: FleetAgent): number => {
+  const of = (x: FleetAgent) => Math.min(recencyOf(x) ?? Infinity, text(x) ?? Infinity)
+  const [ra, rb] = [of(a), of(b)]
+  return ra === rb ? byRecency(a, b) : ra - rb
+}
+
+/** The slots when the mode is turned on: the `n` that belong in it, last written into first. */
+export function initial(agents: readonly FleetAgent[], n: number, text: TextRecency = noText): number[] {
+  return [...agents].sort(byAttention(text)).slice(0, Math.max(0, n)).sort(byRecency).map(a => a.pid)
 }
 
 /**
@@ -143,11 +159,12 @@ export function initial(agents: readonly FleetAgent[], n: number): number[] {
  * Returns the SAME array when nothing changed, so a caller holding it in state
  * does not re-render on every poll.
  */
-export function update(slots: readonly number[], agents: readonly FleetAgent[], n: number): number[] {
+export function update(slots: readonly number[], agents: readonly FleetAgent[], n: number, text: TextRecency = noText): number[] {
   const want = Math.max(0, n)
   const byPid = new Map(agents.map(a => [a.pid, a]))
-  const ranked = [...agents].sort(byRecency)
+  const ranked = [...agents].sort(byAttention(text))
   const rankOf = new Map(ranked.map((a, i) => [a.pid, i]))
+  const writtenRank = new Map([...agents].sort(byRecency).map((a, i) => [a.pid, i]))
 
   let next: (number | null)[] = slots.map(pid => (byPid.has(pid) ? pid : null))
 
@@ -187,9 +204,9 @@ export function update(slots: readonly number[], agents: readonly FleetAgent[], 
   // The front tile before this answer's entrants: the first surviving agent
   // that was already shown. Anything ranked ahead of it was written into since.
   const lead = slots.find(p => byPid.has(p))
-  const leadRank = lead === undefined ? Infinity : (rankOf.get(lead) ?? Infinity)
-  const front = placed.filter(p => (rankOf.get(p) ?? Infinity) < leadRank)
-    .sort((x, y) => (rankOf.get(x) ?? 0) - (rankOf.get(y) ?? 0))
+  const leadRank = lead === undefined ? Infinity : (writtenRank.get(lead) ?? Infinity)
+  const front = placed.filter(p => (writtenRank.get(p) ?? Infinity) < leadRank)
+    .sort((x, y) => (writtenRank.get(x) ?? 0) - (writtenRank.get(y) ?? 0))
   const frontSet = new Set(front)
   const result = [...front, ...placed.filter(p => !frontSet.has(p))]
   const same = result.length === slots.length && result.every((p, i) => p === slots[i])

@@ -217,6 +217,8 @@ export interface FleetAgent {
   excerpt?: string | null
   /** `agent` or `user`. Carried, because the same sentence means two things. */
   excerpt_from?: 'agent' | 'user' | null
+  /** When the agent said the last thing of a turn that is over (epoch seconds), else null. */
+  said_at?: number | null
   /**
    * Who started this agent — task 7.8, and it is deliberately not a string.
    *

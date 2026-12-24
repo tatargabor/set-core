@@ -67,6 +67,7 @@ import {
   LATEST_VIEW_KEY, MAX_LATEST_COUNT, MIN_LATEST_COUNT, agentsInSlots, allAgents, clampCount, initial as latestInitial,
   latestProject, readLatestPrefs, recencyOf, rootOfAgent, update as latestUpdate, writeLatestPrefs, stepTab, tabSwitchDirection,
 } from '../lib/fleetLatest'
+import { hasNewText, markSeen, onScreen, startSeen, textRecency, useSeen } from '../lib/fleetSeen'
 import type { LatestPrefs } from '../lib/fleetLatest'
 import { resolvePanels, unrenderablePanels } from '../lib/fleetPanels'
 import FleetDockBand from '../components/FleetDockBand'
@@ -1020,6 +1021,10 @@ function AgentTabs({ agents, selected, onSelect, onMove, panels = [], showProjec
             <span className={`truncate max-w-[10rem]${heat.kind === 'cold' ? ' text-red-400' : ''}`}>
               {(shownLabel(a) ?? 'unnamed')}
             </span>
+            {!on && hasNewText(a) && (
+              <span data-fleet-new-text className="shrink-0 rounded-sm bg-sky-400/20 px-1 text-sky-300"
+                    title="It has said something since you last had it on screen.">new</span>
+            )}
             {/* The price, once it decides something. While the cache lives its
                 read cost is what the reader pays whatever they do; once it is
                 cold, $1.96 and $.15 are different decisions. */}
@@ -1761,6 +1766,8 @@ function AgentCard({ agent, open, onToggle, enlarged, focused, typing, ownerReac
 
 /** How long a pick may wait for its terminal before it no longer gets the keyboard. */
 const KEYS_LAPSE_MS = 15_000
+/** How long after the last touch of the page somebody is still taken to be looking at it. */
+const LOOKING_MS = 120_000
 
 /**
  * Starting an agent — task 8.3, first half.
@@ -2567,10 +2574,17 @@ export default function Fleet() {
      leaves, a newcomer takes the least recent slot, nothing else moves. It
      returns the same array when nothing changed, so a poll costs no render.
      The full re-rank happens on a SWITCH, further down, where the reader acted. */
+  // The agent being read or typed into keeps its slot, however long ago the reader wrote into it.
+  const inUse = useRef<{ pid: number | null; typing: string | null }>({ pid: null, typing: null })
+  const textOf = useCallback((a: FleetAgent) => (
+    a.pid === inUse.current.pid || (!!a.terminal_label && a.terminal_label === inUse.current.typing) ? 0 : textRecency(a)
+  ), [])
+  useSeen()
+  useEffect(() => { startSeen(everyAgent) }, [everyAgent])
   useEffect(() => {
     if (!latestOn || !data) return
-    setLatestSlots(prev => latestUpdate(prev, everyAgent, latestCount))
-  }, [latestOn, latestCount, everyAgent, data])
+    setLatestSlots(prev => latestUpdate(prev, everyAgent, latestCount, textOf))
+  }, [latestOn, latestCount, everyAgent, data, textOf])
   const everyAgentRef = useRef(everyAgent)
   everyAgentRef.current = everyAgent
   const latestAgents = useMemo(() => agentsInSlots(latestSlots, everyAgent), [latestSlots, everyAgent])
@@ -2971,10 +2985,10 @@ export default function Fleet() {
     lastEnlarged.current = enlarged
     if (!latestOn) return
     setLatestSlots(prev => {
-      const next = latestInitial(everyAgentRef.current, latestCount)
+      const next = latestInitial(everyAgentRef.current, latestCount, textOf)
       return next.length === prev.length && next.every((p, i) => p === prev[i]) ? prev : next
     })
-  }, [enlarged, latestOn, latestCount])
+  }, [enlarged, latestOn, latestCount, textOf])
   const setEnlarged = useCallback((project: string | null, pid: number | null, byItself = false) => {
     // One big thing at a time. Enlarging an agent puts a maximised file view
     // AND a maximised board back into the grid rather than leaving three
@@ -3058,6 +3072,7 @@ export default function Fleet() {
   )
   const focus = resolveFocus(remembered, gridAgents.map(a => a.pid))
   const big = focus ?? enlarged
+  inUse.current = { pid: big, typing: typingLabel }
   const lastOpenTerminals = useRef<string[]>([])
   const openTerminals = useMemo(() => {
     const agents = active?.agents ?? []
@@ -3513,12 +3528,12 @@ export default function Fleet() {
    */
   const toggleLatest = useCallback((on: boolean) => {
     if (on) {
-      setLatestSlots(latestInitial(everyAgent, latestCount))
+      setLatestSlots(latestInitial(everyAgent, latestCount, textOf))
       setLatestFilesRoot(null)
       if (pmOn) void togglePm(false)
     }
     setLatest({ on })
-  }, [everyAgent, latestCount, pmOn, togglePm, setLatest])
+  }, [everyAgent, latestCount, pmOn, togglePm, setLatest, textOf])
   /** Leave the mode for a project the reader chose — spec: choosing one turns it off. */
   const selectProject = useCallback((name: string) => {
     setLatest({ on: false })
@@ -3720,6 +3735,28 @@ export default function Fleet() {
    * together made "what is this agent saying" cost "hide every other agent".
    */
   const openLogs = resolveLogs(remembered, active?.agents.map(a => a.pid) ?? [], enlarged)
+
+  /*
+    WHAT THE READER HAS IN FRONT OF THEM, for the "new text" mark. An agent counts as looked at when
+    its terminal or its log can be seen (`onScreen`), the page is the visible one, and somebody moved
+    the pointer or pressed a key on it in the last two minutes: a report that arrives on a screen
+    nobody sits at stays new. A tab or a tile without its conversation is not looking.
+  */
+  const lastTouch = useRef(performance.now())
+  useEffect(() => {
+    const touch = () => { lastTouch.current = performance.now() }
+    const kinds = ['pointermove', 'pointerdown', 'keydown', 'wheel'] as const
+    kinds.forEach(k => window.addEventListener(k, touch, { capture: true, passive: true }))
+    return () => kinds.forEach(k => window.removeEventListener(k, touch, { capture: true }))
+  }, [])
+  useEffect(() => {
+    if (document.visibilityState !== 'visible' || performance.now() - lastTouch.current > LOOKING_MS) return
+    const at = (selector: string) => onScreen(document.querySelector(selector))
+    markSeen((active?.agents ?? []).filter(a => hasNewText(a) && (
+      (openLogs.includes(a.pid) && at(`[data-fleet-log="${a.pid}"]`))
+      || (!!a.terminal_label && openTerminals.includes(a.terminal_label)
+        && at(`[data-fleet-terminal="${CSS.escape(a.terminal_label)}"]`)))))
+  }, [active, openLogs, openTerminals])
   const toggleLog = useCallback((project: string | null, pid: number, on: boolean) => {
     const next = on
       ? (openLogs.includes(pid) ? openLogs : [...openLogs, pid])

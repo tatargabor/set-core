@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { History, Pencil } from 'lucide-react'
 
 import { age } from '../lib/fleetAge'
+import { hasNewText, useSeen } from '../lib/fleetSeen'
 import {
-  agentsIn, closedWhy, filterGroups, starterNote, stateOf, treesOf, WORK_STATES,
-  type ClosedAgent, type TreeNode, type WorkAgent, type WorkGroup, type WorkPayload,
+  agentsIn, closedWhy, filterGroups, place, starterNote, stateOf, talliesOf, treesOf, WORK_STATES,
+  type ClosedAgent, type Placed, type TreeNode, type WorkAgent, type WorkGroup, type WorkPayload,
 } from '../lib/fleetWorkView'
 
 /**
@@ -14,13 +15,19 @@ import {
  * Two rules of this screen are kept here. Nothing that needs the person is folded: it is listed
  * on top AND stays in its group. And nothing closes on one click: the finished ones are named
  * first, and the server reads each of them again before it stops it.
+ *
+ * One agent is one line (2026-12-24): nineteen agents took 1900 px, so the list had to be scrolled
+ * to answer "who is working". What a line leaves out is under it when it is picked, and on its
+ * tooltip. Quiet agents are folded at the bottom, and the fold says what in it wants a look.
  */
 
 const POLL_MS = 5_000
 export const CLOSED_HOURS = 48
 const CLOSED_KEY = 'fleet-work-closed'
+const QUIET_KEY = 'fleet-work-quiet'
 
-const remembered = () => { try { return window.localStorage.getItem(CLOSED_KEY) === '1' } catch { return false } }
+const remembered = (key: string) => { try { return window.localStorage.getItem(key) === '1' } catch { return false } }
+const remember = (key: string, on: boolean) => { try { window.localStorage.setItem(key, on ? '1' : '0') } catch { /* this page only */ } }
 
 async function post(url: string, body?: unknown) {
   const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -32,7 +39,7 @@ async function post(url: string, body?: unknown) {
 
 /** The arrangement, polled while it is on screen. `stale` = shown, but the last read failed. */
 export function useWork() {
-  const [showClosed, setShow] = useState(remembered)
+  const [showClosed, setShow] = useState(() => remembered(CLOSED_KEY))
   const [data, setData] = useState<WorkPayload | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [turn, setTurn] = useState(0)
@@ -53,7 +60,7 @@ export function useWork() {
   }, [showClosed, turn])
 
   const toggleClosed = useCallback(() => setShow(on => {
-    try { window.localStorage.setItem(CLOSED_KEY, on ? '0' : '1') } catch { /* this page only */ }
+    remember(CLOSED_KEY, !on)
     return !on
   }), [])
   return { data, error, showClosed, toggleClosed, reload: useCallback(() => setTurn(n => n + 1), []) }
@@ -71,7 +78,7 @@ export function ClosedToggle({ on, count, onClick }: { on: boolean; count: numbe
 }
 
 const Mark = ({ state }: { state: WorkAgent['state'] }) =>
-  <span aria-hidden className={`inline-block h-2 w-2 shrink-0 mt-1 ${stateOf(state).mark}`} />
+  <span aria-hidden className={`inline-block h-2 w-2 shrink-0 ${stateOf(state).mark}`} />
 
 const Notice = ({ children }: { children: ReactNode }) =>
   <div data-fleet-work-notice className="px-2 py-1 text-xs text-amber-400">{children}</div>
@@ -119,47 +126,74 @@ function CardForm({ agent, works, onDone }: { agent: WorkAgent; works: string[];
   )
 }
 
-function AgentRow({ agent, focused, flat, works, onOpen, onChanged }: {
-  agent: WorkAgent; focused: boolean; flat?: boolean; works: string[]
-  onOpen: (project: string, pid: number) => void; onChanged: () => void
+const NewText = () => (
+  <span data-fleet-new-text className="shrink-0 rounded-sm bg-sky-400/20 px-1 text-xs text-sky-300"
+        title="It has said something since you last had it on screen.">new</span>
+)
+
+/** What every row of the list needs from it. */
+interface RowContext {
+  /** The row whose details are open. */
+  picked: number | null
+  works: string[]
+  onPick: (agent: WorkAgent) => void
+  onChanged: () => void
+}
+
+/**
+ * One agent, one line. `where` names its group when it stands outside it; `asks` is the list on top
+ * of what needs the person, whose question is the point and stays readable without a click.
+ */
+function AgentRow({ agent, where, asks, picked, works, onPick, onChanged }: RowContext & {
+  agent: WorkAgent; where?: string; asks?: boolean
 }) {
-  const [editing, setEditingState] = useState(() => !flat && drafts.has(agent.pid))
+  const [editing, setEditingState] = useState(() => !asks && drafts.has(agent.pid))
   const setEditing = (on: boolean) => { if (!on) drafts.delete(agent.pid); setEditingState(on) }
   const s = stateOf(agent.state)
-  const note = flat ? null : starterNote(agent)
+  const open = !asks && (picked === agent.pid || editing)
+  const note = starterNote(agent)
+  const since = age(agent.needed_seconds ?? agent.last_movement_seconds)
   return (
     <div data-fleet-work-agent={agent.pid} data-fleet-work-state={agent.state}
-         style={{ paddingLeft: flat ? 0 : Math.min(agent.depth, 4) * 14 }}>
-      <div className={`group flex items-start rounded ${focused ? 'bg-surface-raised' : 'hover:bg-surface-raised/60'}`}>
-        <button type="button" onClick={() => onOpen(agent.project, agent.pid)}
-                title={[agent.line, agent.goal && `Goal: ${agent.goal}`, agent.done_when && `Done when: ${agent.done_when}`].filter(Boolean).join('\n\n') || undefined}
-                className="flex min-w-0 flex-1 items-start gap-2 px-2 py-1 text-left">
-          <Mark state={agent.state} />
-          <span className="min-w-0 flex-1">
-            <span className="block break-words text-xs text-fg-loud">{agent.title}</span>
-            {/* Two lines: enough to know what it is about, short enough to scan. The rest is on the title. */}
-            <span className="line-clamp-2 break-words text-xs text-fg-muted">
+         style={{ paddingLeft: asks || where !== undefined ? 0 : Math.min(agent.depth, 4) * 14 }}>
+      <button type="button" onClick={() => onPick(agent)} aria-expanded={asks ? undefined : open}
+              title={[agent.title, [agent.label, s.word].filter(Boolean).join(' · ') + (agent.line && `: ${agent.line}`), note,
+                agent.goal && `Goal: ${agent.goal}`, agent.done_when && `Done when: ${agent.done_when}`].filter(Boolean).join('\n\n')}
+              className={`flex w-full items-center gap-2 rounded px-2 py-0.5 text-left text-xs ${open ? 'bg-surface-raised' : 'hover:bg-surface-raised/60'}`}>
+        <Mark state={agent.state} />
+        <span className="sr-only">{s.word}</span>
+        <span className={`min-w-0 truncate ${agent.state === 'quiet' ? 'text-fg-muted' : 'text-fg-loud'}`}>{agent.title}</span>
+        {hasNewText(agent) && <NewText />}
+        {where !== undefined && where !== agent.title && <span className="min-w-0 flex-1 truncate text-fg-faint">{where}</span>}
+        <span className={`ml-auto shrink-0 whitespace-nowrap tabular-nums ${agent.state === 'over' || agent.brief && agent.state === 'work' ? 'text-orange-400' : 'text-fg-faint'}`}
+              data-fleet-work-brief>
+          {agent.brief ?? (agent.state === 'over' ? s.word : since)}
+        </span>
+      </button>
+      {asks && agent.line && <div className="line-clamp-2 break-words pl-6 pr-2 text-xs text-fg-muted">{agent.line}</div>}
+      {/* An alarm is never left to the details. */}
+      {agent.memory_kill_at != null && <div className="break-words pl-6 pr-2 text-xs text-red-400" data-fleet-work-memory-kill>
+        the system killed a process of it {age(Date.now() / 1000 - agent.memory_kill_at)} ago, memory ran out
+      </div>}
+      {open && (
+        <div data-fleet-work-details className="flex items-start gap-1 rounded-b bg-surface-raised pb-1 pl-6 pr-1 text-xs">
+          <div className="min-w-0 flex-1">
+            <div className="break-words text-fg-muted">
               {agent.label && agent.label !== agent.title && <>{agent.label} · </>}
               <span className={s.text}>{s.word}</span>{agent.line && <>: {agent.line}</>}
-            </span>
-            {note && <span className="block break-words text-xs text-fg-faint">{note}</span>}
-            {agent.memory_kill_at != null && <span className="block break-words text-xs text-red-400" data-fleet-work-memory-kill>
-              the system killed a process of it {age(Date.now() / 1000 - agent.memory_kill_at)} ago, memory ran out
-            </span>}
-          </span>
-          <span className="shrink-0 text-xs tabular-nums text-fg-faint"
-                title={agent.needed_seconds != null ? 'how long it has waited for you' : 'time since it last did something'}>
-            {age(agent.needed_seconds ?? agent.last_movement_seconds)}
-          </span>
-        </button>
-        {agent.label && !flat && (
-          <button type="button" onClick={() => setEditing(!editing)} aria-label={`edit the title and work of ${agent.label}`}
-                  aria-expanded={editing}
-                  className="shrink-0 p-1.5 text-fg-ghost hover:text-fg-strong focus-visible:text-fg-strong">
-            <Pencil size={11} strokeWidth={1.75} />
-          </button>
-        )}
-      </div>
+            </div>
+            <div className="break-words text-fg-faint">
+              {agent.needed_seconds != null ? `waiting for you for ${since}` : `last did something ${since} ago`}{note && <> · {note}</>}
+            </div>
+          </div>
+          {agent.label && (
+            <button type="button" onClick={() => setEditing(!editing)} aria-label={`edit the title and work of ${agent.label}`}
+                    aria-expanded={editing} className="shrink-0 p-1.5 text-fg-muted hover:text-fg-strong focus-visible:text-fg-strong">
+              <Pencil size={11} strokeWidth={1.75} />
+            </button>
+          )}
+        </div>
+      )}
       {editing && <CardForm agent={agent} works={works} onDone={saved => { setEditing(false); if (saved) onChanged() }} />}
     </div>
   )
@@ -244,51 +278,85 @@ function CloseFinished({ agents, onChanged }: { agents: WorkAgent[]; onChanged: 
   )
 }
 
-function GroupCard({ group, focusedPid, works, onOpen, onChanged }: {
-  group: WorkGroup; focusedPid?: number | null; works: string[]
-  onOpen: (project: string, pid: number) => void; onChanged: () => void
-}) {
+function GroupCard({ group, folded, row }: { group: WorkGroup; folded: Placed['done']; row: RowContext }) {
   const [unfolded, setUnfolded] = useState(false)
-  const row = (a: WorkAgent) => <AgentRow key={a.pid} agent={a} focused={a.pid === focusedPid} works={works} onOpen={onOpen} onChanged={onChanged} />
-  // A finished agent that still has somebody running under it stays in place, or its workers
-  // would hang under nothing.
-  const busyAbove = new Set(group.agents.filter(a => a.state !== 'done').map(a => a.parent_pid))
-  const done = group.agents.filter(a => a.state === 'done' && !busyAbove.has(a.pid) && !drafts.has(a.pid))
+  const line = (a: WorkAgent) => <AgentRow key={a.pid} agent={a} {...row} />
+  const done = group.agents.filter(a => folded.has(a.pid) && !drafts.has(a.pid))
   const rest = group.agents.filter(a => !done.includes(a))
   return (
     <section data-fleet-work-group={group.name} className="rounded border border-surface-line bg-surface-panel">
-      <h3 className="flex items-baseline gap-2 border-b border-surface-line px-2 py-1 text-xs">
-        <span className="min-w-0 flex-1 break-words font-semibold text-fg-loud">{group.name}</span>
-        <span className="shrink-0 tabular-nums text-fg-faint">{group.agents.length > 0 ? `${group.agents.length} running` : 'none running'}</span>
+      <h3 className="flex items-center gap-2 border-b border-surface-line px-2 py-0.5 text-xs">
+        <span className="min-w-0 flex-1 truncate font-semibold text-fg-loud" title={group.name}>{group.name}</span>
+        {talliesOf(group.agents).map(t => (
+          <span key={t.key} data-fleet-work-tally={t.key} title={`${t.count} ${t.word}`}
+                className="inline-flex shrink-0 items-center gap-1 tabular-nums text-fg-muted">
+            <span aria-hidden className={`inline-block h-2 w-2 ${t.mark}`} />{t.count}<span className="sr-only"> {t.word}</span>
+          </span>
+        ))}
       </h3>
       <div className="py-0.5">
-        {rest.map(row)}
+        {rest.map(line)}
         {done.length > 0 && (
           <button type="button" aria-expanded={unfolded} onClick={() => setUnfolded(v => !v)} data-fleet-work-done-fold
-                  className="flex w-full items-center gap-2 px-2 py-1 text-left text-xs text-green-400 hover:bg-surface-raised/60">
+                  className="flex w-full items-center gap-2 px-2 py-0.5 text-left text-xs text-green-400 hover:bg-surface-raised/60">
             <span aria-hidden className={`inline-block h-2 w-2 ${stateOf('done').mark}`} />
             {done.length} finished {unfolded ? '▾' : '▸'}
           </button>
         )}
-        {unfolded && done.map(row)}
-        {group.closed.map(c => <ClosedRow key={c.id} item={c} onChanged={onChanged} />)}
+        {unfolded && done.map(line)}
+        {group.closed.map(c => <ClosedRow key={c.id} item={c} onChanged={row.onChanged} />)}
       </div>
     </section>
   )
 }
 
+/** The quiet ones, folded. The fold's own line says what in it wants a look. */
+function QuietFold({ quiet, force, row }: { quiet: Placed['quiet']; force: boolean; row: RowContext }) {
+  const [wanted, setWanted] = useState(() => remembered(QUIET_KEY))
+  if (quiet.length === 0) return null
+  // A name that is searched for must be found wherever it is, and typing in progress stays visible.
+  const open = wanted || force || quiet.some(q => drafts.has(q.agent.pid))
+  const fresh = quiet.filter(q => hasNewText(q.agent)).length
+  const killed = quiet.filter(q => q.agent.memory_kill_at != null).length
+  return (
+    <section data-fleet-work-quiet={quiet.length}>
+      <button type="button" aria-expanded={open} onClick={() => { remember(QUIET_KEY, !open); setWanted(!open) }} data-fleet-work-quiet-fold
+              className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-xs text-fg-muted hover:bg-surface-raised/60">
+        <span aria-hidden>{open ? '▾' : '▸'}</span> {quiet.length} quiet
+        {fresh > 0 && <span className="text-sky-300">{fresh} with new text</span>}
+        {killed > 0 && <span className="text-red-400">{killed} with a process killed</span>}
+      </button>
+      {open && quiet.map(q => <AgentRow key={q.agent.pid} agent={q.agent} where={q.where} {...row} />)}
+    </section>
+  )
+}
+
 /** The `work` mode of the project column. */
-export function WorkColumn({ query, focusedPid, onOpen }: {
+export function WorkColumn({ query, focusedPid = null, onOpen }: {
   query: string; focusedPid?: number | null; onOpen: (project: string, pid: number) => void
 }) {
   const { data, error, showClosed, toggleClosed, reload } = useWork()
+  useSeen()
+  // The row clicked last, until something else is picked on the page. 0 = closed by a second click.
+  const [clicked, setClicked] = useState<number | null>(null)
+  useEffect(() => { setClicked(null) }, [focusedPid])
+  // While the pointer is over the list nothing changes its place: a poll must not put another
+  // agent under a click that is on its way.
+  const [over, setOver] = useState(false)
+  const held = useRef<Placed | null>(null)
   if (!data) return <div data-fleet-work="reading">{error ? <WorkNotices data={null} error={error} />
     : <div className="px-2 py-1.5 text-xs text-fg-muted">reading what runs…</div>}</div>
-  const groups = filterGroups(data.groups, query)
+  const placed = place(filterGroups(data.groups, query), hasNewText, over ? held.current : null)
+  held.current = placed
   const need = agentsIn(data.groups, 'need')
-  const works = data.groups.filter(g => g.kind === 'work').map(g => g.name)
+  const picked = clicked ?? focusedPid
+  const row: RowContext = {
+    picked, works: data.groups.filter(g => g.kind === 'work').map(g => g.name), onChanged: reload,
+    onPick: a => { setClicked(picked === a.pid ? 0 : a.pid); onOpen(a.project, a.pid) },
+  }
   return (
-    <div data-fleet-work="read" className="space-y-1.5">
+    <div data-fleet-work="read" className="space-y-1"
+         onPointerEnter={e => { if (e.pointerType === 'mouse') setOver(true) }} onPointerLeave={() => setOver(false)}>
       <WorkNotices data={data} error={error} />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2 pt-1 text-xs">
         {WORK_STATES.filter(s => data.counts[s.key] > 0).map(s => (
@@ -302,12 +370,16 @@ export function WorkColumn({ query, focusedPid, onOpen }: {
       <CloseFinished agents={agentsIn(data.groups, 'done')} onChanged={reload} />
       {need.length > 0 && (
         <section data-fleet-work-need className="rounded border border-amber-400/40 bg-surface-panel">
-          <h3 className="border-b border-surface-line px-2 py-1 text-xs font-semibold text-amber-400">Needs you</h3>
-          <div className="py-0.5">{need.map(a => <AgentRow key={a.pid} agent={a} flat focused={a.pid === focusedPid} works={works} onOpen={onOpen} onChanged={reload} />)}</div>
+          <h3 className="border-b border-surface-line px-2 py-0.5 text-xs font-semibold text-amber-400">Needs you</h3>
+          <div className="py-0.5">{need.map(a => <AgentRow key={a.pid} agent={a} asks {...row} />)}</div>
         </section>
       )}
-      {groups.map(g => <GroupCard key={`${g.kind}:${g.name}`} group={g} focusedPid={focusedPid} works={works} onOpen={onOpen} onChanged={reload} />)}
-      {groups.length === 0 && <div className="px-2 py-1.5 text-xs text-fg-muted">
+      {placed.groups.map(g => (g.agents.length === 1 && g.closed.length === 0
+        // A frame around one agent says nothing its own line does not.
+        ? <AgentRow key={g.agents[0].pid} agent={g.agents[0]} where={g.name} {...row} />
+        : <GroupCard key={`${g.kind}:${g.name}`} group={g} folded={placed.done} row={row} />))}
+      <QuietFold quiet={placed.quiet} force={query.trim() !== ''} row={row} />
+      {placed.groups.length === 0 && placed.quiet.length === 0 && <div className="px-2 py-1.5 text-xs text-fg-muted">
         {query.trim() ? `Nothing here matches “${query}”.` : 'No agent is running.'}</div>}
     </div>
   )

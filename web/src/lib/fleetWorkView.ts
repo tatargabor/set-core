@@ -24,6 +24,10 @@ export interface WorkAgent {
   desk: boolean
   state: WorkState
   line: string
+  /** What a one-line row says beside the title: `until 15:28`, `one command, 3 h`. */
+  brief?: string | null
+  /** When it said the last thing of a turn that is over — see `lib/fleetSeen.ts`. */
+  said_at?: number | null
   started_by: WorkStarter | null
   context_tokens: number | null
   last_movement_seconds: number | null
@@ -109,6 +113,68 @@ export function filterGroups(groups: readonly WorkGroup[], query: string): WorkG
 
 export const agentsIn = (groups: readonly WorkGroup[], state: WorkState): WorkAgent[] =>
   groups.flatMap(g => g.agents.filter(a => a.state === state))
+
+/** How soon a state wants the reader. A closed wait nobody acted on comes before running work. */
+const RANK: Record<WorkState, number> = { need: 0, over: 1, work: 2, wait: 3, done: 4, quiet: 5 }
+
+export interface Placed {
+  /** Groups with something in them besides quiet agents, the most pressing first. */
+  groups: WorkGroup[]
+  /** Quiet agents nobody works under, taken out of their groups. `where` = the group's name. */
+  quiet: { agent: WorkAgent; where: string }[]
+  /** Finished agents that are folded inside their group. */
+  done: ReadonlySet<number>
+}
+
+const keyOf = (g: WorkGroup) => `${g.kind}:${g.name}`
+
+/**
+ * Where everything goes. `held` is an earlier answer: what was placed in it keeps its place, so
+ * nothing moves under the pointer while the reader is over the list.
+ */
+export function place(groups: readonly WorkGroup[], isNew: (a: WorkAgent) => boolean, held: Placed | null = null): Placed {
+  const wasQuiet = new Set(held?.quiet.map(q => q.agent.pid))
+  const wasShown = new Set(held?.groups.flatMap(g => g.agents.map(a => a.pid)))
+  const quiet: Placed['quiet'] = []
+  const kept = groups.map(g => {
+    // From the leaves up: an agent stays while anybody under it stays, or its workers would hang
+    // under nothing.
+    const stays = new Set<number>()
+    for (const a of [...g.agents].reverse()) {
+      const folds = a.state !== 'need' && (wasQuiet.has(a.pid) || (a.state === 'quiet' && !wasShown.has(a.pid)))
+      if (!folds || stays.has(a.pid)) { stays.add(a.pid); if (a.parent_pid !== null) stays.add(a.parent_pid) }
+    }
+    for (const a of g.agents) if (!stays.has(a.pid)) quiet.push({ agent: a, where: g.name })
+    return { ...g, agents: g.agents.filter(a => stays.has(a.pid)) }
+  }).filter(g => g.agents.length > 0 || g.closed.length > 0)
+
+  // A finished agent that still has somebody running under it stays in place, or its workers would
+  // hang under nothing.
+  const done = new Set(kept.flatMap(g => {
+    const busyAbove = new Set(g.agents.filter(a => a.state !== 'done').map(a => a.parent_pid))
+    return g.agents.filter(a => a.state === 'done' && !busyAbove.has(a.pid)
+      && !(wasShown.has(a.pid) && !held?.done.has(a.pid))).map(a => a.pid)
+  }))
+
+  const rank = (g: WorkGroup) => Math.min(9, ...g.agents.map(a => RANK[a.state]))
+  const before = new Map(held?.groups.map((g, i) => [keyOf(g), i]))
+  const quietBefore = new Map(held?.quiet.map((q, i) => [q.agent.pid, i]))
+  const late = Number.MAX_SAFE_INTEGER
+  return {
+    done,
+    groups: kept.map((g, i) => ({ g, i })).sort((a, b) =>
+      (held ? (before.get(keyOf(a.g)) ?? late) - (before.get(keyOf(b.g)) ?? late) : 0)
+      || rank(a.g) - rank(b.g) || a.i - b.i).map(x => x.g),
+    quiet: quiet.sort((a, b) =>
+      (held ? (quietBefore.get(a.agent.pid) ?? late) - (quietBefore.get(b.agent.pid) ?? late) : 0)
+      || Number(isNew(b.agent)) - Number(isNew(a.agent))
+      || (a.agent.last_movement_seconds ?? late) - (b.agent.last_movement_seconds ?? late)),
+  }
+}
+
+/** How many of a group are in each state, in the order of the tally. */
+export const talliesOf = (agents: readonly WorkAgent[]) =>
+  WORK_STATES.map(s => ({ ...s, count: agents.filter(a => a.state === s.key).length })).filter(s => s.count > 0)
 
 export interface TreeNode { agent: WorkAgent; children: TreeNode[] }
 export interface Tree { ghost: string | null; nodes: TreeNode[] }

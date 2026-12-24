@@ -37,6 +37,14 @@ measured human input SHALL be placed after every measured agent, the one started
 be shown as *no message from you found*, never as a long silence. When fewer agents exist than N, the mode SHALL show the
 agents that exist and SHALL NOT render empty slots.
 
+An agent whose finished turn left text the reader has not looked at, or has just looked at, SHALL count
+as recent as that text or that look. This decides only which agents are shown: the order SHALL stay by
+what the reader wrote, so arriving text moves no tile to the front. The enlarged agent SHALL keep its place.
+
+#### Scenario: An agent nobody types into reports
+- **WHEN** an agent the reader never wrote into finished a turn with text one minute ago, and the view is full
+- **THEN** it takes the slot of the agent that concerned the reader longest ago, and the front tile stays
+
 #### Scenario: Agents from different projects share one screen
 - **WHEN** the most recently written agents belong to three different projects
 - **THEN** all of them are shown together in the mode's agent area
