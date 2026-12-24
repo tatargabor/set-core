@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-417 — a project's record that failed to load once stays unreadable in the "Reopen recorded sessions" window
+- **state:** open.
+- **reported:** 2026-12-24 by the user, with a screenshot: "this project's record could not be read", asked as "where did the projects go".
+- **measured:** the screenshot was taken 29 s after a dashboard restart (14:50:55); at 14:55 `GET /api/fleet/roster/<project>` answered 200 in 0.06 s with all 84 entries. By reading: `AcrossProjectRow` (`web/src/components/FleetRestore.tsx`) reads only while `answer === null`, so `'failed'` is kept until the whole window is closed; folding the project and opening it again reads nothing.
+- **fail direction:** alarming and false: one short outage looks like lost records.
+- **fixed when:** a test lets the first read fail, folds and opens the project, and sees its entries.
+
+### B-416 — a renamed agent that clears itself is recorded as ended while it runs
+- **state:** fixed 2026-12-24 (`07ca9103`, found after it): the watch measures the unit the agent runs in, held by `test_a_renamed_agent_is_measured_by_the_unit_it_runs_in`. The false records already written stay until they are dismissed.
+- **reported:** 2026-12-24 by this session, while answering B-417.
+- **measured:** two close records with reason `gone`, at 14:33:35 and 14:39:05, for two agents that were live in the listing at 14:55, both in a unit named after their earlier label. The first was written 6 s after that agent's `/clear`. `GoneWatch.observe` (`lib/set_orch/fleet/close_record.py`) asked systemd for a unit named after the NEW label, which does not exist.
+- **fail direction:** a false alarm in the closes list, flagged as cut work, with a `resume` offered for a session whose agent runs.
+- **fixed when:** the test above passes and fails without the fix.
+
 ### B-411 — one runaway process of one agent stalls the whole fleet, and the screen does not say so
 - **state:** fixed 2026-12-24 (this entry's commit), on the owner's go: each agent scope carries `MemoryMax=12G` and `MemorySwapMax=4G` of its own, by a drop-in for the name prefix that also reaches the scopes already running, and a memory kill is read from the user journal and shown as the reason of a close, or on the row of an agent that survived it. Measured at a tenth of the figures, in a throwaway slice: the runaway process was killed after 1.0 s, its parent lived, a neighbour's slowest pass took 0.03 s. **Not covered:** the kernel picks the LARGEST process of the scope, so an agent with many small workers can lose its own process instead of one of them (the largest agent process measured that day was 479 MB); that agent is then reported as killed. The watchdog still does not name a kill. Several agents together can still press on the shared 22 GiB, each below its own bound.
 - **reported:** 2026-12-24 by the user, who noticed that the developments seemed to have stopped.
