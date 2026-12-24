@@ -802,7 +802,8 @@ def fleet_map() -> Dict[str, Any]:
                 relations.append({
                     "type": "started",
                     "from_seat": parent["seat"],
-                    "from_pid": (by_seat.get(parent["seat"]) or {}).get("pid"),
+                    "from_pid": ((row.get("started_by") or {}).get("pid")
+                                 or (by_seat.get(parent["seat"]) or {}).get("pid")),
                     "to_pid": row.get("pid"), "to_seat": row.get("seat"),
                     # Nothing verified who asked. The map marks it; it does not draw it as fact.
                     "is_claim": True,

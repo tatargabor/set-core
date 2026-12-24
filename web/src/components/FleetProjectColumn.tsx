@@ -6,6 +6,7 @@ import { capabilityStanding, extraSources, shortSource } from '../lib/fleetCapab
 import { RestoreAcrossProjects } from './FleetRestore'
 import type { FleetProject, FleetResponse } from '../lib/fleetTypes'
 import { type ColumnMode, type ColumnSort, buildColumnView, mergeByName } from '../lib/fleetColumnView'
+import { WorkColumn } from './FleetWork'
 import {
   type FleetArrangement,
   type FleetGroup,
@@ -947,6 +948,16 @@ function GroupBlock(p: GroupProps) {
   list read in three places cannot disagree with itself.
 */
 const NO_ORDERS: AgentOrderMap = {}
+
+/*
+  Only `work` is remembered across a reload. `live` is not, because arriving at a column that
+  has already dropped rows hides something nobody chose to hide; the work view drops nothing —
+  it shows every running agent.
+*/
+const MODE_KEY = 'fleet-column-mode'
+const rememberedMode = (): ColumnMode => {
+  try { return window.localStorage.getItem(MODE_KEY) === 'work' ? 'work' : 'arrangement' } catch { return 'arrangement' }
+}
 const AgentOrderContext = createContext<AgentOrderMap>(NO_ORDERS)
 
 // --------------------------------------------------------------------------- //
@@ -1018,7 +1029,11 @@ export default function FleetProjectColumn({
    * dropped rows before the reader chose anything — the one direction this
    * screen refuses everywhere else.
    */
-  const [mode, setMode] = useState<ColumnMode>('arrangement')
+  const [mode, setModeState] = useState<ColumnMode>(rememberedMode)
+  const setMode = useCallback((next: ColumnMode) => {
+    setModeState(next)
+    try { window.localStorage.setItem(MODE_KEY, next === 'work' ? 'work' : '') } catch { /* this page only */ }
+  }, [])
   /**
    * Whether the flat list is read in the reader's own order or freshest-first.
    *
@@ -1484,7 +1499,7 @@ export default function FleetProjectColumn({
             panel is actually too narrow. */}
         <div className="flex flex-wrap items-center gap-1.5">
           <div className="inline-flex rounded border border-surface-line overflow-hidden text-xs shrink-0">
-            {(['arrangement', 'live'] as ColumnMode[]).map(m => {
+            {(['arrangement', 'live', 'work'] as ColumnMode[]).map(m => {
               const on = mode === m
               return (
                 <button
@@ -1497,14 +1512,16 @@ export default function FleetProjectColumn({
                   onClick={() => setMode(m)}
                   title={m === 'arrangement'
                     ? 'Your groups, in your order.'
-                    : 'Only the projects holding a live agent session, in your order. It changes nothing — no project moves.'}
+                    : m === 'live'
+                      ? 'Only the projects holding a live agent session, in your order. It changes nothing — no project moves.'
+                      : 'Every running agent under the work it belongs to: who started it, what it does, what it waits for, and what has finished.'}
                   className={`px-2 py-1 transition-colors ${
                     on ? 'bg-surface-raised text-fg-loud' : 'text-fg-faint hover:text-fg-normal'
-                  } ${m === 'live' ? 'border-l border-surface-line' : ''}`}
+                  } ${m !== 'arrangement' ? 'border-l border-surface-line' : ''}`}
                 >
-                  {m === 'arrangement' ? 'groups' : 'live'}
+                  {m === 'arrangement' ? 'groups' : m}
                   <span className="ml-1 tabular-nums text-fg-muted">
-                    {m === 'arrangement' ? colView.totalPresent : colView.totalLive}
+                    {m === 'arrangement' ? colView.totalPresent : m === 'live' ? colView.totalLive : data.agents}
                   </span>
                 </button>
               )
@@ -1638,7 +1655,10 @@ export default function FleetProjectColumn({
             identically in both views and the states it carries — waiting,
             unknown, a contradicting declaration — arrive here unchanged. */}
         {/* ------------------------------------------------------------ */}
-        {colView.flat ? (
+        {mode === 'work' ? (
+          <WorkColumn query={query} focusedPid={focusedPid}
+                      onOpen={(project, pid) => (onSelectAgent ? onSelectAgent(project, pid) : onSelect(project))} />
+        ) : colView.flat ? (
           <div data-fleet-column-flat={mode} className="space-y-0.5">
             {colView.rows.length === 0 ? (
               <div data-fleet-column-empty className="px-2 py-1.5 text-xs text-fg-muted">

@@ -124,7 +124,19 @@ def _agy_user_text(raw: object) -> str:
 #: prose-read-as-fact class this module refuses elsewhere.
 HANDOVER_NEED_INPUT = "need_input"
 HANDOVER_ALL_DONE = "all_done"
-_HANDOVER_RE = re.compile(r"^[\s>*_`-]*(NEED INPUT|ALL DONE)\s*\**\s*:", re.IGNORECASE | re.MULTILINE)
+#:
+#: `WAITING ON:` is the third line of the same convention (`keep-going.mjs` lets a turn end on
+#: it): the agent ended its turn on a wait and named it.
+HANDOVER_WAITING_ON = "waiting_on"
+_HANDOVER_RE = re.compile(r"^[\s>*_`-]*(NEED INPUT|ALL DONE|WAITING ON)\s*\**\s*:",
+                          re.IGNORECASE | re.MULTILINE)
+_HANDOVER_OF = {"NEED INPUT": HANDOVER_NEED_INPUT, "WAITING ON": HANDOVER_WAITING_ON,
+                "ALL DONE": HANDOVER_ALL_DONE}
+#: With more than one marker in a message the careful one wins: an agent that also waits or
+#: asks has not finished.
+_HANDOVER_ORDER = (HANDOVER_NEED_INPUT, HANDOVER_WAITING_ON, HANDOVER_ALL_DONE)
+#: How much of the line's own paragraph is carried. The check a wait names is often its end.
+HANDOVER_TEXT_CHARS = 700
 
 
 # --------------------------------------------------------------------------- #
@@ -392,10 +404,14 @@ class AgentState:
     #: from a person* — still not neglect, and the surface must not render it
     #: as a long silence.
     last_human_input_age: Optional[float] = None
+    #: Seconds since this transcript began, or None. See `attended_seconds`.
+    session_age: Optional[float] = None
     #: The hand-over the agent declared at the end of its finished turn —
     #: `need_input`, `all_done`, or None. See `_HANDOVER_RE`. Only the class
     #: crosses the API; the line itself is session content and is never logged.
     handover: Optional[str] = None
+    #: The words after the marker. Session content like `excerpt`: shown, never written down.
+    handover_text: Optional[str] = None
 
 
 #: The entry kinds that ARE the conversation. Anything else that carries a `message`
@@ -517,7 +533,13 @@ def _last_text(lines: List[str], limit: int = EXCERPT_CHARS) -> tuple[Optional[s
 
 
 def _last_handover(lines: List[str]) -> Optional[str]:
-    """The hand-over marker of the turn that ended last, or None.
+    """The class of `_last_declaration`, or None."""
+    found = _last_declaration(lines)
+    return found[0] if found else None
+
+
+def _last_declaration(lines: List[str]) -> Optional[tuple]:
+    """The hand-over marker of the turn that ended last and the words after it, or None.
 
     Reads the agent's text AFTER its last tool traffic — the closing message of
     the turn, which may span several text blocks or entries — and matches
@@ -588,11 +610,52 @@ def _last_handover(lines: List[str]) -> Optional[str]:
         if stop:
             break
     for text in texts:
-        match = _HANDOVER_RE.search(text)
-        if match:
-            word = match.group(1).upper()
-            return HANDOVER_NEED_INPUT if word == "NEED INPUT" else HANDOVER_ALL_DONE
+        said = {}
+        for match in _HANDOVER_RE.finditer(text):
+            words = text[match.end():].split("\n\n", 1)[0].strip(" *\n")
+            said[_HANDOVER_OF[" ".join(match.group(1).upper().split())]] = words[:HANDOVER_TEXT_CHARS]
+        for kind in _HANDOVER_ORDER:
+            if kind in said:
+                return kind, said[kind]
     return None
+
+
+#: How a turn begins that the framework TYPED into a session's terminal. The runtime records
+#: such a turn as `origin.kind: human`, `promptSource: typed`, because a keystroke is all it
+#: can see. Measured 2026-12-24: 9 of 18 work agents read as "the operator took over" on the
+#: auto-clear watcher's own text, and were never closed (B-400). The two start prompts are
+#: held equal to `mandate_delivery` by a test.
+INJECTED_PREFIXES = (
+    "[fleet]",
+    "[set-agent-comm]",
+    "You were started as this project's desk.",
+    "You were started by another agent with a mandate.",
+    "Autopilot continue after an automatic /clear",
+    "IDLE WAIT RELOADED",
+    "This session is being continued from a previous conversation",
+)
+
+#: Commands the watcher types itself. A person types them too, and nothing in the entry
+#: tells the two apart, so they are not evidence of a person. `/handoff` counts as the
+#: watcher's only without an argument: that is the form it types.
+_WATCHER_COMMAND_RE = re.compile(r"<command-name>/(clear|compact|handoff)</command-name>")
+_COMMAND_ARGS_RE = re.compile(r"<command-args>\s*[^\s<]")
+#: A long typed text is recorded inside this wrapper.
+_PASTED_RE = re.compile(r"^<pasted_content[^>]*>\s*(.*?)\s*(?:</pasted_content[^>]*>\s*(.*))?$", re.DOTALL)
+
+
+def _is_injected(text: str) -> bool:
+    """True when the framework, not a person, wrote this turn."""
+    text = text.strip()
+    command = _WATCHER_COMMAND_RE.search(text) if text.startswith("<command-") else None
+    if command is not None:
+        return command.group(1) != "handoff" or _COMMAND_ARGS_RE.search(text) is None
+    pasted = _PASTED_RE.match(text)
+    if pasted is not None:
+        if (pasted.group(2) or "").strip():
+            return False  # somebody wrote below the paste
+        text = pasted.group(1)
+    return text.startswith(INJECTED_PREFIXES)
 
 
 def _human_entry_epoch(line: str) -> Optional[float]:
@@ -601,7 +664,8 @@ def _human_entry_epoch(line: str) -> Optional[float]:
     A "human entry" is a `user` entry carrying TEXT. A tool result is also a
     `user` entry and is not a person — reading those as human input would make
     every busy agent look freshly attended, which is the reassuring direction.
-    A `<command-name>` wrapper is a slash command the person typed, so it counts.
+    A `<command-name>` wrapper is a slash command the person typed, so it counts — except
+    the ones the auto-clear watcher types, and the texts the framework types: `_is_injected`.
 
     One definition, shared by the tail measurement and the deep search, so the
     two cannot disagree about what a person is.
@@ -618,7 +682,8 @@ def _human_entry_epoch(line: str) -> Optional[float]:
     if entry.get("type") == "USER_INPUT":
         if entry.get("source") != "USER_EXPLICIT":
             return None
-        if not _agy_user_text(entry.get("content")):
+        said = _agy_user_text(entry.get("content"))
+        if not said or _is_injected(said):
             return None
         return _epoch(entry.get("created_at"))
     if entry.get("type") != "user" or entry.get("isSidechain"):
@@ -645,12 +710,10 @@ def _human_entry_epoch(line: str) -> Optional[float]:
     blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
     if not isinstance(blocks, list):
         return None
-    has_text = any(
-        isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
-        and b.get("text").strip()
-        for b in blocks
-    )
-    if not has_text:
+    texts = [b["text"] for b in blocks
+             if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+             and b["text"].strip()]
+    if not texts or _is_injected("\n".join(texts)):
         return None
     return _epoch(entry.get("timestamp"))
 
@@ -789,9 +852,55 @@ def _deep_human_epoch(path: str, tail_epoch: Optional[float]) -> Optional[float]
     return epoch
 
 
+#: `{path: (inode, epoch)}` — when each transcript began. It never changes for a file.
+_started_cache: Dict[str, tuple] = {}
+
+
+def _session_started_epoch(path: str) -> Optional[float]:
+    """The first timestamp in a transcript, or None when its head holds none."""
+    try:
+        inode = os.stat(path).st_ino
+        cached = _started_cache.get(path)
+        if cached is not None and cached[0] == inode:
+            return cached[1]
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(200):
+                line = fh.readline()
+                if not line:
+                    return None  # still being written: ask again next time
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                epoch = _epoch(entry.get("timestamp")) if isinstance(entry, dict) else None
+                if epoch is not None:
+                    _started_cache[path] = (inode, epoch)
+                    return epoch
+    except OSError as exc:
+        logger.debug("fleet state: cannot read the head of %s: %s", path, exc)
+    return None
+
+
+def attended_seconds(row: Dict) -> Optional[float]:
+    """Seconds since a person was last known to be at this session, from a listing row.
+
+    Their last input; when the transcript holds none, the session's own age. A `/clear`
+    starts a new transcript with nobody in it yet, so "no input here" is not "unattended
+    for ever": the session's age is the longest silence that was actually observed. For a
+    reader about to close or type into a session, that is the careful answer.
+    """
+    for key in ("last_human_input_seconds", "session_age_seconds"):
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
 def prune_human_cache(live_paths) -> None:
-    """Forget transcripts no longer listed, so the cache is bounded by the fleet."""
+    """Forget transcripts no longer listed, so the caches are bounded by the fleet."""
     keep = set(p for p in live_paths if p)
+    for path in [p for p in list(_started_cache) if p not in keep]:
+        _started_cache.pop(path, None)
     with _human_cache_lock:
         for path in [p for p in _human_cache if p not in keep]:
             del _human_cache[path]
@@ -1242,6 +1351,9 @@ def read_state(
         record sitting right there could have answered. One funnel, so a path
         added later cannot forget.
         """
+        started = _session_started_epoch(session_log) if session_log else None
+        if started is not None:
+            state.session_age = max(0.0, reference - started)
         return _compose_attention(state, record, reference)
 
     if session_log is None:
@@ -1294,6 +1406,7 @@ def read_state(
         )
 
     if not outstanding:
+        declared = _last_declaration(lines)
         return measured(
             _apply_declared_wait(
                 AgentState(
@@ -1304,7 +1417,8 @@ def read_state(
                     excerpt_from=excerpt_from,
                     # Only a finished turn can hand over — a running one has
                     # not reached its last line yet.
-                    handover=_last_handover(lines),
+                    handover=declared[0] if declared else None,
+                    handover_text=declared[1] if declared else None,
                 ),
                 record,
             )

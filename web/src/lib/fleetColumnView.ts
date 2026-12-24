@@ -28,7 +28,8 @@
 import { ageKey, freshestSeconds } from './fleetAge'
 import type { FleetProject } from './fleetTypes'
 
-export type ColumnMode = 'arrangement' | 'live'
+/** `work` is not a list of projects at all: `FleetWork.tsx` draws it from its own answer. */
+export type ColumnMode = 'arrangement' | 'live' | 'work'
 
 /**
  * The order the flat list is read in.

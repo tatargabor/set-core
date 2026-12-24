@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import bus_addressed, mandate, mandate_delivery
+from . import bus_addressed, mandate, mandate_delivery, requester as requester_mod
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +134,39 @@ def _sac_bin() -> Optional[str]:
         return found
     fallback = os.path.expanduser("~/.local/bin/sac")
     return fallback if os.access(fallback, os.X_OK) else None
+
+
+def _live_listing() -> Dict[str, Any]:
+    """The fleet's own listing, or {} — an unreachable dashboard narrows the lookup only."""
+    try:
+        with urllib.request.urlopen(f"{_api_base()}/api/fleet/agents", timeout=30) as resp:
+            answer = json.loads(resp.read().decode("utf-8"))
+        return answer if isinstance(answer, dict) else {}
+    except (OSError, ValueError) as exc:
+        logger.info("set-fleet-mandate done: the fleet listing was not read (%s)",
+                    type(exc).__name__)
+        return {}
+
+
+def _requester_seat(requester: str, records: Dict[str, Dict[str, Any]],
+                    since: Optional[float] = None) -> str:
+    """The bus seat of the recorded requester, or the name unchanged when none is known.
+
+    B-402: `set-fleet-start` records the starter's fleet LABEL, and the bus delivers to a
+    seat. Sent to the bare label, the done line went out without a room and was refused, so
+    an agent that had finished could not end itself. A requester that is not running keeps
+    its seat in the registry: the line then waits in the room, which is a delivery.
+    """
+    if "#" in requester:
+        return requester
+    directory = requester_mod.Directory(requester_mod.live_from_listing(_live_listing()),
+                                        records, requester_mod.recorded_sessions())
+    for session_id in directory.sessions_of(requester, since):
+        seats = bus_addressed.seats_of_sessions([session_id])
+        if seats:
+            logger.info("set-fleet-mandate done: requester label resolved to a seat")
+            return seats[0]
+    return requester
 
 
 def _pair_room(sac: str, requester: str) -> Optional[str]:
@@ -475,7 +508,7 @@ def _open_work_mandate(store: "mandate.MandateStore"):
               "through the fleet", file=sys.stderr)
         return 2
 
-    return record, mandate_id, requester, label
+    return record, mandate_id, _requester_seat(requester, store.all(), record.get("declared_at")), label
 
 
 def _partial(store: "mandate.MandateStore", mandate_id: str, requester: str, label: str,

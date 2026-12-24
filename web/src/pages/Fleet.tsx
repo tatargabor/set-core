@@ -1791,6 +1791,9 @@ function StartAgent({ project, onStarted }: { project: FleetProject; onStarted: 
   // The goal the agent is started with. Empty is allowed for a person's start —
   // the form says so — and a scope without a goal is refused before the click.
   const [mandate, setMandate] = useState<MandateDraft>(EMPTY_DRAFT)
+  // What the work view shows for it, and the work it is listed under. Both optional here.
+  const [title, setTitle] = useState('')
+  const [work, setWork] = useState('')
   // `null` here means COULD NOT ASK, never "no providers declared" — the same
   // distinction the locations above draw, and for the same reason.
   const [catalogue, setCatalogue] = useState<ProviderCatalogue | null>(null)
@@ -1962,6 +1965,8 @@ function StartAgent({ project, onStarted }: { project: FleetProject; onStarted: 
                 ...(provider ? { provider } : {}),
                 ...(model ? { model } : {}),
                 ...(goal.kind === 'mandate' ? { mandate: goal.mandate } : {}),
+                ...(title.trim() ? { title: title.trim() } : {}),
+                ...(work.trim() ? { work: work.trim() } : {}),
               }),
             })
               .then(async r => {
@@ -1988,6 +1993,19 @@ function StartAgent({ project, onStarted }: { project: FleetProject; onStarted: 
             placeholder="agent name"
             className="bg-surface-panel border border-surface-line rounded px-1.5 py-0.5 text-xs text-fg-strong w-full"
           />
+          {([['title', title, setTitle, 80, 'title: what it does, in a few words'],
+             ['part of', work, setWork, 100, 'part of: a work it belongs to']] as const).map(([name, value, set, max, hint]) => (
+            <input
+              key={name}
+              value={value}
+              onChange={e => set(e.target.value)}
+              maxLength={max}
+              aria-label={name}
+              placeholder={hint}
+              title="Shown in the work view. It can be changed there later."
+              className="bg-surface-panel border border-surface-line rounded px-1.5 py-0.5 text-xs text-fg-strong w-full"
+            />
+          ))}
           {/* The goal: recorded with the start, and what the agent is told at
               every session start. The scope fields float from here. */}
           <MandateFieldset draft={mandate} onChange={setMandate} />
@@ -4077,7 +4095,7 @@ export default function Fleet() {
             carries the count of agents with no mandate and of requests that
             are waiting or failed; the map it opens floats over the screen and
             moves nothing on it. */}
-        <FleetMap />
+        <FleetMap onOpenAgent={focusAgentFromTree} />
 
         {/* The account quota, pushed right on the header's own line. Bars only at
             rest — asked for by the user on the built screen, and the same

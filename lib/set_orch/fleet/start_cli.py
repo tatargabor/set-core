@@ -147,6 +147,10 @@ def start_body(
         body["provider"] = provider
     if model:
         body["model"] = model
+    for name in ("title", "work"):
+        value = (getattr(args, name, None) or "").strip()
+        if value:
+            body[name] = value
 
     goal = (args.goal or "").strip()
     paths = [p for p in (args.path or []) if p and p.strip()]
@@ -173,6 +177,10 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("label", help="unique label for the new fleet agent (e.g. myproj-worker)")
     parser.add_argument("--goal", help="what the new agent is for (required when started by another agent)")
+    parser.add_argument("--title", help="what it does, in a few words, for the fleet's work view "
+                                        "(required when started by another agent)")
+    parser.add_argument("--work", help="the work it is part of; left out, it is shown with the agent "
+                                       "that starts it")
     parser.add_argument("--cwd", help="project root or worktree directory (default: current git checkout root)")
     parser.add_argument(
         "--provider",
@@ -202,6 +210,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             "refused: starting a peer agent requires --goal \"<what it is for>\" "
             "(or pass --bare to open an empty terminal for the operator)",
+            file=sys.stderr,
+        )
+        return 2
+    if body.get("requested_by") and not body.get("title"):
+        print(
+            "refused: starting a peer agent requires --title \"<what it does, in a few words>\", "
+            "e.g. --title \"Backup and restore\". The operator reads it in the fleet's work view; "
+            "the goal stays the full instruction.",
             file=sys.stderr,
         )
         return 2

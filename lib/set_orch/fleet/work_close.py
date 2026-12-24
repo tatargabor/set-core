@@ -70,6 +70,16 @@ def is_work_agent(row: Dict[str, Any]) -> bool:
     )
 
 
+def typed_after_brief(row: Dict[str, Any], now: float) -> Optional[float]:
+    """When a person typed into this agent after its brief, or None."""
+    declared_at = _number((row.get("mandate") or {}).get("declared_at"))
+    human_age = _number(row.get("last_human_input_seconds"))
+    if declared_at is None or human_age is None:
+        return None
+    at = now - human_age
+    return at if at > declared_at + BRIEF_GRACE_SECONDS else None
+
+
 def decision(row: Dict[str, Any], *, bound: float, now: Optional[float] = None) -> Tuple[str, str]:
     """(STOP|KEEP, why) for one listing row. Only a work agent can be stopped here."""
     if not is_work_agent(row):
@@ -79,12 +89,16 @@ def decision(row: Dict[str, Any], *, bound: float, now: Optional[float] = None) 
     declared_at = _number(held.get("declared_at"))
     if declared_at is None:
         return KEEP, "start-unmeasured"
-    human_age = _number(row.get("last_human_input_seconds"))
-    if human_age is not None and (now - human_age) > declared_at + BRIEF_GRACE_SECONDS:
+    # The record first: a `/clear` leaves behind the transcript that showed the person.
+    if _number(held.get("operator_at")) is not None or typed_after_brief(row, now) is not None:
         # The operator typed into it after the brief: it is their window now.
         return KEEP, "operator-took-over"
-    if row.get("tool") or row.get("runtime_status") == "busy":
+    if row.get("tool") or row.get("runtime_status") == "busy" or row.get("background_running"):
         return KEEP, "busy"
+    # It said what it waits for, so it is not forgotten. The work view shows the wait, and says
+    # when it is over.
+    if row.get("handover") == "waiting_on":
+        return KEEP, "declared-waiting"
     # Only a QUIET agent can be forgotten. `asking` has a question in front of a
     # person (an AskUserQuestion nobody answered is not idleness), `working` and
     # `waiting` are mid-something, and `unknown` is unmeasured.

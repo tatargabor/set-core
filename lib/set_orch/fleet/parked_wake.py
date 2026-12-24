@@ -43,6 +43,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .. import local_config
 from .channels import resolve_store_root
+from .state import attended_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +142,7 @@ def decide(row: Dict[str, Any], latest: Optional[Tuple[float, str]], last: Optio
         return "movement-unmeasured"
     if moved < PARK_SECONDS:
         return "not-parked-long"
-    human = _number(row.get("last_human_input_seconds"))
+    human = attended_seconds(row)
     if human is not None and human < OPERATOR_PRESENT_SECONDS:
         return "operator-present"
     if latest is None:

@@ -49,6 +49,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .. import local_config
 from . import engagement as engagement_mod
 from .desk import DeskRefused, takeover_may_start
+from .state import attended_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -399,9 +400,12 @@ def wake_decision(record: Dict[str, Any], rows: List[Dict[str, Any]], *, now: fl
         return "moved", row
     if row.get("runtime_status") not in _IDLE_STATUSES or row.get("state") not in ("quiet",):
         return "busy", row
-    human = _number(row.get("last_human_input_seconds"))
+    human = attended_seconds(row)
     if human is not None and human < OPERATOR_PRESENT_SECONDS:
-        return "operator-present", row
+        # Only a person's own input settles it. A session this young with nobody in it yet
+        # is tried again, or the wake would be lost to a `/clear` that just ran.
+        typed = _number(row.get("last_human_input_seconds")) is not None
+        return ("operator-present" if typed else "busy"), row
     if off_here(row.get("terminal_label")):
         return "off-here", row
     return "woken", row
@@ -485,7 +489,7 @@ def rewake_decision(record: Dict[str, Any], rows: List[Dict[str, Any]], *, now: 
     moved = _number(row.get("last_movement_seconds"))
     if moved is None or moved < REWAKE_PARKED_SECONDS:
         return None, row
-    human = _number(row.get("last_human_input_seconds"))
+    human = attended_seconds(row)
     if human is not None and human < OPERATOR_PRESENT_SECONDS:
         return None, row
     if off_here(row.get("terminal_label")):

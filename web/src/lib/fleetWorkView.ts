@@ -1,0 +1,131 @@
+/**
+ * The work view's payload and the few decisions the screen makes about it.
+ *
+ * `GET /api/fleet/work` decides what is true — the group, the nesting, the state and the line
+ * (`lib/set_orch/fleet/work_view.py`). This file decides only what is folded, what is filtered,
+ * and the words for a state, so the column and the connections drawing say the same thing.
+ */
+
+export type WorkState = 'need' | 'work' | 'over' | 'wait' | 'quiet' | 'done'
+
+export interface WorkStarter { ref: string; state: 'live' | 'ended' | 'unresolved'; pid: number | null; label: string | null }
+
+export interface WorkAgent {
+  pid: number
+  label: string | null
+  name: string
+  project: string
+  session_id: string | null
+  title: string
+  title_source: 'card' | 'runtime' | 'goal' | 'label'
+  work: string | null
+  goal: string | null
+  done_when: string | null
+  desk: boolean
+  state: WorkState
+  line: string
+  started_by: WorkStarter | null
+  context_tokens: number | null
+  last_movement_seconds: number | null
+  background_running: boolean
+  depth: number
+  parent_pid: number | null
+}
+
+export interface ClosedAgent {
+  id: string
+  label: string
+  project: string
+  title: string
+  at: number
+  reason: string | null
+  resumable: boolean
+  resume_problem: string | null
+  requested_by: string | null
+  desk: boolean
+  times: number
+}
+
+export interface WorkGroup { kind: 'work' | 'project'; name: string; agents: WorkAgent[]; closed: ClosedAgent[] }
+
+export interface WorkPayload {
+  groups: WorkGroup[]
+  counts: Record<WorkState, number>
+  agents: number
+  closed_count: number
+  closed_hours: number
+  sources: { cards: boolean; mandates: boolean; closes: boolean }
+  generated_at: number
+}
+
+/** The order of the tally, and the one word plus colour each state has everywhere. */
+export const WORK_STATES: { key: WorkState; word: string; text: string; mark: string }[] = [
+  { key: 'need', word: 'needs you', text: 'text-amber-400', mark: 'rounded-full bg-amber-400' },
+  { key: 'work', word: 'working', text: 'text-sky-400', mark: 'rounded-full bg-sky-400' },
+  { key: 'over', word: 'wait is over', text: 'text-orange-400', mark: 'rounded-full border-2 border-orange-400' },
+  { key: 'wait', word: 'waiting', text: 'text-violet-300', mark: 'rounded-full border-2 border-violet-300' },
+  { key: 'quiet', word: 'quiet', text: 'text-fg-muted', mark: 'rounded-full border border-fg-faint' },
+  { key: 'done', word: 'finished', text: 'text-green-400', mark: 'rounded-[2px] bg-green-400' },
+]
+
+export const stateOf = (key: WorkState) => WORK_STATES.find(s => s.key === key) ?? WORK_STATES[4]
+
+/** Why it closed, in words a reader who did not build this understands. */
+export function closedWhy(c: Pick<ClosedAgent, 'reason' | 'times'>): string {
+  const why = {
+    stopped: 'closed by hand', 'agent-done': 'finished by itself', 'desk-quiet': 'nothing left to answer',
+    gone: 'its process ended', ended: 'its process ended', 'idle-close': 'closed after days of silence',
+    'work-idle': 'closed when forgotten', replaced: 'replaced by a new one',
+  }[c.reason ?? ''] ?? c.reason ?? 'closed'
+  return c.times > 1 ? `${why}, ${c.times} times` : why
+}
+
+/** Who started it, when that is worth a word: not when the row already sits under its starter. */
+export function starterNote(a: Pick<WorkAgent, 'started_by' | 'parent_pid' | 'desk'>): string | null {
+  const s = a.started_by
+  if (!s || a.parent_pid !== null) return null
+  if (a.desk) return `last woken by ${s.label ?? s.ref}`
+  if (s.state === 'live') return `started by ${s.label ?? s.ref}`
+  return s.state === 'ended' ? `started by ${s.label ?? s.ref}, which has ended` : `started by ${s.ref}`
+}
+
+const hit = (q: string, ...words: (string | null)[]) => words.some(w => (w ?? '').toLowerCase().includes(q))
+
+/** The groups a name filter leaves. A match on the group's own name keeps all of it. */
+export function filterGroups(groups: readonly WorkGroup[], query: string): WorkGroup[] {
+  const q = query.trim().toLowerCase()
+  if (!q) return [...groups]
+  return groups.map(g => (hit(q, g.name) ? g : {
+    ...g,
+    agents: g.agents.filter(a => hit(q, a.title, a.label, a.project)),
+    closed: g.closed.filter(c => hit(q, c.title, c.label, c.project)),
+  })).filter(g => g.agents.length > 0 || g.closed.length > 0)
+}
+
+export const agentsIn = (groups: readonly WorkGroup[], state: WorkState): WorkAgent[] =>
+  groups.flatMap(g => g.agents.filter(a => a.state === state))
+
+export interface TreeNode { agent: WorkAgent; children: TreeNode[] }
+export interface Tree { ghost: string | null; nodes: TreeNode[] }
+
+/**
+ * One group as trees from left to right. Agents whose starter has ended hang under that
+ * starter's name, so the drawing shows who sent them even though nobody is there any more.
+ */
+export function treesOf(group: WorkGroup): Tree[] {
+  const nodes = new Map(group.agents.map(a => [a.pid, { agent: a, children: [] as TreeNode[] }]))
+  const trees: Tree[] = []
+  const ghosts = new Map<string, Tree>()
+  for (const node of nodes.values()) {
+    const parent = node.agent.parent_pid !== null ? nodes.get(node.agent.parent_pid) : undefined
+    if (parent) { parent.children.push(node); continue }
+    const s = node.agent.started_by
+    if (s && s.state === 'ended' && !node.agent.desk) {
+      const name = s.label ?? s.ref
+      const tree = ghosts.get(name) ?? { ghost: name, nodes: [] }
+      if (!ghosts.has(name)) { ghosts.set(name, tree); trees.push(tree) }
+      tree.nodes.push(node)
+    } else trees.push({ ghost: null, nodes: [node] })
+  }
+  return trees
+}

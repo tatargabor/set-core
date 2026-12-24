@@ -110,6 +110,22 @@ def test_start_cli_refuses_peer_start_without_goal(tmp_path: Path, monkeypatch, 
     assert "--goal" in capsys.readouterr().err
 
 
+def test_start_cli_refuses_peer_start_without_title(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setenv("SET_FLEET_LABEL", "proj-main")
+    monkeypatch.setattr(start_cli.urllib.request, "urlopen", lambda *a, **k: pytest.fail("nothing may be sent"))
+    assert start_cli.main(["proj-worker", "--goal", "Do work", "--cwd", str(tmp_path)]) == 2
+    assert "--title" in capsys.readouterr().err
+
+
+def test_title_and_work_travel_with_the_start(tmp_path: Path):
+    args = start_cli._parse_args(["w", "--goal", "g", "--title", " Backup ", "--work", "R53", "--cwd", str(tmp_path)])
+    body = start_cli.start_body(args, environ={"SET_FLEET_LABEL": "proj-main"})
+    assert (body["title"], body["work"]) == ("Backup", "R53")
+    StartAgentBody.model_validate(body)
+    bare = start_cli._parse_args(["w", "--bare", "--cwd", str(tmp_path)])
+    assert "title" not in start_cli.start_body(bare, environ={})
+
+
 def test_start_cli_posts_and_prints_summary(tmp_path: Path, monkeypatch, capsys):
     monkeypatch.setenv("ANTIGRAVITY_AGENT", "1")
     monkeypatch.setenv("SET_FLEET_LABEL", "proj-main")
@@ -136,7 +152,7 @@ def test_start_cli_posts_and_prints_summary(tmp_path: Path, monkeypatch, capsys)
         return _Resp()
 
     monkeypatch.setattr(start_cli.urllib.request, "urlopen", fake_urlopen)
-    rc = start_cli.main(["proj-worker", "--goal", "Do work", "--cwd", str(tmp_path)])
+    rc = start_cli.main(["proj-worker", "--goal", "Do work", "--title", "Work", "--cwd", str(tmp_path)])
     assert rc == 0
     assert captured["url"].endswith("/api/fleet/agents")
     assert captured["body"]["provider"] == "agy"

@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .. import local_config
+from .state import attended_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +75,8 @@ def classify(agent: Dict[str, Any], threshold_s: float) -> str:
     """One agent's verdict. Order matters: the reasons to KEEP are checked before the one to close."""
     if agent.get("kind") != "interactive":
         return NOT_INTERACTIVE
-    idle = agent.get("last_human_input_seconds")
-    if not isinstance(idle, (int, float)) or isinstance(idle, bool):
+    idle = attended_seconds(agent)
+    if idle is None:
         return KEEP_UNMEASURED
     if idle <= threshold_s:
         return KEEP_RECENT
@@ -116,7 +117,7 @@ def log_path() -> Path:
 
 
 def _record(agent: Dict[str, Any], now: float) -> Dict[str, Any]:
-    idle = agent.get("last_human_input_seconds")
+    idle = attended_seconds(agent)
     return {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
         "label": agent.get("terminal_label"),
@@ -237,10 +238,10 @@ def upcoming(agents: List[Dict[str, Any]], threshold_s: float, until_next_s: Opt
     ahead = max(0.0, until_next_s or 0.0)
     out: List[Dict[str, Any]] = []
     for a in agents:
-        idle = a.get("last_human_input_seconds")
+        idle = attended_seconds(a)
         if a.get("kind") != "interactive" or not a.get("terminal_label") or _viewer_only(a):
             continue
-        if not isinstance(idle, (int, float)) or isinstance(idle, bool):
+        if idle is None:
             continue
         if idle + ahead <= threshold_s:
             continue

@@ -54,6 +54,9 @@ from ..fleet import scopes as fleet_scopes
 from ..fleet import tmux_view as fleet_tmux_view
 from ..fleet import close_record
 from ..fleet import mandate as fleet_mandate
+from ..fleet import cards as fleet_cards
+from ..fleet import requester as fleet_requester
+from ..fleet import work_close
 from ..fleet import desk as fleet_desk
 from ..fleet import engagement as fleet_engagement
 from ..fleet import instruct as fleet_instruct
@@ -236,13 +239,20 @@ def _settle_mandates(grouped: List[Dict[str, Any]],
     if mandates is None:
         return
     alive: Dict[str, Optional[str]] = {}
+    taken: Dict[str, float] = {}
+    now = time.time()
     for group in grouped:
         for row in group.get("agents") or []:
             held = row.get("mandate")
             if held:
                 alive[held["id"]] = row.get("session_id")
+                typed_at = work_close.typed_after_brief(row, now)
+                if typed_at is not None and not mandates[held["id"]].get("operator_at"):
+                    taken[held["id"]] = typed_at
     try:
         store = fleet_mandate.MandateStore()
+        for mandate_id, typed_at in taken.items():
+            store.mark_operator(mandate_id, typed_at)
         for mandate_id, session_id in alive.items():
             if session_id and session_id not in mandates[mandate_id]["session_ids"]:
                 store.observe_session(mandate_id, session_id)
@@ -562,10 +572,14 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
         # go*. `null` means the bounded tail held no human entry — NOT "never",
         # and the surface must not render it as neglect.
         "last_human_input_seconds": state.last_human_input_age,
+        # How long this transcript has existed: what a reader falls back on when it holds
+        # no person at all, which is every session just after a `/clear`.
+        "session_age_seconds": getattr(state, "session_age", None),
         # The hand-over the agent declared at the end of its finished turn —
         # `need_input` (which also raised `attention` to `prompt`), `all_done`,
         # or null. The class only; the line stays session content.
         "handover": state.handover,
+        "handover_text": getattr(state, "handover_text", None),
         # The last thing said in this session — task 7.3, so the tile answers
         # "what is going on" without being opened.
         #
@@ -589,6 +603,10 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
         # must stop before resuming, and that ordering is load-bearing —
         # resuming first reproduces the design §6.1 silent fork.
         "scope": scope,
+        # The scope unit, held or orphaned. Named after the label the agent was STARTED
+        # under, so it is what still identifies it after a rename (`requester.py`).
+        "unit": held.get("unit") or scope,
+        "process_started_at": fleet_requester.process_started_at(agent.pid),
         # ⚠ What the framework may CLAIM about survival, carried in the
         # payload rather than left to the surface to remember. The transient
         # scope protects against a **cgroup kill** — a restart of the web
@@ -764,6 +782,53 @@ def _descendants_payload(agent, seats, index) -> Dict[str, Any]:
         "reason": "counted from RECORDED starts that are still running; a child "
                   "that has already exited is not here",
     }
+
+
+def _settle_cards(grouped: List[Dict[str, Any]]) -> None:
+    """Keep each card on its agent: a `/clear` brings a new session, a resume a new unit."""
+    try:
+        fleet_cards.CardStore().observe(
+            (row.get("unit"), row.get("session_id"), row.get("terminal_label"))
+            for group in grouped for row in group.get("agents") or []
+            if row.get("population") == "started-here")
+    except Exception as exc:  # noqa: BLE001 — a listing must not fail on its bookkeeping
+        logger.warning("fleet api: the cards were not updated (%s)", type(exc).__name__)
+
+
+def _attach_lineage(grouped: List[Dict[str, Any]],
+                    mandates: Optional[Dict[str, Dict[str, Any]]]) -> None:
+    """Say which agent each recorded requester IS today, and count downwards by the same join.
+
+    `parent` stays what the start said, word for word. `started_by` is the answer to "and who
+    is that now": live, ended, or unresolved. Joined over the whole listing, because the
+    requester may sit in another project — and after a `/clear` or a rename the recorded name
+    matches no row by itself (B-401, B-403).
+    """
+    rows = [row for group in grouped for row in group.get("agents") or []]
+    directory = fleet_requester.Directory(
+        fleet_requester.live_from_listing({"projects": grouped}), mandates,
+        fleet_requester.recorded_sessions())
+    children: Dict[int, List[int]] = {}
+    for row in rows:
+        parent = row.get("parent") or {}
+        if parent.get("source") != "recorded" or not parent.get("seat"):
+            row["started_by"] = None
+            continue
+        # The mandate says when the request was made; without one, the process does.
+        since = (row.get("mandate") or {}).get("declared_at") or row.get("process_started_at")
+        found = directory.resolve(parent["seat"], since)
+        if found["pid"] == row["pid"]:  # a record cannot make an agent its own requester
+            found = {"state": fleet_requester.UNRESOLVED, "pid": None, "label": None}
+        row["started_by"] = {"ref": parent["seat"], **found}
+        if found["pid"] is not None:
+            children.setdefault(found["pid"], []).append(row["pid"])
+    for row in rows:
+        pids = children.get(row["pid"])
+        if pids:
+            row["descendants"] = {**row["descendants"], "known": True, "live": len(pids),
+                                  "pids": sorted(pids),
+                                  "reason": "counted from RECORDED starts that are still running; "
+                                            "a child that has already exited is not here"}
 
 
 def _declared_payload(session_id, seats) -> Dict[str, Any]:
@@ -1113,6 +1178,8 @@ def fleet_agents(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
             "checkouts": _servable_checkouts(project.root, known),
         })
 
+    _attach_lineage(grouped, mandates)
+    _settle_cards(grouped)
     _settle_mandates(grouped, mandates)
     _settle_unmandated(grouped)
     _attach_desk_forecasts(grouped)
@@ -1314,6 +1381,9 @@ class StartAgentBody(BaseModel):
     #: record still said the provider's name — a false value about who pays.
     provider: Optional[str] = None
     model: Optional[str] = None
+    #: A few words saying what it does, and the work it is part of (`fleet/cards.py`).
+    title: Optional[str] = None
+    work: Optional[str] = None
     #: Why this agent is being started. Required when `requested_by` names an
     #: agent; a start by the person at the screen may leave it out, and the agent
     #: then has no mandate — recorded as such, never filled with a placeholder.
@@ -1867,6 +1937,13 @@ def fleet_start_agent(body: StartAgentBody) -> Dict[str, Any]:
         agent["label"], cwd, why, agent.get("pid"),
         record["id"] if record else ("none declared" if mandate_id else "no carrier"),
     )
+    if agent.get("unit"):
+        try:
+            fleet_cards.CardStore().begin(unit=agent["unit"], label=agent["label"],
+                                          fields={"title": body.title, "work": body.work})
+        except Exception as exc:  # noqa: BLE001 — the agent IS running
+            logger.warning("fleet api: the card of %s was not written (%s)",
+                           agent["label"], type(exc).__name__)
     agent["mandate"] = fleet_mandate.public(record)
     agent["mandate_absent"] = None if record else {"reason": fleet_mandate.ABSENT_NOT_DECLARED}
     return agent

@@ -96,6 +96,16 @@ def test_the_goal_is_never_sent_to_the_owner(world):
     assert MARKER not in repr(owner.calls[0])
 
 
+def test_a_start_with_a_title_leaves_a_card_on_the_unit(world):
+    from set_orch.fleet import cards
+    owner, root = world[0], world[1]
+    fleet_api.fleet_start_agent(StartAgentBody(label="a", cwd=str(root), title="Backup", work="Release 53"))
+    card = cards.find(cards.CardStore().all(), unit="set-agent-a.scope")
+    assert (card["title"], card["work"]) == ("Backup", "Release 53")
+    # It is the reader's, not the owner's: the title never reaches the process start.
+    assert "title" not in owner.calls[0] and "work" not in owner.calls[0]
+
+
 def test_an_agent_asking_for_a_peer_without_a_goal_is_refused_and_nothing_starts(world):
     owner, root, store = world
     for body_mandate in (None, MandateBody(goal=None), MandateBody(goal="   ")):

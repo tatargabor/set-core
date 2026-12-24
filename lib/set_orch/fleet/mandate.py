@@ -211,6 +211,9 @@ def _normalise(raw: Any) -> Optional[Dict[str, Any]]:
         "ended": ended,
         "takeover": _takeover(raw.get("takeover")),
         "partials": _partials(raw.get("partials")),
+        # When a person first typed into this agent after its brief. Kept here because the
+        # transcript that shows it is left behind by the next `/clear`.
+        "operator_at": raw.get("operator_at") if isinstance(raw.get("operator_at"), (int, float)) else None,
     }
 
 
@@ -221,6 +224,7 @@ def public(record: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return {k: record[k] for k in (
         "id", "kind", "goal", "scope", "done_when", "requested_by", "requester_is_claim",
         "project", "label", "source", "delivered", "declared_at", "ended", "takeover",
+        "operator_at",
     )}
 
 
@@ -358,6 +362,16 @@ class MandateStore:
                 # Label and unit are identity, not the operator's text — safe to log.
                 logger.info("fleet mandate: %s %s: %r -> %r", mandate_id, key, old, record[key])
             return dict(record)
+
+    def mark_operator(self, mandate_id: str, at: float) -> bool:
+        """Remember that a person took this agent over. The first time stands."""
+        with self._mutate() as records:
+            record = records.get(mandate_id)
+            if record is None or record.get("operator_at") is not None:
+                return False
+            record["operator_at"] = float(at)
+        logger.info("fleet mandate: %s was taken over by the operator", mandate_id)
+        return True
 
     def observe_session(self, mandate_id: str, session_id: str) -> bool:
         """Append a session id the agent was seen running. True when it was new."""
