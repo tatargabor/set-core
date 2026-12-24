@@ -562,6 +562,10 @@ def probe_permission_park(ctx: Context, home: Optional[str] = None, *, liveness=
         live.add(sid)
         elapsed = agent.get("tool_elapsed_seconds")
         parked = agent.get("state") == "working" or (agent.get("state") == "asking" and agent.get("waiting_for"))
+        # B-413: a background subagent's prompt opens no call in the lead's own log, so the lead
+        # reads `waiting` with no tool time; the runtime's own stamp dates the wait then.
+        if agent.get("state") == "waiting" and "permission" in str(agent.get("waiting_for") or ""):
+            parked, elapsed = True, agent.get("input_wait_seconds")
         if (agent.get("runtime_status") != "waiting" or not parked
                 or not isinstance(elapsed, (int, float)) or elapsed < bound):
             continue

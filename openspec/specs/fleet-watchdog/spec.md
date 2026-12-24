@@ -178,3 +178,10 @@ delivered MUST be reported as a `warn` finding whose evidence carries no command
 #### Scenario: A question or a running call
 - **WHEN** the outstanding call is a question tool, the runtime status is not `waiting`, or the call is younger than the bound
 - **THEN** the probe sends nothing and records nothing
+
+### Requirement: A prompt with no open call in the lead log is parked too
+The `permission-park` probe SHALL also treat as parked a live fleet agent whose state is `waiting` and whose runtime record says it waits for a permission, from the time of the record stamp, with the same bound and notices.
+
+#### Scenario: A background subagent asks
+- **WHEN** a lead has had no open call and its record has said `permission prompt` for longer than the bound
+- **THEN** one notice is sent as for any parked call

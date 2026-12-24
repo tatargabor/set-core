@@ -1121,3 +1121,18 @@ def test_web_started_at_reads_the_unit_s_active_enter_time(monkeypatch):
     assert abs(P.web_started_at() - (P.time.time() - 120)) < 2
     monkeypatch.setattr(P, "_systemctl", lambda *a: subprocess.CompletedProcess(a, 0, "ActiveEnterTimestampMonotonic=0\n", ""))
     assert P.web_started_at() is None
+
+
+def test_permission_park_sees_a_prompt_with_no_open_call_in_the_main_log():
+    """B-413: a background subagent's prompt leaves the lead's own log quiet."""
+    payload = _parked(state="waiting", waiting_for="permission prompt", tool=None,
+                      tool_elapsed_seconds=None, input_wait_seconds=900)
+    _, sent = _park(payload)
+    assert len(sent["seat"]) == 1 and "15 min" in sent["seat"][0][1]
+
+
+def test_permission_park_leaves_a_quiet_agent_that_waits_for_something_else():
+    payload = _parked(state="waiting", waiting_for="input needed", tool=None,
+                      tool_elapsed_seconds=None, input_wait_seconds=900)
+    out, sent = _park(payload)
+    assert out == [] and sent == {"seat": [], "owner": []}
