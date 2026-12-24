@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 mcp = FastMCP(name="set-core")
 
+#: Lets a client tell the reading tools from the one that sends.
+READ_ONLY = {"readOnlyHint": True}
+
 # Project root - where set-core is installed
 SET_TOOLS_ROOT = Path(__file__).parent.parent
 SCRIPT_DIR = SET_TOOLS_ROOT / "bin"
@@ -163,7 +166,7 @@ def format_duration(started_at: str) -> str:
 # TOOLS - Actions that agents can perform
 # ============================================================================
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def list_worktrees() -> str:
     """List all git worktrees across all projects.
 
@@ -212,7 +215,7 @@ def list_worktrees() -> str:
     return "\n".join(lines) if len(lines) > 2 else "No active worktrees"
 
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def get_ralph_status(change_id: str = None) -> str:
     """Get Ralph loop status for a worktree.
 
@@ -298,7 +301,7 @@ def get_ralph_status(change_id: str = None) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def get_worktree_tasks(worktree_path: str) -> str:
     """Get tasks for a worktree.
 
@@ -326,7 +329,7 @@ def get_worktree_tasks(worktree_path: str) -> str:
     return "No tasks file found in this worktree"
 
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def get_team_status() -> str:
     """Get team member activity from set-control.
 
@@ -355,7 +358,7 @@ def get_team_status() -> str:
     return "Team status not available (GUI not running or no team sync)"
 
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def get_activity(change_id: str = None) -> str:
     """Get agent activity from all local worktrees.
 
@@ -538,7 +541,7 @@ def send_message(recipient: str, message: str) -> str:
         return f"Error sending message: {e}"
 
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def get_inbox(since: str = None) -> str:
     """Get directed messages for the current agent.
 
@@ -633,7 +636,7 @@ def _kb_result(code: int, out: str, err: str, what: str) -> str:
     return f"set-kb {what} failed (exit {code}): {detail}"
 
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def kb_search(
     query: str,
     limit: int = 10,
@@ -677,7 +680,7 @@ def kb_search(
     return _kb_result(code, out, err, "search")
 
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def kb_get(path: str, section: Optional[str] = None, project: Optional[str] = None) -> str:
     """Print a file from this project's knowledge base, or one section of it,
     verbatim. `path` is a hit's repository-relative path, accepted unchanged.
@@ -714,7 +717,7 @@ def _fleet_brief():
     return brief
 
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def fleet_overview() -> str:
     """
     Every registered project with a live agent session or an open wave board: what it works
@@ -723,7 +726,7 @@ def fleet_overview() -> str:
     return _fleet_brief().overview()
 
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def fleet_project(name: str) -> str:
     """
     One project: current wave, items in progress and blocked, what waits for the owner,
@@ -735,7 +738,7 @@ def fleet_project(name: str) -> str:
     return _fleet_brief().project(name)
 
 
-@mcp.tool
+@mcp.tool(annotations=READ_ONLY)
 def fleet_waiting() -> str:
     """
     Everything that waits for the owner over all projects, oldest first.

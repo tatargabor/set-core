@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change mcp-server-documentation. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: MCP server exposes set-core state
 The system SHALL provide an MCP server (`set_mcp_server.py`) that exposes set-core state through the Model Context Protocol.
 
@@ -45,3 +47,9 @@ The system SHALL read state from JSON files rather than executing CLI commands.
 - **THEN** reads from `~/.config/set-core/projects.json`
 - **AND** does NOT call `set-list` command
 
+### Requirement: Reading tools are marked
+Every tool that only reads SHALL carry the MCP annotation `readOnlyHint: true` in `tools/list`, and a tool that sends or changes something SHALL NOT.
+
+#### Scenario: A client lists the tools
+- **WHEN** a client calls `tools/list`
+- **THEN** every tool except `send_message` carries `readOnlyHint: true`
