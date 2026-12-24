@@ -1815,10 +1815,13 @@ def main():
                 "excerpt": mask(val) if val else "",
                 "length": len(val.strip()) if val else 0}
 
+    # Informational, not a fault of this machine's gate (B-404): a release scan
+    # refuses on any gate_note, and every tree with an image has a binary file.
+    info_notes = []
     if binary:
         shown = ", ".join(redact_path(p) for p in sorted(binary)[:5])
         more = f" and {len(binary) - 5} more" if len(binary) > 5 else ""
-        gate_notes.append(f"{len(binary)} binary file(s) searched for credentials only, "
+        info_notes.append(f"{len(binary)} binary file(s) searched for credentials only, "
                           f"their content not checked for names: {shown}{more}")
 
     findings_out = [public_view(f) for f in findings]
@@ -1834,9 +1837,10 @@ def main():
                                                else "all remotes"),
                           "skipped": skip_note,
                           "gate_notes": gate_notes + ([push_note] if push_note else []),
+                          "info_notes": info_notes,
                           "env_marker_sources_missing": env_missing,
                           "mode": mode, "scanned_files": len(files)}, indent=2))
-    elif not args.quiet or findings or skip_note or gate_notes:
+    elif not args.quiet or findings or skip_note or gate_notes or info_notes:
         if push_note:
             print(f"⚠ set-leakscan: {push_note}", file=sys.stderr)
         if skip_note:
@@ -1844,7 +1848,7 @@ def main():
         for note in env_missing:
             print(f"⚠ set-leakscan: env-marker check partially blind — {note}",
                   file=sys.stderr)
-        for note in gate_notes:
+        for note in gate_notes + info_notes:
             print(f"⚠ set-leakscan: {note}", file=sys.stderr)
         if findings:
             mark = "✖" if blocking else "•"

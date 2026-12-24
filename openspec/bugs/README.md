@@ -5860,3 +5860,10 @@ consumer's name, path, or content.
 - **fixed when:** tests drive both commands through the agent hook and it refuses them.
 - also open: a `literal:` allow entry on a line's first match hides a later match of the same category.
 
+
+### B-404 — a binary file in the tree made a strict release scan refuse
+- **reported:** 2026-12-24 by a consumer project's session, over the bus.
+- **measured:** since B-398 `set-leakscan --json` put "N binary file(s) searched for credentials only" into `gate_notes`; the AI+ release kit's `leakscanStrict` refuses on any gate note, so a public release of a tree with an image exited 4.
+- **fail direction:** fail-closed.
+- **state:** fixed 2026-12-24: the line is in the new `info_notes` field and still printed on stderr.
+- **fixed when:** `test_a_binary_file_is_named_in_the_report` passes (it fails on the old scanner) and the reporter's release scan of the same tree exits 0.

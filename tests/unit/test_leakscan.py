@@ -1817,7 +1817,10 @@ class TestUnusualContentIsNotCleanByDefault:
         git("add", "i.bin", cwd=identity_repo)
         r = _staged(identity_repo)
         assert r.returncode == 0, r.stdout + r.stderr
-        assert any("i.bin" in n for n in json.loads(r.stdout)["gate_notes"])
+        report = json.loads(r.stdout)
+        assert any("i.bin" in n for n in report["info_notes"])
+        # a release scan refuses on any gate_note: an image is not a gate fault
+        assert report["gate_notes"] == []
 
     def test_a_symlink_target_is_scanned(self, identity_repo):
         target = f"/home/{getpass.getuser()}/nowhere/file"
