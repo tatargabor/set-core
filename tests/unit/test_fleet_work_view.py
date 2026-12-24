@@ -110,6 +110,17 @@ def test_the_lines_say_what_a_label_cannot():
                      "c": "a background command is running"}
 
 
+def test_a_command_cut_off_by_the_close_is_not_running_after_a_resume():
+    import time
+    def node(**over):
+        return arrange(row(1, "a", state="working", attention="working", tool_elapsed_seconds=500.0,
+                           process_started_at=time.time() - 60, **over))["groups"][0]["agents"][0]
+    assert node(runtime_status="idle")["state"] == "quiet" and "cut off" in node(runtime_status="idle")["line"]
+    assert node(runtime_status="busy")["state"] == "work"      # it has begun a new turn
+    assert arrange(row(1, "a", state="working", tool_elapsed_seconds=30.0, runtime_status="idle",
+                       process_started_at=time.time() - 60))["counts"]["work"] == 1
+
+
 def _log(tmp_path, text):
     path = tmp_path / "s.jsonl"
     path.write_text(json.dumps({"type": "assistant", "timestamp": "2026-12-24T08:00:00Z", "message": {

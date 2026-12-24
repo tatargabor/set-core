@@ -140,9 +140,24 @@ def title_of(card: Optional[Mapping[str, Any]], runtime: Any, goal: Any, label: 
     return str(label or "no name"), "label"
 
 
+def cut_off(row: Mapping[str, Any], now: Optional[float] = None) -> bool:
+    """True when the open command is older than the process: it died with an earlier one.
+
+    A resumed session's log still ends on the call its last process was making, and the log
+    alone reads as "a command is running" — for ever, because nothing will answer it.
+    """
+    started, elapsed = row.get("process_started_at"), row.get("tool_elapsed_seconds")
+    if not isinstance(started, (int, float)) or not isinstance(elapsed, (int, float)):
+        return False
+    age = (time.time() if now is None else now) - started
+    return elapsed > age and row.get("runtime_status") != "busy"
+
+
 def state_of(row: Mapping[str, Any]) -> str:
     """The state before a wait is checked. The order is the rule: see the module docstring."""
     handover = row.get("handover")
+    if row.get("state") in ("asking", "working") and cut_off(row):
+        return QUIET
     if row.get("state") == "asking" or row.get("attention") == "prompt" or handover == "need_input":
         return NEED
     if row.get("state") == "working" or row.get("attention") == "working":
@@ -170,6 +185,8 @@ def line_of(row: Mapping[str, Any], state: str) -> str:
         return ""
     if state in (DONE, WAIT):
         return said
+    if cut_off(row):
+        return "brought back; the command it was running when it closed was cut off"
     if row.get("background_running"):
         return ("it says it has finished, and a background command of it is still running"
                 if row.get("handover") == "all_done" else "a background command is running")
