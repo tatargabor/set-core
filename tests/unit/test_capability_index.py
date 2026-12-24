@@ -36,7 +36,7 @@ def table_rows(reference_text: str) -> list[tuple[str, str]]:
     for line in reference_text.splitlines():
         if not line.startswith("|"):
             continue
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]  # not at `\\|`
         if len(cells) < 3 or cells[0] == "Goal" or set(cells[0]) <= {"-"}:
             continue
         rows.append((cells[0], cells[1]))
