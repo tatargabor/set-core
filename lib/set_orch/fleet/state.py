@@ -368,6 +368,9 @@ class AgentState:
     state: str = UNKNOWN
     #: Seconds since the session log last changed, or None when unmeasurable.
     last_movement_age: Optional[float] = None
+    #: Seconds since any subagent of this session last wrote its own transcript, or None when
+    #: there is none. A parent waiting on a background subagent writes nothing itself.
+    subagent_movement_age: Optional[float] = None
     #: The tool whose call is outstanding, when the state is `working` or
     #: `blocked`. For `blocked` it is the QUESTION tool, not the oldest call —
     #: which one is outstanding is the reason for the state, so naming a
@@ -1362,6 +1365,29 @@ def _compose_attention(
     )
 
 
+def _subagent_movement_age(session_log: str, reference: float) -> Optional[float]:
+    """Age of the newest write in `<session>/subagents/`, beside the session's own log."""
+    folder = os.path.join(os.path.splitext(session_log)[0], "subagents")
+    newest = None
+    failed: List[OSError] = []
+    # Recursive: a workflow's agents write under `subagents/workflows/<run>/`.
+    for base, _dirs, names in os.walk(folder, onerror=failed.append):
+        for name in names:
+            if not name.endswith(".jsonl"):
+                continue
+            try:
+                stamp = os.path.getmtime(os.path.join(base, name))
+            except OSError as exc:
+                failed.append(exc)
+                continue
+            newest = stamp if newest is None else max(newest, stamp)
+    unreadable = [exc for exc in failed if not isinstance(exc, FileNotFoundError)]
+    if unreadable:
+        logger.warning("fleet state: subagent logs could not be read (%s)", type(unreadable[0]).__name__)
+        return 0.0  # unmeasured counts as just moved: the sweep keeps what it cannot see
+    return None if newest is None else max(0.0, reference - newest)
+
+
 def _apply_declared_wait(state: AgentState, record: Optional[Dict]) -> AgentState:
     """Add *waiting for a person* to a quiet state, from the runtime's record.
 
@@ -1473,6 +1499,7 @@ def read_state(
             AgentState(state=UNKNOWN, reason="the session log could not be stat'ed")
         )
 
+    subagent_age = _subagent_movement_age(session_log, reference)
     lines = _tail(session_log)
     if lines is None:
         return measured(
@@ -1517,6 +1544,7 @@ def read_state(
                 AgentState(
                     state=QUIET,
                     last_movement_age=movement,
+                    subagent_movement_age=subagent_age,
                     last_human_input_age=human_age,
                     excerpt=excerpt,
                     excerpt_from=excerpt_from,

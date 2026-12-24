@@ -546,3 +546,13 @@ def test_a_replayed_request_is_not_the_excerpt():
         json.dumps(_blob("t1", text="an old sentence copied into the request")),
     ]
     assert _last_text(lines) == ("the real last word", "agent")
+
+
+def test_a_subagent_s_own_log_is_measured_beside_the_parent_s(tmp_path):
+    """B-394: a parent waiting on a background subagent writes nothing itself."""
+    log = _log(tmp_path, [_assistant("t1", "Bash", "2026-01-01T00:00:00Z"), _result("t1", "2026-01-01T00:00:01Z")])
+    assert read_state(log).subagent_movement_age is None
+    folder = Path(log).with_suffix("") / "subagents" / "workflows" / "wf_1"
+    folder.mkdir(parents=True)
+    (folder / "agent-a1.jsonl").write_text("{}\n")
+    assert read_state(log).subagent_movement_age < 60

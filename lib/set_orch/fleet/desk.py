@@ -495,6 +495,11 @@ KEEP = "keep"
 STOP = "stop"
 
 
+#: A subagent that wrote within this many seconds is taken as running. The longest a single
+#: foreground command may take is 600 s, during which its transcript does not grow.
+SUBAGENT_RUNNING_SECONDS = 660.0
+
+
 def _keep_reason(row: Dict[str, Any], live_engagements: Optional[int],
                  asking: Optional[int] = 0) -> Optional[str]:
     """Why the desk is kept on every condition EXCEPT the elapsed quiet time; None when none.
@@ -504,6 +509,10 @@ def _keep_reason(row: Dict[str, Any], live_engagements: Optional[int],
     itself asked of another project: a desk waiting on an answer is quiet, not finished
     (measured 2026-11-24: one was swept while its own request was open, so the answer had
     nobody to come back to).
+
+    A desk with work of its own still going is not finished either (B-394, 2026-12-24: one was
+    stopped 349 s after its turn ended on `WAITING ON:`, and the two test shards it had in the
+    background died with it).
     """
     if live_engagements is None or asking is None:
         return "engagements-unmeasured"
@@ -516,6 +525,13 @@ def _keep_reason(row: Dict[str, Any], live_engagements: Optional[int],
         return "state-unmeasured"
     if state != "quiet":
         return f"state-{state}"
+    if row.get("background_running"):
+        return "background-running"
+    if row.get("handover") == "waiting_on":
+        return "declared-waiting"
+    subagent = row.get("subagent_movement_seconds")
+    if isinstance(subagent, (int, float)) and subagent <= SUBAGENT_RUNNING_SECONDS:
+        return "subagent-running"
     moved = row.get("last_movement_seconds")
     if not isinstance(moved, (int, float)) or isinstance(moved, bool):
         return "movement-unmeasured"

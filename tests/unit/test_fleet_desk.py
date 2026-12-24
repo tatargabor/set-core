@@ -534,6 +534,27 @@ def test_anything_unmeasured_keeps_the_desk(row, engagements, why):
     assert desk_mod.sweep_decision(row, live_engagements=engagements, quiet_after=1800) == ("keep", why)
 
 
+@pytest.mark.parametrize("extra,why", [
+    ({"background_running": True}, "background-running"),
+    ({"handover": "waiting_on"}, "declared-waiting"),
+    ({"subagent_movement_seconds": 400.0}, "subagent-running"),
+])
+def test_a_quiet_desk_with_work_of_its_own_is_kept_and_counts_down_nothing(extra, why):
+    """B-394: stopping it kills the background work with it."""
+    row = {**QUIET, **extra}
+    assert desk_mod.sweep_decision(row, live_engagements=0, quiet_after=300) == ("keep", why)
+    assert desk_mod.close_forecast(row, live_engagements=0, quiet_after=300) is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"background_running": False, "handover": "all_done"},
+    {"subagent_movement_seconds": 3000.0},
+    {"subagent_movement_seconds": None},
+])
+def test_a_finished_desk_is_still_stopped(extra):
+    assert desk_mod.sweep_decision({**QUIET, **extra}, live_engagements=0, quiet_after=300)[0] == "stop"
+
+
 @pytest.mark.parametrize("row", [
     {"state": "working", "last_movement_seconds": 4000},
     {"state": "asking", "last_movement_seconds": 4000},

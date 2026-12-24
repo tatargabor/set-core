@@ -578,6 +578,7 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
         # prompt is free either way, so a person is still needed — see the
         # correction on `ATTENTION_BACKGROUND`.
         "background_running": state.background_running,
+        "subagent_movement_seconds": state.subagent_movement_age,
         # When a PERSON last wrote into this session, in seconds.
         #
         # A different question from how long the agent has been waiting, and the
@@ -2562,6 +2563,7 @@ def fleet_agent_state(pid: int) -> Dict[str, Any]:
         "input_wait_seconds": state.input_wait_seconds,
         "runtime_status": state.runtime_status,
         "background_running": state.background_running,
+        "subagent_movement_seconds": state.subagent_movement_age,
         "last_human_input_seconds": state.last_human_input_age,
         "handover": state.handover,
         # Repeated from the listing on purpose: a caller polling this endpoint

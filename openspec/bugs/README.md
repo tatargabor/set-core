@@ -191,9 +191,10 @@ consumer's name, path, or content.
 - **fixed when:** the default window is answered in seconds on this transcript store.
 
 ### B-394 — the desk sweep stops a desk whose background task is still running
-- **state:** open
+- **state:** partly fixed 2026-12-24 (this commit): the sweep keeps a desk with `background_running` (`background-running`), a finished turn on `WAITING ON:` (`declared-waiting`) or a subagent transcript written within 660 s (`subagent-running`), tests in `test_fleet_desk.py` and `test_fleet_state.py`. **Still open:** an answer that only says the work started closes its engagement, and nobody who waits on a swept desk is told. **Known limits:** a desk holding only a standing `sac wait` in the background, or a `WAITING ON:` that never resolves, is now kept until somebody stops it.
 - **reported:** 2026-12-22 by a consumer project's session, over the bus.
 - **measured:** the reporter: a desk was stopped at 23:19 with `desk-quiet` while an apply-cycle run it had started in the background was going, and the run died with it (12 minutes of a build lost). Checked here: `_keep_reason` (`lib/set_orch/fleet/desk.py`) reads engagements, own open requests, state and last movement, and nothing about background tasks, child processes or declared focus. Also reported, not checked here: an interim answer "started" closed the engagement.
+- **measured again 2026-12-24:** a consumer desk was stopped at 20:42:17, 349 s after its turn ended on `WAITING ON:` with two test shards in the background; found an hour later.
 - **fail direction:** silent loss of running work.
 - **fixed when:** a quiet desk with a live background task is kept, held by a sweep test; and an answer that only says the work started does not close its engagement.
 

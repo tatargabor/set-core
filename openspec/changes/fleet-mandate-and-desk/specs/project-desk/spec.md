@@ -66,7 +66,7 @@ A desk SHALL NOT be renamed. An agent that is not a desk SHALL NOT be started wi
 - **THEN** the start is refused
 
 ### Requirement: A quiet desk stops and an unmeasured one is kept
-The framework SHALL stop a desk when it has no engagement that is resolving or open, its state is measured as quiet, and its last movement is measured and older than the configured bound. If any of those is unmeasured, the desk SHALL be kept. The stop SHALL mark the mandate ended with the reason `desk-quiet`.
+The framework SHALL stop a desk when it has no engagement that is resolving or open, its state is measured as quiet, and its last movement is measured and older than the configured bound. If any of those is unmeasured, the desk SHALL be kept. A desk with work of its own still going — a background command running, a finished turn that declares `WAITING ON:`, or a subagent that wrote its transcript within the last eleven minutes — SHALL also be kept. The background command and the declared wait keep it without an upper bound: stopping running work costs more than a desk left open. The stop SHALL mark the mandate ended with the reason `desk-quiet`.
 
 #### Scenario: A desk with nothing open
 - **WHEN** a desk has no open engagement and has been measured quiet for longer than the bound
@@ -75,6 +75,10 @@ The framework SHALL stop a desk when it has no engagement that is resolving or o
 #### Scenario: A desk with an open engagement
 - **WHEN** a desk has an open engagement and has been quiet for longer than the bound
 - **THEN** it is kept
+
+#### Scenario: A desk with work of its own still going
+- **WHEN** a desk has been quiet for longer than the bound and has a background command running, declares `WAITING ON:`, or has a subagent writing
+- **THEN** it is kept and carries no close forecast
 
 #### Scenario: A desk whose movement is unmeasured
 - **WHEN** a desk's last movement cannot be measured
