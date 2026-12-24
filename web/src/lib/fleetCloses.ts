@@ -11,7 +11,7 @@ export type Field<T> = { value: T } | { unmeasured: string } | null
 export interface Requests { held: number; answered: number; waiting: string[]; answers: string[] }
 export interface Report { done_line?: string; answers?: string[] }
 export interface OpenWork { change: string; unticked: number; ticked: number }
-export interface Cause { cause: string; result?: string | null; owner_started_at?: number }
+export interface Cause { cause: string; by?: string; result?: string | null; owner_started_at?: number }
 
 export interface CloseRow {
   id: string
@@ -38,6 +38,8 @@ export interface CloseRow {
 export interface ClosesState {
   closes: CloseRow[]
   flagged: number
+  /** How many the system killed because memory ran out. */
+  memory: number
   measured: { mandates: boolean; closes: boolean }
 }
 
@@ -82,6 +84,7 @@ export function parseCloses(d: unknown): ClosesState | null {
   return {
     closes,
     flagged: closes.filter(c => c.flags.length > 0).length,
+    memory: closes.filter(killedForMemory).length,
     measured: { mandates: m.mandates !== false, closes: m.closes !== false },
   }
 }
@@ -89,6 +92,8 @@ export function parseCloses(d: unknown): ClosesState | null {
 export function has<T>(f: Field<T>): f is { value: T } {
   return !!f && 'value' in f
 }
+
+export const killedForMemory = (row: Pick<CloseRow, 'cause'>) => has(row.cause) && row.cause.value.cause === 'memory-kill'
 
 /** What an unmeasured field says, in words. Never an empty string. */
 export function unmeasuredText(f: Field<unknown>): string {
@@ -113,6 +118,9 @@ export function reasonText(row: Pick<CloseRow, 'reason' | 'cause'>): string {
   if (row.reason !== 'ended' && row.reason !== 'gone') return base
   if (has(row.cause)) {
     const c = row.cause.value
+    // The kernel stops one process of the agent, which need not be the agent itself.
+    if (c.cause === 'memory-kill') return c.by === 'kernel'
+      ? 'ended when the system killed a process of it, memory ran out' : 'killed by the system, memory ran out'
     if (c.cause === 'owner-restart') return `${base} · the agent owner restarted`
     if (c.cause === 'scope-exited') return `${base} · its scope exited${c.result ? ` (${c.result})` : ''}`
     return `${base} · ${c.cause}`

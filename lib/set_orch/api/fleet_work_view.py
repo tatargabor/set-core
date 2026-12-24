@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 
-from ..fleet import cards, close_record, work_view
+from ..fleet import cards, close_record, memory_kills, work_view
 from ..fleet import mandate as fleet_mandate
 from ..fleet import requester as fleet_requester
 from ..fleet.discovery import discover_agent
@@ -56,7 +56,8 @@ def fleet_work_view(closed_hours: float = Query(0, ge=0, le=24 * 30)) -> Dict[st
         read = fleet_mandate_api._close_rows()
         closes, sources["closes"] = read["rows"], all(read["measured"].values())
     answer = work_view.arrange(listing, cards=held, closes=closes, mandates=mandates,
-                               sessions=fleet_requester.recorded_sessions(), closed_since=since)
+                               sessions=fleet_requester.recorded_sessions(), closed_since=since,
+                               kills=memory_kills.recent())
     return {**answer, "closed_hours": closed_hours, "sources": sources, "generated_at": time.time()}
 
 

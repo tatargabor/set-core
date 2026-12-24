@@ -25,6 +25,21 @@ not the mechanism.
 - **WHEN** the dashboard's service is killed
 - **THEN** the agent's process is still alive afterwards
 
+### Requirement: Each agent has a memory bound of its own
+
+On a platform with control groups, every agent scope the framework starts SHALL carry a memory bound
+and a swap bound of its own, below the bound the agents share. The bounds SHALL reach the scopes that
+already run without restarting an agent or the process that holds its terminal, and SHALL be
+changeable by configuration. A bound that cannot be written SHALL NOT stop an agent from starting.
+
+#### Scenario: One process grows without end
+- **WHEN** a process inside one agent's scope allocates memory without end
+- **THEN** a process of that scope is killed when the scope reaches its bound, and the other agents go on
+
+#### Scenario: The bound is changed while agents run
+- **WHEN** the configured bound changes and the dashboard is restarted
+- **THEN** the running scopes carry the new bound, and no agent was restarted
+
 ### Requirement: Each backend verifies the survival property at start and refuses when it is absent
 
 A backend SHALL verify, at the moment of starting an agent and before reporting

@@ -54,6 +54,14 @@ def _no_real_agent_slice(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_memory_kills(monkeypatch):
+    """No unit test reads this machine's journal for agents killed for memory (B-411)."""
+    from set_orch.fleet import memory_kills
+    monkeypatch.setattr(memory_kills, "recent", lambda **_: {})
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _desk_autostart_not_read_from_the_machine(monkeypatch):
     """No unit test reads the machine's `fleet_desk_autostart` switch.
 

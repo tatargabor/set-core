@@ -33,6 +33,7 @@ restart, which is what recovery needs in order to be attempted at all.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -69,6 +70,19 @@ SLICE_DEFAULTS = (("CPUQuota", "fleet.agent_slice.cpu_quota", "2400%"),
                   ("MemoryHigh", "fleet.agent_slice.memory_high", "22G"))
 KEY_SLICE_ENABLED = "fleet.agent_slice.enabled"
 
+#: The bound of ONE agent (B-411). The slice above only slows its members down together, so one
+#: runaway process stalled every agent, and systemd-oomd then killed an uninvolved one. At this
+#: bound the kernel kills the largest process of that one scope and the rest of it goes on.
+#: Measured 2026-12-24 at a tenth of these figures: the runaway process was gone after 1.0 s, its
+#: parent lived, and a neighbour's slowest pass over its memory took 0.03 s. The swap bound is
+#: needed too: without it a scope at its memory bound keeps growing into swap. Page cache counts
+#: towards the bound and is dropped first, so reading many files kills nothing.
+#:
+#: A drop-in for the name prefix, not a property on the start command: systemd applies it to scopes
+#: that already run, so neither the agents nor the owner that holds them has to be restarted.
+AGENT_LIMITS = (("MemoryMax", "fleet.agent_slice.agent_memory_max", "12G"),
+                ("MemorySwapMax", "fleet.agent_slice.agent_swap_max", "4G"))
+
 
 def _cfg(key: str, default: str) -> str:
     try:
@@ -87,40 +101,72 @@ def slice_unit_text() -> str:
     return "\n".join(lines) + "\n"
 
 
-def slice_unit_path() -> str:
+def _user_unit_dir() -> str:
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, "systemd", "user", AGENT_SLICE)
+    return os.path.join(base, "systemd", "user")
+
+
+def slice_unit_path() -> str:
+    return os.path.join(_user_unit_dir(), AGENT_SLICE)
+
+
+def limits_text() -> str:
+    lines = ["# Written by set-core (fleet scopes, B-411): the memory bound of each agent. Edit with",
+             "#   set-config set fleet.agent_slice.<agent_memory_max|agent_swap_max> <value>",
+             "# and lift a bound with the value `infinity`.", "[Scope]"]
+    lines += [f"{prop}={_cfg(key, default)}" for prop, key, default in AGENT_LIMITS]
+    return "\n".join(lines) + "\n"
+
+
+def limits_path() -> str:
+    """The drop-in systemd reads for every scope whose name begins with `SCOPE_PREFIX`."""
+    return os.path.join(_user_unit_dir(), f"{SCOPE_PREFIX}{UNIT_SUFFIX}.d", "50-memory.conf")
+
+
+def _write_if_changed(path: str, text: str) -> bool:
+    """True when the file was written."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            if fh.read() == text:
+                return False
+    except FileNotFoundError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+    logger.info("fleet scopes: %s written (%s)", path,
+                ", ".join(l for l in text.splitlines() if "=" in l and not l.startswith("#")))
+    return True
 
 
 def ensure_agent_slice() -> Optional[str]:
     """The slice to start agents in, with its unit file current — or None to start without one.
 
-    Idempotent and cheap when nothing changed: the file is rewritten, and systemd reloaded,
-    only when its text differs. Any failure returns None, so an agent still starts (in
+    Writes the bound of each single agent beside it. Idempotent and cheap when nothing changed: a
+    file is rewritten, and systemd reloaded, only when its text differs. Any failure returns None, so an agent still starts (in
     `app.slice`, as before) rather than not at all.
     """
     if _cfg(KEY_SLICE_ENABLED, "true").lower() in ("0", "false", "no", "off"):
         return None
-    path = slice_unit_path()
-    text = slice_unit_text()
+    # Left behind until a reload succeeds, by any process: an unchanged file says nothing about
+    # whether systemd has read it.
+    pending = os.path.join(_user_unit_dir(), ".set-agents-reload-pending")
     try:
+        changed = _write_if_changed(slice_unit_path(), slice_unit_text())
         try:
-            with open(path, encoding="utf-8") as fh:
-                current = fh.read()
-        except FileNotFoundError:
-            current = None
-        if current != text:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            os.replace(tmp, path)
+            changed = _write_if_changed(limits_path(), limits_text()) or changed
+        except OSError as exc:  # the shared bound must not fall with the single one
+            logger.warning("fleet scopes: the memory bound of each agent was not written (%s)", type(exc).__name__)
+        if changed or os.path.exists(pending):
+            open(pending, "w").close()
             reload = _systemctl("daemon-reload", timeout=30)
             if reload.returncode != 0:
-                logger.warning("fleet scopes: daemon-reload after writing %s exited %s", path, reload.returncode)
+                logger.warning("fleet scopes: daemon-reload exited %s; retried at the next start", reload.returncode)
                 return None
-            logger.info("fleet scopes: agent slice %s written (%s)", AGENT_SLICE,
-                        ", ".join(l for l in text.splitlines() if "=" in l and not l.startswith("#")))
+            with contextlib.suppress(FileNotFoundError):  # another process was quicker
+                os.unlink(pending)
     except OSError as exc:
         logger.warning("fleet scopes: agent slice unit not written (%s); starting without it", type(exc).__name__)
         return None
@@ -128,7 +174,8 @@ def ensure_agent_slice() -> Optional[str]:
 
 
 def prepare_start() -> None:
-    """Called by the owner BEFORE it forks the agent's pty child: writes the slice unit.
+    """Called by the owner BEFORE it forks the agent's pty child, and by the dashboard when it
+    starts: writes the slice unit and the bound of each agent.
 
     The child must not do it — a log line from a forked child lands in the agent's terminal.
     """

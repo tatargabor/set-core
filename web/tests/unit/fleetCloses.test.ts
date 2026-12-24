@@ -36,6 +36,14 @@ describe('fleetCloses', () => {
     expect(s.measured.mandates).toBe(false)
   })
 
+  it('names an agent killed for memory, and counts it', () => {
+    const killed = { value: { cause: 'memory-kill', by: 'systemd-oomd', killed_at: 1 } }
+    expect(reasonText({ reason: 'gone', cause: killed })).toBe('killed by the system, memory ran out')
+    expect(reasonText({ reason: 'gone', cause: { value: { cause: 'memory-kill', by: 'kernel' } } })).toContain('a process of it')
+    const s = parseCloses({ closes: [row({ reason: 'gone', cause: killed }), row({ id: 'm-2' })] })!
+    expect(s.memory).toBe(1)
+  })
+
   it('names the cause of an ended close', () => {
     expect(reasonText({ reason: 'ended', cause: { value: { cause: 'owner-restart' } } }))
       .toBe('ended — its agent is gone · the agent owner restarted')

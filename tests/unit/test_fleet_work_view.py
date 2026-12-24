@@ -355,3 +355,19 @@ def test_an_unreadable_card_file_is_said_not_hidden(fleet, monkeypatch):
     monkeypatch.setattr(cards.CardStore, "all", broken)
     answer = api.fleet_work_view(closed_hours=0)
     assert answer["sources"]["cards"] is False and answer["agents"] == 3
+
+
+def test_a_running_agent_says_that_a_process_of_it_was_killed_for_memory():
+    from set_orch.fleet.memory_kills import KERNEL, Kill
+    rows = [row(1, "a", unit="ua", process_started_at=100.0), row(2, "b", unit="ub", process_started_at=300.0)]
+    answer = arrange(*rows, kills={"ua": [Kill(200.0, KERNEL)], "ub": [Kill(200.0, KERNEL)]})
+    got = {a["pid"]: a["memory_kill_at"] for g in answer["groups"] for a in g["agents"]}
+    assert got == {1: 200.0, 2: None}          # the second one started after it, under a reused name
+
+
+def test_a_closed_agent_carries_its_measured_cause():
+    close = {"id": "c", "label": "x", "project": "p", "at": 50.0, "reason": "gone",
+             "cause": {"value": {"cause": "memory-kill"}}}
+    unmeasured = {**close, "id": "d", "label": "y", "cause": {"unmeasured": "cause-unmeasured"}}
+    answer = arrange(closes=[close, unmeasured], closed_since=0.0)
+    assert {c["label"]: c["cause"] for g in answer["groups"] for c in g["closed"]} == {"x": "memory-kill", "y": None}

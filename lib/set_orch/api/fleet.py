@@ -228,8 +228,13 @@ def _mandates_for_listing() -> Optional[Dict[str, Dict[str, Any]]]:
         return None
 
 
+#: mandate id -> when a listing last held its agent. In memory: after a restart it is unknown.
+_MANDATE_SEEN: Dict[str, float] = {}
+
+
 def _settle_mandates(grouped: List[Dict[str, Any]],
-                     mandates: Optional[Dict[str, Dict[str, Any]]]) -> None:
+                     mandates: Optional[Dict[str, Dict[str, Any]]],
+                     read_at: Optional[float] = None) -> None:
     """The two writes a listing owes the mandate store, made only when something changed.
 
     A session id the record does not list yet is appended, and a started mandate whose
@@ -263,7 +268,14 @@ def _settle_mandates(grouped: List[Dict[str, Any]],
             # agent is a gap, not an absence (fleet-engagement-takeover, measurements M0).
             store.end_missing(alive.keys(), unit_alive=fleet_mandate.unit_alive,
                               closing_for=lambda record, at: close_record.build(
-                                  "ended", mandate=record, now=at))
+                                  "ended", mandate=record, now=at,
+                                  alive_at=_MANDATE_SEEN.get(record["id"])))
+        # Kept for an agent that is missing and not ended: a gap in one listing is not its end.
+        for known in list(_MANDATE_SEEN):  # listings run in parallel threads
+            if known not in mandates or mandates[known].get("ended"):
+                _MANDATE_SEEN.pop(known, None)
+        for held_id in alive:
+            _MANDATE_SEEN[held_id] = max(read_at or now, _MANDATE_SEEN.get(held_id, 0.0))
     except Exception as exc:  # noqa: BLE001 — a listing must not fail on its bookkeeping
         logger.warning("fleet api: the mandate store was not updated (%s)", type(exc).__name__)
 
@@ -272,21 +284,22 @@ def _settle_mandates(grouped: List[Dict[str, Any]],
 _GONE_WATCH = close_record.GoneWatch()
 
 
-def _settle_unmandated(grouped: List[Dict[str, Any]]) -> None:
+def _settle_unmandated(grouped: List[Dict[str, Any]], read_at: Optional[float] = None) -> None:
     """Record a closing record for every agent with no mandate that is measured gone."""
     try:
         rows = [row for group in grouped for row in (group.get("agents") or [])]
         from ..fleet import scopes
         gone = _GONE_WATCH.observe(rows, unit_alive=fleet_mandate.unit_alive,
-                                   unit_of=scopes.unit_name)
+                                   unit_of=scopes.unit_name, now=read_at)
         if not gone:
             return
         seats = close_record._read_seats()
         store = close_record.CloseStore()
         for info in gone:
             if info["reason"] == "gone":
-                cause = close_record.measure_cause(unit=scopes.unit_name(info["label"]),
+                cause = close_record.measure_cause(unit=info["unit"],
                                                    agent_started_at=info.get("first_seen"),
+                                                   alive_at=info.get("last_seen"),
                                                    ended_at=time.time())
             else:
                 # Closed on request (stopped, idle-close): the request IS the cause.
@@ -1077,6 +1090,9 @@ def fleet_agents(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
         logger.warning("fleet api: project registry unreadable: %s", exc)
         registered = []
 
+    # When the agents were seen alive, which is not when this answer is finished: under memory
+    # pressure the two lie far apart, and a kill in between would look survived (B-411).
+    read_at = time.time()
     agents = discover_agents(include_oneshot=include_oneshot)
     projects = discover_projects(agents, registered=registered,
                                  messaging=_safe_messaging())
@@ -1180,8 +1196,8 @@ def fleet_agents(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
 
     _attach_lineage(grouped, mandates)
     _settle_cards(grouped)
-    _settle_mandates(grouped, mandates)
-    _settle_unmandated(grouped)
+    _settle_mandates(grouped, mandates, read_at)
+    _settle_unmandated(grouped, read_at)
     _attach_desk_forecasts(grouped)
 
     tally = _state_tally(states)

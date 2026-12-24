@@ -13,7 +13,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { History, X } from 'lucide-react'
 
 import {
-  flagText, has, openWorkText, parseCloses, reasonText, reportText, requestsText, unmeasuredText,
+  flagText, has, killedForMemory, openWorkText, parseCloses, reasonText, reportText, requestsText, unmeasuredText,
   whenText, type CloseRow, type ClosesState,
 } from '../lib/fleetCloses'
 
@@ -94,12 +94,15 @@ export default function FleetCloses() {
 
   const count = state?.closes.length ?? 0
   const flagged = state?.flagged ?? 0
+  const memory = state?.memory ?? 0
   const title = !state
     ? (error ? `Closes unreadable: ${error}` : 'Closes: reading…')
     : count === 0
       ? 'Closed since you were last here: nothing'
-      : `Closed since you were last here: ${count}${flagged ? `, ${flagged} flagged` : ''}`
-  const tone = flagged > 0
+      : `Closed since you were last here: ${count}${flagged ? `, ${flagged} flagged` : ''}${memory ? `, ${memory} killed because memory ran out` : ''}`
+  const tone = memory > 0
+    ? 'border-red-400/60 bg-red-400/10 text-red-300'
+    : flagged > 0
     ? 'border-amber-400/60 bg-amber-400/10 text-amber-300'
     : count > 0 ? 'border-surface-line text-fg-strong' : 'border-transparent text-fg-muted hover:text-fg-strong'
 
@@ -165,7 +168,7 @@ export default function FleetCloses() {
                       </span>
                     </div>
                     <div className="text-fg-muted">
-                      {reasonText(row)}
+                      {killedForMemory(row) ? <span className="text-red-400">{reasonText(row)}</span> : reasonText(row)}
                       {row.flags.length > 0 && <span className="text-amber-400"> · {flagText(row.flags)}</span>}
                     </div>
                     <div className="text-fg-muted pl-2">

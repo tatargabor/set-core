@@ -39,6 +39,19 @@ Each agent SHALL carry one of the states `need`, `work`, `done`, `over`, `wait` 
 - **WHEN** an agent has an unanswered question or permission prompt
 - **THEN** its state is `need`, and it is also listed among what needs the person, above every group
 
+### Requirement: A running agent says that a process of it was killed for memory
+
+When the system killed a process inside a running agent's scope because memory ran out, within the last
+day and since that agent started, the agent's row SHALL say so and how long ago.
+
+#### Scenario: The runaway command was killed and the agent goes on
+- **WHEN** the kernel killed one process of a running agent's scope 3 minutes ago
+- **THEN** the agent's row says that the system killed a process of it 3 minutes ago because memory ran out
+
+#### Scenario: The name was used before
+- **WHEN** the kill happened in an earlier agent's scope of the same name
+- **THEN** the row says nothing
+
 ### Requirement: A wait that can be checked says when it is over
 When a declared wait names a check the framework recognises, the framework SHALL run its own form of that check and report the state `over` once it passes. It SHALL NOT run any text taken from the agent beyond a validated commit id or label, and a check that cannot be measured SHALL leave the state `wait`.
 

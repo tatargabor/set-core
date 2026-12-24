@@ -49,6 +49,20 @@ is, when the agent's scope unit is still loaded and no longer active: the unit a
 stop from outside from an exit of its own, so neither is named. When none of these can be measured,
 the cause is `unmeasured`. The cause SHALL never be left blank or guessed.
 
+It is `memory-kill`, naming the killer and the time, when the system's journal says that the agent's
+own unit was killed because memory ran out, after the agent started and after it was last seen alive.
+A kill by the kernel takes one process, which need not be the agent, so an owner restart outranks it
+and the screen words it as a process of the agent. The unit is the one the agent runs in, which keeps its first name through a rename. The fleet screen SHALL
+show such a close with that reason and mark the closes control.
+
+#### Scenario: The system killed the agent for memory
+- **WHEN** the journal names the agent's unit in a systemd-oomd kill, and the end is noticed 5 minutes later
+- **THEN** the cause is `memory-kill`, and the closes control says how many agents were killed because memory ran out
+
+#### Scenario: A kill the agent survived
+- **WHEN** the kernel killed one process of the agent's scope, and the agent was seen alive after that
+- **THEN** that kill is not named as the cause
+
 #### Scenario: The owner was restarted
 - **WHEN** the owner service started at T, and three mandates whose agents started before T are ended within the grace window after T
 - **THEN** each of the three records has cause `owner-restart`

@@ -143,6 +143,9 @@ function AgentRow({ agent, focused, flat, works, onOpen, onChanged }: {
               <span className={s.text}>{s.word}</span>{agent.line && <>: {agent.line}</>}
             </span>
             {note && <span className="block break-words text-xs text-fg-faint">{note}</span>}
+            {agent.memory_kill_at != null && <span className="block break-words text-xs text-red-400" data-fleet-work-memory-kill>
+              the system killed a process of it {age(Date.now() / 1000 - agent.memory_kill_at)} ago, memory ran out
+            </span>}
           </span>
           <span className="shrink-0 text-xs tabular-nums text-fg-faint"
                 title={agent.needed_seconds != null ? 'how long it has waited for you' : 'time since it last did something'}>

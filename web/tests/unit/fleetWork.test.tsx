@@ -86,6 +86,13 @@ describe('the work column', () => {
     expect($('[data-fleet-work-agent="2"]')!.textContent).toContain('the tab is on main')
   })
 
+  it('says that the system killed a process of a running agent', async () => {
+    const agents = [agent(1, 'Lead', { memory_kill_at: Date.now() / 1000 - 180 }), agent(2, 'Other')]
+    serve({ work: payload({ groups: [{ ...GROUP, agents }] }) }); await column()
+    expect($('[data-fleet-work-agent="1"] [data-fleet-work-memory-kill]')!.textContent).toContain('memory ran out')
+    expect($('[data-fleet-work-agent="2"] [data-fleet-work-memory-kill]')).toBeNull()
+  })
+
   it('does not fold a finished agent whose worker still runs', async () => {
     const agents = [agent(1, 'Lead', { state: 'done' }), agent(2, 'Worker', { state: 'work', depth: 1, parent_pid: 1 })]
     serve({ work: payload({ groups: [{ ...GROUP, agents }] }) }); await column()
@@ -198,6 +205,7 @@ describe('what the screen decides', () => {
 
   it('counts repeated closes', () => {
     expect(closedWhy({ reason: 'desk-quiet', times: 18 })).toBe('nothing left to answer, 18 times')
+    expect(closedWhy({ reason: 'gone', cause: 'memory-kill', times: 1 })).toBe('ended by a memory kill')
   })
 })
 

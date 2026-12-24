@@ -33,6 +33,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from . import cards as cards_mod
+from . import memory_kills
 from . import requester as requester_mod
 
 logger = logging.getLogger(__name__)
@@ -213,11 +214,13 @@ def arrange(
     mandates: Optional[Mapping[str, Mapping[str, Any]]] = None,
     sessions: Optional[List[requester_mod.RecordedSession]] = None,
     closed_since: Optional[float] = None,
+    kills: Optional[Mapping[str, List[memory_kills.Kill]]] = None,
     tags: Callable[[str, str], Optional[List[str]]] = tags_containing,
 ) -> Dict[str, Any]:
     """`{"groups": […], "counts": {…}, "closed_count": n}` — see the module docstring.
 
     `closes` are read only when `closed_since` is given; each closed label appears once.
+    `kills` are the last day's memory kills by unit: a running agent one happened in says so.
     """
     cards = cards or {}
     # An agent in a directory that is no known repository has no project of its own; the listing's
@@ -276,6 +279,7 @@ def arrange(
             over = wait_over(row.get("handover_text"), root, finished, tags)
             if over:
                 state, line = OVER, over
+        kill = memory_kills.last_since(kills, row.get("unit"), row.get("process_started_at"))
         nodes[row["pid"]] = {
             "pid": row["pid"], "label": row.get("terminal_label"), "name": row.get("name"),
             "project": row.get("project"), "session_id": row.get("session_id"),
@@ -290,6 +294,7 @@ def arrange(
             # the last movement said 5 minutes over a wait of eleven hours (B-406).
             "needed_seconds": row.get("input_wait_seconds") if state == NEED else None,
             "background_running": bool(row.get("background_running")),
+            "memory_kill_at": kill.at if kill else None,
         }
 
     groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -347,7 +352,8 @@ def _closed(closes: Iterable[Mapping[str, Any]], by_label: Mapping[str, Any],
         card = cards_mod.find(cards, session_id=close.get("session_id")) or cards_mod.of_label(cards, label)
         out[label] = {
             "id": close.get("id"), "label": label, "project": _project_of(close), "at": at,
-            "reason": close.get("reason"), "resumable": bool(close.get("resumable")),
+            "reason": close.get("reason"),
+            "cause": ((close.get("cause") or {}).get("value") or {}).get("cause"), "resumable": bool(close.get("resumable")),
             "resume_problem": close.get("resume_problem"), "goal": close.get("goal"),
             "requested_by": close.get("requested_by"), "desk": close.get("kind") == "desk",
             "work": (card or {}).get("work"), "card_title": (card or {}).get("title"), "times": 1,

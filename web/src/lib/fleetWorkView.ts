@@ -30,6 +30,8 @@ export interface WorkAgent {
   /** How long a person has been needed; null when nobody is. */
   needed_seconds?: number | null
   background_running: boolean
+  /** When the system killed a process of this running agent because memory ran out. */
+  memory_kill_at?: number | null
   depth: number
   parent_pid: number | null
 }
@@ -41,6 +43,7 @@ export interface ClosedAgent {
   title: string
   at: number
   reason: string | null
+  cause?: string | null
   resumable: boolean
   resume_problem: string | null
   requested_by: string | null
@@ -73,8 +76,8 @@ export const WORK_STATES: { key: WorkState; word: string; text: string; mark: st
 export const stateOf = (key: WorkState) => WORK_STATES.find(s => s.key === key) ?? WORK_STATES[4]
 
 /** Why it closed, in words a reader who did not build this understands. */
-export function closedWhy(c: Pick<ClosedAgent, 'reason' | 'times'>): string {
-  const why = {
+export function closedWhy(c: Pick<ClosedAgent, 'reason' | 'cause' | 'times'>): string {
+  const why = c.cause === 'memory-kill' ? 'ended by a memory kill' : {
     stopped: 'closed by hand', 'agent-done': 'finished by itself', 'desk-quiet': 'nothing left to answer',
     gone: 'its process ended', ended: 'its process ended', 'idle-close': 'closed after days of silence',
     'work-idle': 'closed when forgotten', replaced: 'replaced by a new one',

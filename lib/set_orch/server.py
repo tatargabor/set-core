@@ -103,6 +103,15 @@ async def lifespan(app: FastAPI):
         print(f"[SET] Discord bot startup failed: {e}", flush=True)
         traceback.print_exc()
 
+    # The memory bound of each agent (B-411). The owner writes it too, before a start, but the owner
+    # keeps the code it started with, and restarting it ends every agent it holds.
+    try:
+        import asyncio
+        from .fleet import scopes
+        await asyncio.to_thread(scopes.prepare_start)
+    except Exception as e:
+        print(f"[SET] Agent memory bound not written: {e}", flush=True)
+
     # The desk sweep: a project's desk with nothing open and no movement is stopped
     # by the framework, not by its own good intentions.
     desk_sweep = None

@@ -40,6 +40,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional
 
+from . import memory_kills
 from .mandate import atomic_write_json
 
 logger = logging.getLogger(__name__)
@@ -240,11 +241,17 @@ def _mono_to_wall(usec: str, *, now: float, mono_now: float) -> Optional[float]:
 
 
 def measure_cause(*, unit: Optional[str], agent_started_at: Optional[float], ended_at: float,
+                  alive_at: Optional[float] = None,
                   show: Callable[[str, Iterable[str]], Optional[Dict[str, str]]] = _systemctl_show,
                   clock: Callable[[], float] = time.time,
-                  mono: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
-    """Why an agent whose mandate is `ended` is gone, measured from two units.
+                  mono: Callable[[], float] = time.monotonic,
+                  kills: Callable[[], Optional[Mapping[str, Any]]] = lambda: memory_kills.recent(fresh=True),
+                  ) -> Dict[str, Any]:
+    """Why an agent whose mandate is `ended` is gone, measured from the journal and two units.
 
+    `memory-kill`: the journal says the system killed in this agent's own unit for memory, after the
+    agent was last seen alive (`alive_at`; B-411). systemd-oomd's kill is asked first. The kernel's
+    takes one process, which need not be the agent, so an owner restart outranks it.
     `owner-restart`: the agent owner started after the agent and at most
     OWNER_RESTART_WINDOW_SECONDS before the end. An agent's terminal is held by the owner,
     so an owner that died took the agent with it (measured 2026-12-04: the owner started
@@ -254,6 +261,11 @@ def measure_cause(*, unit: Optional[str], agent_started_at: Optional[float], end
     cannot be told apart from the unit alone, and naming one of them would be a guess.
     Anything else is `unmeasured`: the cause is never left blank and never guessed.
     """
+    kill = memory_kills.cause_of_end((kills() or {}).get(unit) or [], started_at=agent_started_at,
+                                     ended_at=ended_at, alive_at=alive_at) if unit else None
+    killed = value({"cause": "memory-kill", "by": kill.by, "killed_at": kill.at}) if kill else None
+    if killed is not None and kill.by == memory_kills.OOMD:
+        return killed
     now, mono_now = clock(), mono()
     owner = show(OWNER_UNIT, ("ExecMainStartTimestampMonotonic",))
     if owner is not None:
@@ -262,6 +274,8 @@ def measure_cause(*, unit: Optional[str], agent_started_at: Optional[float], end
         if (started is not None and agent_started_at is not None and started > agent_started_at
                 and 0 <= ended_at - started <= OWNER_RESTART_WINDOW_SECONDS):
             return value({"cause": "owner-restart", "owner_started_at": started})
+    if killed is not None:
+        return killed
     if unit:
         scope = show(unit, ("LoadState", "ActiveState", "Result"))
         if scope and scope.get("LoadState") == "loaded" and scope.get("ActiveState") in (
@@ -299,7 +313,8 @@ _UNSET: Any = object()
 def build(reason: str, *, mandate: Optional[Mapping[str, Any]] = None,
           session_id: Optional[str] = None, done_line: Optional[str] = None,
           unit: Optional[str] = None, seats: Any = _UNSET, engagements: Any = _UNSET,
-          cause: Optional[Dict[str, Any]] = None, now: Optional[float] = None) -> Dict[str, Any]:
+          cause: Optional[Dict[str, Any]] = None, now: Optional[float] = None,
+          alive_at: Optional[float] = None) -> Dict[str, Any]:
     """The closing record for one close. Never raises: a source that fails is `unmeasured`.
 
     `seats` and `engagements` may be passed in, so a caller closing several agents in one
@@ -331,7 +346,7 @@ def build(reason: str, *, mandate: Optional[Mapping[str, Any]] = None,
             # Nobody asked for this close, so its cause has to be measured.
             record["cause"] = measure_cause(
                 unit=unit or (mandate or {}).get("unit"),
-                agent_started_at=(mandate or {}).get("declared_at"), ended_at=now)
+                agent_started_at=(mandate or {}).get("declared_at"), ended_at=now, alive_at=alive_at)
         return record
     except Exception as exc:  # noqa: BLE001 — the close must go ahead whatever this does
         logger.error("fleet close record: building the record for a %s close failed (%s)",
@@ -547,17 +562,22 @@ class GoneWatch:
             # `first_seen` stands in for the agent's start when its cause is measured: an agent
             # the owner took down was seen before the owner restarted. It is LATER than the real
             # start, so it can only miss an owner restart, never invent one.
-            first = (self._seen.get(str(sid)) or {}).get("first_seen", now)
+            before = self._seen.get(str(sid)) or {}
+            first = before.get("first_seen", now)
             current[str(sid)] = {"session_id": str(sid), "label": label,
                                  "project": row.get("project"), "cwd": row.get("cwd"),
-                                 "first_seen": first, "last_seen": now}
+                                 # A rename changes the label and never the unit.
+                                 "unit": row.get("unit") or unit_of(label),
+                                 "first_seen": first,
+                                 # Two listings can finish in the other order than they began.
+                                 "last_seen": max(now, before.get("last_seen", now))}
         gone: List[Dict[str, Any]] = []
         carried: Dict[str, Dict[str, Any]] = {}
         for sid, info in self._seen.items():
             if sid in current:
                 continue
             try:
-                live = unit_alive(unit_of(info["label"]))
+                live = unit_alive(info["unit"])
             except Exception as exc:  # noqa: BLE001 — unmeasured, never gone
                 logger.warning("fleet close record: scope of %s unmeasurable (%s)",
                                info["label"], type(exc).__name__)

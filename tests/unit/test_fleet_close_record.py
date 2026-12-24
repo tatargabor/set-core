@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import stat
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -134,6 +135,61 @@ def test_a_loaded_inactive_scope_carries_its_result_and_names_no_guess():
                                                "Result": "signal"}),
                              clock=lambda: 10.0, mono=lambda: 10.0)
     assert cause == {"value": {"cause": "scope-exited", "result": "signal"}}
+
+
+def test_a_memory_kill_of_its_own_unit_outranks_what_is_inferred():
+    from set_orch.fleet.memory_kills import OOMD, Kill
+    cause = CR.measure_cause(unit="u.scope", agent_started_at=5000.0, ended_at=9994.0,
+                             show=_show(owner_mono_usec=490_000_000), clock=lambda: 10000.0,
+                             mono=lambda: 500.0, kills=lambda: {"u.scope": [Kill(9992.0, OOMD)]})
+    assert cause == {"value": {"cause": "memory-kill", "by": OOMD, "killed_at": 9992.0}}
+
+
+def test_an_owner_restart_outranks_the_kernels_kill_of_one_process():
+    from set_orch.fleet.memory_kills import KERNEL, Kill
+    kw = dict(unit="u.scope", agent_started_at=5000.0, ended_at=9994.0, alive_at=9985.0,
+              clock=lambda: 10000.0, mono=lambda: 500.0, kills=lambda: {"u.scope": [Kill(9988.0, KERNEL)]})
+    assert CR.measure_cause(show=_show(owner_mono_usec=490_000_000), **kw)["value"]["cause"] == "owner-restart"
+    assert CR.measure_cause(show=_show(), **kw)["value"]["cause"] == "memory-kill"
+
+
+def test_both_kinds_of_agent_are_measured_from_when_they_were_last_seen(monkeypatch):
+    from set_orch.api import fleet as api
+    seen = []
+    monkeypatch.setattr(CR, "measure_cause", lambda **k: seen.append(k["alive_at"]) or CR.unmeasured("x"))
+    monkeypatch.setattr(CR, "_read_seats", lambda: {})
+    monkeypatch.setattr(api, "_GONE_WATCH", CR.GoneWatch())
+    monkeypatch.setattr(api, "_MANDATE_SEEN", {})
+    monkeypatch.setattr(api.fleet_mandate, "unit_alive", lambda unit: False)
+    api._settle_unmandated([{"agents": [_row()]}])
+    api._settle_unmandated([{"agents": []}])
+    record = api.fleet_mandate.MandateStore(clock=lambda: time.time() - 600).create(  # past the grace
+        kind="work", label="w", project="p", cwd="/x/p", goal="g", requested_by=None, unit="u.scope")
+    held = {record["id"]: {**record, "ended": None, "source": "start", "session_ids": ["S1"]}}
+    api._settle_mandates([{"agents": [{"session_id": "S1", "mandate": {"id": record["id"]}}]}], held)
+    api._settle_mandates([{"agents": []}], held)
+    assert len(seen) == 2 and all(isinstance(at, float) for at in seen)
+
+
+def test_a_slow_listing_does_not_move_the_last_sighting(monkeypatch):
+    from set_orch.api import fleet as api
+    monkeypatch.setattr(api, "_GONE_WATCH", CR.GoneWatch())
+    monkeypatch.setattr(api, "_MANDATE_SEEN", {})
+    held = {"m1": {"id": "m1", "ended": None, "source": "start", "session_ids": ["S1"], "operator_at": None}}
+    listing = [{"agents": [_row(), {"session_id": "S1", "mandate": {"id": "m1"}}]}]
+    for read_at in (50.0, 40.0):               # the second one began earlier and finished later
+        api._settle_mandates(listing, held, read_at)
+        api._settle_unmandated(listing, read_at)
+    assert api._MANDATE_SEEN == {"m1": 50.0}
+    assert api._GONE_WATCH._seen["S9"]["last_seen"] == 50.0
+
+
+def test_the_kill_of_another_unit_is_not_this_ones_cause():
+    from set_orch.fleet.memory_kills import OOMD, Kill
+    cause = CR.measure_cause(unit="u.scope", agent_started_at=1.0, ended_at=10.0,
+                             show=lambda unit, props: None,
+                             kills=lambda: {"other.scope": [Kill(9.0, OOMD)]})
+    assert cause == {"unmeasured": "cause-unmeasured"}
 
 
 def test_nothing_readable_is_unmeasured_never_blank():
@@ -302,6 +358,16 @@ def test_agents_with_a_mandate_or_without_a_label_are_not_watched():
     watch.observe([_row(mandate_={"id": "m"}), _row(sid="S8", label=None)],
                   unit_alive=lambda u: False, unit_of=lambda l: l, now=1.0)
     assert watch.observe([], unit_alive=lambda u: False, unit_of=lambda l: str(l), now=2.0) == []
+
+
+def test_a_renamed_agent_is_measured_by_the_unit_it_runs_in():
+    """One of the two agents killed on 2026-12-24 ran in a unit that kept its older name."""
+    asked = []
+    watch = CR.GoneWatch()
+    watch.observe([{**_row(), "unit": "set-agent-older.scope"}], unit_alive=lambda u: True,
+                  unit_of=lambda l: l, now=1.0)
+    gone = watch.observe([], unit_alive=lambda u: asked.append(u) or False, unit_of=lambda l: l, now=2.0)
+    assert asked == ["set-agent-older.scope"] and gone[0]["unit"] == "set-agent-older.scope"
 
 
 def test_a_close_that_was_asked_for_keeps_its_reason():
