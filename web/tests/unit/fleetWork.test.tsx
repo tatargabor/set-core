@@ -182,7 +182,7 @@ describe('the work column', () => {
   it('draws an agent that stands alone without a frame, and counts a group by state', async () => {
     serve({ work: payload({ groups: [own('alone', agent(7, 'Solo', { state: 'wait', brief: 'until 15:28' })), GROUP] }) }); await column()
     expect($('[data-fleet-work-group="alone"]')).toBeNull()
-    expect($('[data-fleet-work-agent="7"]')!.textContent).toMatch(/Solo.*alone.*until 15:28/)
+    expect($('[data-fleet-work-agent="7"]')!.textContent).toMatch(/Solo.*until 15:28.*l7 · alone/)
     expect($$('[data-fleet-work-group="Release 53"] [data-fleet-work-tally]').map(t => t.dataset.fleetWorkTally)).toEqual(['need', 'work', 'over', 'done'])
   })
 
@@ -198,6 +198,44 @@ describe('the work column', () => {
     expect($('[data-fleet-work-agent="9"] [data-fleet-new-text]')).not.toBeNull()
     act(() => markSeen([{ pid: 9, session_id: 's9', said_at: 200 }]))
     expect($('[data-fleet-new-text]')).toBeNull()
+  })
+
+  it('names every agent as the tabs do, and marks the open one even in a closed fold', async () => {
+    const seen = vi.fn()
+    window.HTMLElement.prototype.scrollIntoView = seen
+    serve({ work: payload({ groups: [own('p', agent(8, 'Asleep'), agent(9, 'Also asleep')), GROUP] }) })
+    const { rerender } = render(<WorkColumn query="" focusedPid={9} onOpen={() => {}} />)
+    await found('[data-fleet-work="read"]')
+    expect($('[data-fleet-work-agent="3"] [data-fleet-work-name]')!.textContent).toBe('l3')
+    expect($$('[data-fleet-work-quiet] [data-fleet-work-agent]').map(e => e.dataset.fleetWorkAgent)).toEqual(['9'])
+    expect($('[data-fleet-work-agent="9"] button')!.getAttribute('aria-current')).toBe('true')
+    expect(seen).toHaveBeenCalledTimes(1)
+    // A finished one is folded inside its group in the same way.
+    rerender(<WorkColumn query="" focusedPid={2} onOpen={() => {}} />)
+    expect($('[data-fleet-work-agent="2"]')!.dataset.fleetWorkHere).toBe('true')
+    expect($('[data-fleet-work-agent="9"]')).toBeNull()
+    expect(seen).toHaveBeenCalledTimes(2)
+    // One the name filter hides, or no poll has listed yet, is brought into view when it appears.
+    rerender(<WorkColumn query="backup" focusedPid={3} onOpen={() => {}} />)
+    expect(seen).toHaveBeenCalledTimes(2)
+    rerender(<WorkColumn query="" focusedPid={3} onOpen={() => {}} />)
+    expect(seen).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps a finished agent where it was clicked, and flags what its fold hides', async () => {
+    const agents = [agent(1, 'Lead', { state: 'work' }), agent(2, 'One', { state: 'done', label: null, name: 'no-terminal' }),
+      agent(5, 'Two', { state: 'done', memory_kill_at: Date.now() / 1000 - 60 })]
+    serve({ work: payload({ groups: [{ ...GROUP, agents }] }) })
+    const { rerender } = render(<WorkColumn query="" onOpen={() => {}} />)
+    const fold = await found('[data-fleet-work-done-fold]')
+    expect(fold.textContent).toContain('1 with a process killed')
+    fireEvent.click(fold)
+    const order = () => $$('[data-fleet-work-group] [data-fleet-work-agent], [data-fleet-work-done-fold]').map(e => e.dataset.fleetWorkAgent ?? 'fold')
+    expect(order()).toEqual(['1', 'fold', '2', '5'])
+    rerender(<WorkColumn query="" focusedPid={5} onOpen={() => {}} />)
+    expect(order()).toEqual(['1', 'fold', '2', '5'])
+    // An agent without a terminal of its own is still named.
+    expect($('[data-fleet-work-agent="2"] [data-fleet-work-name]')!.textContent).toBe('no-terminal')
   })
 
   it('moves nothing while the pointer is over the list', async () => {

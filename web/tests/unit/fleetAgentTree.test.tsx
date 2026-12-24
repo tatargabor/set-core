@@ -98,14 +98,26 @@ describe('the tree', () => {
       expect(els.length).toBe(2)
       return els
     })
-    // The strip is NUMBERED CIRCLES with the current stage's name beside them.
-    const strip = rows[0].querySelector('[data-testid="fleet-stage-strip"]')!
-    expect(strip).toBeTruthy()
+    // In short on every row: which stage of how many, and its name.
+    expect(rows[0].querySelector('[data-testid="fleet-stage-compact"]')!.textContent).toBe('3/5 apply')
+    expect(rows[0].querySelector('[data-testid="fleet-stage-strip"]')).toBeNull()
+  })
+
+  it('draws the numbered circles and the branch in full under the OPEN agent only', async () => {
+    localStorage.setItem('set-fleet-view', JSON.stringify({ alpha: { enlarged: 1 } }))
+    const { container } = render(<Fleet />)
+    const strip = await waitFor(() => {
+      const el = container.querySelector('[data-fleet-agent-row="1"] [data-testid="fleet-stage-strip"]')
+      expect(el).toBeTruthy()
+      return el as HTMLElement
+    }, { timeout: 4000 })
     const indexes = Array.from(strip.querySelectorAll('[data-stage-chip]'))
       .map(el => el.getAttribute('data-stage-index'))
     expect(indexes).toEqual(['1', '2', '3', '4', '5'])
     expect(strip.querySelector('[data-stage-chip="apply"]')!.getAttribute('data-stage-state')).toBe('running')
     expect(strip.querySelector('[data-testid="fleet-stage-current"]')!.textContent).toBe('apply')
+    expect(container.querySelector('[data-fleet-agent-where="1"]')!.textContent).toContain('main')
+    expect(container.querySelector('[data-fleet-agent-row="2"] [data-testid="fleet-stage-strip"]')).toBeNull()
   })
 
   it('lists a project\'s agents in the order the tabs are ARRANGED, not discovery order', async () => {
@@ -122,24 +134,18 @@ describe('the tree', () => {
     })
   })
 
-  it('shows branch and worktree on the line between name and pipeline', async () => {
+  it('names the worktree on the row, and says nothing of an agent on the trunk', async () => {
     const { container } = render(<Fleet />)
-    const rows = await wait(() => {
+    const rows = await waitFor(() => {
       const els = container.querySelectorAll('[data-fleet-agent-rows="alpha"] [data-fleet-agent-row]')
       expect(els.length).toBe(2)
       return els
-    })
-    // Agent 1 stands in the root checkout: branch only, no worktree word.
-    const where1 = rows[0].querySelector('[data-fleet-agent-where="1"]')!
-    expect(where1).toBeTruthy()
-    expect(where1.textContent).toContain('main')
-    expect(where1.textContent).not.toContain(' \u00b7 ')
-    // Agent 2 stands in a worktree: branch, then the worktree's own name.
-    const where2 = rows[1].querySelector('[data-fleet-agent-where="2"]')!
-    expect(where2.textContent).toContain('change/feat')
-    expect(where2.textContent).toContain('alpha-wt-feat')
-    // And the pipeline still renders for the worktree agent too.
-    expect(rows[1].querySelector('[data-testid="fleet-stage-strip"]')).toBeTruthy()
+    }, { timeout: 4000 })
+    expect(rows[0].querySelector('[data-fleet-agent-where]')).toBeNull()
+    const where = rows[1].querySelector('[data-fleet-agent-where="2"]')!
+    expect(where.textContent).toBe('alpha-wt-feat')
+    expect(where.getAttribute('title')).toBe('change/feat · alpha-wt-feat')
+    expect(rows[1].querySelector('[data-testid="fleet-stage-compact"]')!.textContent).toBe('2/5 design')
   })
 
   it('shows sub-rows for projects that are NOT selected', async () => {
@@ -260,6 +266,9 @@ describe('the tree shortcut', () => {
     fireEvent.click(await row('[data-fleet-agent-rows="idle"] [data-fleet-agent-row="3"]'))
     await wait(() => expect(container.querySelector('[data-fleet-opens="3"], [data-fleet-enlarged="3"]')).toBeTruthy())
     fireEvent.click(await row('[data-fleet-agent-rows="alpha"] [data-fleet-agent-row="2"]'))
+    // The one just picked is marked in the tree, though neither of the two is enlarged.
+    await wait(() => expect(Array.from(container.querySelectorAll('[data-fleet-agent-row-focused]'))
+      .map(el => el.getAttribute('data-fleet-agent-row'))).toEqual(['2']))
     // Both alpha tiles are in the grid again, neither enlarged…
     await wait(() => {
       expect(container.querySelector('[data-fleet-opens="1"]')).toBeTruthy()

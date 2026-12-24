@@ -114,6 +114,21 @@ describe('the stray is carried and marked', () => {
   })
 })
 
+describe('the compact form says the same in a few words', () => {
+  it.each([
+    [stage({ position: 'apply' }), '3/5 apply'],
+    [stage({ position: 'weird', outside: true }), '⚑ weird'],
+  ])('%#', (s, text) => {
+    render(<AgentStageStrip stage={s} compact />)
+    expect(screen.getByTestId('fleet-stage-compact').textContent).toBe(text)
+  })
+
+  it('keeps a failure apart from nothing started', () => {
+    render(<AgentStageStrip stage={stage({ state: 'gap', position: null, reason: 'join-failed' })} compact />)
+    expect(screen.getByTestId('fleet-stage-gap').textContent).toBe('stage?')
+  })
+})
+
 describe('nothing rendered when there is nothing to say', () => {
   it('renders nothing for an agent whose payload predates the field', () => {
     const { container } = render(<AgentStageStrip stage={undefined} />)

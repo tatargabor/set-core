@@ -38,8 +38,14 @@ import type { FleetAgent } from '../lib/fleetTypes'
  * Legibility rule for this component: the current stage must be readable at
  * sub-row height, with no hover and no expansion. The strip never truncates
  * its chips; a flow that does not fit wraps, once.
+ *
+ * ## `compact` — the same answer on a line it shares with the agent's name
+ *
+ * The number of the current stage out of how many, and its name. The owner asked for the circles
+ * (2026-08-30) and later for a column that is not this tall (2026-12-24), so the full pipeline is
+ * drawn under the agent that is open, and every other row says where it stands in these few words.
  */
-export function AgentStageStrip({ stage }: { stage: FleetAgent['stage'] }) {
+export function AgentStageStrip({ stage, compact }: { stage: FleetAgent['stage']; compact?: boolean }) {
   if (!stage) return null
   if (stage.state === 'gap') {
     if (stage.reason === 'nothing-started') {
@@ -59,14 +65,22 @@ export function AgentStageStrip({ stage }: { stage: FleetAgent['stage'] }) {
     return (
       <span data-fleet-stage="gap" data-testid="fleet-stage-gap" data-fleet-stage-reason={stage.reason ?? 'unknown'}
             title={why[stage.reason ?? ''] ?? 'the stage could not be resolved'}
-            className="inline-flex shrink-0 items-center rounded border border-dashed border-amber-400/70 px-1 text-xs text-amber-400">
-        ⚠ stage?
+            className={`inline-flex shrink-0 items-center text-xs text-amber-400 ${compact ? '' : 'rounded border border-dashed border-amber-400/70 px-1'}`}>
+        {compact ? 'stage?' : '⚠ stage?'}
       </span>
     )
   }
 
   const flow = stage.flow ?? []
   const currentIndex = stage.outside ? -1 : flow.indexOf(stage.position ?? '')
+  if (compact) {
+    return (
+      <span data-fleet-stage="compact" data-testid="fleet-stage-compact" title={flow.join(' → ')}
+            className={`shrink-0 whitespace-nowrap text-xs tabular-nums ${stage.outside ? 'text-amber-400' : 'text-indigo-200'}`}>
+        {stage.outside ? '⚑ ' : currentIndex >= 0 ? `${currentIndex + 1}/${flow.length} ` : ''}{stage.position}
+      </span>
+    )
+  }
   return (
     // NUMBERED CIRCLES, at the user's request (2026-08-30): *"adj numbers to
     // the states … draw little circles like 1-2-3-4-5-6-7 where 1 is the start

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { Archive, BellOff, BellRing, Bot, CircleDashed, Clock, ClockArrowDown, GitBranch, History, SearchX, TriangleAlert } from 'lucide-react'
+import { Archive, BellOff, BellRing, CircleDashed, Clock, ClockArrowDown, GitBranch, History, SearchX, TriangleAlert } from 'lucide-react'
 
 import { age, freshestSeconds, stalestSeconds } from '../lib/fleetAge'
 import { capabilityStanding, extraSources, shortSource } from '../lib/fleetCapabilityMarks'
@@ -285,26 +285,19 @@ function Counts({ t, showAgents = true, waitingKnown }: { t: Tally; showAgents?:
 /**
  * What the project has wired in, and who knew about it — tasks 7.9 and AC-8.
  *
- * Both live on the row rather than behind the selection, because both are
- * reasons to select a project in the first place: a capability that is *not
- * connected* invites connecting it, and a project only the messaging bus knows
- * about is a project nothing is running in.
+ * Under the SELECTED project only (2026-12-24). They stood on every row until the owner called the
+ * list too tall: a second line per project to say what hardly ever changes. A project that could not
+ * be measured still says so on its own line, because that is a failure and not a fact.
  *
  * The marks are drawn from the report's own list, never from a fixed set of
  * capability names — a framework that gained a module would otherwise keep
  * drawing the old four, and the row would be confidently out of date.
  */
-function ProjectFacts({ project, showFreshest }: { project: FleetProject | undefined; showFreshest?: boolean }) {
+function ProjectFacts({ project }: { project: FleetProject | undefined }) {
   if (!project) return null
   const standing = capabilityStanding(project.capabilities)
   const sources = extraSources(project.sources)
-  const stalest = stalestSeconds(project)
-  // Only where it says something the stalest does not. A single-agent project —
-  // most of them — has one number, and rendering it twice would spend the row's
-  // scarcest resource on a repetition.
-  const freshest = showFreshest ? freshestSeconds(project) : null
-  const bothShown = freshest !== null && stalest !== null && freshest !== stalest
-  if (standing.kind === 'none' && sources.length === 0 && stalest === null) return null
+  if (standing.kind === 'none' && sources.length === 0) return null
   // WRAPS rather than truncates. Measured at a 279 px column: the marks, the age
   // and the sources did not fit on one line and it was being cut mid-word — a
   // fact silently removed is worse than an uneven row, and this column is a list
@@ -342,24 +335,6 @@ function ProjectFacts({ project, showFreshest }: { project: FleetProject | undef
           ))}
         </span>
       )}
-      {stalest !== null && (
-        /* How long the STILLEST agent here has been still — the maximum, so one
-           busy agent cannot vouch for a project whose others have stopped. The
-           screen exists to find where work halted, and this is the only number
-           on the row that answers it directly. */
-        <span
-          className="inline-flex items-center gap-1 text-xs text-fg-ghost tabular-nums shrink-0"
-          data-fleet-project-stalest={stalest}
-          data-fleet-project-freshest={bothShown ? freshest : undefined}
-          title={bothShown
-            ? 'the freshest movement here, then the longest any agent has gone without moving'
-            : 'the longest any agent here has gone without moving'}
-        >
-          <Clock size={11} strokeWidth={1.75} />
-          {bothShown && <span className="text-fg-muted">{age(freshest)}…</span>}
-          {age(stalest)}
-        </span>
-      )}
       {sources.length > 0 && (
         /* AC-8. Named rather than merged: known to the registry AND to a live
            process is a different fact from either alone, and the union exists
@@ -372,6 +347,36 @@ function ProjectFacts({ project, showFreshest }: { project: FleetProject | undef
           {sources.map(shortSource).join('\u00b7')}
         </span>
       )}
+    </span>
+  )
+}
+
+/** How long it has been still. On the row's own line: it is what the column is read for. */
+function ProjectAge({ project, showFreshest }: { project: FleetProject | undefined; showFreshest?: boolean }) {
+  if (!project) return null
+  const stalest = stalestSeconds(project)
+  // Only where it says something the stalest does not. A single-agent project —
+  // most of them — has one number, and rendering it twice would spend the row's
+  // scarcest resource on a repetition.
+  const freshest = showFreshest ? freshestSeconds(project) : null
+  const bothShown = freshest !== null && stalest !== null && freshest !== stalest
+  if (stalest === null) return null
+  return (
+    /* How long the STILLEST agent here has been still — the maximum, so one
+       busy agent cannot vouch for a project whose others have stopped. The
+       screen exists to find where work halted, and this is the only number
+       on the row that answers it directly. */
+    <span
+      className="inline-flex items-center gap-1 text-xs text-fg-ghost tabular-nums shrink-0"
+      data-fleet-project-stalest={stalest}
+      data-fleet-project-freshest={bothShown ? freshest : undefined}
+      title={bothShown
+        ? 'the freshest movement here, then the longest any agent has gone without moving'
+        : 'the longest any agent here has gone without moving'}
+    >
+      <Clock size={11} strokeWidth={1.75} />
+      {bothShown && <span className="text-fg-muted">{age(freshest)}…</span>}
+      {age(stalest)}
     </span>
   )
 }
@@ -571,32 +576,24 @@ function ProjectRow(p: RowProps) {
         {p.handle ? (
           <button
             {...p.handle}
-            className="px-1 py-1.5 cursor-grab active:cursor-grabbing touch-none focus:outline-none focus-visible:ring-1 focus-visible:ring-sky-400 rounded"
+            className="px-1 py-0.5 text-xs cursor-grab active:cursor-grabbing touch-none focus:outline-none focus-visible:ring-1 focus-visible:ring-sky-400 rounded"
           >
             <Grip />
           </button>
         ) : (
-          <span className="px-1 py-1.5 opacity-0" aria-hidden><Grip /></span>
+          <span className="px-1 py-0.5 text-xs opacity-0" aria-hidden><Grip /></span>
         )}
         <button
           onClick={p.onSelect}
           title={p.project?.root}
-          className={`flex-1 min-w-0 text-left py-1 pr-1 ${p.active ? 'text-fg-loud' : 'text-fg-strong'}`}
+          className={`flex-1 min-w-0 text-left py-0.5 pr-1 ${p.active ? 'text-fg-loud' : 'text-fg-strong'}`}
         >
-          <span className="text-sm truncate block">{p.name}</span>
-          {/* Line two: what is happening inside. It used to sit to the RIGHT of
-              the name on one line, which is why the name had to be truncated
-              hard and why nothing else fitted — a project row that shows a name
-              and three numbers makes the reader open the project to learn
-              anything, and with six projects that is six openings. */}
-          <span className="flex items-center gap-2 mt-0.5 flex-wrap">
+          {/* ONE line. It wraps rather than cuts where the column is dragged narrow: the name keeps
+              a floor, and a counter silently removed is worse than an uneven row. How many agents run
+              here is not counted beside them, since each has its own row right below. */}
+          <span className="flex flex-wrap items-center gap-x-2">
+            <span className="min-w-[7rem] flex-1 truncate text-sm">{p.name}</span>
             <Counts t={t} waitingKnown={p.waitingKnown} showAgents={false} />
-            {t.agents > 0 && (
-              <span className="inline-flex items-center gap-1 text-fg-muted text-xs tabular-nums"
-                    title={`${t.agents} agent(s) running here`}>
-                <Bot size={11} strokeWidth={1.75} />{t.agents}
-              </span>
-            )}
             {/* Per project, not only in the header. The header already counted
                 contradicting declarations, so the screen SAID there were some
                 and gave the reader no way to find them — a failure counted at
@@ -617,15 +614,19 @@ function ProjectRow(p: RowProps) {
                 <Archive size={11} strokeWidth={1.75} />archived
               </span>
             )}
+            {!p.active && p.project && capabilityStanding(p.project.capabilities).kind === 'unmeasured' && (
+              <span data-fleet-project-unmeasured className="text-xs text-amber-400" title="its modules were not measured">⚠</span>
+            )}
+            <ProjectAge project={p.project} showFreshest={p.showFreshest} />
           </span>
-          <ProjectFacts project={p.project} showFreshest={p.showFreshest} />
+          {p.active && <ProjectFacts project={p.project} />}
         </button>
         <button
           onClick={p.onMenu}
           aria-expanded={p.menuOpen}
           aria-label={`${p.name} — group and park`}
           title="assign to a group / park — a separate control, not a drag"
-          className="px-1.5 py-1 text-fg-ghost hover:text-fg-strong shrink-0"
+          className="px-1.5 py-0.5 text-sm leading-5 text-fg-ghost hover:text-fg-strong shrink-0"
         >
           ⋯
         </button>
@@ -680,7 +681,7 @@ function ProjectRow(p: RowProps) {
           empty nodes is noise. */}
       {p.onSelectAgent && (p.project?.agents?.length ?? 0) > 0 && (
         <div data-fleet-agent-rows={p.name}
-            className="mt-0.5 mb-1 ml-3 mr-1 space-y-px rounded-md border-l-2 border-surface-edge-soft bg-surface-raised/40 py-0.5 pl-1">
+            className="mb-0.5 ml-3 mr-1 rounded-md border-l-2 border-surface-edge-soft bg-surface-raised/40">
           {orderAgents(p.project!.agents, agentOrders[p.name]).map(a => (
             <AgentSubRow key={a.pid} agent={a} project={p.name}
                          focused={p.focusedPid === a.pid}
@@ -689,6 +690,22 @@ function ProjectRow(p: RowProps) {
         </div>
       )}
     </div>
+  )
+}
+
+const TRUNKS = new Set(['main', 'master'])
+
+/** The branch an agent stands on, and its worktree. `short` shares a line, so it names the worktree alone. */
+function Where({ agent, wt, short }: { agent: FleetAgent; wt: string | null; short?: boolean }) {
+  const branch = agent.branch ?? 'branch not known'
+  return (
+    <span data-fleet-agent-where={agent.pid} title={wt ? `${branch} · ${wt}` : branch}
+          className={`flex min-w-0 items-center gap-1 text-fg-ghost ${short ? 'max-w-[40%] shrink-0' : ''}`}>
+      <GitBranch size={10} strokeWidth={1.75} className="shrink-0" aria-hidden />
+      <span className="truncate text-xs leading-4">
+        {short ? wt ?? branch : <>{branch}{wt && <span aria-hidden> · {wt}</span>}</>}
+      </span>
+    </span>
   )
 }
 
@@ -712,43 +729,34 @@ function AgentSubRow({ agent, project, focused, onSelectAgent }: {
   // the root checkout. basename(cwd) is the worktree's own name; equal to the
   // root means the root checkout, which needs no second word.
   const wt = agent.cwd && agent.project_root && agent.cwd !== agent.project_root
-    ? agent.cwd.split('/').filter(Boolean).pop() : null
+    ? agent.cwd.split('/').filter(Boolean).pop() ?? null : null
+  const offTrunk = wt !== null || (agent.branch != null && !TRUNKS.has(agent.branch))
   return (
-    // THREE lines by design — the user asked for each: a sub-row *"nem egy
-    // sor, nagyobb magasságot is felvehet"* (2026-08-29), the stage pipeline
-    // on its own line (2026-08-30), and now branch/worktree on the line
-    // between the name and the pipeline. Line 1 is the agent; line 2, where
-    // the agent is standing; line 3, where it is in its work. Each line
-    // answers one question, and none depends on hover.
+    // ONE line, and three under the open agent. The three lines (name, where it stands, its stage)
+    // were asked for one by one in August for every row; on 2026-12-24, with nineteen agents, the
+    // owner called the list too tall. So every row says the same three things in short, and the open
+    // one says them in full. A checkout standing on its trunk is the ordinary case and is not written.
     <button
       type="button"
       data-fleet-agent-row={agent.pid}
       data-fleet-agent-row-focused={focused ? 'true' : undefined}
       onClick={() => onSelectAgent(project, agent.pid)}
       title={agent.name ? `open ${agent.name}` : `open agent ${agent.pid}`}
-      className={`group flex w-full flex-col items-stretch gap-0.5 rounded px-1 py-0.5 text-left transition-colors ${
-        focused ? 'bg-surface-raised' : 'hover:bg-surface-raised/50'
+      className={`group flex w-full flex-col items-stretch gap-0.5 rounded border-l-2 px-1.5 py-0.5 text-left transition-colors ${
+        focused ? 'border-l-sky-400 bg-sky-400/10' : 'border-l-transparent hover:bg-surface-raised/50'
       }`}
     >
       <span className="flex items-center gap-1.5 min-w-0">
-        <span aria-hidden className="w-2 shrink-0" />
-        <span className={`text-xs truncate flex-1 min-w-0 ${focused ? 'text-fg-strong' : 'text-fg-muted'}`}>
+        <span className={`text-xs truncate flex-1 min-w-0 ${focused ? 'text-fg-loud' : 'text-fg-muted'}`}>
           {agent.name ?? `pid ${agent.pid}`}
         </span>
+        {!focused && offTrunk && <Where agent={agent} wt={wt} short />}
         {/* The one-line marks (empty, gap) ride beside the name; a resolved
             flow gets its own line below rather than competing with the name. */}
-        {!resolved && <AgentStageStrip stage={agent.stage} />}
+        {(!focused || !resolved) && <AgentStageStrip stage={agent.stage} compact />}
       </span>
-      {(agent.branch || wt) && (
-        <span data-fleet-agent-where={agent.pid}
-              className="flex items-center gap-1 pl-4 min-w-0 text-fg-ghost">
-          <GitBranch size={10} strokeWidth={1.75} className="shrink-0" aria-hidden />
-          <span className="truncate text-xs leading-4">
-            {agent.branch ?? 'no branch'}{wt && <span aria-hidden> · {wt}</span>}
-          </span>
-        </span>
-      )}
-      {resolved && <AgentStageStrip stage={agent.stage} />}
+      {focused && <Where agent={agent} wt={wt} />}
+      {focused && resolved && <AgentStageStrip stage={agent.stage} />}
     </button>
   )
 }
@@ -913,7 +921,7 @@ function GroupBlock(p: GroupProps) {
                 waitingKnown={p.waitingKnown}
                 onSelect={() => p.onSelect(name)}
                 onSelectAgent={p.onSelectAgent}
-                focusedPid={p.selected === name ? p.focusedPid : null}
+                focusedPid={p.focusedPid}
                 handle={handleAttrs(reorder.handlers, i, `${p.group.id}:${name}`, `order of ${name} within the group ${p.group.name}`)}
                 dragging={reorder.dragFrom === i}
                 dropTarget={reorder.dragFrom !== null && reorder.dragTo === i && reorder.dragFrom !== i}

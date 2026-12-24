@@ -40,17 +40,28 @@ Each agent SHALL carry one of the states `need`, `work`, `done`, `over`, `wait` 
 - **THEN** its state is `need`, and it is also listed among what needs the person, above every group
 
 ### Requirement: The list is taken in at a glance
-The work mode SHALL show each agent on one line: its state, its title, and at the end what it waits for when that is known, else the time since it last did something. The rest of what is known about an agent SHALL be under its line when it is picked, and on its tooltip. A question that waits for the person and a process killed for memory SHALL be readable without picking. What an agent waits for SHALL be named only when its text names it in a form the framework knows.
+The work mode SHALL show each agent as its state and title, with what it waits for at the end when that is known, else the time since it last did something; and under the title the name the agent has on the tabs and in the project tree, unless the title is that name. The rest of what is known about an agent SHALL be under it when it is picked, and on its tooltip. A question that waits for the person and a process killed for memory SHALL be readable without picking. What an agent waits for SHALL be named only when its text names it in a form the framework knows.
 
-An agent alone in its group SHALL be shown without a frame, with the group's name on its line. The head of a group SHALL say how many of its agents are in each state.
+An agent alone in its group SHALL be shown without a frame, with the group's name beside its own. The head of a group SHALL say how many of its agents are in each state.
 
 #### Scenario: A scheduled round
 - **WHEN** an agent waits for its next round at 15:28 and its text names the scheduler
-- **THEN** its line ends with `until 15:28`
+- **THEN** its first line ends with `until 15:28`
 
 #### Scenario: Another time in the text
 - **WHEN** the text of a wait names only the time at which something started
 - **THEN** no time is given as the end of the wait
+
+#### Scenario: Looking for an agent by the name on its tab
+- **WHEN** an agent is titled "The fleet work view" and its tab says `fleet-work-view`
+- **THEN** both are in the list
+
+### Requirement: The open agent is marked in the list
+The work mode SHALL mark the agent that is open beside the list, SHALL bring it into view once when it is opened, and SHALL show it even when the fold it belongs to is closed.
+
+#### Scenario: The open agent is quiet
+- **WHEN** the agent open beside the list is quiet and the quiet ones are folded
+- **THEN** it alone is shown under the fold's line, marked
 
 ### Requirement: The most pressing comes first and nothing moves under the pointer
 Groups SHALL be ordered by their most pressing agent: one that needs the person, one whose wait is over, one that works, one that waits, one that finished. Quiet agents SHALL be taken out of their groups into one fold at the end, except one that somebody in another state works under. The fold's line SHALL say how many are in it, how many have new text and how many had a process killed. A name that is searched for SHALL be shown even when it is in the fold. While the pointer is over the list, agents and groups already shown SHALL keep their places; an agent that comes to need the person SHALL still leave the fold.

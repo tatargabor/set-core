@@ -19,7 +19,7 @@ vi.mock('../../src/components/FleetTerminal', () => ({
     claim.current = claimFocus
     // Later than the arrival's own effect, as a socket's answer is.
     useEffect(() => { const t = setTimeout(() => { if (claim.current?.()) granted.push(label) }, attachMs); return () => clearTimeout(t) }, [label, focusNudge])
-    return <div data-fleet-terminal={label}><button data-stub-close={label} onClick={onClose}>x</button><button data-stub-type={label} onClick={() => onFocusChange?.(true)}>t</button></div>
+    return <div data-fleet-terminal={label}><button data-stub-close={label} onClick={onClose}>x</button><button data-stub-type={label} onClick={() => onFocusChange?.(true)} onBlur={() => onFocusChange?.(false)}>t</button></div>
   },
 }))
 
@@ -131,6 +131,22 @@ describe('on the screen', () => {
     agents = [agent(1, { population: 'unknown', terminal_label: null })]
     await vi.advanceTimersByTimeAsync(12000)
     expect(open()).toEqual(['t-1'])
+  })
+
+  it('marks in the column the agent typed into last, also after the keyboard left it', async () => {
+    agents = [agent(1), agent(2)]
+    render(<Fleet />)
+    await waitFor(() => expect(open()).toEqual(['t-1', 't-2']))
+    const marked = () => [...document.querySelectorAll('[data-fleet-agent-row-focused]')].map(e => e.getAttribute('data-fleet-agent-row'))
+    expect(marked()).toEqual([])
+    fireEvent.click(document.querySelector('[data-fleet-agent-row="1"]')!)
+    await waitFor(() => expect(marked()).toEqual(['1']))
+    const type = document.querySelector('[data-stub-type="t-2"]')!
+    fireEvent.click(type)
+    await waitFor(() => expect(marked()).toEqual(['2']))
+    fireEvent.blur(type)
+    await settle()
+    expect(marked()).toEqual(['2'])
   })
 
   const enlarge = (pid: number) => fireEvent.click(document.querySelector(`[data-tile-controls="${pid}"] [data-tile-control="enlarge"]`)!)

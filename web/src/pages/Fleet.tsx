@@ -2638,6 +2638,8 @@ export default function Fleet() {
    */
   const [typingLabel, setTypingLabel] = useState<string | null>(null)
   const [picked, setPicked] = useState<number | null>(null)
+  /** The agent picked or typed into last — what the project column marks in a grid. */
+  const [lastAt, setLastAt] = useState<number | null>(null)
   /** Terminals closed by hand. Until the agent is picked again, or the reader leaves the project. */
   const [shutTerminals, setShutTerminals] = useState<ReadonlySet<number>>(new Set())
   const pickAgent = useCallback((project: string | null, who: { pid?: number; label?: string }) => {
@@ -2646,6 +2648,7 @@ export default function Fleet() {
     const pid = who.pid
     if (pid === undefined) return
     setPicked(pid)
+    setLastAt(pid)
     setShutTerminals(prev => (prev.has(pid) ? new Set([...prev].filter(p => p !== pid)) : prev))
   }, [])
   const movedByItself = useCallback((project: string | null) => {
@@ -3073,6 +3076,14 @@ export default function Fleet() {
   const focus = resolveFocus(remembered, gridAgents.map(a => a.pid))
   const big = focus ?? enlarged
   inUse.current = { pid: big, typing: typingLabel }
+  /* The agent the project column marks. Side by side none is big, and the column then marked none, so
+     the reader could not find in the list the agent they were typing to. It is the one picked or
+     typed into LAST: a keyboard that merely left a terminal went to no other agent, and moving the
+     mark then would scroll the list under the click that took the keyboard away. */
+  const onPage = active?.agents ?? []
+  const typingPid = onPage.find(a => typingLabel !== null && a.terminal_label === typingLabel)?.pid ?? null
+  useEffect(() => { if (typingPid !== null) setLastAt(typingPid) }, [typingPid])
+  const openPid = big ?? onPage.find(a => a.pid === lastAt)?.pid ?? (onPage.length === 1 ? onPage[0].pid : null)
   const lastOpenTerminals = useRef<string[]>([])
   const openTerminals = useMemo(() => {
     const agents = active?.agents ?? []
@@ -4351,7 +4362,7 @@ export default function Fleet() {
           autoSelect={!latestOn}
           onSelect={selectProject}
           onSelectAgent={focusAgentFromTree}
-          focusedPid={latestOn ? null : enlarged}
+          focusedPid={openPid}
           width={projectWidth}
           wiresShown={wiresShown}
           onToggleWires={toggleWires}
