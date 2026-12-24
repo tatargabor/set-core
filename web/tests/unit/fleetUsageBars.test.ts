@@ -21,7 +21,7 @@ import {
   toneFor,
   type UsageAccount,
   type UsageSnapshot,
-  type UsageWindow,
+  type UsageWindow, needsAttention, tightestWindow, timeLeft, type AccountRow, type WindowMark,
 } from '../../src/lib/fleetUsageBars'
 
 const NOW = Date.parse('2026-08-27T18:00:00+00:00')
@@ -456,5 +456,35 @@ describe('the Claude pool', () => {
 
   it('draws nothing without a countable subscription', () => {
     expect(claudePool(stripRows([account({ windows: [window()] })]))).toBeNull()
+  })
+})
+
+describe('the one window an account shows at rest', () => {
+  const m = (consumed: number, tone = 'bg-sky-400', scoped = false): WindowMark => ({
+    kind: 'measured', label: '', group: 'weekly', scoped, consumed, elapsed: null, tone,
+    critical: tone === 'bg-red-400', left: null, title: '',
+  })
+  const row = (...windows: WindowMark[]) => ({ windows } as unknown as AccountRow)
+
+  it('is the worst severity first, then the fullest', () => {
+    const consumed = (r: AccountRow) => tightestWindow(r)?.consumed
+    expect(consumed(row(m(0.2), m(0.6)))).toBe(0.6)
+    expect(consumed(row(m(0.9), m(0.5, 'bg-amber-400')))).toBe(0.5)
+    expect(consumed(row(m(0.5, 'bg-amber-400'), m(0.4, 'bg-red-400')))).toBe(0.4)
+    // One model's own window: only while it is marked, or when there is no other.
+    expect(consumed(row(m(0.1), m(0.8, 'bg-sky-400', true)))).toBe(0.1)
+    expect(consumed(row(m(0.1), m(0.99, 'bg-red-400', true)))).toBe(0.99)
+    expect(consumed(row(m(0.3, 'bg-sky-400', true)))).toBe(0.3)
+    expect(tightestWindow(row())).toBeNull()
+  })
+
+  it('a marked window of one model still asks for attention', () => {
+    expect(needsAttention(row(m(0.99)))).toBe(false)
+    expect(needsAttention(row(m(0.1), m(0.99, 'bg-red-400', true)))).toBe(true)
+  })
+
+  it('says the time left in two units at most', () => {
+    const min = 60_000
+    expect([35, 60, 250, 1440, 3120, -5].map(x => timeLeft(x * min))).toEqual(['35m', '1h', '4h 10m', '1d', '2d 4h', '0m'])
   })
 })

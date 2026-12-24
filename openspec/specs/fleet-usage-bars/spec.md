@@ -3,14 +3,14 @@
 ## Purpose
 
 Owns what the fleet screen draws from that measurement: a mark on the header's own line —
-at rest the bars alone, two stripes per window, consumption above and elapsed time below,
-coloured by the severity the service itself states. It also owns what the mark must say when
+at rest one mark per provider, two stripes per window, consumption above and elapsed time below,
+coloured by the severity the measurement reports. It also owns what the mark must say when
 it knows nothing, and what compacting may never hide.
 
 ## IN SCOPE
 
-- A mark on the fleet header's own line, at rest carrying BARS ONLY for the accounts that
-  answered with figures — no name, no percentage, no sentence
+- A mark on the fleet header's own line, at rest one per provider: the pooled Claude week, and for
+  each other provider the one window that will stop it first
 - Two stripes per window — consumption and elapsed time — so "ahead of budget" reads without arithmetic
 - Colouring from the upstream severity, and a distinct mark for an unmeasured window
 - An icon and a count for every state that has no bar, so compacting the words cannot
@@ -33,10 +33,20 @@ it knows nothing, and what compacting may never hide.
 The fleet screen SHALL draw account usage on its header's own line, and SHALL NOT attach a
 consumption mark to an agent tab or tile.
 
-At rest it SHALL carry one mark per subscription that answered with figures — the bars, preceded
-by a short label naming that subscription — and SHALL make each mark's account recoverable
-without navigating away. The accounts by name, and every window including any model-scoped one,
-SHALL be reachable in one step from that mark.
+At rest it SHALL fit the header's own line beside the header's other marks at the width the owner
+works at (1847 px), and SHALL carry one mark per PROVIDER:
+
+- Claude is its pooled week. A single Claude subscription SHALL be drawn beside the pool only while
+  the measurement reports a warning or critical severity for one of its windows, or while the pool
+  does not count it although it has a figure.
+- Every other provider is its short label and the ONE window that will stop it first: the worst
+  reported severity, then the largest consumed share. A model-scoped window counts only while it is
+  reported as warning or critical, or when the account has no other.
+
+On a narrow screen the other providers MAY be left out at rest, but never one with a warning or
+critical window. The whole mark SHALL open the detail, where every account is a line, the 5-hour
+and 7-day windows have their own columns with the time left until the reset, and any model-scoped
+window is shown.
 
 A Claude subscription reached both through a browser session and through a CLI account is ONE
 subscription: the two records carry the same name and the same figures, and drawing both reads
@@ -61,12 +71,22 @@ entries carry no account identifier to join on at all.
 #### Scenario: More than one account answered with figures
 
 - **WHEN** the machine holds several usage-capable accounts and more than one answered
-- **THEN** the header carries one mark per answering subscription, each preceded by its short
-  label, and each still names the account it stands for in full in its description
+- **THEN** the header carries the Claude pool and one mark per other provider, and each mark's
+  description names in full what it stands for
+
+#### Scenario: One Claude subscription is close to its limit
+
+- **WHEN** the pool is calm and one subscription holds a window reported as warning or critical
+- **THEN** that subscription is drawn beside the pool, by its label, with that window
+
+#### Scenario: The header keeps one line
+
+- **WHEN** seven subscriptions of four providers are measured and the screen is 1847 px wide
+- **THEN** the strip stands on the same line as the header's other marks
 
 #### Scenario: Two accounts that would draw identical bars
 
-- **WHEN** two accounts with different names rest beside each other
+- **WHEN** two accounts with different names are drawn at rest
 - **THEN** their labels differ, so the pairs are attributable without opening anything
 
 #### Scenario: Two emails on one domain

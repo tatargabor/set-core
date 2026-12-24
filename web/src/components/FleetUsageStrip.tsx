@@ -17,9 +17,18 @@
  * the same request that turned this header's counts into icons and numbers on
  * 2026-08-19.
  *
- * So the resting state is **bars only**, on the header's own line, pushed right:
- * two stripes per account-wide window, no name, no percentage, no sentence. What
- * the words carried lives on the tooltip, and the detail is one click away.
+ * So the resting state is **bars only**, on the header's own line, pushed right.
+ * What the words carried lives on the tooltip, and the detail is one click away.
+ *
+ * ## One mark per provider at rest (2026-12-24)
+ *
+ * With four Claude subscriptions and three other providers, a mark per account and
+ * window grew to fifteen bars, about 1190 px, and broke the header into two lines
+ * (*"tul sok helyet foglal, nehezen attekinthető, ke tsorba tri a fleet fejlécet"*).
+ * So at rest Claude is its pooled week, every other provider is the ONE window that
+ * will stop it first, and a single Claude subscription is drawn only while the
+ * measurement marks one of its windows. The per-account figures are a table, one
+ * click on the whole mark away.
  *
  * ## What compacting may NOT do, and this is the load-bearing half
  *
@@ -61,9 +70,11 @@ import FleetUsageChart from './FleetUsageChart'
 import { remember, remembered } from '../lib/fleetUsageHistory'
 
 import {
-  headlineWindows, isClaude, kindsLabel, rowTitle, stripState,
+  isClaude, kindsLabel, needsAttention, rowTitle, stripState, tightestWindow,
   type AccountRow, type ClaudePool, type UsageSnapshot, type WindowMark,
 } from '../lib/fleetUsageBars'
+
+const pct = (x: number) => `${Math.round(x * 100)}%`
 
 /** Every 30 s. The server polls its own upstream once a minute; this only reads. */
 const READ_INTERVAL_MS = 30_000
@@ -100,12 +111,12 @@ function ViewSwitch({ view, onSwitch }: { view: UsageView; onSwitch: () => void 
  * reading this pair exists to replace. Found by looking at it; no assertion
  * about fractions could have.
  */
-function WindowBar({ mark, compact }: { mark: WindowMark; compact?: boolean }) {
+function WindowBar({ mark, compact, bare }: { mark: WindowMark; compact?: boolean; bare?: boolean }) {
   if (mark.kind === 'unmeasured') {
     return (
       <span className="inline-flex items-center gap-1 text-xs text-amber-400 shrink-0"
             data-fleet-usage-window="unmeasured" title={mark.title}>
-        {mark.label} ?
+        {bare ? '?' : `${mark.label} ?`}
       </span>
     )
   }
@@ -116,7 +127,7 @@ function WindowBar({ mark, compact }: { mark: WindowMark; compact?: boolean }) {
           data-fleet-usage-consumed={mark.consumed.toFixed(3)}
           data-fleet-usage-elapsed={mark.elapsed === null ? 'unknown' : mark.elapsed.toFixed(3)}
           title={mark.title}>
-      {!compact && <span className="text-xs text-fg-muted tabular-nums">{mark.label}</span>}
+      {!compact && !bare && <span className="text-xs text-fg-muted tabular-nums">{mark.label}</span>}
       <span className={`relative inline-block h-[11px] border border-surface-line align-middle ${
         compact ? 'w-11' : 'w-20'}`}>
         {/* Consumed — the stripe whose colour the measurement chose. */}
@@ -130,7 +141,7 @@ function WindowBar({ mark, compact }: { mark: WindowMark; compact?: boolean }) {
         )}
       </span>
       {!compact && (
-        <span className="text-xs text-fg-muted tabular-nums">
+        <span className={`text-xs text-fg-strong tabular-nums ${bare ? 'w-9 text-right' : ''}`}>
           {Math.round(mark.consumed * 100)}%
         </span>
       )}
@@ -138,12 +149,16 @@ function WindowBar({ mark, compact }: { mark: WindowMark; compact?: boolean }) {
   )
 }
 
-/** One account's account-wide windows, wordless, with everything on the tooltip. */
-function CompactAccount({ row }: { row: AccountRow }) {
-  const windows = headlineWindows(row)
-  if (windows.length === 0) return null
+/**
+ * One account at rest: its label and the one window that will stop it first, with everything
+ * on the tooltip. `fold` leaves it out on a narrow screen, where the header's line has no room;
+ * an account the measurement marked is never folded.
+ */
+function CompactAccount({ row, fold }: { row: AccountRow; fold?: boolean }) {
+  const mark = tightestWindow(row)
+  if (!mark) return null
   return (
-    <span className="inline-flex items-center gap-1 shrink-0"
+    <span className={`${fold && !needsAttention(row) ? 'hidden 2xl:inline-flex' : 'inline-flex'} items-center gap-1 shrink-0`}
           data-fleet-usage-compact={row.name}
           title={rowTitle(row)}>
       {/* The product, then the account. `fg-ghost` sat at 1.79:1 against this
@@ -155,7 +170,7 @@ function CompactAccount({ row }: { row: AccountRow }) {
             data-fleet-usage-compact-label={row.name}>
         {row.label}
       </span>
-      {windows.map((w, i) => <WindowBar key={i} mark={w} compact />)}
+      <WindowBar mark={mark} compact />
     </span>
   )
 }
@@ -186,27 +201,54 @@ function PoolMark({ pool }: { pool: ClaudePool }) {
   )
 }
 
-/** The expanded form: the account named, every window drawn, the figures shown. */
-function Row({ row }: { row: AccountRow }) {
+/** One window's cell in the detail: the bar, the share, and the time left until the reset. */
+function WindowCell({ marks, named }: { marks: WindowMark[]; named?: boolean }) {
   return (
-    <div className="flex items-center gap-3 flex-wrap"
-         data-fleet-usage-account={row.name}
-         data-fleet-usage-state={row.state}>
-      <span className="text-xs text-fg-muted truncate max-w-[14rem]" title={row.name}>
-        {row.active ? '● ' : ''}{row.name}
-      </span>
-      {row.kinds.length > 1 && (
-        <span className="text-xs text-fg-ghost" data-fleet-usage-kinds={row.kinds.join('+')}>
-          {kindsLabel(row)}
+    <td className="py-1 pr-4 align-middle whitespace-nowrap">
+      {marks.length === 0 && <span className="text-xs text-fg-ghost">–</span>}
+      {marks.map((w, i) => (
+        <span key={i} className="flex items-center gap-1.5">
+          <WindowBar mark={w} bare={!named} />
+          {w.kind === 'measured' && w.left && (
+            <span className="text-xs text-fg-muted tabular-nums" data-fleet-usage-left>{w.left}</span>
+          )}
         </span>
+      ))}
+    </td>
+  )
+}
+
+/** The expanded form: one account per line, every window in its own column. */
+function Row({ row }: { row: AccountRow }) {
+  const wide = (group: string) => row.windows.filter(w => !w.scoped && w.group === group)
+  const rest = row.windows.filter(w => w.scoped || (w.group !== 'session' && w.group !== 'weekly'))
+  return (
+    <tr className="border-t border-surface-line"
+        data-fleet-usage-account={row.name}
+        data-fleet-usage-state={row.state}>
+      <td className="py-1 pr-4 text-xs text-fg-strong whitespace-nowrap" title={row.name}>
+        <span className="inline-block truncate max-w-[16rem] align-middle">{row.active ? '● ' : ''}{row.name}</span>
+        {row.kinds.length > 1 && (
+          <span className="ml-2 text-fg-muted align-middle" data-fleet-usage-kinds={row.kinds.join('+')}>
+            {kindsLabel(row)}
+          </span>
+        )}
+      </td>
+      {row.note ? (
+        <td colSpan={3} className="py-1 text-xs text-amber-400" data-fleet-usage-note={row.state}>
+          <span className="inline-flex items-center gap-3">
+            {row.windows.map((w, i) => <WindowBar key={i} mark={w} />)}
+            {row.note}
+          </span>
+        </td>
+      ) : (
+        <>
+          <WindowCell marks={wide('session')} />
+          <WindowCell marks={wide('weekly')} />
+          <WindowCell marks={rest} named />
+        </>
       )}
-      {row.windows.map((w, i) => <WindowBar key={i} mark={w} />)}
-      {row.note && (
-        <span className="text-xs text-amber-400" data-fleet-usage-note={row.state}>
-          {row.note}
-        </span>
-      )}
-    </div>
+    </tr>
   )
 }
 
@@ -339,6 +381,13 @@ export default function FleetUsageStrip() {
   const claudeRows = state.measuredRows.filter(r => isClaude(r.kind))
   const otherRows = state.measuredRows.filter(r => !isClaude(r.kind))
   const hasClaude = state.rows.some(r => isClaude(r.kind))
+  // The pool stands for the subscriptions; one is named beside it only while it is in trouble.
+  // Without a pool there is no figure to stand for them, so each one shows its own.
+  // The same holds for one the pool could not count: nothing else at rest would speak for it.
+  const pooled = new Set(state.pool?.counted)
+  const claudeShown = claudeRows.filter(r => !pooled.has(r.name) || needsAttention(r))
+  const criticalNames = state.rows
+    .filter(r => r.windows.some(w => w.kind === 'measured' && w.critical)).map(r => r.name)
 
   return (
     <span className="ml-auto inline-flex items-center gap-3 shrink-0"
@@ -352,16 +401,29 @@ export default function FleetUsageStrip() {
           history is read only while it is shown. */}
       {view === 'chart' && <FleetUsageChart />}
 
-      {/* Claude first: its name once, the pooled week, then each subscription by short label. */}
-      {view === 'bars' && hasClaude && (
-        <span className="inline-flex items-center gap-2 shrink-0" data-fleet-usage-claude>
-          <span className="text-xs text-fg-strong font-medium shrink-0">Claude</span>
-          {state.pool && <PoolMark pool={state.pool} />}
-          {claudeRows.map(row => <CompactAccount key={`${row.kind}:${row.name}`} row={row} />)}
-        </span>
+      {/* The whole mark opens the detail: one target, not a chevron beside the thing it is about. */}
+      {view === 'bars' && (
+        <button type="button"
+                onClick={() => setOpen(!open)}
+                aria-expanded={open}
+                aria-label={`account usage detail ${open ? 'shown' : 'hidden'}`}
+                title="Account quota: how much of each rolling window is spent. Click for every account."
+                className="inline-flex items-center gap-3 shrink-0 rounded px-1 text-fg-muted hover:bg-surface-raised hover:text-fg-strong"
+                data-fleet-usage-toggle={open ? 'open' : 'collapsed'}>
+          {hasClaude && (
+            <span className="inline-flex items-center gap-2 shrink-0" data-fleet-usage-claude>
+              <span className="text-xs text-fg-strong font-medium shrink-0">Claude</span>
+              {state.pool && <PoolMark pool={state.pool} />}
+              {claudeShown.map(row => <CompactAccount key={`${row.kind}:${row.name}`} row={row} />)}
+            </span>
+          )}
+          {/* The other providers — their names already carry the vendor. */}
+          {otherRows.map(row => <CompactAccount key={`${row.kind}:${row.name}`} row={row} fold />)}
+          {open
+            ? <ChevronDown size={13} strokeWidth={1.75} aria-hidden />
+            : <ChevronRight size={13} strokeWidth={1.75} aria-hidden />}
+        </button>
       )}
-      {/* The other providers — their names already carry the vendor. */}
-      {view === 'bars' && otherRows.map(row => <CompactAccount key={`${row.kind}:${row.name}`} row={row} />)}
 
       {/* The three states that have no bar. Icons and counts, so compacting the
           words cannot compact away a failure with them. Drawn in BOTH views: the
@@ -369,7 +431,7 @@ export default function FleetUsageStrip() {
       <span className="inline-flex items-center gap-2 shrink-0">
         <Mark mark="critical-count" count={state.criticalCount} tone="text-red-400"
               icon={<TriangleAlert size={13} strokeWidth={1.75} aria-hidden />}
-              title={`${state.criticalCount} window(s) over the critical threshold`}
+              title={[`${state.criticalCount} window(s) over the critical threshold`, ...criticalNames].join('\n')}
               label={`${state.criticalCount} critical usage window(s)`} />
         <Mark mark="unmeasured-count" count={state.unmeasuredCount} tone="text-amber-400"
               icon={<span aria-hidden>?</span>}
@@ -389,28 +451,37 @@ export default function FleetUsageStrip() {
         )}
       </span>
 
-      {view === 'bars' && <button type="button"
-              onClick={() => setOpen(!open)}
-              aria-pressed={open}
-              aria-label={`account usage detail ${open ? 'shown' : 'hidden'}`}
-              title="Account quota — how much of each rolling window is spent. Click for the accounts by name."
-              className="inline-flex items-center text-fg-muted hover:text-fg-strong shrink-0"
-              data-fleet-usage-toggle={open ? 'open' : 'collapsed'}>
-        {open
-          ? <ChevronDown size={13} strokeWidth={1.75} aria-hidden />
-          : <ChevronRight size={13} strokeWidth={1.75} aria-hidden />}
-      </button>}
-
       {/* The detail, on its own layer so it cannot push the header around. Every
           account by name, every window including the model-scoped ones, and the
           one line naming whatever could not be measured. */}
       {open && view === 'bars' && (
-        <div className="absolute right-4 md:right-6 top-full mt-1 z-20 flex flex-col gap-0.5
-                        rounded border border-surface-line bg-surface-raised px-3 py-2 shadow-lg"
+        <div className="absolute right-4 md:right-6 top-full mt-1 z-20 flex flex-col gap-1
+                        max-w-[calc(100vw-2rem)] overflow-x-auto rounded border border-surface-line bg-surface-raised px-3 py-2 shadow-lg"
              data-fleet-usage-detail={state.rows.length}>
-          {state.rows.filter(r => r.state !== 'unreachable').map(row => (
-            <Row key={`${row.kind}:${row.name}`} row={row} />
-          ))}
+          {state.pool && (
+            <div className="flex items-center gap-2 text-xs text-fg-muted" title={state.pool.title}
+                 data-fleet-usage-pool-line>
+              <span className="text-fg-strong font-medium">Claude week, all subscriptions</span>
+              {pct(state.pool.consumed)} spent, {pct(state.pool.elapsed)} of the week run
+            </div>
+          )}
+          <table className="border-collapse">
+            <thead>
+              <tr className="text-left text-xs text-fg-muted">
+                <th className="py-1 pr-4 font-normal">account</th>
+                <th className="py-1 pr-4 font-normal">5 hours · resets in</th>
+                <th className="py-1 pr-4 font-normal">7 days · resets in</th>
+                <th className="py-1 font-normal">one model only</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[...state.rows].filter(r => r.state !== 'unreachable')
+                // Claude together first; whatever answered without a figure goes last.
+                .sort((x, y) => Number(!!x.note) - Number(!!y.note)
+                  || Number(isClaude(y.kind)) - Number(isClaude(x.kind)))
+                .map(row => <Row key={`${row.kind}:${row.name}`} row={row} />)}
+            </tbody>
+          </table>
           <div className="flex items-center gap-2 pt-1 mt-0.5 border-t border-surface-line text-xs"
                data-fleet-usage-rescan={rescanning ? 'busy' : 'ready'}>
             <button type="button" onClick={rescan} disabled={rescanning}

@@ -91,6 +91,8 @@ export type WindowMark =
       /** A tailwind background class for the consumed stripe. */
       tone: string
       critical: boolean
+      /** `2d 4h`, `35m` — what is left until the reset. `null` when the reset time is unknown. */
+      left: string | null
       title: string
     }
 
@@ -102,8 +104,41 @@ export type WindowMark =
  * header would spend the same width on a smaller claim. It stays on the tooltip
  * and in the expanded rows.
  */
-export function headlineWindows(row: AccountRow): WindowMark[] {
-  return row.windows.filter(w => w.kind === 'measured' && !w.scoped)
+export function headlineWindows(row: AccountRow): MeasuredWindow[] {
+  return row.windows.filter((w): w is MeasuredWindow => w.kind === 'measured' && !w.scoped)
+}
+
+export type MeasuredWindow = Extract<WindowMark, { kind: 'measured' }>
+
+const TONE_RANK: Record<string, number> = { 'bg-red-400': 2, 'bg-amber-400': 1 }
+
+/**
+ * The one window that will stop the work first: the worst severity, then the fullest. A window of
+ * one model counts only while the measurement marks it, or when the account has no other.
+ */
+export function tightestWindow(row: AccountRow): MeasuredWindow | null {
+  const measured = row.windows.filter((w): w is MeasuredWindow => w.kind === 'measured')
+  const wide = headlineWindows(row)
+  const candidates = wide.length ? [...wide, ...measured.filter(w => w.scoped && TONE_RANK[w.tone])] : measured
+  return candidates.reduce<MeasuredWindow | null>((best, w) => {
+    if (!best) return w
+    const by = (TONE_RANK[w.tone] ?? 0) - (TONE_RANK[best.tone] ?? 0)
+    return by > 0 || (by === 0 && w.consumed > best.consumed) ? w : best
+  }, null)
+}
+
+/** True when the measurement itself marked one of the account's windows, model-scoped ones included. */
+export function needsAttention(row: AccountRow): boolean {
+  return row.windows.some(w => w.kind === 'measured' && (TONE_RANK[w.tone] ?? 0) > 0)
+}
+
+/** `2d 4h`, `4h 10m`, `35m` — two units at most, because it is read at a glance. */
+export function timeLeft(ms: number): string {
+  const minutes = Math.max(0, Math.round(ms / 60_000))
+  const d = Math.floor(minutes / 1440), h = Math.floor((minutes % 1440) / 60), m = minutes % 60
+  if (d > 0) return h ? `${d}d ${h}h` : `${d}d`
+  if (h > 0) return m ? `${h}h ${m}m` : `${h}h`
+  return `${m}m`
 }
 
 export interface AccountRow {
@@ -239,6 +274,7 @@ export function markWindow(window: UsageWindow, now: number): WindowMark {
   const pace = elapsed === null
     ? ''
     : ` · ${Math.round(elapsed * 100)}% of the window has run`
+  const resetsAt = window.resets_at ? Date.parse(window.resets_at) : NaN
   const resets = window.resets_at ? ` · resets ${new Date(window.resets_at).toLocaleString()}` : ''
 
   return {
@@ -250,6 +286,7 @@ export function markWindow(window: UsageWindow, now: number): WindowMark {
     elapsed,
     tone: toneFor(window.severity),
     critical,
+    left: Number.isNaN(resetsAt) ? null : timeLeft(resetsAt - now),
     title: `${label}: ${percent(window.utilization)} consumed${pace}${resets}`
       + (window.severity ? ` · ${window.severity}` : ''),
   }

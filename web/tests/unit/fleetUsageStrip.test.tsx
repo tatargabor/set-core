@@ -362,9 +362,12 @@ describe('the GLM account and the purge offer', () => {
     const rows = container.querySelectorAll('[data-fleet-usage-account]')
     expect(rows.length).toBe(2)
     expect(rows[1].getAttribute('data-fleet-usage-account')).toBe('GLM')
-    // The windows are labelled by their span, the way the Claude windows are.
-    expect(rows[1].textContent).toContain('5h')
-    expect(rows[1].textContent).toContain('7d')
+    // The windows are told apart by their column, and each says when it resets.
+    const heads = [...container.querySelectorAll('[data-fleet-usage-detail] th')].map(h => h.textContent)
+    expect(heads).toEqual(['account', '5 hours · resets in', '7 days · resets in', 'one model only'])
+    expect(rows[1].children[1].querySelectorAll('[data-fleet-usage-window="measured"]').length).toBe(1)
+    expect(rows[1].children[2].querySelectorAll('[data-fleet-usage-window="measured"]').length).toBe(1)
+    expect(rows[1].querySelector('[data-fleet-usage-left]')).toBeTruthy()
   })
 
   it('shows Gemini beside Claude and GLM while compact, with scoped 3p windows only in detail', async () => {
@@ -389,8 +392,10 @@ describe('the GLM account and the purge offer', () => {
     await waitFor(() => {
       const geminiCompact = container.querySelector('[data-fleet-usage-compact="Gemini"]')
       expect(geminiCompact).toBeTruthy()
-      // Only the 2 unscoped Gemini windows appear on the compact strip.
-      expect(geminiCompact!.querySelectorAll('[data-fleet-usage-window="measured"]').length).toBe(2)
+      // At rest one window stands for the account: the fullest account-wide one.
+      const marks = geminiCompact!.querySelectorAll('[data-fleet-usage-window="measured"]')
+      expect(marks.length).toBe(1)
+      expect(marks[0].getAttribute('data-fleet-usage-consumed')).toBe('0.120')
     })
 
     fireEvent.click(container.querySelector('[data-fleet-usage-toggle]')!)
@@ -540,6 +545,63 @@ describe('the compact label', () => {
       expect(label!.className).toContain('text-fg-strong')
       expect(label!.className).not.toContain('text-fg-ghost')
     })
+  })
+})
+
+describe('one mark per provider at rest', () => {
+  const week = (over: Json = {}) => usageWindow({
+    group: 'weekly', kind: 'weekly', window_seconds: 7 * 24 * 3600,
+    resets_at: new Date(Date.now() + 3 * 24 * 3600_000).toISOString(), ...over,
+  })
+  const shown = (c: HTMLElement) => [...c.querySelectorAll('[data-fleet-usage-compact]')]
+    .map(e => e.getAttribute('data-fleet-usage-compact'))
+
+  it('the pool stands for the Claude subscriptions, and the detail still names each', async () => {
+    installFetch(snapshot({ accounts: [
+      usageAccount({ name: 'a@x.invalid', windows: [usageWindow(), week()] }),
+      usageAccount({ name: 'b@y.invalid', windows: [usageWindow(), week()] }),
+      usageAccount({ name: 'GLM', kind: 'glm', windows: [usageWindow({ utilization: 3 }), week({ utilization: 11 })] }),
+    ] }))
+    const { container } = render(<FleetUsageStrip />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-usage-pool="2"]')).toBeTruthy())
+    expect(shown(container)).toEqual(['GLM'])
+    expect(container.querySelectorAll('[data-fleet-usage-window]').length).toBe(1)
+    expect(container.querySelector('[data-fleet-usage-window]')!.getAttribute('data-fleet-usage-consumed')).toBe('0.110')
+
+    // Any point of the mark opens it, not only the chevron.
+    fireEvent.click(container.querySelector('[data-fleet-usage-compact-label="GLM"]')!)
+    expect([...container.querySelectorAll('[data-fleet-usage-account]')].map(e => e.getAttribute('data-fleet-usage-account')))
+      .toEqual(['a@x.invalid', 'b@y.invalid', 'GLM'])
+  })
+
+  it.each(['warning', 'critical'])('a subscription with a %s window comes out from behind the pool', async (severity) => {
+    installFetch(snapshot({ accounts: [
+      usageAccount({ name: 'a@x.invalid', windows: [week()] }),
+      usageAccount({ name: 'b@y.invalid', windows: [usageWindow({ utilization: 91, severity }), week()] }),
+    ] }))
+    const { container } = render(<FleetUsageStrip />)
+    await waitFor(() => expect(shown(container)).toEqual(['b@y.invalid']))
+    // Its marked window, not a fuller or an earlier one, and never folded on a narrow screen.
+    expect(container.querySelector('[data-fleet-usage-window]')!.getAttribute('data-fleet-usage-consumed')).toBe('0.910')
+    expect(container.querySelector('[data-fleet-usage-compact]')!.className).not.toContain('hidden')
+  })
+
+  it('a subscription the pool could not count shows its own figure', async () => {
+    installFetch(snapshot({ accounts: [
+      usageAccount({ name: 'a@x.invalid', windows: [week()] }),
+      usageAccount({ name: 'b@y.invalid', windows: [usageWindow({ utilization: 40, severity: null })] }),
+    ] }))
+    const { container } = render(<FleetUsageStrip />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-usage-pool="1"]')).toBeTruthy())
+    expect(shown(container)).toEqual(['b@y.invalid'])
+  })
+
+  it('names the account behind the critical count', async () => {
+    installFetch(snapshot({ accounts: [
+      usageAccount({ name: 'GLM', kind: 'glm', windows: [week({ utilization: 97, severity: 'critical' })] }),
+    ] }))
+    const { container } = render(<FleetUsageStrip />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-usage-critical-count]')?.getAttribute('title')).toContain('GLM'))
   })
 })
 
