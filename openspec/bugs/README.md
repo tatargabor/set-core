@@ -5921,3 +5921,22 @@ consumer's name, path, or content.
 - **measured:** read in the code, not reproduced: `stop_remote` in `lib/set_orch/heavy_runs.py` makes one ssh attempt; on failure it prints that the process group is recorded in the run-groups file on the host and returns False, and no caller of it retries.
 - **fail direction:** fail-open: the run reads as ended while it still uses the host.
 - **fixed when:** a test stops a run while the host is unreachable, and the next run that reaches the host kills the recorded group.
+
+### B-413 — a permission prompt of a background subagent was not seen by the watchdog
+- **reported:** 2026-12-24 by a consumer project's session, over the bus: two lead sessions stood on a prompt and `permission-park` reported nothing.
+- **measured:** in the first session two background subagents each had a `Bash` call open for about 1,000 s in the reported window, while the lead's own log had no open call; the probe needed a tool time, which a quiet lead has not. The second session is NOT explained: neither its log nor a subagent log shows a call that waited.
+- **fail direction:** silent.
+- **state:** fixed 2026-12-24 for a lead that the runtime records as waiting for a permission. That the runtime records a subagent's prompt on the lead this way was not observed live.
+- **fixed when:** `test_permission_park_sees_a_prompt_with_no_open_call_in_the_main_log` passes (it fails without the fix) and a live subagent prompt raises a notice.
+
+### B-414 — with the question relay off, a parked agent reaches the owner only as a header finding
+- **reported:** 2026-12-24, same report.
+- **measured:** `tell_owner` returns False when the relay is off, and the probe then records a finding; a live requester seat is told instead of the owner. The dashboard offers Allow/Deny through the relay only.
+- **wanted:** a notice the owner sees with the relay off, and the held command with Allow/Deny beside the agent. New behaviour: an OpenSpec change.
+- **fixed when:** with the relay off, a parked prompt shows its command and can be answered from the dashboard.
+
+### B-415 — a session killed by systemd-oomd raises no finding
+- **reported:** 2026-12-24, same report (a scope killed at 14:08).
+- **measured:** `permission-park` and the other probes read live agents; no probe was found that reads the journal for an oomd kill (searched `fleet_watchdog` for `oomd`).
+- **fail direction:** silent.
+- **fixed when:** a killed agent scope raises one finding within a tick.
