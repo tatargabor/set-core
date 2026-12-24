@@ -702,6 +702,47 @@ def kb_get(path: str, section: Optional[str] = None, project: Optional[str] = No
 
 # ============================================================================
 # RESOURCES - Data that agents can read
+# ─── Fleet (spoken-length, read-only) ────────────────────────────
+
+
+def _fleet_brief():
+    """The fleet reader, imported on first use: the server's other tools do not need it."""
+    lib = str(SET_TOOLS_ROOT / "lib")
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    from set_orch.fleet import brief
+    return brief
+
+
+@mcp.tool
+def fleet_overview() -> str:
+    """
+    Every registered project with a live agent session or an open wave board: what it works
+    on, done/open/blocked, live sessions. Most urgent first, short enough to read aloud.
+    """
+    return _fleet_brief().overview()
+
+
+@mcp.tool
+def fleet_project(name: str) -> str:
+    """
+    One project: current wave, items in progress and blocked, what waits for the owner,
+    latest commits.
+
+    Args:
+        name: the project name or a part of it; case and accents are ignored
+    """
+    return _fleet_brief().project(name)
+
+
+@mcp.tool
+def fleet_waiting() -> str:
+    """
+    Everything that waits for the owner over all projects, oldest first.
+    """
+    return _fleet_brief().waiting_for_owner()
+
+
 # ============================================================================
 
 @mcp.resource("set://worktrees")

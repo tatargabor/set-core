@@ -120,17 +120,19 @@ def _item(source: str, id_: str, *, project: Optional[str] = None, kind: str,
 # 1. agent questions
 # --------------------------------------------------------------------------- #
 
-def collect_agent_questions(now: float) -> SourceResult:
+def collect_agent_questions(now: float, *, prune: bool = True) -> SourceResult:
     """Waiting agents and relayed questions, one item per session (design D2).
 
     Discovery is asked fresh, the same way PM mode asks it: there is no live
     in-memory roster to reuse — `fleet/roster.py` is the durable record for the
     next boot, not a cache of who is running now.
+
+    `prune=False` is for a reader that must write nothing: a dead record is skipped, not removed.
     """
     items: Dict[str, Dict[str, Any]] = {}
 
     # The relay first: its record wins, because it carries the wait's start.
-    for rec in question_relay.list_waiting():
+    for rec in question_relay.list_waiting(prune=prune):
         session = str(rec.get("session_id") or "")
         if not session:
             continue

@@ -19,6 +19,7 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 ## Machine and projects
 
 - is the machine and every project healthy → `set-doctor`
+- answer about the whole fleet from an MCP client (a meeting assistant, Claude Desktop) → MCP `fleet_overview` / `fleet_project` / `fleet_waiting`
 - watch the fleet for quiet failures → `set-watchdog` (`status`; 🩺 in the fleet header)
 - restart the agent owner without losing the fleet → `set-fleet-owner-restart` (`--dry-run` first)
 - start a new fleet terminal agent (claude or agy) → `set-fleet-start <label> --title "<few words>" --goal "<what>"`

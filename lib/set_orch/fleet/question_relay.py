@@ -407,9 +407,10 @@ def _hook_alive(pid: Any) -> bool:
     return any(name in cmdline for name in _CARRIER_MARKS)
 
 
-def list_waiting(base: Optional[Path] = None) -> List[Dict[str, Any]]:
+def list_waiting(base: Optional[Path] = None, *, prune: bool = True) -> List[Dict[str, Any]]:
     """Every question waiting on a two-way outbound. A broken record is skipped and logged;
-    a record whose hook process is gone is removed (B-159)."""
+    a record whose hook process is gone is removed (B-159) — or, with `prune=False`, left in
+    place and not listed."""
     folder = (base or state_dir()) / "waiting"
     out: List[Dict[str, Any]] = []
     if not folder.is_dir():
@@ -421,6 +422,8 @@ def list_waiting(base: Optional[Path] = None) -> List[Dict[str, Any]]:
             logger.warning("question relay: waiting record %s unreadable: %s", path.name, type(exc).__name__)
             continue
         if isinstance(record, dict) and not _hook_alive(record.get("pid")):
+            if not prune:
+                continue
             logger.warning("question relay: waiting record %s has no live hook (pid %s); removed",
                            path.name, record.get("pid"))
             # No ended record here (W2): `_hook_alive` misjudging a live carrier must not
