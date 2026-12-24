@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-401 — an agent's recorded requester stops resolving once that requester goes through `/clear`
+- **state:** open
+- **reported:** 2026-12-24 by this session, while measuring why the relation map does not show who started what.
+- **measured:** 21 of 37 live agents carry a requester. By exact seat or label, 17 resolve to a live agent; 2 name a seat whose session id was rotated by a clear (the roster lists both old ids under the label of an agent that is still live), 1 names a label that is no longer live, 1 names only a project. Over the 706 recorded work mandates of 30 days, the roster and the mandates' `session_ids` resolve 455 requesters by session id and 35 by label; 206 session ids are no longer in either.
+- **fail direction:** the relation silently disappears, so a started agent looks like one nobody started.
+- **fixed when:** a requester seat whose session id is an earlier one of a live label resolves to that agent, and one that has ended is shown as ended instead of missing; held by a test. Sibling of B-393 (the desk side of the same id change).
+
+### B-400 — the auto-clear continuation counts as a person typing, so the safety net never closes a finished work agent
+- **state:** open
+- **reported:** 2026-12-24 by the user, who could not tell which agents are finished; cause found by this session.
+- **measured:** `work_close.decision` on the live listing returned `operator-took-over` for 14 of 18 work agents. The transcript entry behind `last_human_input_seconds` was the auto-clear watcher's own text for 9 of them ("IDLE WAIT RELOADED", "Autopilot continue"), which the runtime records as `origin.kind: human`, `promptSource: typed`; `_human_entry_epoch` (`lib/set_orch/fleet/state.py`) trusts that. One of the 14 was a person. For two more it was the start prompt itself, delivered over 3 minutes after the mandate was recorded, past `BRIEF_GRACE_SECONDS` (120 s). `idle_close` reads the same field.
+- **fail direction:** keeps every such agent, which then costs a context re-read on each wake. Agents whose last line was `ALL DONE:` stood open 10 to 22 hours after their start; the 30-day median life of a work agent is 11 minutes.
+- **fixed when:** a turn injected by the watcher, and the start prompt however late, are not human input, while a line a person typed still is; each held by a test over a recorded entry shape.
+
 ### B-396 — `set-disk scan --json` does not finish within minutes
 - **state:** open
 - **reported:** 2026-12-23 by another project's session, over the bus (over 6 minutes at 01:50).
