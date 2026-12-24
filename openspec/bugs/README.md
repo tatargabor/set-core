@@ -78,7 +78,7 @@ consumer's name, path, or content.
 ### B-419 — the runner never removes its copies from a host, so the host's disk fills up
 - **state:** open. Cleaned by hand twice on 2026-12-24: 9 copies in the morning, 5 more and 8 old images in the afternoon.
 - **reported:** 2026-12-24 by a consumer project's session, over the bus: two test suites had failed there with 1 GB free of 109 GB, and the host was taken out of the list.
-- **measured:** `~/set-offload` held 28 copies, 12 GB, 220 MB to 1.7 GB each; 5 belonged to worktrees that no longer exist here. Copies deleted by hand had left their mark in `.set-heavy-prepared`, and a mark without its copy makes a later run of the same path skip the install.
+- **measured:** `~/set-offload` held 30 copies, 12 GB, 220 MB to 1.7 GB each; 5 belonged to worktrees that no longer exist here. Copies deleted by hand had left their mark in `.set-heavy-prepared`, and a mark without its copy makes a later run of the same path skip the install.
 - **careful:** a copy can hold the only trace of a deleted worktree's uncommitted work. One of the five had 26 changed files; they were compared with a release tag before it was deleted.
 - **fail direction:** loud but misleading: a full disk shows up as failing tests of whichever project runs next.
 - **fixed when:** the runner removes the copy and the mark of a worktree that is gone from this machine, refuses a host whose free space is under a set bound and says so, both held by tests.
