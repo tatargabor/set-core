@@ -144,8 +144,9 @@ function AgentRow({ agent, focused, flat, works, onOpen, onChanged }: {
             </span>
             {note && <span className="block break-words text-xs text-fg-faint">{note}</span>}
           </span>
-          <span className="shrink-0 text-xs tabular-nums text-fg-faint" title="time since it last did something">
-            {age(agent.last_movement_seconds)}
+          <span className="shrink-0 text-xs tabular-nums text-fg-faint"
+                title={agent.needed_seconds != null ? 'how long it has waited for you' : 'time since it last did something'}>
+            {age(agent.needed_seconds ?? agent.last_movement_seconds)}
           </span>
         </button>
         {agent.label && !flat && (

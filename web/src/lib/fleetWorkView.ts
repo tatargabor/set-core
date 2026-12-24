@@ -27,6 +27,8 @@ export interface WorkAgent {
   started_by: WorkStarter | null
   context_tokens: number | null
   last_movement_seconds: number | null
+  /** How long a person has been needed; null when nobody is. */
+  needed_seconds?: number | null
   background_running: boolean
   depth: number
   parent_pid: number | null

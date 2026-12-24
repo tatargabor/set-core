@@ -286,6 +286,9 @@ def arrange(
             "started_by": row.get("started_by"),
             "context_tokens": (row.get("context") or {}).get("tokens"),
             "last_movement_seconds": row.get("last_movement_seconds"),
+            # How long the person has been needed. The log file is touched while a prompt is open, so
+            # the last movement said 5 minutes over a wait of eleven hours (B-404).
+            "needed_seconds": row.get("input_wait_seconds") if state == NEED else None,
             "background_running": bool(row.get("background_running")),
         }
 

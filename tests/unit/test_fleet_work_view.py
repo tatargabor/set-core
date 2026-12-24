@@ -122,9 +122,12 @@ def test_a_command_cut_off_by_the_close_is_not_running_after_a_resume():
 
 
 def test_a_permission_prompt_is_on_top_and_names_the_tool():
-    out = arrange(row(1, "a", state="asking", attention="prompt", waiting_for="permission prompt", tool="Bash"))
+    out = arrange(row(1, "a", state="asking", attention="prompt", waiting_for="permission prompt", tool="Bash",
+                      input_wait_seconds=40000.0, last_movement_seconds=300.0))
     agent = out["groups"][0]["agents"][0]
     assert (agent["state"], agent["line"], out["counts"]["need"]) == ("need", "permission prompt: Bash", 1)
+    assert agent["needed_seconds"] == 40000.0
+    assert arrange(row(1, "a", state="working", input_wait_seconds=None))["groups"][0]["agents"][0]["needed_seconds"] is None
 
 
 def _log(tmp_path, text):
