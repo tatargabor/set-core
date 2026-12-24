@@ -61,7 +61,7 @@ import { Bot, CirclePlus, Columns2, Columns3, Columns4, EyeOff, FolderTree, Fold
 import { Chip, Dot } from '../components/Chip'
 
 import { age } from '../lib/fleetAge'
-import { COLUMN_CHOICES, fitColumns, readView, resolveColumns, resolveEnlarged, resolveFocus, resolveLogs, resolveTerminals, treeClickAct, writeView } from '../lib/fleetViewState'
+import { COLUMN_CHOICES, defaultTerminalPids, fitColumns, readView, resolveColumns, resolveEnlarged, resolveFocus, resolveLogs, resolveTerminals, treeClickAct, writeView } from '../lib/fleetViewState'
 import type { ProjectView } from '../lib/fleetViewState'
 import {
   LATEST_VIEW_KEY, MAX_LATEST_COUNT, MIN_LATEST_COUNT, agentsInSlots, allAgents, clampCount, initial as latestInitial,
@@ -1283,7 +1283,7 @@ function Purpose({ agent }: { agent: FleetAgent }) {
   )
 }
 
-function AgentCard({ agent, open, onToggle, enlarged, focused, typing, ownerReachable, terminalOpen, onTerminal, onFocus, onEnlarge, onOpen, onCollapse, onTyping, canJumpSeat, onJumpSeat, canJumpPid, onJumpPid, onDock, dockedEdge, onRenamed, projectRoot, knownFiles, onOpenFile, checkouts, home, onReveal, latest = false }: {
+function AgentCard({ agent, open, onToggle, enlarged, focused, typing, ownerReachable, terminalOpen, onTerminal, onFocus, onEnlarge, onOpen, onCollapse, onTyping, canJumpSeat, onJumpSeat, canJumpPid, onJumpPid, onDock, dockedEdge, onRenamed, projectRoot, knownFiles, onOpenFile, checkouts, home, onReveal, latest = false, claimFocus, focusNudge }: {
   agent: FleetAgent
   /**
    * Shown in latest mode: the tile names its own project, and when a person
@@ -1303,6 +1303,9 @@ function AgentCard({ agent, open, onToggle, enlarged, focused, typing, ownerReac
   /** Whether THIS agent's terminal is open. Several may be open at once. */
   terminalOpen: boolean
   onTerminal: (label: string | null) => void
+  /** See `FleetTerminal`: whether this agent's terminal may take the keyboard. */
+  claimFocus?: () => boolean
+  focusNudge?: number
   /** Send this panel to an edge, or `null` to bring it back into the grid. */
   onDock?: (edge: DockEdge | null) => void
   dockedEdge?: DockEdge | null
@@ -1537,12 +1540,14 @@ function AgentCard({ agent, open, onToggle, enlarged, focused, typing, ownerReac
         after this pass, and nothing would re-run to notice.
       */}
       <div className={`flex-1 min-w-0 flex items-baseline gap-2 ${terminalOpen ? 'flex-nowrap overflow-hidden' : 'flex-wrap'}`}>
+        {/* With a terminal open the row is short, and the name is the last thing to give way: with two
+            terminals side by side it is what says which agent a tile is. */}
         {/* Cold turns the name red here for the same reason it does on the tab,
             and by the same condition. A ternary rather than an appended class:
             `text-fg-strong` and `text-red-400` set the same property, so which
             one wins would be decided by stylesheet order rather than by this
             expression — a mark that is right by luck. */}
-        <span className={`text-sm min-w-0 truncate ${heat.kind === 'cold' ? 'text-red-400' : 'text-fg-strong'}`}>
+        <span className={`text-sm truncate ${terminalOpen ? 'shrink-0 max-w-full' : 'min-w-0'} ${heat.kind === 'cold' ? 'text-red-400' : 'text-fg-strong'}`}>
           {/* The name the OWNER gave it wins over the one derived from the
               session id. Measured 2026-08-19: the tile said `set-core-9a` for
               an agent the owner holds as `set-core-0906`, so matching a tile
@@ -1735,6 +1740,8 @@ function AgentCard({ agent, open, onToggle, enlarged, focused, typing, ownerReac
           full={focused}
           onToggleFull={onFocus}
           onFocusChange={onTyping}
+          claimFocus={claimFocus}
+          focusNudge={focusNudge}
           headerSlot={termSlot}
           projectRoot={projectRoot}
           knownFiles={knownFiles}
@@ -1749,6 +1756,9 @@ function AgentCard({ agent, open, onToggle, enlarged, focused, typing, ownerReac
     </div>
   )
 }
+
+/** How long a pick may wait for its terminal before it no longer gets the keyboard. */
+const KEYS_LAPSE_MS = 15_000
 
 /**
  * Starting an agent — task 8.3, first half.
@@ -2583,6 +2593,57 @@ export default function Fleet() {
     : (active?.name ?? '')
   const activeName = active?.name ?? null
   const remembered = memory.project === activeName ? memory.view : readView(activeName)
+
+  /*
+    WHICH AGENT THE READER PICKED, and whose terminal may therefore take the keyboard.
+
+    Terminals open by themselves (see `defaultTerminalPids`), so attaching is no longer proof that
+    somebody wants to type there. Only a pick is: it is held here until that agent's terminal
+    claims it, once. Anything the reader presses or types after the pick cancels it, and so does
+    time: a terminal that attaches late must not pull the keyboard out of a half-typed sentence.
+
+    A pick with no agent in it means the SCREEN moved by itself (PM mode, the auto-step). It gives
+    the keyboard to nobody, and it stops the arrival below from doing so.
+  */
+  const keysFor = useRef<{ project: string | null; pid?: number; label?: string; at: number; arrival?: boolean } | null>(null)
+  const pressedAt = useRef(0)
+  useEffect(() => {
+    // Capture, so the press that MAKES a pick is counted before the pick and does not cancel it.
+    const note = () => { pressedAt.current = performance.now() }
+    const kinds = ['pointerdown', 'keydown', 'paste'] as const
+    kinds.forEach(k => document.addEventListener(k, note, true))
+    return () => kinds.forEach(k => document.removeEventListener(k, note, true))
+  }, [])
+  const [focusNudge, setFocusNudge] = useState(0)
+  /**
+   * Where the keyboard is. Session state, deliberately NOT remembered: it is a
+   * fact about right now, and a remembered "you were typing here" would be a
+   * claim about a keyboard that is somewhere else.
+   */
+  const [typingLabel, setTypingLabel] = useState<string | null>(null)
+  const [picked, setPicked] = useState<number | null>(null)
+  /** Terminals closed by hand. Until the agent is picked again, or the reader leaves the project. */
+  const [shutTerminals, setShutTerminals] = useState<ReadonlySet<number>>(new Set())
+  const pickAgent = useCallback((project: string | null, who: { pid?: number; label?: string }) => {
+    keysFor.current = { project, ...who, at: performance.now() }
+    setFocusNudge(n => n + 1)
+    const pid = who.pid
+    if (pid === undefined) return
+    setPicked(pid)
+    setShutTerminals(prev => (prev.has(pid) ? new Set([...prev].filter(p => p !== pid)) : prev))
+  }, [])
+  const movedByItself = useCallback((project: string | null) => {
+    keysFor.current = { project, at: performance.now() }
+  }, [])
+  const claimFocus = useCallback((agent: FleetAgent) => {
+    const want = keysFor.current
+    if (!want || performance.now() - want.at > KEYS_LAPSE_MS || pressedAt.current > want.at) return false
+    // Nobody pressed anything to arrive here, perhaps: a project can end under the reader.
+    if (want.arrival && document.activeElement?.matches('input, textarea, select, [contenteditable="true"]')) return false
+    if (want.pid !== agent.pid && (want.label === undefined || want.label !== agent.terminal_label)) return false
+    keysFor.current = null
+    return true
+  }, [])
   const columns = resolveColumns(remembered)
   /**
    * Panels this build cannot render — task 4.2.
@@ -2912,11 +2973,13 @@ export default function Fleet() {
       return next.length === prev.length && next.every((p, i) => p === prev[i]) ? prev : next
     })
   }, [enlarged, latestOn, latestCount])
-  const setEnlarged = useCallback((project: string | null, pid: number | null) => {
+  const setEnlarged = useCallback((project: string | null, pid: number | null, byItself = false) => {
     // One big thing at a time. Enlarging an agent puts a maximised file view
     // AND a maximised board back into the grid rather than leaving three
     // panels claiming the space — see the exclusivity note at `toggleBoardMax`.
     if (pid !== null) { setFilesMax(null); setBoardMax(null) }
+    if (byItself) movedByItself(project)
+    else if (pid !== null) pickAgent(project, { pid })
     const patch: ProjectView = { enlarged: pid }
     // Latest mode: an agent with no terminal opens its LOG when enlarged, as PM
     // mode's `presentAgent` does — otherwise the big tile offers an input box
@@ -2930,7 +2993,7 @@ export default function Fleet() {
     }
     writeView(project, patch)
     setMemory({ project, view: readView(project) })
-  }, [])
+  }, [movedByItself, pickAgent])
 
   /**
    * A DOCKED band's size before it was maximised, so it can be put back.
@@ -2991,10 +3054,47 @@ export default function Fleet() {
         .filter((l): l is string => typeof l === 'string')),
     [active, data?.owner_reachable],
   )
-  const openTerminals = useMemo(
-    () => resolveTerminals(remembered, attachable),
-    [remembered, attachable],
-  )
+  const focus = resolveFocus(remembered, gridAgents.map(a => a.pid))
+  const big = focus ?? enlarged
+  const lastOpenTerminals = useRef<string[]>([])
+  const openTerminals = useMemo(() => {
+    const agents = active?.agents ?? []
+    const grid = gridAgents.map(a => a.pid)
+    const wanted = new Set(defaultTerminalPids({
+      grid, docked: agents.map(a => a.pid).filter(p => !grid.includes(p)), big, picked, shut: shutTerminals,
+    }))
+    // A fifth agent makes the grid a crowded one; the terminal being typed into stays.
+    const typing = big === null && agents.find(a => a.terminal_label && a.terminal_label === typingLabel)
+    if (typing && !shutTerminals.has(typing.pid)) wanted.add(typing.pid)
+    const shut = agents.filter(a => shutTerminals.has(a.pid)).map(a => a.terminal_label)
+    const byHand = resolveTerminals(remembered, attachable).filter(l => !shut.includes(l))
+    const byDefault = agents.filter(a => wanted.has(a.pid) && typeof a.terminal_label === 'string'
+      // Nobody could be asked (B-30): keep what is open, open nothing new.
+      && (attachable === null
+        ? lastOpenTerminals.current.includes(a.terminal_label)
+        // A tmux viewer resizes somebody's own window, so it opens by hand only.
+        : attachable.includes(a.terminal_label) && a.population === 'started-here'))
+      .map(a => a.terminal_label as string)
+    return [...new Set([...byHand, ...byDefault])]
+  }, [active, attachable, big, gridAgents, picked, remembered, shutTerminals, typingLabel])
+  useEffect(() => { if (attachable !== null) lastOpenTerminals.current = openTerminals }, [attachable, openTerminals])
+  // Arriving in a project: what was closed by hand there is open again, and the agent that is
+  // alone or enlarged gets the keyboard. In a grid nobody has been picked, so nobody gets it.
+  // A project counts once it has agents, and one that a poll left out has not been left.
+  const arrivedIn = useRef<string | null>(null)
+  const arrival = (active?.agents.length ?? 0) > 0 ? activeName : null
+  useEffect(() => {
+    if (arrival === null || arrivedIn.current === arrival) return
+    arrivedIn.current = arrival
+    setShutTerminals(new Set())
+    const want = keysFor.current
+    if (big === null || (want?.project === arrival && performance.now() - want.at <= KEYS_LAPSE_MS)) return
+    keysFor.current = { project: arrival, pid: big, at: performance.now(), arrival: true }
+    setFocusNudge(n => n + 1)
+    // Only the arrival counts: a neighbour that becomes the big one because an agent ended was
+    // not chosen, and must not receive a sentence that is being typed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [arrival])
   /*
     WHICH FILES THIS PROJECT HAS — the set a terminal needs before it may offer
     a path as a link.
@@ -3056,11 +3156,13 @@ export default function Fleet() {
 
   const toggleTerminal = useCallback((project: string | null, label: string | null, on: boolean) => {
     if (!label) { return }
-    const next = on
-      ? (openTerminals.includes(label) ? openTerminals : [...openTerminals, label])
-      : openTerminals.filter(l => l !== label)
-    setTerminals(project, next)
-  }, [openTerminals, setTerminals])
+    const pid = active?.agents.find(a => a.terminal_label === label)?.pid
+    // Only what was opened by HAND is remembered; the rest is worked out from what is on screen.
+    const byHand = resolveTerminals(remembered, attachable).filter(l => l !== label)
+    setTerminals(project, on ? [...byHand, label] : byHand)
+    if (on) pickAgent(project, { pid, label })
+    else if (pid !== undefined) setShutTerminals(prev => new Set([...prev, pid]))
+  }, [active, attachable, pickAgent, remembered, setTerminals])
 
   /**
    * An agent was renamed. Carry the three places this screen keys on its name.
@@ -3077,7 +3179,7 @@ export default function Fleet() {
    * name the first time the owner went quiet.
    */
   const onAgentRenamed = useCallback((from: string, to: string) => {
-    setTerminals(activeName, openTerminals.map(l => (l === from ? to : l)))
+    setTerminals(activeName, resolveTerminals(remembered, null).map(l => (l === from ? to : l)))
     setDockMap(prev => {
       const next: Record<string, DockedView[]> = {}
       for (const [project, entries] of Object.entries(prev)) {
@@ -3102,7 +3204,7 @@ export default function Fleet() {
       }
       return next
     })
-  }, [openTerminals, activeName, setTerminals])
+  }, [remembered, activeName, setTerminals])
 
   /**
    * The agent shown ALONE — the full screen asked for on 2026-08-19.
@@ -3116,7 +3218,6 @@ export default function Fleet() {
   // Same rule as `enlarged` above, and the failure here is the mirror image:
   // resolved against every agent, a docked-and-focused panel would render in the
   // band AND full-screen over the grid — one agent, two renderings, drifting.
-  const focus = resolveFocus(remembered, gridAgents.map(a => a.pid))
   const focused = gridAgents.find(a => a.pid === focus) ?? null
   /**
    * What the full screen is COVERING — `ui-quality.md`'s rule about compaction,
@@ -3130,16 +3231,11 @@ export default function Fleet() {
   const hidden = focused ? (active?.agents ?? []).filter(a => a.pid !== focused.pid) : []
   const hiddenTally = tally(hidden.length > 0 ? [{ name: active?.name ?? '', agents: hidden }] : [])
   const setFocus = useCallback((project: string | null, pid: number | null) => {
+    if (pid !== null) pickAgent(project, { pid })
     writeView(project, { focus: pid })
     setMemory({ project, view: readView(project) })
-  }, [])
+  }, [pickAgent])
 
-  /**
-   * Where the keyboard is. Session state, deliberately NOT remembered: it is a
-   * fact about right now, and a remembered "you were typing here" would be a
-   * claim about a keyboard that is somewhere else.
-   */
-  const [typingLabel, setTypingLabel] = useState<string | null>(null)
   /*
     A FILE SOMEBODY ASKED FOR, and which project's view should take it.
 
@@ -3178,6 +3274,7 @@ export default function Fleet() {
   const focusAgentFromTree = useCallback((project: string, pid: number) => {
     setLatest({ on: false })
     setSelected(project)
+    pickAgent(project, { pid })
     // Resolved against the TARGET project's own layout, not the one on screen:
     // the click is usually a switch, and the layout that must survive it is
     // the one the reader built in the project they are going to.
@@ -3193,7 +3290,7 @@ export default function Fleet() {
     const act = treeClickAct(readView(project), gridPids, pid, panelBig)
     if (act === 'enlarge') setEnlarged(project, pid)
     else if (act === 'focus') setFocus(project, pid)
-  }, [projects, dockMap, filesMax, filesOpen, boardMax, boardOpen, setEnlarged, setFocus, setLatest])
+  }, [projects, dockMap, filesMax, filesOpen, boardMax, boardOpen, setEnlarged, setFocus, setLatest, pickAgent])
 
   /*
     Is the FILE view the big one right now — ONE derived answer, asked by every
@@ -3446,18 +3543,20 @@ export default function Fleet() {
     return null
   }, [projects])
 
-  const goTo = useCallback((match: (a: FleetAgent) => boolean) => {
+  const goTo = useCallback((match: (a: FleetAgent) => boolean, byItself = false) => {
     const hit = findAgent(match)
     if (!hit) return
     if (latestOn && latestSlots.includes(hit.agent.pid)) {
-      setEnlarged(LATEST_VIEW_KEY, hit.agent.pid)
+      setEnlarged(LATEST_VIEW_KEY, hit.agent.pid, byItself)
       return
     }
     setLatest({ on: false })
     setSelected(hit.project)
+    if (byItself) movedByItself(hit.project)
+    else pickAgent(hit.project, { pid: hit.agent.pid })
     writeView(hit.project, { enlarged: hit.agent.pid })
     setMemory({ project: hit.project, view: readView(hit.project) })
-  }, [findAgent, latestOn, latestSlots, setEnlarged, setLatest])
+  }, [findAgent, latestOn, latestSlots, setEnlarged, setLatest, movedByItself, pickAgent])
 
   const canJumpSeat = useCallback((seat: string) => findAgent(a => a.seat === seat) !== null, [findAgent])
   const onJumpSeat = useCallback((seat: string) => goTo(a => a.seat === seat), [goTo])
@@ -3481,11 +3580,11 @@ export default function Fleet() {
     return found
   }, [projects])
   const askIx = useRef(0)
-  const jumpToAsker = useCallback(() => {
+  const jumpToAsker = useCallback((byItself = false) => {
     if (askers.length === 0) return
     const pick = askers[askIx.current % askers.length]
     askIx.current += 1
-    goTo(a => a.pid === pick.agent.pid)
+    goTo(a => a.pid === pick.agent.pid, byItself)
   }, [askers, goTo])
 
   const ASK_STEP_MS = 5000
@@ -3501,11 +3600,15 @@ export default function Fleet() {
    * it is invisible while nobody asks and stays on, dormant, until one does.
    */
   const [autoAsk, setAutoAsk] = useState(false)
+  const jumpRef = useRef(jumpToAsker)
+  jumpRef.current = jumpToAsker
   useEffect(() => {
     if (!autoAsk || askers.length === 0) return
-    const t = setInterval(jumpToAsker, ASK_STEP_MS)
+    // Through a ref: every poll makes a new `jumpToAsker`, and a clock restarted by each poll
+    // steps late or never.
+    const t = setInterval(() => jumpRef.current(true), ASK_STEP_MS)
     return () => clearInterval(t)
-  }, [autoAsk, askers.length, jumpToAsker])
+  }, [autoAsk, askers.length])
 
   /**
    * VIEW HISTORY — browser-style back/forward for the fleet screen, asked for
@@ -3535,10 +3638,11 @@ export default function Fleet() {
     if (latestOn) setLatest({ on: false })
     if (entry.project && selected !== entry.project) setSelected(entry.project)
     if (entry.project) {
+      if (entry.pid !== null) pickAgent(entry.project, { pid: entry.pid })
       writeView(entry.project, { enlarged: entry.pid })
       setMemory({ project: entry.project, view: readView(entry.project) })
     }
-  }, [latestOn, selected, setLatest, setEnlarged])
+  }, [latestOn, selected, setLatest, setEnlarged, pickAgent])
   useEffect(() => {
     // Every switch lands as a change of (which project, which agent enlarged):
     // tab click, tile enlarge, the asking chip, an auto-step. A navigation from
@@ -3600,12 +3704,13 @@ export default function Fleet() {
     const hit = findAgent(a => a.pid === pid)
     if (!hit) return
     setSelected(hit.project)
+    movedByItself(hit.project)
     const opening = hit.agent.terminal_label
       ? { enlarged: pid }
       : { enlarged: pid, logs: [...readView(hit.project).logs ?? [], pid].filter((v, i, a) => a.indexOf(v) === i) }
     writeView(hit.project, opening)
     setMemory({ project: hit.project, view: readView(hit.project) })
-  }, [findAgent])
+  }, [findAgent, movedByItself])
 
   /**
    * Whose log is open — several at once, and in the grid rather than only on an
@@ -3852,6 +3957,8 @@ export default function Fleet() {
         onToggle={() => toggleLog(active?.name ?? null, agent.pid, !openLogs.includes(agent.pid))}
         ownerReachable={data?.owner_reachable}
         terminalOpen={openTerminals.includes(agent.terminal_label ?? '')}
+        claimFocus={() => claimFocus(agent)}
+        focusNudge={focusNudge}
         onTerminal={label => toggleTerminal(active?.name ?? null, label ?? agent.terminal_label ?? null, label !== null)}
         /* The docked tile keeps its own dock controls, with the current edge
            shown as active. Without them a docked panel could only be taken out
@@ -3871,7 +3978,7 @@ export default function Fleet() {
         onTyping={on => setTypingLabel(on ? agent.terminal_label ?? null : null)}
       />
     )
-  }, [active, data, openLogs, openTerminals, toggleLog, toggleTerminal, canJumpSeat, onJumpSeat,
+  }, [active, data, openLogs, openTerminals, toggleLog, toggleTerminal, claimFocus, focusNudge, canJumpSeat, onJumpSeat,
       canJumpPid, onJumpPid, typingLabel, dockPanel, dockedEdgeOf, fileRequest, docks, closeFiles, rememberFile, lastFile,
       bandRestore, toggleBandMax])
 
@@ -3963,7 +4070,7 @@ export default function Fleet() {
             nobody asks; cycles when several do. */}
         {askers.length > 0 && (
           <button
-            onClick={jumpToAsker}
+            onClick={() => jumpToAsker()}
             data-fleet-asking-jump={askers.length}
             aria-label={`${askers.length} agent${askers.length === 1 ? '' : 's'} waiting on your answer — click to switch to ${askers[0].agent.name ?? 'it'}`}
             title={`${askers.map(x => `${x.project} · ${x.agent.name ?? 'unnamed'}`).join('  ·  ')} — click switches to it${askers.length > 1 ? ', the next click to the next one' : ''}`}
@@ -4687,6 +4794,8 @@ export default function Fleet() {
                   onToggle={() => toggleLog(active.name, focused.pid, !openLogs.includes(focused.pid))}
                   ownerReachable={data.owner_reachable}
                   terminalOpen={openTerminals.includes(focused.terminal_label ?? '')}
+                  claimFocus={() => claimFocus(focused)}
+                  focusNudge={focusNudge}
                   onTerminal={label => toggleTerminal(active.name, label ?? focused.terminal_label ?? null, label !== null)}
                   onDock={focused.terminal_label && !latestOn
                     ? edge => dockPanel(PANEL_AGENT, focused.terminal_label as string, edge)
@@ -4901,6 +5010,8 @@ export default function Fleet() {
                     onCollapse={extra.enlarged ? () => setEnlarged(active.name, null) : undefined}
                     ownerReachable={data.owner_reachable}
                     terminalOpen={openTerminals.includes(a.terminal_label ?? '')}
+                    claimFocus={() => claimFocus(a)}
+                    focusNudge={focusNudge}
                     onTerminal={label => toggleTerminal(active.name, label ?? a.terminal_label ?? null, label !== null)}
                     onDock={a.terminal_label && !latestOn
                       ? edge => dockPanel(PANEL_AGENT, a.terminal_label as string, edge)

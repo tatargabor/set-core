@@ -76,6 +76,14 @@ async function show(body: Json) {
   return view
 }
 
+/** An agent's terminal is open from the start (2026-12-24); some of these are about a tile without one. */
+async function closeTerminals(c: HTMLElement) {
+  const lit = () => c.querySelector('[data-tile-control="terminal"][data-tile-control-active="on"]')
+  await waitFor(() => expect(lit()).toBeTruthy())
+  while (lit()) fireEvent.click(lit()!)
+  expect(c.querySelector('[data-fleet-terminal]')).toBeNull()
+}
+
 const openTerminals = (c: HTMLElement) => [...c.querySelectorAll('[data-fleet-terminal]')]
   .map(e => e.getAttribute('data-fleet-terminal'))
 
@@ -88,6 +96,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 describe('more than one terminal at a time', () => {
   it('opens a second terminal without closing the first', async () => {
     const { container } = await show(fleet([agent(1, 'a1'), agent(2, 'a2')]))
+    await closeTerminals(container)
 
     // The CLOSED one: with icons, an open terminal's control stays in place and
     // becomes "close", so `[0]` would toggle the first one shut instead of
@@ -102,9 +111,6 @@ describe('more than one terminal at a time', () => {
 
   it('closes one and leaves the other attached', async () => {
     const { container } = await show(fleet([agent(1, 'a1'), agent(2, 'a2')]))
-    fireEvent.click(container.querySelectorAll('[data-tile-control="terminal"]:not([data-tile-control-active="on"])')[0])
-    await waitFor(() => expect(openTerminals(container)).toEqual(['t-1']))
-    fireEvent.click(container.querySelectorAll('[data-tile-control="terminal"]:not([data-tile-control-active="on"])')[0])
     await waitFor(() => expect(openTerminals(container)).toHaveLength(2))
 
     fireEvent.click(container.querySelector('[data-tile-control="terminal"][data-tile-control-active="on"]')!)
@@ -113,7 +119,6 @@ describe('more than one terminal at a time', () => {
 
   it('offers no terminal for a foreign agent, however many are open', async () => {
     const { container } = await show(fleet([agent(1, 'a1'), agent(2, 'a2', { population: 'foreign', terminal_label: null })]))
-    fireEvent.click(container.querySelectorAll('[data-tile-control="terminal"]:not([data-tile-control-active="on"])')[0])
     await waitFor(() => expect(openTerminals(container)).toEqual(['t-1']))
     expect(container.querySelectorAll('[data-tile-control="terminal"]')).toHaveLength(1)
   })
@@ -172,8 +177,7 @@ describe('one agent alone, and what that covers', () => {
 
   it('tells the focused agent’s terminal it is full screen, and the others that they are not', async () => {
     const { container } = await show(fleet([agent(1, 'a1'), agent(2, 'a2')]))
-    fireEvent.click(container.querySelectorAll('[data-tile-control="terminal"]:not([data-tile-control-active="on"])')[0])
-    await waitFor(() => expect(openTerminals(container)).toEqual(['t-1']))
+    await waitFor(() => expect(openTerminals(container)).toEqual(['t-1', 't-2']))
     expect(container.querySelector('[data-fleet-terminal="t-1"]')!.getAttribute('data-fleet-terminal-full')).toBe('off')
 
     fireEvent.click(container.querySelectorAll('[data-tile-controls="1"] [data-tile-control="focus"]')[0])
@@ -186,9 +190,6 @@ describe('one agent alone, and what that covers', () => {
 describe('where the keyboard is', () => {
   it('marks the tile whose terminal has the focus, and only that one', async () => {
     const { container } = await show(fleet([agent(1, 'a1'), agent(2, 'a2')]))
-    fireEvent.click(container.querySelectorAll('[data-tile-control="terminal"]:not([data-tile-control-active="on"])')[0])
-    await waitFor(() => expect(openTerminals(container)).toEqual(['t-1']))
-    fireEvent.click(container.querySelectorAll('[data-tile-control="terminal"]:not([data-tile-control-active="on"])')[0])
     await waitFor(() => expect(openTerminals(container)).toHaveLength(2))
 
     expect(container.querySelector('[data-fleet-typing]')).toBeNull()
@@ -287,6 +288,7 @@ describe('lineage on the tile, both directions', () => {
       agent(1, 'a1', { instructable: false, reason: 'this session has no seat on the messaging bus' }),
     ]))
     await waitFor(() => expect(container.querySelector('[data-fleet-ownership]')).toBeTruthy())
+    await closeTerminals(container)
     expect(container.querySelector('[data-fleet-descendants="unknown"]')).toBeNull()
     expect(container.textContent).toMatch(/no seat on the messaging bus/)
   })

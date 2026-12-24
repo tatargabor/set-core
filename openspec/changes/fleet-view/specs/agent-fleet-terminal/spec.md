@@ -139,6 +139,34 @@ the reader to think the work has no progress, when it has no such concept.
 - **WHEN** the ways the surface can start an agent are enumerated
 - **THEN** exactly one of them starts a work unit
 
+### Requirement: An agent on screen shows its terminal without being asked
+
+Where an agent has a terminal, the surface SHALL show it as soon as the agent is shown alone,
+enlarged, docked, or picked, and in a grid of at most four tiles on every tile. A more crowded grid
+SHALL keep the excerpts. A terminal the reader closes SHALL stay closed until that agent is picked
+again or the reader leaves the project. A tmux viewer SHALL open by hand only, because attaching
+one resizes a window somebody else may be working in.
+
+The keyboard SHALL go only to an agent the reader picked, or to the one that is alone or enlarged
+in the project they arrive in. Several terminals attach at once, and the last to attach would
+otherwise receive a sentence meant for another agent.
+
+#### Scenario: Switching to an agent
+- **WHEN** the reader picks an agent that has a terminal
+- **THEN** its terminal is shown and has the keyboard, with no further click
+
+#### Scenario: A small grid
+- **WHEN** a project is opened as a grid of two agents
+- **THEN** both terminals are shown and neither takes the keyboard
+
+#### Scenario: The enlarged agent ends
+- **WHEN** another agent becomes the enlarged one because the first has ended
+- **THEN** its terminal is shown and does not take the keyboard
+
+#### Scenario: Closed by hand
+- **WHEN** the reader closes a terminal and the next poll arrives
+- **THEN** it stays closed
+
 ### Requirement: Terminal traffic travels in both directions and is never persisted
 
 The framework SHALL stream the agent's terminal output to the connected browser and SHALL deliver

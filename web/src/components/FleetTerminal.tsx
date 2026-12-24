@@ -121,6 +121,13 @@ interface Props {
    */
   onInput?: () => void
   /**
+   * May this terminal take the keyboard now? Asked once it is attached, and again when
+   * `focusNudge` changes. Several terminals attach together, and the last one to attach would
+   * otherwise get the keys: a sentence typed into an agent nobody chose. Without it, it takes them.
+   */
+  claimFocus?: () => boolean
+  focusNudge?: number
+  /**
    * Called when the keyboard enters or leaves this terminal.
    *
    * Asked for on 2026-08-19: *"az aktuális csempe, amin gépelek, lehetne
@@ -239,6 +246,7 @@ interface TerminalLink {
  */
 interface TerminalLike {
   cols: number
+  focus?(): void
   buffer: { active: { getLine(y: number): { translateToString(trim?: boolean): string } | undefined } }
   registerLinkProvider(provider: {
     provideLinks(lineNumber: number, callback: (links: TerminalLink[] | undefined) => void): void
@@ -290,7 +298,7 @@ function AutoAnswerHere({ label }: { label: string }) {
   )
 }
 
-export default function FleetTerminal({ label, onClose, full, onToggleFull, onFocusChange, onInput, headerSlot, projectRoot, knownFiles, agentCwd, onOpenFile, checkouts, home, onReveal, releaseTabKeys = false, tmuxViewer = false }: Props) {
+export default function FleetTerminal({ label, onClose, full, onToggleFull, onFocusChange, onInput, headerSlot, projectRoot, knownFiles, agentCwd, onOpenFile, checkouts, home, onReveal, releaseTabKeys = false, tmuxViewer = false, claimFocus, focusNudge }: Props) {
   const host = useRef<HTMLDivElement | null>(null)
   // Held in a ref because the effect below depends on `[label]` alone: the
   // handler is captured once, so a parent passing a fresh closure each render
@@ -300,6 +308,8 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
   const onInputRef = useRef(onInput)
   onInputRef.current = onInput
   // A ref for the same reason: the key handler below is attached once.
+  const claimFocusRef = useRef(claimFocus)
+  claimFocusRef.current = claimFocus
   const releaseTabKeysRef = useRef(releaseTabKeys)
   releaseTabKeysRef.current = releaseTabKeys
   const [phase, setPhase] = useState<Phase>({ kind: 'connecting' })
@@ -389,6 +399,13 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
   )
   const openedTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => () => { if (openedTimer.current) clearTimeout(openedTimer.current) }, [])
+  const attached = phase.kind === 'attached'
+  useEffect(() => {
+    // Already on screen when the reader picked its agent. One still connecting asks when it attaches.
+    if (attached && focusNudge && claimFocusRef.current?.()) termRef.current?.focus?.()
+    // `attached` is read, not a trigger: the attach itself has asked already.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusNudge])
   /**
    * The live emulator, for the ONE thing that must not wait for a re-attach.
    *
@@ -846,7 +863,7 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
             replayLeft = ack.replayed_bytes
             if (replayLeft <= 0) settle()
             else settleTimer = window.setTimeout(settle, REPLAY_GRACE_MS)
-            term.focus()
+            if (claimFocusRef.current?.() ?? true) term.focus()
             return
           }
           if (control.event === 'unavailable' || control.event === 'refused') {

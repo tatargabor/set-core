@@ -70,6 +70,14 @@ async function show(body: Json, log?: { turns: unknown[] }) {
   return view
 }
 
+/** An agent's terminal is open from the start (2026-12-24); some of these are about a tile without one. */
+async function closeTerminals(c: HTMLElement) {
+  const lit = () => c.querySelector('[data-tile-control="terminal"][data-tile-control-active="on"]')
+  await waitFor(() => expect(lit()).toBeTruthy())
+  while (lit()) fireEvent.click(lit()!)
+  expect(c.querySelector('[data-fleet-terminal]')).toBeNull()
+}
+
 const logPanel = (c: HTMLElement) => c.querySelector('[data-fleet-log]') ?? c.querySelector('[data-fleet-own-surface="log"]')
 const terminal = (c: HTMLElement) => c.querySelector('[data-fleet-terminal]')
 const logControl = (c: HTMLElement) => c.querySelector('[data-tile-control="log"]') as HTMLElement
@@ -95,9 +103,6 @@ describe('the terminal outranks the log', () => {
     // enlarged one, so `resolveLogs` has already opened its log. This is the
     // reported situation reproduced exactly, not a set-up approximating it.
     const { container } = await show(fleet([agent(1, 'a1')]))
-    await waitFor(() => expect(logPanel(container)).toBeTruthy())
-
-    fireEvent.click(termControl(container))
     await waitFor(() => expect(terminal(container)).toBeTruthy())
     expect(logPanel(container)).toBeNull()
   })
@@ -105,9 +110,8 @@ describe('the terminal outranks the log', () => {
   /** The log is not DISCARDED — it is covered, and it comes back. */
   it('brings the log back when the terminal closes', async () => {
     const { container } = await show(fleet([agent(1, 'a1')]))
-    await waitFor(() => expect(logPanel(container)).toBeTruthy())
-    fireEvent.click(termControl(container))
-    await waitFor(() => expect(logPanel(container)).toBeNull())
+    await waitFor(() => expect(terminal(container)).toBeTruthy())
+    expect(logPanel(container)).toBeNull()
 
     fireEvent.click(termControl(container))
     await waitFor(() => expect(terminal(container)).toBeNull())
@@ -121,11 +125,11 @@ describe('the terminal outranks the log', () => {
    */
   it('does not light the log control for a log the terminal is covering', async () => {
     const { container } = await show(fleet([agent(1, 'a1')]))
-    await waitFor(() => expect(logControl(container).getAttribute('data-tile-control-active')).toBe('on'))
-
-    fireEvent.click(termControl(container))
     await waitFor(() => expect(terminal(container)).toBeTruthy())
     expect(logControl(container).getAttribute('data-tile-control-active')).toBeNull()
+
+    fireEvent.click(termControl(container))
+    await waitFor(() => expect(logControl(container).getAttribute('data-tile-control-active')).toBe('on'))
   })
 
   /**
@@ -136,7 +140,6 @@ describe('the terminal outranks the log', () => {
    */
   it('lets an explicit log click close the terminal', async () => {
     const { container } = await show(fleet([agent(1, 'a1')]))
-    fireEvent.click(termControl(container))
     await waitFor(() => expect(terminal(container)).toBeTruthy())
 
     fireEvent.click(logControl(container))
@@ -153,6 +156,7 @@ describe('what a tile stops saying while its terminal is up', () => {
    */
   it('does not say there is no input while a terminal takes keystrokes', async () => {
     const { container } = await show(fleet([agent(1, 'a1', { instructable: false })]))
+    await closeTerminals(container)
     // B-61 collapsed the instruction BOX behind a control, and deliberately not
     // this: an agent with no seat has no box to open, so its reason still stands
     // where the box would be. That is what keeps the subject below measurable.
@@ -196,6 +200,7 @@ describe('what a tile stops saying while its terminal is up', () => {
       { role: 'assistant', timestamp: '2026-08-20T10:00:00Z', text: 'a sentence',
         thinking: '', tools: [], results: 0, sidechain: false },
     ] })
+    await closeTerminals(container)
     await waitFor(() => expect(container.querySelector('[data-fleet-tile-activity]')).toBeTruthy())
     expect(
       container.querySelectorAll('[data-fleet-excerpt]'),
@@ -211,11 +216,13 @@ describe('what a tile stops saying while its terminal is up', () => {
    */
   it('keeps the excerpt where the activity view has no conversation to show', async () => {
     const { container } = await show(withExcerpt())
+    await closeTerminals(container)
     await waitFor(() => expect(container.querySelectorAll('[data-fleet-excerpt]')).toHaveLength(2))
   })
 
   it('drops the excerpt the terminal is already showing', async () => {
     const { container } = await show(withExcerpt())
+    await closeTerminals(container)
     await waitFor(() => expect(container.querySelectorAll('[data-fleet-excerpt]')).toHaveLength(2))
 
     fireEvent.click(termControl(container))
@@ -225,6 +232,7 @@ describe('what a tile stops saying while its terminal is up', () => {
 
   it('drops the excerpt the log panel is already showing', async () => {
     const { container } = await show(withExcerpt())
+    await closeTerminals(container)
     await waitFor(() => expect(container.querySelectorAll('[data-fleet-excerpt]')).toHaveLength(2))
 
     fireEvent.click(logControl(container))

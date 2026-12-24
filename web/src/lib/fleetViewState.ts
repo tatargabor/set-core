@@ -235,6 +235,32 @@ export function resolveTerminals(view: ProjectView, alive: readonly string[] | n
   })
 }
 
+/** In a grid of up to this many tiles every tile is big enough to work in, so each shows its terminal. */
+export const TERMINAL_TILES = 4
+
+/**
+ * The agents whose terminal is on screen without being asked for.
+ *
+ * Asked for on 2026-12-24: switching to an agent showed its log, and one more click was needed to
+ * reach its terminal. The one the reader looks at (alone, enlarged, or just picked) always shows
+ * it; in a small grid every tile does. A crowded grid keeps the excerpts, which say more in a
+ * tile that is a few lines high.
+ *
+ * `shut` is what the reader closed by hand, and it outranks everything here.
+ */
+export function defaultTerminalPids(o: {
+  grid: readonly number[]
+  docked: readonly number[]
+  big: number | null
+  picked: number | null
+  shut: ReadonlySet<number>
+}): number[] {
+  const seen = o.big !== null ? [o.big]
+    : o.grid.length <= TERMINAL_TILES ? [...o.grid]
+      : o.grid.filter(p => p === o.picked)
+  return [...new Set([...seen, ...o.docked])].filter(p => !o.shut.has(p))
+}
+
 /**
  * The agent to show alone, or `null`.
  *

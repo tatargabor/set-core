@@ -105,8 +105,7 @@ describe('hidden text is not selectable', () => {
     const before = hidden(container).length
 
     // The tile controls are the sentences that were actually pasted, and they
-    // arrive with the terminal. Opening it is what a person did.
-    fireEvent.click(container.querySelector('[data-tile-control="terminal"]') as HTMLElement)
+    // arrive with the terminal, which a lone agent shows by itself.
     await waitFor(() => expect(container.querySelector('[data-fleet-terminal]')).toBeTruthy())
 
     const spans = hidden(container)
