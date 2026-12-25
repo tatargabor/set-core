@@ -495,6 +495,7 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
     # framework never verified it.
     if not requested_by and mandate_record and mandate_record.get("requested_by"):
         parent = {"seat": mandate_record["requested_by"], "source": "recorded"}
+    prior_session_ids = tuple(mandate_record.get("session_ids") or ()) if mandate_record else ()
     return {
         "pid": agent.pid,
         "provider": provider_row,
@@ -652,7 +653,9 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
         # (which is worse). Three distinct reasons, and only one is about the
         # agent: no bus on the machine, a bus that could not be asked, or a bus
         # that was asked and does not know this session.
-        **fleet_instruct.instructability(agent.session_id, seats).as_dict(),
+        **fleet_instruct.instructability(
+            agent.session_id, seats, fallback_session_ids=prior_session_ids,
+        ).as_dict(),
         # Tasks 3.4 and 3.5 — what the agent SAID, kept apart from what was
         # measured. Three rules are load-bearing here and each is a defect this
         # repository has already paid for:
@@ -679,8 +682,12 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
         # already exited leaves no process and no session record, so it is
         # absent from this count — the same false-absence class as 7.14, and the
         # reason `live_only` travels with the figure instead of a bare integer.
-        "descendants": _descendants_payload(agent, seats, descendants),
-        "declared": _declared_payload(agent.session_id, seats),
+        "descendants": _descendants_payload(
+            agent, seats, descendants, fallback_session_ids=prior_session_ids,
+        ),
+        "declared": _declared_payload(
+            agent.session_id, seats, fallback_session_ids=prior_session_ids,
+        ),
         # Task 3.9 — what this agent is working TOWARDS, read from the engine's
         # own record and joined on the pid the engine wrote. `None` where there
         # is no record: on a machine with no engine that is every agent, and the
@@ -778,14 +785,16 @@ def _framework_caps() -> List[Any]:
     return _FRAMEWORK_CAPS
 
 
-def _descendants_payload(agent, seats, index) -> Dict[str, Any]:
+def _descendants_payload(agent, seats, index, *, fallback_session_ids=()) -> Dict[str, Any]:
     """Who runs under this agent, and what this answer cannot see.
 
     `known` is false when the roster could not be read: without a seat there is
     no key to look this agent up by, and a `0` in that state would say *nothing
     runs under it* about an agent that may have started five.
     """
-    seat = seats.get(str(agent.session_id)) if (seats and agent.session_id) else None
+    seat = fleet_instruct.seat_for(
+        agent.session_id, seats, fallback_session_ids=fallback_session_ids,
+    )
     if seat is None or index is None:
         return {"known": False, "live": 0, "pids": [], "live_only": True,
                 "reason": "this agent has no seat, so nothing can be looked up by it"}
@@ -849,7 +858,7 @@ def _attach_lineage(grouped: List[Dict[str, Any]],
                                             "a child that has already exited is not here"}
 
 
-def _declared_payload(session_id, seats) -> Dict[str, Any]:
+def _declared_payload(session_id, seats, *, fallback_session_ids=()) -> Dict[str, Any]:
     """What the agent declared about itself, or a stated absence.
 
     `known` is false when the bus could not be asked at all. That is not the
@@ -860,7 +869,7 @@ def _declared_payload(session_id, seats) -> Dict[str, Any]:
     if seats is None:
         return {"known": False, "focus": None, "phase": None,
                 "blocked": False, "files": [], "declared_at": None}
-    seat = seats.get(str(session_id)) if session_id else None
+    seat = fleet_instruct.seat_for(session_id, seats, fallback_session_ids=fallback_session_ids)
     if seat is None:
         return {"known": True, "focus": None, "phase": None,
                 "blocked": False, "files": [], "declared_at": None}
@@ -2873,7 +2882,20 @@ def fleet_instruct_agent(pid: int, body: InstructBody) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="an empty instruction is not sent")
 
     seats = fleet_instruct.read_seats()
-    can = fleet_instruct.instructability(agent.session_id, seats)
+    mandates = _mandates_for_listing()
+    prior_session_ids: tuple = ()
+    if mandates:
+        owned = _owned_by_pid()
+        held = (owned or {}).get(agent.pid, {})
+        unit = held.get("unit") or fleet_scopes.scope_of(agent.pid)
+        mandate_record = fleet_mandate.join(
+            mandates, pid=agent.pid, unit=unit, session_id=agent.session_id,
+        )
+        if mandate_record:
+            prior_session_ids = tuple(mandate_record.get("session_ids") or ())
+    can = fleet_instruct.instructability(
+        agent.session_id, seats, fallback_session_ids=prior_session_ids,
+    )
     if not can.instructable:
         # 409 rather than 400 or 503: the request is well formed and the service
         # is up — this agent simply has no address. The reason travels in the

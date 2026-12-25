@@ -473,6 +473,7 @@ def test_state_reads_agy_transcript(tmp_path: Path):
 
 def test_set_hook_agy_session_writes_record_and_injects_mandate(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-cfg"))
     monkeypatch.setenv("SET_AGY_HOOK_PID", "9001")
     monkeypatch.setenv("SET_FLEET_LABEL", "agy-worker-1")
 
@@ -1289,3 +1290,169 @@ def test_an_unreadable_agy_summary_leaves_the_record(tmp_path: Path):
         assert discovery._with_agy_runtime_status(rec, path) is rec
     claude = {"sessionId": "s1", "status": "busy"}
     assert discovery._with_agy_runtime_status(claude, other) is claude
+
+
+def test_b430_sac_bus_env_detects_portable_and_plugin_wired_hooks(tmp_path: Path):
+    """B-430: projects using portable `sac hook` lines (no `SET_AGENT_NAME`) or an installed
+    Claude plugin (`installed_plugins.json`) must still be recognised as bus-enrolled so Neon
+    sessions obtain a bus seat at SessionStart."""
+    from set_orch.fleet import agy_ecosystem as eco
+
+    claude_dir = tmp_path / "claude-home"
+    plugin_install = claude_dir / "plugins" / "cache" / "demo-kit" / "1.0.0"
+    (plugin_install / "hooks").mkdir(parents=True)
+    (plugin_install / "hooks" / "hooks.json").write_text(json.dumps({
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": 'S="$(command -v sac || echo "$HOME/.local/bin/sac")"; [ -x "$S" ] && "$S" hook session-start --from-plugin',
+                }]
+            }]
+        }
+    }))
+
+    # 1. Portable hook in project settings (no SET_AGENT_NAME=...) -> {} (enrolled, not None)
+    portable_proj = tmp_path / "portable-proj"
+    (portable_proj / ".claude").mkdir(parents=True)
+    (portable_proj / ".claude" / "settings.json").write_text(json.dumps({
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": 'S="$(command -v sac || echo "$HOME/.local/bin/sac")"; "$S" hook session-start',
+                }]
+            }]
+        }
+    }))
+    assert eco.sac_bus_env(portable_proj, claude_dir=claude_dir) == {}
+
+    # 2. Local-scoped plugin installed for a project -> {} (enrolled, not None)
+    plugin_proj = tmp_path / "plugin-proj"
+    (plugin_proj / ".git").mkdir(parents=True)
+    (plugin_proj / ".claude").mkdir(parents=True)
+    (plugin_proj / ".claude" / "settings.json").write_text(json.dumps({
+        "enabledPlugins": {"demo-kit@demo": True},
+    }))
+    (claude_dir / "plugins" / "installed_plugins.json").write_text(json.dumps({
+        "version": 2,
+        "plugins": {
+            "demo-kit@demo": [{
+                "scope": "local",
+                "projectPath": str(plugin_proj),
+                "installPath": str(plugin_install),
+            }]
+        }
+    }))
+    assert eco.sac_bus_env(plugin_proj, claude_dir=claude_dir) == {}
+
+    # 3. Git worktree of that plugin-wired project -> also enrolled
+    wt_proj = tmp_path / "wt-branch"
+    wt_proj.mkdir()
+    wt_gitdir = plugin_proj / ".git" / "worktrees" / "wt-branch"
+    wt_gitdir.mkdir(parents=True)
+    (wt_proj / ".git").write_text(f"gitdir: {wt_gitdir}\n")
+    assert eco.sac_bus_env(wt_proj, claude_dir=claude_dir) == {}
+
+    # 4. Unrelated project without hooks or plugin -> None (not enrolled)
+    plain_proj = tmp_path / "plain-proj"
+    plain_proj.mkdir()
+    assert eco.sac_bus_env(plain_proj, claude_dir=claude_dir) is None
+
+    # 5. Explicitly disabled plugin in project settings -> None
+    (plugin_proj / ".claude" / "settings.local.json").write_text(json.dumps({
+        "enabledPlugins": {"demo-kit@demo": False},
+    }))
+    assert eco.sac_bus_env(plugin_proj, claude_dir=claude_dir) is None
+
+    # 6. Broken project settings file fails closed (does not enrol via plugins)
+    (plugin_proj / ".claude" / "settings.local.json").write_text("{broken json")
+    assert eco.sac_bus_env(plugin_proj, claude_dir=claude_dir) is None
+
+    # 7. Worktree inherits hooks from main checkout's settings.local.json
+    main_settings_proj = tmp_path / "main-settings-proj"
+    (main_settings_proj / ".claude").mkdir(parents=True)
+    (main_settings_proj / ".claude" / "settings.local.json").write_text(json.dumps({
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{"type": "command", "command": 'S="$(command -v sac)"; "$S" hook session-start'}]
+            }]
+        }
+    }))
+    wt2 = tmp_path / "wt-settings"
+    wt2.mkdir()
+    wt2_gitdir = main_settings_proj / ".git" / "worktrees" / "wt-settings"
+    wt2_gitdir.mkdir(parents=True)
+    (wt2 / ".git").write_text(f"gitdir: {wt2_gitdir}\n")
+    assert eco.sac_bus_env(wt2, claude_dir=claude_dir) == {}
+
+    # 8. User-scope plugin: enabled by default, disabled when user settings turn it off,
+    #    and stale installPath does not crash or enrol.
+    user_claude = tmp_path / "user-claude"
+    (user_claude / "plugins").mkdir(parents=True)
+    (user_claude / "plugins" / "installed_plugins.json").write_text(json.dumps({
+        "version": 2,
+        "plugins": {
+            "user-kit@demo": [{"scope": "user", "installPath": str(plugin_install)}],
+            "stale-kit@demo": [{"scope": "user", "installPath": str(tmp_path / "nonexistent")}],
+        }
+    }))
+    assert eco.sac_bus_env(plain_proj, claude_dir=user_claude) == {}
+    (user_claude / "settings.json").write_text(json.dumps({"enabledPlugins": {"user-kit@demo": False}}))
+    assert eco.sac_bus_env(plain_proj, claude_dir=user_claude) is None
+
+
+def test_b430_run_sac_hook_invokes_sac_when_plugin_wired(tmp_path: Path, monkeypatch):
+    """B-430: `run_sac_hook` must invoke `sac hook session-start` even when `sac_bus_env`
+    returns `{}` (empty env overrides for a plugin-wired or portable hook), and must not
+    leak inherited `SET_AGENT_NAME`/`CLAUDE_PROJECT_DIR` from another project."""
+    from set_orch.fleet import agy_ecosystem as eco
+
+    claude_dir = tmp_path / "claude-home"
+    plugin_install = claude_dir / "plugins" / "cache" / "demo-kit" / "1.0.0"
+    (plugin_install / "hooks").mkdir(parents=True)
+    (plugin_install / "hooks" / "hooks.json").write_text(json.dumps({
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": 'S="$(command -v sac || echo "$HOME/.local/bin/sac")"; [ -x "$S" ] && "$S" hook session-start --from-plugin',
+                }]
+            }]
+        }
+    }))
+    proj = tmp_path / "plugin-only-proj"
+    (proj / ".git").mkdir(parents=True)
+    (claude_dir / "plugins" / "installed_plugins.json").write_text(json.dumps({
+        "version": 2,
+        "plugins": {
+            "demo-kit@demo": [{
+                "scope": "local",
+                "projectPath": str(proj),
+                "installPath": str(plugin_install),
+            }]
+        }
+    }))
+
+    # Fake `sac` binary that records stdin and env and prints a SessionStart additionalContext.
+    log_file = tmp_path / "sac-call.json"
+    fake_sac = tmp_path / "sac"
+    fake_sac.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"open({str(log_file)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'proj_dir': os.environ.get('CLAUDE_PROJECT_DIR'), 'agent_name': os.environ.get('SET_AGENT_NAME')}}))\n"
+        "print(json.dumps({'hookSpecificOutput': {'additionalContext': '[bus] seat registered'}}))\n"
+    )
+    fake_sac.chmod(0o755)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    monkeypatch.setenv("SET_AGENT_NAME", "other-project")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", "/some/other/project")
+    monkeypatch.setattr(eco.shutil, "which", lambda name: str(fake_sac) if name == "sac" else None)
+
+    ctx = eco.run_sac_hook("session-start", session_id="abc12345-0000", cwd=str(proj))
+    assert ctx == "[bus] seat registered"
+    recorded = json.loads(log_file.read_text())
+    assert recorded["argv"] == ["hook", "session-start"]
+    assert json.loads(recorded["stdin"])["session_id"] == "abc12345-0000"
+    assert recorded["proj_dir"] == str(proj)
+    assert recorded["agent_name"] is None

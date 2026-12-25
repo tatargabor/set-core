@@ -616,3 +616,101 @@ def test_the_forecast_agrees_with_the_sweep(row, engagements):
 def test_the_default_bound_is_five_minutes(monkeypatch):
     monkeypatch.setattr(desk_mod.local_config, "get", lambda key: None)
     assert desk_mod.quiet_seconds() == 300.0
+
+
+def test_b393_cleared_desk_resolves_to_live_seat_under_earlier_mandate_session(tmp_path):
+    """B-393: a desk that went through `/clear` has a new `session_id` while its bus seat is
+    still keyed by an earlier id in the mandate's `session_ids`. The fleet payload resolves that
+    seat, so `DeskResolver` delivers to the live desk without timing out `desk-not-ready`."""
+    from set_orch.api import fleet as fleet_api
+    from set_orch.fleet import discovery, instruct, state as state_mod
+
+    proj = tmp_path / "beta"
+    proj.mkdir()
+    store = mandate.MandateStore(str(tmp_path / "mandates.json"))
+    rec = store.create(
+        kind="desk", goal="Answer requests", project="beta", cwd=str(proj),
+        label="beta-desk", requested_by="alpha#1111", source="start",
+        unit="set-agent-beta-desk.scope", session_id="s-before-clear",
+    )
+    store.observe_session(rec["id"], "s-after-clear")
+
+    agent = discovery.Agent(
+        pid=4242, cwd=str(proj), project_root=str(proj), project_name="beta",
+        session_id="s-after-clear", kind="interactive", harness="claude",
+        sources=["process", "session-record"],
+    )
+    agent_state = state_mod.AgentState(state="quiet", last_movement_age=5.0)
+    owned = {4242: {"label": "beta-desk", "unit": "set-agent-beta-desk.scope"}}
+    live_seat = instruct.Seat(
+        seat="beta#before01", agent="beta", session="s-before-clear",
+        liveness="live", focus_text="answering",
+    )
+    row = fleet_api._agent_payload(
+        agent, agent_state, owned=owned, seats={"s-before-clear": live_seat},
+        mandates=store.all(),
+    )
+    assert row["seat"] == "beta#before01"
+    assert row["instructable"] is True
+    assert row["declared"]["focus"] == "answering"
+
+    started_calls = []
+    resolver = desk_mod.DeskResolver(
+        mandates=store,
+        live_agents=lambda: [row],
+        projects=lambda: [{"name": "beta", "root": str(proj), "archived": False}],
+        start=lambda **kw: started_calls.append(kw) or {},
+        start_location_ok=lambda _r: True,
+        enrolled=lambda _p: True,
+        trusted=lambda _r: True,
+        ready_timeout=5.0,
+    )
+    found = resolver.resolve("beta", requested_by="alpha#1111")
+    assert found.seat == "beta#before01"
+    assert found.started is False
+    assert started_calls == []
+
+
+def test_b393_instruct_route_resolves_cleared_session_via_mandate(tmp_path, monkeypatch):
+    """B-393: POST /api/fleet/agents/{pid}/instruct must also resolve a cleared session's seat
+    from its mandate's `session_ids`, matching what the listing reports."""
+    from set_orch.api import fleet as fleet_api
+    from set_orch.fleet import discovery, instruct, state as state_mod
+
+    proj = tmp_path / "beta"
+    proj.mkdir()
+    store = mandate.MandateStore(str(tmp_path / "mandates.json"))
+    rec = store.create(
+        kind="desk", goal="Answer requests", project="beta", cwd=str(proj),
+        label="beta-desk", requested_by="alpha#1111", source="start",
+        unit="set-agent-beta-desk.scope", session_id="s-before",
+    )
+    store.observe_session(rec["id"], "s-after")
+
+    agent = discovery.Agent(
+        pid=4242, cwd=str(proj), project_root=str(proj), project_name="beta",
+        session_id="s-after", kind="interactive", harness="claude",
+        sources=["process", "session-record"],
+    )
+    live_seat = instruct.Seat(seat="beta#before01", agent="beta", session="s-before", liveness="live")
+    sent_to = []
+
+    monkeypatch.setattr(fleet_api, "discover_agent", lambda pid: agent if pid == 4242 else None)
+    monkeypatch.setattr(fleet_api.fleet_instruct, "read_seats", lambda: {"s-before": live_seat})
+    monkeypatch.setattr(fleet_api, "_mandates_for_listing", lambda: store.all())
+    monkeypatch.setattr(fleet_api, "_owned_by_pid", lambda: {4242: {"unit": "set-agent-beta-desk.scope"}})
+    monkeypatch.setattr(fleet_api, "read_state", lambda *_a, **_kw: state_mod.AgentState(state="quiet"))
+    monkeypatch.setattr(fleet_api.fleet_instruct, "live_waiters", lambda: {})
+
+    def fake_send(seat, text, *, kind, state, waiters):
+        sent_to.append((seat.seat, text))
+        return instruct.DeliveryReport(
+            seat=seat.seat, accepted=True, outcome=instruct.SITS_UNREAD,
+            waiters=0,
+        )
+
+    monkeypatch.setattr(fleet_api.fleet_instruct, "send_instruction", fake_send)
+
+    res = fleet_api.fleet_instruct_agent(4242, fleet_api.InstructBody(text="ping", kind="FACT"))
+    assert sent_to == [("beta#before01", "ping")]
+    assert res["seat"] == "beta#before01"

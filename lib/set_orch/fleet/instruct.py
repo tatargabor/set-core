@@ -329,8 +329,9 @@ def seats_cached(max_age: float = SEATS_MAX_AGE, **kwargs) -> Optional[Dict[str,
     """
     import time as _time
     now = _time.monotonic()
-    if _SEATS_CACHE and now - _SEATS_CACHE[0] < max_age:
-        return _SEATS_CACHE[1]
+    cached = tuple(_SEATS_CACHE)
+    if len(cached) == 2 and now - cached[0] < max_age:
+        return cached[1]
     seats = read_seats(**kwargs)
     _SEATS_CACHE[:] = [now, seats]
     return seats
@@ -341,11 +342,40 @@ def forget_seats() -> None:
     _SEATS_CACHE.clear()
 
 
-def seat_for(session_id: Optional[str], seats: Optional[Dict[str, Seat]]) -> Optional[Seat]:
-    """The seat behind one session, or None. Never a fuzzy match."""
-    if not session_id or not seats:
+def seat_for(
+    session_id: Optional[str],
+    seats: Optional[Dict[str, Seat]],
+    *,
+    fallback_session_ids: Sequence[str] = (),
+) -> Optional[Seat]:
+    """The seat behind one session, or an earlier session of the same mandate.
+
+    Never a fuzzy match: `fallback_session_ids` carries only session ids recorded on the
+    same mandate (e.g. before `/clear` replaced the session id while the bus kept the seat
+    under the earlier one — B-393). Earlier seats already marked `gone` are skipped, and a
+    confirmed `live` earlier seat beats an `unknown` one.
+    """
+    if not seats:
         return None
-    return seats.get(str(session_id))
+    if session_id:
+        direct = seats.get(str(session_id))
+        if direct is not None:
+            return direct
+    unknown_fallback: Optional[Seat] = None
+    for prior in reversed(fallback_session_ids):
+        if not prior:
+            continue
+        sid = str(prior)
+        if session_id and sid == str(session_id):
+            continue
+        candidate = seats.get(sid)
+        if candidate is None or candidate.known_gone:
+            continue
+        if candidate.liveness == "live":
+            return candidate
+        if unknown_fallback is None:
+            unknown_fallback = candidate
+    return unknown_fallback
 
 
 @dataclass(frozen=True)
@@ -371,7 +401,10 @@ class Instructability:
 
 
 def instructability(
-    session_id: Optional[str], seats: Optional[Dict[str, Seat]],
+    session_id: Optional[str],
+    seats: Optional[Dict[str, Seat]],
+    *,
+    fallback_session_ids: Sequence[str] = (),
 ) -> Instructability:
     """Can this session be addressed, and if not, what does the surface say.
 
@@ -381,11 +414,11 @@ def instructability(
     """
     if seats is None:
         return Instructability(False, BUS_UNREADABLE)
-    if not session_id:
+    if not session_id and not any(fallback_session_ids):
         return Instructability(False, NO_SESSION)
-    seat = seats.get(str(session_id))
+    seat = seat_for(session_id, seats, fallback_session_ids=fallback_session_ids)
     if seat is None:
-        return Instructability(False, NO_SEAT)
+        return Instructability(False, NO_SEAT if session_id else NO_SESSION)
     return Instructability(True, None, seat)
 
 

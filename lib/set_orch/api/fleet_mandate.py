@@ -35,6 +35,7 @@ from ..providers.errors import ProviderError
 from ..fleet import close_record
 from ..fleet import desk as fleet_desk
 from ..fleet import engagement as fleet_engagement
+from ..fleet import instruct as fleet_instruct
 from ..fleet import mandate as fleet_mandate
 from ..fleet import takeover as fleet_takeover
 from ..fleet.owner_client import OwnerClient, OwnerClientError, OwnerUnavailable
@@ -71,6 +72,9 @@ def _listing_for_map() -> Dict[str, Any]:
 def _live_rows() -> Optional[List[Dict[str, Any]]]:
     """Every live agent row of the inventory, flat — or None when it cannot be built."""
     try:
+        # Decisions (desk resolution, waiting for a newly started desk's seat) must not
+        # read a cached bus roster that predates the seat registration.
+        fleet_instruct.forget_seats()
         listing = fleet_api.fleet_agents(include_oneshot=False)
     except Exception as exc:  # noqa: BLE001 — the caller reports `unmeasured`
         logger.warning("fleet mandate api: the inventory could not be read (%s)", type(exc).__name__)

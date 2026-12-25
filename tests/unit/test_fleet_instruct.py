@@ -637,3 +637,43 @@ def test_an_asking_agent_gets_the_message_at_turn_end_not_unread():
     # A live waiter still outranks the state — the composition is unchanged.
     assert instruct._outcome_from(True, 1, agent_state.ASKING) == instruct.ARRIVES_NOW
     assert instruct._outcome_from(False, 1, agent_state.ASKING) == instruct.WAKES_NOBODY
+
+
+def test_b393_cleared_session_resolves_live_seat_from_earlier_mandate_session():
+    """B-393: after `/clear`, the runtime has a new session id while the bus still holds the seat
+    under an earlier session id of the same mandate."""
+    live_old = instruct.Seat(seat="beta#aaaa", agent="beta", session="s-old", liveness="live")
+    gone_older = instruct.Seat(seat="beta#0000", agent="beta", session="s-0", liveness="gone")
+    live_new = instruct.Seat(seat="beta#bbbb", agent="beta", session="s-new", liveness="live")
+
+    # Falls back to the earlier live seat when the new session id has no seat of its own.
+    res = instruct.instructability(
+        "s-new", {"s-old": live_old}, fallback_session_ids=("s-old", "s-new"),
+    )
+    assert res.instructable is True and res.seat is live_old
+
+    # Skips earlier seats that the bus already marked gone.
+    res_gone = instruct.instructability(
+        "s-new", {"s-0": gone_older}, fallback_session_ids=("s-0", "s-new"),
+    )
+    assert res_gone.instructable is False and res_gone.reason == instruct.NO_SEAT
+
+    # Prefers a confirmed `live` fallback over a newer `unknown` one, and uses `unknown` when no `live` exists.
+    unknown_mid = instruct.Seat(seat="beta#1111", agent="beta", session="s-mid", liveness="unknown")
+    assert instruct.seat_for(
+        "s-new",
+        {"s-0": gone_older, "s-old": live_old, "s-mid": unknown_mid},
+        fallback_session_ids=("s-0", "s-old", "s-mid", "s-new"),
+    ) is live_old
+    assert instruct.seat_for(
+        "s-new",
+        {"s-0": gone_older, "s-mid": unknown_mid},
+        fallback_session_ids=("s-0", "s-mid", "s-new"),
+    ) is unknown_mid
+
+    # Exact match on the current session id always wins over any fallback.
+    assert instruct.seat_for(
+        "s-new",
+        {"s-old": live_old, "s-new": live_new},
+        fallback_session_ids=("s-old", "s-new"),
+    ) is live_new

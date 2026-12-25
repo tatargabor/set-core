@@ -14,13 +14,16 @@ working tree.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 #: Caps keep injected project instructions well within context budgets while matching
 #: Claude Code's own always-on rule discipline.
@@ -37,6 +40,8 @@ HEARTBEAT_MIN_INTERVAL_S = 30.0
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 _SAC_ENV_RE = re.compile(r"\b(SET_AGENT_NAME|SET_AGENT_ROOM)=([^\s\"';|&]+)")
+_SAC_HOOK_RE = re.compile(r"\bsac\b.*\bhook\s+(session-start|stop|heartbeat|watch-guard)\b")
+_SAC_LEGACY_HOOK_RE = re.compile(r"hooks/(session-start|stop|heartbeat|watch-guard)\.mjs")
 
 
 def project_root_of(cwd: Optional[str]) -> Optional[Path]:
@@ -369,42 +374,196 @@ def collect_claude_context(
     return header + "\n\n" + "\n\n".join(sections)
 
 
+def _hooks_commands_from_file(path: Path) -> List[str]:
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return []
+    commands: List[str] = []
+    for groups in hooks.values():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            for h in group.get("hooks") or []:
+                if isinstance(h, dict) and isinstance(h.get("command"), str):
+                    commands.append(h["command"])
+    return commands
+
+
 def _settings_commands(root: Path) -> List[str]:
     commands: List[str] = []
-    for name in ("settings.json", "settings.local.json"):
-        path = root / ".claude" / name
+    resolved_root = root.resolve()
+    roots: List[Path] = [resolved_root]
+    main_root = _worktree_main_root(resolved_root)
+    if main_root is not None and main_root != resolved_root:
+        roots.append(main_root)
+    for base in roots:
+        for name in ("settings.json", "settings.local.json"):
+            commands.extend(_hooks_commands_from_file(base / ".claude" / name))
+    return commands
+
+
+def _is_sac_hook_command(cmd: str) -> bool:
+    if _SAC_HOOK_RE.search(cmd):
+        return True
+    return "set-agent-comm" in cmd and bool(_SAC_LEGACY_HOOK_RE.search(cmd))
+
+
+def _worktree_main_root(root: Path) -> Optional[Path]:
+    """If `root` is a git worktree (`.git` file pointing into `<main>/.git/worktrees/<name>`),
+    return `<main>`. Otherwise `None`."""
+    git_marker = root / ".git"
+    if not git_marker.is_file():
+        return None
+    try:
+        first = git_marker.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+    if not first.startswith("gitdir:"):
+        return None
+    raw = first.split(":", 1)[1].strip()
+    if not raw:
+        return None
+    gitdir = Path(raw)
+    if not gitdir.is_absolute():
+        gitdir = (root / gitdir).resolve()
+    else:
+        gitdir = gitdir.resolve()
+    if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+        return gitdir.parent.parent.parent.resolve()
+    return None
+
+
+def _enabled_plugins_map(paths: Sequence[Path]) -> Optional[Dict[str, bool]]:
+    """Merge `enabledPlugins` from settings files in order; `None` if an existing file is unreadable."""
+    merged: Dict[str, bool] = {}
+    for path in paths:
         if not path.is_file():
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            logger.warning("agy ecosystem: unreadable settings %s (%s); skipping plugin enrollment",
+                           path.name, type(exc).__name__)
+            return None
+        enabled = data.get("enabledPlugins") if isinstance(data, dict) else None
+        if isinstance(enabled, dict):
+            for key, val in enabled.items():
+                if isinstance(key, str) and isinstance(val, bool):
+                    merged[key] = val
+    return merged
+
+
+def _plugin_hook_commands(root: Path, *, claude_dir: Optional[Path] = None) -> List[str]:
+    """Hook commands shipped by Claude plugins installed for `root` (or at user scope)."""
+    cfg_dir = (
+        claude_dir
+        if claude_dir is not None
+        else (
+            Path(os.environ["CLAUDE_CONFIG_DIR"])
+            if os.environ.get("CLAUDE_CONFIG_DIR")
+            else Path.home() / ".claude"
+        )
+    )
+    installed_path = cfg_dir / "plugins" / "installed_plugins.json"
+    if not installed_path.is_file():
+        return []
+    try:
+        installed = json.loads(installed_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("agy ecosystem: unreadable installed_plugins.json (%s)", type(exc).__name__)
+        return []
+    plugins = installed.get("plugins") if isinstance(installed, dict) else None
+    if not isinstance(plugins, dict):
+        return []
+
+    resolved_root = root.resolve()
+    main_root = _worktree_main_root(resolved_root)
+    matching_roots = {resolved_root}
+    if main_root is not None:
+        matching_roots.add(main_root)
+
+    user_enabled = _enabled_plugins_map([cfg_dir / "settings.json"])
+    if user_enabled is None:
+        return []
+    proj_settings: List[Path] = []
+    if main_root is not None and main_root != resolved_root:
+        proj_settings.extend([
+            main_root / ".claude" / "settings.json",
+            main_root / ".claude" / "settings.local.json",
+        ])
+    proj_settings.extend([
+        resolved_root / ".claude" / "settings.json",
+        resolved_root / ".claude" / "settings.local.json",
+    ])
+    project_enabled = _enabled_plugins_map(proj_settings)
+    if project_enabled is None:
+        return []
+
+    commands: List[str] = []
+    for plugin_key, entries in plugins.items():
+        if project_enabled.get(plugin_key) is False:
             continue
-        hooks = data.get("hooks") if isinstance(data, dict) else None
-        if not isinstance(hooks, dict):
+        if not isinstance(entries, list):
             continue
-        for groups in hooks.values():
-            if not isinstance(groups, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
                 continue
-            for group in groups:
-                if not isinstance(group, dict):
+            scope = entry.get("scope")
+            if scope == "user":
+                if user_enabled.get(plugin_key) is False and project_enabled.get(plugin_key) is not True:
                     continue
-                for h in group.get("hooks") or []:
-                    if isinstance(h, dict) and isinstance(h.get("command"), str):
-                        commands.append(h["command"])
+            else:
+                proj_path = entry.get("projectPath")
+                if not isinstance(proj_path, str) or not proj_path:
+                    continue
+                try:
+                    entry_root = Path(proj_path).resolve()
+                except OSError:
+                    continue
+                if entry_root not in matching_roots:
+                    continue
+            install_path = entry.get("installPath")
+            if not isinstance(install_path, str) or not install_path:
+                continue
+            commands.extend(_hooks_commands_from_file(Path(install_path) / "hooks" / "hooks.json"))
     return commands
 
 
-def sac_bus_env(root: Optional[Path]) -> Optional[Dict[str, str]]:
-    """Extract `SET_AGENT_NAME` / `SET_AGENT_ROOM` for `sac hook` from `.claude/settings.json`."""
+def sac_bus_env(root: Optional[Path], *, claude_dir: Optional[Path] = None) -> Optional[Dict[str, str]]:
+    """Return `SET_AGENT_NAME`/`SET_AGENT_ROOM` overrides for a bus-enrolled project, or `None`.
+
+    Returns `{}` (empty dict, NOT `None`) when the project wires portable `sac hook` lines
+    without explicit env vars — either in `.claude/settings*.json` or through an installed
+    Claude plugin (`installed_plugins.json`) — so `sac` derives the project name from `cwd`
+    (B-430). Returns `None` only when no `sac` hook is wired for the project.
+    """
     if root is None:
         return None
     found: Dict[str, str] = {}
+    wired = False
     for cmd in _settings_commands(root):
-        if "sac" not in cmd:
-            continue
-        for key, val in _SAC_ENV_RE.findall(cmd):
-            found.setdefault(key, val)
-    return found or None
+        if _is_sac_hook_command(cmd):
+            wired = True
+        if "sac" in cmd:
+            for key, val in _SAC_ENV_RE.findall(cmd):
+                found.setdefault(key, val)
+                wired = True
+    if wired:
+        return found
+    for cmd in _plugin_hook_commands(root, claude_dir=claude_dir):
+        if _is_sac_hook_command(cmd):
+            wired = True
+            for key, val in _SAC_ENV_RE.findall(cmd):
+                found.setdefault(key, val)
+    return found if wired else None
 
 
 def run_sac_hook(
@@ -413,19 +572,23 @@ def run_sac_hook(
     session_id: Optional[str],
     cwd: Optional[str],
     root: Optional[Path] = None,
-    timeout: float = 4.0,
+    claude_dir: Optional[Path] = None,
+    timeout: float = 8.0,
 ) -> Optional[str]:
     """Invoke `sac hook <hook_name>` if the project uses `sac`; return additionalContext if any."""
     if not session_id or not cwd:
         return None
     proj_root = root or project_root_of(cwd)
-    bus_env = sac_bus_env(proj_root)
-    if not bus_env:
+    bus_env = sac_bus_env(proj_root, claude_dir=claude_dir)
+    if bus_env is None:
         return None
     sac_bin = shutil.which("sac") or str(Path.home() / ".local" / "bin" / "sac")
     if not os.access(sac_bin, os.X_OK):
         return None
-    env = {**os.environ, **bus_env}
+    env = {k: v for k, v in os.environ.items() if k not in ("SET_AGENT_NAME", "SET_AGENT_ROOM")}
+    env.update(bus_env)
+    if proj_root is not None:
+        env["CLAUDE_PROJECT_DIR"] = str(proj_root)
     payload = json.dumps({"session_id": session_id, "cwd": cwd})
     try:
         proc = subprocess.run(
@@ -437,9 +600,13 @@ def run_sac_hook(
             text=True,
             timeout=timeout,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("agy ecosystem: `sac hook %s` failed (%s)", hook_name, type(exc).__name__)
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
+    if proc.returncode != 0:
+        logger.warning("agy ecosystem: `sac hook %s` exited %d", hook_name, proc.returncode)
+        return None
+    if not proc.stdout.strip():
         return None
     try:
         data = json.loads(proc.stdout)
