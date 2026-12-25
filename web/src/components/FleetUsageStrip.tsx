@@ -25,7 +25,7 @@
  * With four Claude subscriptions and three other providers, a mark per account and
  * window grew to fifteen bars, about 1190 px, and broke the header into two lines
  * (*"tul sok helyet foglal, nehezen attekinthető, ke tsorba tri a fleet fejlécet"*).
- * So at rest Claude is its pooled week, every other provider is the ONE window that
+ * So at rest Claude is the week of the subscription in use, every other provider is the ONE window that
  * will stop it first, and a single Claude subscription is drawn only while the
  * measurement marks one of its windows. The per-account figures are a table, one
  * click on the whole mark away.
@@ -71,7 +71,7 @@ import { remember, remembered } from '../lib/fleetUsageHistory'
 
 import {
   isClaude, kindsLabel, needsAttention, rowTitle, stripState, tightestWindow,
-  type AccountRow, type ClaudePool, type UsageSnapshot, type WindowMark,
+  type AccountRow, type ClaudeWeek, type UsageSnapshot, type WindowMark,
 } from '../lib/fleetUsageBars'
 
 const pct = (x: number) => `${Math.round(x * 100)}%`
@@ -176,27 +176,23 @@ function CompactAccount({ row, fold }: { row: AccountRow; fold?: boolean }) {
 }
 
 /**
- * The Claude pool: every subscription's 7-day window pooled, against the week's pooled elapsed
- * share, and one number — the share of the pro-rata budget spent so far. Asked for by the
- * owner on 2026-11-08. The title carries the per-subscription figures, the equal-share caveat
- * and whatever was left out.
+ * The Claude mark: the 7-day window of the subscription in use, and its spent share as the number.
+ * The other subscriptions are not in it; they are one click away, and beside it when in trouble.
  */
-function PoolMark({ pool }: { pool: ClaudePool }) {
-  const ahead = pool.pace !== null && pool.pace > 1
+function ClaudeMark({ week }: { week: ClaudeWeek }) {
+  const ahead = week.elapsed !== null && week.consumed > week.elapsed
   return (
-    <span className="inline-flex items-center gap-1 shrink-0" data-fleet-usage-pool={pool.counted.length}
-          data-fleet-usage-pool-pace={pool.pace === null ? 'none' : pool.pace.toFixed(3)}
-          title={pool.title} aria-label={pool.title.split('\n').slice(0, 3).join('; ')}>
+    <span className="inline-flex items-center gap-1 shrink-0" data-fleet-usage-in-use={week.name}
+          title={week.title} aria-label={week.title.split('\n').join('; ')}>
       <span className="relative inline-block h-[11px] w-11 border border-surface-line align-middle">
-        <span className={`absolute left-0 top-0 h-[4px] ${pool.tone}`} style={{ width: `${Math.min(1, pool.consumed) * 100}%` }} />
-        <span className="absolute left-0 top-[5px] h-[4px] bg-fg-ghost" style={{ width: `${pool.elapsed * 100}%` }} />
+        <span className={`absolute left-0 top-0 h-[4px] ${week.tone}`} style={{ width: `${Math.min(1, week.consumed) * 100}%` }} />
+        {week.elapsed !== null && (
+          <span className="absolute left-0 top-[5px] h-[4px] bg-fg-ghost" style={{ width: `${week.elapsed * 100}%` }} />
+        )}
       </span>
-      {pool.pace !== null && (
-        <span className={`text-xs tabular-nums ${ahead ? 'text-amber-400' : 'text-fg-strong'}`}
-              data-fleet-usage-pool-number>
-          {Math.round(pool.pace * 100)}%
-        </span>
-      )}
+      <span className={`text-xs tabular-nums ${ahead ? 'text-amber-400' : 'text-fg-strong'}`} data-fleet-usage-in-use-number>
+        {pct(week.consumed)}
+      </span>
     </span>
   )
 }
@@ -385,11 +381,9 @@ export default function FleetUsageStrip() {
   const claudeRows = state.measuredRows.filter(r => isClaude(r.kind))
   const otherRows = state.measuredRows.filter(r => !isClaude(r.kind))
   const hasClaude = state.rows.some(r => isClaude(r.kind))
-  // The pool stands for the subscriptions; one is named beside it only while it is in trouble.
-  // Without a pool there is no figure to stand for them, so each one shows its own.
-  // The same holds for one the pool could not count: nothing else at rest would speak for it.
-  const pooled = new Set(state.pool?.counted)
-  const claudeShown = claudeRows.filter(r => !pooled.has(r.name) || needsAttention(r))
+  // The one in use stands for Claude; another is named beside it only while it is in trouble.
+  // When it is not known which one is in use, each shows its own.
+  const claudeShown = claudeRows.filter(r => !state.claude || needsAttention(r))
   const criticalNames = state.rows
     .filter(r => r.windows.some(w => w.kind === 'measured' && w.critical)).map(r => r.name)
 
@@ -417,7 +411,7 @@ export default function FleetUsageStrip() {
           {hasClaude && (
             <span className="inline-flex items-center gap-2 shrink-0" data-fleet-usage-claude>
               <span className="text-xs text-fg-strong font-medium shrink-0">Claude</span>
-              {state.pool && <PoolMark pool={state.pool} />}
+              {state.claude && <ClaudeMark week={state.claude} />}
               {claudeShown.map(row => <CompactAccount key={`${row.kind}:${row.name}`} row={row} />)}
             </span>
           )}
@@ -462,13 +456,6 @@ export default function FleetUsageStrip() {
         <div className="absolute right-4 md:right-6 top-full mt-1 z-20 flex flex-col gap-1
                         max-w-[calc(100vw-2rem)] overflow-x-auto rounded border border-surface-line bg-surface-raised px-3 py-2 shadow-lg"
              data-fleet-usage-detail={state.rows.length}>
-          {state.pool && (
-            <div className="flex items-center gap-2 text-xs text-fg-muted" title={state.pool.title}
-                 data-fleet-usage-pool-line>
-              <span className="text-fg-strong font-medium">Claude week, all subscriptions</span>
-              {pct(state.pool.consumed)} spent, {pct(state.pool.elapsed)} of the week run
-            </div>
-          )}
           <table className="border-collapse">
             <thead>
               <tr className="text-left text-xs text-fg-muted">
@@ -480,9 +467,10 @@ export default function FleetUsageStrip() {
             </thead>
             <tbody>
               {[...state.rows].filter(r => r.state !== 'unreachable')
-                // Claude together first; whatever answered without a figure goes last.
+                // Claude together first, the one in use on top; whatever answered without a figure goes last.
                 .sort((x, y) => Number(!!x.note) - Number(!!y.note)
-                  || Number(isClaude(y.kind)) - Number(isClaude(x.kind)))
+                  || Number(isClaude(y.kind)) - Number(isClaude(x.kind))
+                  || Number(y.active) - Number(x.active))
                 .map(row => <Row key={`${row.kind}:${row.name}`} row={row} />)}
             </tbody>
           </table>

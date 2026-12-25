@@ -172,8 +172,8 @@ export type StripState =
       silentCount: number
       /** The credentials behind `silentCount`, by the identity the purge takes. */
       silentRows: AccountRow[]
-      /** The pooled Claude week, or null when no subscription has a countable 7-day figure. */
-      pool: ClaudePool | null
+      /** The week of the Claude subscription in use, or null when it is not known. */
+      claude: ClaudeWeek | null
     }
 
 /** How long each window group runs, when the server did not say. */
@@ -413,69 +413,44 @@ export function distinctLabels(names: string[]): Map<string, string> {
   return out
 }
 
-/** What the Claude pool mark draws. */
-export interface ClaudePool {
-  /** 0..1 — mean consumption of the counted 7-day windows. */
+/** What the Claude mark draws: the week of the subscription the machine runs on. */
+export interface ClaudeWeek {
+  name: string
+  /** 0..1 — the consumed share of its 7-day window, as its source reports it. */
   consumed: number
-  /** 0..1 — mean elapsed share of the same windows. */
-  elapsed: number
-  /** Σ consumed / Σ elapsed — the share of the pro-rata budget spent; null when no time has run. */
-  pace: number | null
-  /** Names of the subscriptions counted. */
-  counted: string[]
-  /** Names left out, each with why. */
-  left: { name: string; why: string }[]
+  /** 0..1 — how much of that window has run; null when its reset time is unknown. */
+  elapsed: number | null
   tone: string
   title: string
 }
 
 /**
- * The Claude week, pooled — asked for by the owner on 2026-11-08 (*"kellene claude-ra egy közös
- * mutató hogy összevonva őket hány %-on állunk 7 napos időarányosan"*).
+ * The 7-day window of the Claude subscription in use (the one the CLI is logged in to).
  *
- * Counted: every Claude subscription with a measured, account-wide 7-day window whose elapsed
- * share is known. Each counts as ONE EQUAL SHARE, because no source reports plan sizes; the
- * title says so rather than inventing a weight. Pace is Σ consumed / Σ elapsed: how much of the
- * budget that time alone would allow by now has been spent. Above 100 % is amber (ahead of
- * time); the critical red stays reserved for a severity a source reports, which no source
- * reports for a pool.
+ * Until 2026-12-25 this was a pool: every subscription averaged, divided by the elapsed share. It read
+ * 24 % while the account in use stood at 17 %, because an idle subscription near its reset counted as
+ * much as the one that was spending. The owner read it as a wrong figure, and for the question he asks
+ * of it — how much is left where the work runs — it was. Subscriptions are not added up any more.
+ *
+ * Null when no Claude account is known to be in use, or it has no 7-day figure: then each
+ * subscription shows its own mark, and none stands for another.
  */
-export function claudePool(rows: AccountRow[]): ClaudePool | null {
-  const counted: { name: string; consumed: number; elapsed: number }[] = []
-  const left: { name: string; why: string }[] = []
-  for (const row of rows) {
-    if (!isClaude(row.kind)) continue
-    if (row.state === 'unreachable') { left.push({ name: row.name, why: 'did not answer' }); continue }
-    const week = row.windows.find(w => w.group === 'weekly' && !w.scoped)
-    if (!week || week.kind !== 'measured') { left.push({ name: row.name, why: 'no 7-day figure' }); continue }
-    if (week.elapsed === null) { left.push({ name: row.name, why: 'its reset time is unknown' }); continue }
-    counted.push({ name: row.name, consumed: week.consumed, elapsed: week.elapsed })
-  }
-  if (counted.length === 0) return null
-  const sumC = counted.reduce((t, c) => t + c.consumed, 0)
-  const sumE = counted.reduce((t, c) => t + c.elapsed, 0)
-  const pace = sumE > 0 ? sumC / sumE : null
-  const consumed = sumC / counted.length
-  const elapsed = sumE / counted.length
-  const pct = (x: number) => `${Math.round(x * 100)}%`
-  const lines = [
-    `Claude, ${counted.length} subscription${counted.length === 1 ? '' : 's'} pooled over 7 days`,
-    `${pct(consumed)} of the pooled quota spent, ${pct(elapsed)} of the week run`,
-    pace === null
-      ? 'no time has run yet, so there is no pace'
-      : `${pct(pace)} of what time alone would allow by now${pace > 1 ? ' — ahead of time' : ''}`,
-    'Each subscription counts as one equal share: plan sizes are not reported.',
-    ...counted.map(c => `· ${c.name}: ${pct(c.consumed)} spent, ${pct(c.elapsed)} run`),
-    ...left.map(l => `· not counted — ${l.name}: ${l.why}`),
-  ]
+export function claudeInUse(rows: AccountRow[]): ClaudeWeek | null {
+  const row = rows.find(r => isClaude(r.kind) && r.active && r.state !== 'unreachable')
+  const week = row?.windows.find(w => w.group === 'weekly' && !w.scoped)
+  if (!row || !week || week.kind !== 'measured') return null
+  const ahead = week.elapsed !== null && week.consumed > week.elapsed
+  const others = rows.filter(r => isClaude(r.kind) && r !== row).map(r => r.name)
   return {
-    consumed,
-    elapsed,
-    pace,
-    counted: counted.map(c => c.name),
-    left,
-    tone: pace !== null && pace > 1 ? 'bg-amber-400' : 'bg-sky-400',
-    title: lines.join('\n'),
+    name: row.name,
+    consumed: week.consumed,
+    elapsed: week.elapsed,
+    tone: ahead ? 'bg-amber-400' : 'bg-sky-400',
+    title: [
+      `Claude, the subscription in use: ${rowTitle(row)}`,
+      ahead ? 'The week is being spent ahead of time.' : null,
+      others.length ? `Not in this figure: ${others.join(', ')}` : null,
+    ].filter(Boolean).join('\n'),
   }
 }
 
@@ -567,6 +542,6 @@ export function stripState(
     unmeasuredCount: rows.filter(r => r.state === 'unmeasured').length,
     silentCount: silentRows.length,
     silentRows,
-    pool: claudePool(rows),
+    claude: claudeInUse(rows),
   }
 }

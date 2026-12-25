@@ -525,7 +525,7 @@ describe('the compact label', () => {
 
     await waitFor(() => {
       const labels = Array.from(container.querySelectorAll('[data-fleet-usage-compact-label]'))
-      // The Claude subscriptions sit under one "Claude" word (with the pool), so each one
+      // The Claude subscriptions sit under one "Claude" word, so each one
       // carries only what tells it apart; a provider name already carries its vendor.
       expect(labels.map(l => l.textContent)).toEqual(['beta', 'GLM'])
       expect(container.querySelector('[data-fleet-usage-claude]')?.textContent).toMatch(/^Claude/)
@@ -556,14 +556,14 @@ describe('one mark per provider at rest', () => {
   const shown = (c: HTMLElement) => [...c.querySelectorAll('[data-fleet-usage-compact]')]
     .map(e => e.getAttribute('data-fleet-usage-compact'))
 
-  it('the pool stands for the Claude subscriptions, and the detail still names each', async () => {
+  it('the one in use stands for the Claude subscriptions, and the detail still names each', async () => {
     installFetch(snapshot({ accounts: [
-      usageAccount({ name: 'a@x.invalid', windows: [usageWindow(), week()] }),
       usageAccount({ name: 'b@y.invalid', windows: [usageWindow(), week()] }),
+      usageAccount({ name: 'a@x.invalid', active: true, windows: [usageWindow(), week()] }),
       usageAccount({ name: 'GLM', kind: 'glm', windows: [usageWindow({ utilization: 3 }), week({ utilization: 11 })] }),
     ] }))
     const { container } = render(<FleetUsageStrip />)
-    await waitFor(() => expect(container.querySelector('[data-fleet-usage-pool="2"]')).toBeTruthy())
+    await waitFor(() => expect(container.querySelector('[data-fleet-usage-in-use="a@x.invalid"]')).toBeTruthy())
     expect(shown(container)).toEqual(['GLM'])
     expect(container.querySelectorAll('[data-fleet-usage-window]').length).toBe(1)
     expect(container.querySelector('[data-fleet-usage-window]')!.getAttribute('data-fleet-usage-consumed')).toBe('0.110')
@@ -574,9 +574,9 @@ describe('one mark per provider at rest', () => {
       .toEqual(['a@x.invalid', 'b@y.invalid', 'GLM'])
   })
 
-  it.each(['warning', 'critical'])('a subscription with a %s window comes out from behind the pool', async (severity) => {
+  it.each(['warning', 'critical'])('a subscription with a %s window is drawn beside the one in use', async (severity) => {
     installFetch(snapshot({ accounts: [
-      usageAccount({ name: 'a@x.invalid', windows: [week()] }),
+      usageAccount({ name: 'a@x.invalid', active: true, windows: [week()] }),
       usageAccount({ name: 'b@y.invalid', windows: [usageWindow({ utilization: 91, severity }), week()] }),
     ] }))
     const { container } = render(<FleetUsageStrip />)
@@ -586,14 +586,14 @@ describe('one mark per provider at rest', () => {
     expect(container.querySelector('[data-fleet-usage-compact]')!.className).not.toContain('hidden')
   })
 
-  it('a subscription the pool could not count shows its own figure', async () => {
+  it('each shows its own figure while it is not known which one is in use', async () => {
     installFetch(snapshot({ accounts: [
       usageAccount({ name: 'a@x.invalid', windows: [week()] }),
       usageAccount({ name: 'b@y.invalid', windows: [usageWindow({ utilization: 40, severity: null })] }),
     ] }))
     const { container } = render(<FleetUsageStrip />)
-    await waitFor(() => expect(container.querySelector('[data-fleet-usage-pool="1"]')).toBeTruthy())
-    expect(shown(container)).toEqual(['b@y.invalid'])
+    await waitFor(() => expect(shown(container)).toEqual(['a@x.invalid', 'b@y.invalid']))
+    expect(container.querySelector('[data-fleet-usage-in-use]')).toBeNull()
   })
 
   it('names the account behind the critical count', async () => {
@@ -605,21 +605,22 @@ describe('one mark per provider at rest', () => {
   })
 })
 
-describe('the Claude pool and the rescan', () => {
-  it('draws the pooled week with its number before the Claude bars', async () => {
+describe('the Claude figure and the rescan', () => {
+  it('reads the share of the subscription in use, not a mean of all of them', async () => {
     const len = 7 * 24 * 3600
     const wk = (u: number, run: number) => usageWindow({
       group: 'weekly', kind: 'weekly', utilization: u, window_seconds: len,
       resets_at: new Date(Date.now() + (1 - run) * len * 1000).toISOString(),
     })
     installFetch(snapshot({ accounts: [
-      usageAccount({ name: 'a@x.invalid', windows: [wk(20, 0.5)] }),
-      usageAccount({ name: 'b@y.invalid', kind: 'cc', windows: [wk(60, 0.4)] }),
+      usageAccount({ name: 'a@x.invalid', windows: [wk(8, 0.98)] }),
+      usageAccount({ name: 'b@y.invalid', kind: 'web', windows: [wk(17, 0.05)] }),
+      usageAccount({ name: 'b@y.invalid', kind: 'cc', active: true, windows: [wk(17, 0.05)] }),
     ] }))
     const { container } = render(<FleetUsageStrip />)
     await waitFor(() => {
-      expect(container.querySelector('[data-fleet-usage-pool="2"]')).toBeTruthy()
-      expect(container.querySelector('[data-fleet-usage-pool-number]')?.textContent).toBe('89%')
+      expect(container.querySelector('[data-fleet-usage-in-use="b@y.invalid"]')).toBeTruthy()
+      expect(container.querySelector('[data-fleet-usage-in-use-number]')?.textContent).toBe('17%')
     })
   })
 

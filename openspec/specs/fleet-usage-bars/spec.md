@@ -9,7 +9,7 @@ it knows nothing, and what compacting may never hide.
 
 ## IN SCOPE
 
-- A mark on the fleet header's own line, at rest one per provider: the pooled Claude week, and for
+- A mark on the fleet header's own line, at rest one per provider: the week of the Claude subscription in use, and for
   each other provider the one window that will stop it first
 - Two stripes per window — consumption and elapsed time — so "ahead of budget" reads without arithmetic
 - Colouring from the upstream severity, and a distinct mark for an unmeasured window
@@ -36,9 +36,9 @@ consumption mark to an agent tab or tile.
 At rest it SHALL fit the header's own line beside the header's other marks at the width the owner
 works at (1847 px), and SHALL carry one mark per PROVIDER:
 
-- Claude is its pooled week. A single Claude subscription SHALL be drawn beside the pool only while
-  the measurement reports a warning or critical severity for one of its windows, or while the pool
-  does not count it although it has a figure.
+- Claude is the week of the subscription in use. Another Claude subscription SHALL be drawn beside it
+  only while the measurement reports a warning or critical severity for one of its windows. While it
+  is not known which one is in use, each Claude subscription SHALL show its own mark.
 - Every other provider is its short label and the ONE window that will stop it first: the worst
   reported severity, then the largest consumed share. A model-scoped window counts only while it is
   reported as warning or critical, or when the account has no other.
@@ -71,13 +71,13 @@ entries carry no account identifier to join on at all.
 #### Scenario: More than one account answered with figures
 
 - **WHEN** the machine holds several usage-capable accounts and more than one answered
-- **THEN** the header carries the Claude pool and one mark per other provider, and each mark's
+- **THEN** the header carries the Claude subscription in use and one mark per other provider, and each mark's
   description names in full what it stands for
 
 #### Scenario: One Claude subscription is close to its limit
 
-- **WHEN** the pool is calm and one subscription holds a window reported as warning or critical
-- **THEN** that subscription is drawn beside the pool, by its label, with that window
+- **WHEN** the one in use is calm and another subscription holds a window reported as warning or critical
+- **THEN** that subscription is drawn beside the one in use, by its label, with that window
 
 #### Scenario: The header keeps one line
 
@@ -282,39 +282,6 @@ draw no more attention than the count it serves: an offering, not a banner.
 - **WHEN** a confirmed purge completes successfully
 - **THEN** the strip refreshes its measurement rather than waiting for the next poll
 
-### Requirement: The Claude pool reads the week against the time that has passed
-
-*Asked for by the owner on 2026-11-08: «kellene claude-ra egy közös mutató hogy összevonva őket
-hány %-on állunk 7 napos időarányosan».*
-
-The strip SHALL lead the Claude subscriptions with one pool mark. The mark counts every Claude
-subscription that has a measured, account-wide 7-day window with a known elapsed share. It SHALL
-draw the mean consumption above the mean elapsed share, as the two stripes every window uses. It
-SHALL carry one number: the summed consumption divided by the summed elapsed share, which is the
-share of the pro-rata budget spent so far.
-
-Each subscription SHALL count as one equal share, because no source reports plan sizes. The
-mark's description SHALL say so, and SHALL name every Claude subscription it left out and why.
-The pool SHALL be toned amber above 100 % (spending ahead of time) and neutral otherwise. It SHALL
-NOT use the critical colour, which belongs to a severity a source reports. Without at least one
-countable subscription, no pool mark is drawn.
-
-#### Scenario: Two subscriptions behind and ahead of time
-
-- **WHEN** one subscription has spent 20 % with 50 % of its week run, and another 60 % with 40 % run
-- **THEN** the pool draws 40 % consumed over 45 % elapsed and reads 89 %
-
-#### Scenario: A subscription without figures
-
-- **WHEN** a Claude subscription answered without a weekly figure, or did not answer
-- **THEN** the pool leaves it out and its description names it; the header's existing counts
-  still carry it
-
-#### Scenario: Ahead of time
-
-- **WHEN** the pooled consumption exceeds the pooled elapsed share
-- **THEN** the number is above 100 % and the mark is amber, never the critical colour
-
 ### Requirement: The browser sessions can be rescanned from the strip
 
 The strip's detail SHALL offer a rescan of the browser's Claude sessions. While the scan runs,
@@ -341,3 +308,26 @@ nobody pays for them, each of the latter with the state of its subscription.
 
 - **WHEN** a rescan finds two accounts and one is past due
 - **THEN** the note names the first as counted and the second as left out, past due
+
+### Requirement: The Claude figure is the subscription in use
+
+*Asked for by the owner on 2026-12-25, about the figure that led the strip: «a claude-t hibásan az elején mutatja mert
+latom beelszamol az osszesitettbe».*
+
+The strip SHALL lead Claude with one mark: the measured, account-wide 7-day window of the subscription the machine's
+Claude Code is logged in to. It SHALL draw the consumed share above the elapsed share, as every window does, and its
+number SHALL be the consumed share. Subscriptions SHALL NOT be summed or averaged into one figure, at rest or in the
+detail. The mark's description SHALL name the subscription, and the other Claude subscriptions as not in the figure.
+
+The mark SHALL be amber while the consumed share is ahead of the elapsed one and neutral otherwise. It SHALL NOT use the
+critical colour, which belongs to a severity a source reports. In the detail the subscription in use comes first.
+
+#### Scenario: An idle subscription near its reset
+
+- **WHEN** the subscription in use has spent 17 % with 5 % of its week run, and an idle one 8 % with 98 % run
+- **THEN** the number is 17 %, and the idle one is named as not in it
+
+#### Scenario: Which one is in use is not known
+
+- **WHEN** no Claude account is marked as in use, or the one in use has no 7-day figure
+- **THEN** no subscription stands for Claude, and each shows its own mark

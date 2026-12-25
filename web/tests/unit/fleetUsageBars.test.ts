@@ -10,7 +10,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  claudePool,
+  claudeInUse,
   criticalCount,
   distinctLabels,
   mergeSubscriptions,
@@ -412,50 +412,32 @@ function week(spent: number | null, run: number): UsageWindow {
   })
 }
 
-describe('the Claude pool', () => {
-  it('pools equal shares and reads spending against time', () => {
-    // AC-3: 20 % at 50 % run and 60 % at 40 % run → 40 % over 45 %, 80/90 = 89 %.
-    const pool = claudePool(stripRows([
-      account({ name: 'a@x.example', windows: [week(20, 0.5)] }),
-      account({ name: 'b@y.example', kind: 'cc', windows: [week(60, 0.4)] }),
-      account({ name: 'GLM', kind: 'glm', windows: [week(99, 0.1)] }),
-    ]))!
-    expect(pool.consumed).toBeCloseTo(0.4, 6)
-    expect(pool.elapsed).toBeCloseTo(0.45, 6)
-    expect(Math.round(pool.pace! * 100)).toBe(89)
-    expect(pool.counted).toEqual(['a@x.example', 'b@y.example'])
-    expect(pool.tone).toBe('bg-sky-400')
-    expect(pool.title).toMatch(/one equal share/)
+describe('the Claude subscription in use', () => {
+  const week = (utilization: number, left: number) => window({
+    group: 'weekly', utilization, window_seconds: 7 * 86400,
+    resets_at: new Date(NOW + left * 86400_000).toISOString(),
   })
 
-  it('leaves out and names what it cannot count', () => {
-    // AC-4
-    const pool = claudePool(stripRows([
-      account({ name: 'a@x.example', windows: [week(20, 0.5)] }),
-      account({ name: 'none@x.example', outcome: 'unmeasured', windows: [week(null, 0.5)] }),
-      account({ name: 'dead@x.example', outcome: 'unreachable', windows: [] }),
-      account({ name: 'scoped@x.example', windows: [{ ...week(50, 0.5), scope: { model: 'M', surface: null } }] }),
-    ]))!
-    expect(pool.counted).toEqual(['a@x.example'])
-    expect(pool.left.map(l => [l.name, l.why])).toEqual([
-      ['none@x.example', 'no 7-day figure'],
-      ['dead@x.example', 'did not answer'],
-      ['scoped@x.example', 'no 7-day figure'],
-    ])
-    expect(pool.title).toMatch(/not counted — dead@x\.example: did not answer/)
+  it('reads its own share, whatever an idle subscription near its reset stands at', () => {
+    const used = claudeInUse(stripRows([
+      account({ name: 'idle@y.example', windows: [week(8, 0.1)] }),
+      account({ name: 'used@x.example', active: true, windows: [week(17, 6.65)] }),
+    ], NOW))!
+    expect([used.name, used.consumed]).toEqual(['used@x.example', 0.17])
+    expect(used.elapsed).toBeCloseTo(0.05, 6)
+    expect(used.tone).toBe('bg-amber-400')
+    expect(used.title).toMatch(/Not in this figure: idle@y\.example/)
   })
 
-  it('is amber when ahead of time, and never the critical colour', () => {
-    // AC-5
-    const pool = claudePool(stripRows([
-      account({ name: 'a@x.example', windows: [{ ...week(90, 0.3), severity: 'critical' }] }),
-    ]))!
-    expect(pool.pace!).toBeGreaterThan(1)
-    expect(pool.tone).toBe('bg-amber-400')
+  it('is neutral while the spending is behind the time', () => {
+    const used = claudeInUse(stripRows([account({ active: true, windows: [week(20, 3.5)] })], NOW))!
+    expect(used.tone).toBe('bg-sky-400')
   })
 
-  it('draws nothing without a countable subscription', () => {
-    expect(claudePool(stripRows([account({ windows: [window()] })]))).toBeNull()
+  it('stands for nobody when none is in use, or it has no 7-day figure', () => {
+    expect(claudeInUse(stripRows([account({ windows: [week(20, 3)] })], NOW))).toBeNull()
+    expect(claudeInUse(stripRows([account({ active: true, windows: [window()] })], NOW))).toBeNull()
+    expect(claudeInUse(stripRows([account({ active: true, outcome: 'unreachable', windows: [] })], NOW))).toBeNull()
   })
 })
 
