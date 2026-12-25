@@ -1,0 +1,176 @@
+#!/usr/bin/env node
+// set-hook-disk-scan — PreToolUse guard: no recursive scan of the whole disk.
+//
+// Owner, 2026-12-25, verbatim: „oké egész lemez egyetlen fileert nem szabad vegigkeresni SOSEM ez legyen set és
+// platform kapus és leiras is”. Earlier, 2026-10-26: a `find /` stalled a live recording on an external disk.
+// On 2026-12-25 two headless coders walked the whole disk for one Postgres program at load 36.
+//
+// This file is the one source of the pattern list; other copies (the AI+ devkit plugin) are copies of it.
+// It reads both hook protocols:
+//   Claude Code: {tool_name: "Bash"|"Grep"|"Glob", tool_input: {...}}
+//   agy:         {toolCall: {name: "run_command", args: {CommandLine}}}
+// On anything it does not refuse it prints NOTHING: for agy an "allow" answer would skip the permission check.
+// There is no escape marker: a disk-wide scan is the owner's call, run by the owner.
+"use strict";
+
+// Refused start paths. A named folder below /home/<user>, /usr, /var or /data is allowed; below a mount point it is not.
+function isRoot(word) {
+  const p = word.replace(/\/{2,}/g, "/").replace(/(\/(\*|\.)?)+$/, "") || "/";
+  return /^(\/|\/home(\/[^/]+)?|\/root|\/usr|\/var|\/data|~|\$HOME|\$\{HOME\})$/.test(p) || /^\/(media|mnt|run\/media)(\/|$)/.test(p);
+}
+
+const REASON =
+  "set-hook-disk-scan: never search the whole disk for one file (owner, 2026-12-25). Refused start paths: /, a home " +
+  "folder, /home, /usr, /var, /data and mount points. Use instead: `command -v <program>`, `dpkg -L <package>` or " +
+  "`dpkg -S <path>`, `git ls-files`, or a named narrow folder (a repository, a sibling repository from " +
+  "~/.config/set-core/projects.json, `set-kb search`). If the file is still not found, ask the owner where it is.";
+
+// Commands of a shell line as lists of words: quotes joined, comments and redirections dropped, `$(…)` split out.
+function segments(line) {
+  const out = [[]];
+  let word = null, quote = "", redirect = false;
+  const push = () => {
+    if (word !== null) {
+      if (!redirect) out[out.length - 1].push(word);
+      redirect = false;
+    }
+    word = null;
+  };
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === quote) quote = "";
+      else if (quote === '"' && c === "\\" && '"\\$`'.includes(line[i + 1])) word += line[++i];
+      else {
+        // A substitution inside double quotes runs: judge what follows as its own commands.
+        if (quote === '"' && (c === "`" || (c === "$" && line[i + 1] === "("))) {
+          const end = line.indexOf(c === "`" ? "`" : ")", i + 2);
+          if (end > 0) out.unshift(...segments(line.slice(i + (c === "`" ? 1 : 2), end)));
+        }
+        word += c;
+      }
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      word ??= "";
+    } else if (c === "\\") {
+      const next = line[++i] ?? "";
+      if (next !== "\n") word = (word ?? "") + next;
+    } else if (c === "#" && word === null) {
+      while (i + 1 < line.length && line[i + 1] !== "\n") i++;
+    } else if (";|&()\n`".includes(c)) {
+      if (c === "&" && (line[i + 1] === ">" || line[i - 1] === ">")) continue;
+      if (word === "$") word = null;
+      push();
+      redirect = false;
+      out.push([]);
+    } else if (c === " " || c === "\t") {
+      push();
+    } else if (c === ">" || c === "<") {
+      if (word !== null && /^\d+$/.test(word)) word = null;
+      push();
+      redirect = true;
+      while (">&<".includes(line[i + 1] || " ")) i++;
+    } else word = (word ?? "") + c;
+  }
+  push();
+  return out.filter((s) => s.length);
+}
+
+const TOOLS = /^(find|bfs|fd|fdfind|du|grep|egrep|fgrep|rg|ugrep|cd|bash|sh|zsh)$/;
+const WRAPPER = /^(sudo|timeout|nice|ionice|env|nohup|time|xargs|stdbuf|setsid|exec|command|then|do|else|if|while|!|\{)$/;
+// Options whose value is the next word, so that it is neither a pattern nor a start path.
+const VALUED = {
+  grep: /^(-[a-zA-Z]*[efmABCdD]|--(regexp|file|max-count|include|exclude|exclude-dir))$/,
+  rg: /^(-[a-zA-Z]*[efmABCtTgMjEd]|--(regexp|file|max-count|type|type-not|glob|max-depth|threads))$/,
+  fd: /^(-[a-zA-Z]*[etdEScj]|--(extension|type|max-depth|exclude|size|threads))$/,
+  du: /^(-[a-zA-Z]*[dtBX]|--(max-depth|threshold|block-size|exclude))$/,
+};
+
+function operands(words, valued) {
+  const out = [], flags = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w.startsWith("-") && w.length > 1) {
+      flags.push(w);
+      if (valued.test(w)) i++;
+    } else out.push(w);
+  }
+  return { out, flags };
+}
+
+function startPaths(tool, args) {
+  let paths;
+  if (tool === "find" || tool === "bfs") {
+    let i = 0;
+    while (/^-([HLP]|O\d?|D)$/.test(args[i] ?? "")) i += args[i] === "-D" ? 2 : 1;
+    paths = [];
+    for (; i < args.length && !/^[-!(]/.test(args[i]); i++) paths.push(args[i]);
+  } else if (tool === "du") {
+    paths = operands(args, VALUED.du).out;
+  } else if (tool === "fd" || tool === "fdfind") {
+    const named = args.filter((w, i) => /^--(search-path|base-directory)$/.test(args[i - 1] ?? ""));
+    paths = [...named, ...operands(args, VALUED.fd).out.slice(1)]; // the first operand is the pattern
+  } else {
+    const rg = tool === "rg" || tool === "ugrep";
+    const { out, flags } = operands(args, rg ? VALUED.rg : VALUED.grep);
+    if (!rg && !flags.some((f) => /^(-[a-zA-Z]*[rR]|--(dereference-)?recursive$)/.test(f))) return [];
+    const patternGiven = flags.some((f) => /^(-[a-zA-Z]*[ef]$|--(regexp|file)(=|$)|--files$)/.test(f));
+    paths = patternGiven ? out : out.slice(1);
+  }
+  return paths.length ? paths : ["."];
+}
+
+function refusedCommand(command, depth = 0) {
+  // A heredoc body is text (a file being written, a script for another language), unless a shell reads it.
+  const bare = command.replace(
+    /^(.*?)<<-?[ \t]*(['"]?)([A-Za-z_]\w*)\2(.*)\n[\s\S]*?^[ \t]*\3[ \t]*$/gm,
+    (m, head, q, tag, tail) => (/(?:^|[;&|(\s\/])(?:bash|sh|zsh)(?:\s+-\S+)*\s*$/.test(head) ? m : head + tail),
+  );
+  let inRoot = false; // after `cd /`, a relative search is a search of the disk
+  for (const words of segments(bare)) {
+    const at = words.findIndex((w) => TOOLS.test(w.replace(/^.*\//, "")));
+    if (at < 0) continue;
+    // Only wrappers, their options and assignments may stand before the tool: `echo find /` runs no find.
+    if (!words.slice(0, at).every((w) => WRAPPER.test(w.replace(/^.*\//, "")) || /^(-|\d|[A-Za-z_]\w*=)/.test(w))) continue;
+    const tool = words[at].replace(/^.*\//, ""), args = words.slice(at + 1);
+    if (tool === "cd") inRoot = isRoot(args[0] ?? "~");
+    else if (/^(bash|sh|zsh)$/.test(tool)) {
+      const c = args.findIndex((w) => /^-[a-z]*c$/.test(w));
+      if (c >= 0 && depth < 3 && refusedCommand(args[c + 1] ?? "", depth + 1)) return true;
+    } else if (startPaths(tool, args).some((p) => isRoot(p) || (inRoot && /^\.(\/\*?)?$/.test(p)))) return true;
+  }
+  return false;
+}
+
+function refused(input) {
+  const agy = input?.toolCall;
+  if (agy) return agy.name === "run_command" && refusedCommand(String(agy.args?.CommandLine ?? ""));
+  const args = input?.tool_input ?? {};
+  if (input?.tool_name === "Bash") return refusedCommand(String(args.command ?? ""));
+  if (input?.tool_name === "Grep" || input?.tool_name === "Glob") {
+    if (isRoot(String(args.path ?? "") || ".")) return true;
+    const pattern = String(args.pattern ?? "");
+    const fixed = pattern.slice(0, Math.max(0, pattern.search(/[*?[{]/)));
+    return input.tool_name === "Glob" && pattern.includes("**") && /^[/~]/.test(fixed) && isRoot(fixed);
+  }
+  return false;
+}
+
+let raw = "";
+process.stdin.on("data", (c) => (raw += c));
+process.stdin.on("end", () => {
+  let input;
+  try {
+    input = JSON.parse(raw);
+  } catch {
+    return; // never block on a parse error
+  }
+  if (!refused(input)) return;
+  process.stdout.write(
+    JSON.stringify(
+      input.toolCall
+        ? { decision: "deny", reason: REASON }
+        : { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: REASON } },
+    ),
+  );
+});

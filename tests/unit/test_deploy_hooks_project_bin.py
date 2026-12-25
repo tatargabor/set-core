@@ -21,7 +21,9 @@ def pbin(name: str) -> str:
 PROJECT_BIN_BASE = {"hooks": {
     "PreToolUse": [
         {"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": pbin("set-hook-question-relay"), "timeout": 3600}]},
-        {"matcher": "Bash", "hooks": [{"type": "command", "command": pbin("set-hook-heavy-run"), "timeout": 10}]},
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": pbin("set-hook-heavy-run"), "timeout": 10},
+                                      {"type": "command", "command": pbin("set-hook-disk-scan"), "timeout": 5}]},
+        {"matcher": "Grep|Glob", "hooks": [{"type": "command", "command": pbin("set-hook-disk-scan"), "timeout": 5}]},
     ],
     "UserPromptSubmit": [{"matcher": "", "hooks": [{"type": "command", "command": pbin("set-hook-recall-correction"), "timeout": 5},
                                                        {"type": "command", "command": pbin("set-hook-rule-refresh"), "timeout": 5}]}],

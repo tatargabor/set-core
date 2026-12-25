@@ -74,9 +74,10 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 
 ## Hooks already wired — nothing to run, know that they act
 
-Both run through `set-hook-post-tool` on PostToolUse.
+The first and last run through `set-hook-post-tool` on PostToolUse.
 
 - `set-hook-rule-refresh`: an edit to CLAUDE.md or an always-loaded rule reaches running sessions
+- `set-hook-disk-scan` (PreToolUse): refuses a recursive search of the whole disk
 - `set-hook-read-run`: reminds a deep session to batch single read-only lookups, and tells a
   subagent that grew too large to hand back
 

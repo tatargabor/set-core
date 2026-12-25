@@ -173,7 +173,8 @@ class Host:
     #: run to the next host, else this machine), `after` gives back what `before` took, whatever
     #: happened to the run. Here, not on the host: what decides — a booking, a cloud API — lives on
     #: the controller (measured 2026-12-05: the box bookings exist only here). They get
-    #: SET_HEAVY_HOST and SET_HEAVY_SSH, and reach the host themselves. Meant for a host with one slot.
+    #: SET_HEAVY_HOST, SET_HEAVY_SSH and SET_HEAVY_RUNNER_PID, and reach the host themselves. On a host
+    #: with more than one slot the hooks count their holders by that pid.
     before: str = ""
     after: str = ""
     #: A host with less free than this where the copies go, or on /tmp, takes no run (0 = no
@@ -1225,7 +1226,9 @@ def host_hook(host: Host, which: str, run=subprocess.run) -> None:
     a TransportError naming the hook — for `before` that sends the run on to the next host."""
     command = host.before if which == "before" else host.after
     print(f"set-run-heavy: {host.name}: running its {which} hook", file=sys.stderr)
-    env = {**os.environ, "SET_HEAVY_HOST": host.name, "SET_HEAVY_SSH": host.ssh}
+    env = {**os.environ, "SET_HEAVY_HOST": host.name, "SET_HEAVY_SSH": host.ssh,
+           # One per run: lets the hooks of a host with several slots count who is still on it.
+           "SET_HEAVY_RUNNER_PID": str(os.getpid())}
     try:
         # Its output goes to stderr: the command's stdout is the caller's to parse.
         res = run(["bash", "-c", "{ " + command + "\n} 1>&2"], env=env, timeout=HOOK_LIMIT_S)

@@ -11,6 +11,7 @@
 # Deploys 5 hook events to <target-dir>/.claude/settings.json:
 #   - PreToolUse[AskUserQuestion]: question relay, off unless this machine turns it on
 #     (timeout: 3600s — it may wait for an answer from a chat channel)
+#   - PreToolUse[Bash, Grep|Glob]: set-hook-disk-scan — no recursive search of the whole disk
 #   - PreToolUse[Bash]: heavy-run gate (offload-heavy-runs) — refuses a direct test or
 #     coverage run only while this machine is saturated, naming `set-run-heavy -- <cmd>`;
 #     fails open (timeout: 10s)
@@ -145,6 +146,21 @@ hook_json=$(cat << 'HOOKJSON'
             "type": "command",
             "command": "set-hook-heavy-run",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "command -v set-hook-disk-scan >/dev/null 2>&1 || exit 0; exec set-hook-disk-scan",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v set-hook-disk-scan >/dev/null 2>&1 || exit 0; exec set-hook-disk-scan",
+            "timeout": 5
           }
         ]
       }
@@ -449,6 +465,8 @@ if [[ -f "$settings_file" ]]; then
         && _has_hook PreToolUse AskUserQuestion set-hook-question-relay \
         && _has_hook Stop '' set-hook-wait-detect \
         && _has_hook PreToolUse Bash set-hook-heavy-run \
+        && _has_hook PreToolUse Bash set-hook-disk-scan \
+        && _has_hook PreToolUse 'Grep|Glob' set-hook-disk-scan \
         && _has_hook UserPromptSubmit '' set-hook-recall-correction \
         && _has_hook Stop '' set-hook-handback \
         && _has_hook UserPromptSubmit '' set-hook-rule-refresh \

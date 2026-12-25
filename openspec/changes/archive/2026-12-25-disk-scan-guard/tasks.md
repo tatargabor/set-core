@@ -1,0 +1,5 @@
+- [x] 1. `set-hook-disk-scan` with tests of refused and allowed forms, both protocols
+- [x] 2. Probe on a real `agy -p` run: the deny blocks, a silent answer keeps agy's deny list in force
+- [x] 3. Deploy through `set-deploy-hooks`; `agy` entry through `install.sh`
+- [x] 4. Rule `templates/core/rules/disk-search.md`
+- [x] 5. `SET_HEAVY_RUNNER_PID` for host hooks

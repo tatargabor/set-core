@@ -532,3 +532,12 @@ is using SHALL NOT be removed.
 #### Scenario: The copy is the only trace
 - **WHEN** the copy of a gone tree holds content the repository does not have
 - **THEN** the copy stays and the run names it
+
+### Requirement: A host hook can tell runs apart
+
+The `before` and `after` commands of a host SHALL get `SET_HEAVY_RUNNER_PID`, the pid of the runner process of that
+run, so that a host with more than one slot can count its holders.
+
+#### Scenario: Two runs on one host
+- **WHEN** two runners use a host at once
+- **THEN** each hook call carries its own runner's pid

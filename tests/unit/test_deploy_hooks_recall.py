@@ -15,7 +15,9 @@ REPO = Path(__file__).resolve().parents[2]
 PREVIOUS_BASE = {"hooks": {
     "PreToolUse": [
         {"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "set-hook-question-relay", "timeout": 3600}]},
-        {"matcher": "Bash", "hooks": [{"type": "command", "command": "set-hook-heavy-run", "timeout": 10}]},
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "set-hook-heavy-run", "timeout": 10},
+                                      {"type": "command", "command": "set-hook-disk-scan", "timeout": 5}]},
+        {"matcher": "Grep|Glob", "hooks": [{"type": "command", "command": "set-hook-disk-scan", "timeout": 5}]},
     ],
     "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "set-hook-waveboard", "timeout": 15},
                                        {"type": "command", "command": "set-hook-wait-detect", "timeout": 60}]}],

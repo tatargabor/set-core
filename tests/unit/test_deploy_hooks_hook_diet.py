@@ -70,7 +70,7 @@ def test_an_old_project_is_stripped_and_keeps_its_own_hooks(tmp_path):
     assert {"own-prompt-hook", "own-firewall", "set-hook-waveboard"} <= set(cmds)
     # The Skill entry held only a retired hook, so the whole entry is gone.
     pre = json.loads(settings.read_text())["hooks"]["PreToolUse"]
-    assert [e["matcher"] for e in pre] == ["Bash", "AskUserQuestion"]
+    assert [e["matcher"] for e in pre] == ["Bash", "AskUserQuestion", "Grep|Glob"]
     assert "retired skill-tracking" in out.stdout
 
 

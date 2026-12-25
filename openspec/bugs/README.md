@@ -68,6 +68,12 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-424 — two headless paths can still search the whole disk
+Reported 2026-12-25 (from the disk-scan guard work). `set-hook-disk-scan` covers `run_command` for `agy`, not its
+native `find_by_name`/`grep_search` tools (their argument names are not measured); the auto-answer decider fork runs
+with `disableAllHooks` and has `Grep`/`Glob`. Measured by reading `lib/set_orch/fleet/auto_answer.py` (FORK_FLAGS)
+and the hook's matcher; no walk by either has been seen. Fixed when a probe of each against `/` is refused.
+
 ### B-423 — a change coded outside the apply-cycle leaves no ledger row, so its cost is invisible per change
 - **state:** open. A wish, advisory.
 - **reported:** 2026-12-25 by a consumer project's session, over the bus.
