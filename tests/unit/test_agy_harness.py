@@ -1456,3 +1456,136 @@ def test_b430_run_sac_hook_invokes_sac_when_plugin_wired(tmp_path: Path, monkeyp
     assert json.loads(recorded["stdin"])["session_id"] == "abc12345-0000"
     assert recorded["proj_dir"] == str(proj)
     assert recorded["agent_name"] is None
+
+
+def test_b429_agy_statusline_creates_idle_record_for_resumed_session(tmp_path: Path):
+    """B-429: a resumed `agy --resume <uuid>` runs no SessionStart hook before its first turn,
+    and its statusLine payload has an empty `session_id`, so no `agy-sessions/<pid>.json` existed.
+    `set-agy-statusline` must recover the resumed id from `/proc/<pid>/cmdline` and create an
+    `idle` record (without clobbering an existing record or marking `-i` auto-starts idle)."""
+    import subprocess
+
+    script = ROOT / "bin" / "set-agy-statusline"
+    proj = tmp_path / "repo"
+    proj.mkdir()
+    xdg = tmp_path / "xdg"
+    proc = tmp_path / "proc"
+
+    # 1. Resumed agy process (`--resume <uuid>`), empty session_id in statusline JSON, no record yet.
+    pid = 515151
+    resumed_sid = "4444dddd-0000-4000-8000-000000000004"
+    (proc / str(pid)).mkdir(parents=True)
+    (proc / str(pid) / "cmdline").write_bytes(
+        b"/usr/local/bin/agy\x00--dangerously-skip-permissions\x00--resume\x00"
+        + resumed_sid.encode() + b"\x00"
+    )
+    env = dict(
+        os.environ,
+        XDG_DATA_HOME=str(xdg),
+        SET_AGY_STATUSLINE_PID=str(pid),
+        SET_AGY_PROC_ROOT=str(proc),
+        SET_FLEET_LABEL="demo-resumed",
+    )
+    payload = {
+        "cwd": str(proj),
+        "session_id": "",
+        "model": {"display_name": "Gemini Neon (High)"},
+        "context_window": {"total_input_tokens": 12000, "total_output_tokens": 500, "context_window_size": 1048576},
+    }
+    res = subprocess.run([str(script)], input=json.dumps(payload), text=True, capture_output=True, env=env)
+    assert res.returncode == 0
+    assert resumed_sid in res.stdout
+    rec_file = xdg / "set-core" / "agy-sessions" / f"{pid}.json"
+    assert rec_file.is_file()
+    rec = json.loads(rec_file.read_text())
+    assert rec["pid"] == pid
+    assert rec["sessionId"] == resumed_sid
+    assert rec["harness"] == "agy"
+    assert rec["status"] == "idle"
+    assert rec["cwd"] == str(proj)
+    assert rec["name"] == "demo-resumed"
+
+    # 2. Must NOT overwrite an existing `busy` record — even if the record now holds a
+    #    newer post-/clear session id while cmdline still carries the old `--resume` id.
+    rec["status"] = "busy"
+    rec["sessionId"] = "6666ffff-0000-4000-8000-000000000006"
+    rec_file.write_text(json.dumps(rec))
+    res2 = subprocess.run([str(script)], input=json.dumps(payload), text=True, capture_output=True, env=env)
+    assert res2.returncode == 0
+    rec2 = json.loads(rec_file.read_text())
+    assert rec2["status"] == "busy"
+    assert rec2["sessionId"] == "6666ffff-0000-4000-8000-000000000006"
+
+    # 3. `--resume=<uuid>` form works too.
+    pid_eq = 515153
+    eq_sid = "7777aaaa-0000-4000-8000-000000000007"
+    (proc / str(pid_eq)).mkdir(parents=True)
+    (proc / str(pid_eq) / "cmdline").write_bytes(
+        b"/usr/local/bin/agy\x00--resume=" + eq_sid.encode() + b"\x00"
+    )
+    res_eq = subprocess.run(
+        [str(script)], input=json.dumps(payload), text=True, capture_output=True,
+        env=dict(env, SET_AGY_STATUSLINE_PID=str(pid_eq)),
+    )
+    assert res_eq.returncode == 0
+    assert json.loads((xdg / "set-core" / "agy-sessions" / f"{pid_eq}.json").read_text())["sessionId"] == eq_sid
+
+    # 4. Auto-starting `-i` / `--prompt-interactive` agy process must NOT be marked idle.
+    for offset, flag in enumerate((b"-i", b"--prompt-interactive")):
+        pid_auto = 515160 + offset
+        (proc / str(pid_auto)).mkdir(parents=True)
+        (proc / str(pid_auto) / "cmdline").write_bytes(
+            b"/usr/local/bin/agy\x00--dangerously-skip-permissions\x00" + flag + b"\x00Begin working\x00"
+        )
+        env_auto = dict(env, SET_AGY_STATUSLINE_PID=str(pid_auto))
+        payload_auto = {**payload, "session_id": "5555eeee-0000-4000-8000-000000000005"}
+        res3 = subprocess.run([str(script)], input=json.dumps(payload_auto), text=True, capture_output=True, env=env_auto)
+        assert res3.returncode == 0
+        assert not (xdg / "set-core" / "agy-sessions" / f"{pid_auto}.json").exists()
+
+
+def test_b388_set_hook_agy_session_prunes_dead_pid_records_on_session_start(tmp_path: Path, monkeypatch):
+    """B-388: `agy-sessions/<pid>.json` records for dead PIDs or reused non-agy PIDs must be
+    removed, while live `agy` PIDs (and PIDs whose `comm` is unreadable) are kept."""
+    xdg = tmp_path / "xdg"
+    rec_dir = xdg / "set-core" / "agy-sessions"
+    rec_dir.mkdir(parents=True)
+    proc = tmp_path / "proc"
+    (proc / "9001").mkdir(parents=True)   # live: current session
+    (proc / "9001" / "comm").write_text("agy\n")
+    (proc / "9002").mkdir(parents=True)   # live: neighbour agy session
+    (proc / "9002" / "comm").write_text("agy\n")
+    (proc / "9004").mkdir(parents=True)   # reused PID: now running `sleep`, not `agy`
+    (proc / "9004" / "comm").write_text("sleep\n")
+    (proc / "9005").mkdir(parents=True)   # live PID with unreadable/missing comm -> keep
+    # 9003 is absent from proc -> dead
+
+    for pid_num in (9002, 9003, 9004, 9005):
+        (rec_dir / f"{pid_num}.json").write_text(json.dumps({"pid": pid_num, "status": "idle"}))
+        (rec_dir / f".hb-{pid_num}").write_text("")
+    (rec_dir / ".arm-warn-9003.txt").write_text("warn")
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-cfg"))
+    monkeypatch.setenv("SET_AGY_HOOK_PID", "9001")
+    monkeypatch.delenv("SET_FLEET_MANDATE", raising=False)
+
+    mod = _load_script("set_hook_agy_session_b388", "bin/set-hook-agy-session")
+    mod.handle(
+        {
+            "hookEventName": "SessionStart",
+            "conversationId": "conv-9001",
+            "cwd": str(tmp_path),
+        },
+        proc_root=str(proc),
+    )
+
+    assert (rec_dir / "9001.json").is_file()
+    assert (rec_dir / "9002.json").is_file()
+    assert (rec_dir / ".hb-9002").is_file()
+    assert (rec_dir / "9005.json").is_file()
+    assert not (rec_dir / "9003.json").exists()
+    assert not (rec_dir / ".hb-9003").exists()
+    assert not (rec_dir / ".arm-warn-9003.txt").exists()
+    assert not (rec_dir / "9004.json").exists()
+    assert not (rec_dir / ".hb-9004").exists()

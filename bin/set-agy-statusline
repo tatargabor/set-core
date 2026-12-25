@@ -79,52 +79,77 @@ git_info=""
 [[ "${total_output:-}" =~ ^[0-9]+$ ]] || total_output=0
 [[ "${agents:-}" =~ ^[0-9]+$ ]] || agents=0
 
-# Persist live context token count for clear-gate (wait_detect.py / read_run.py).
-if [ -n "$dir" ] && [ -d "$dir" ] && [ "$total_input" -gt 0 ]; then
-    session8=$(printf '%s' "$session_id" | tr -cd 'a-zA-Z0-9' | cut -c1-8)
-    tokens_file="$dir/.set/handoff/.context-tokens${session8:+-$session8}"
-    if mkdir -p "$(dirname "$tokens_file")" 2>/dev/null; then
-        tmp_file="${tokens_file}.tmp.$$"
-        if printf '{"totalInputTokens":%s,"updatedAt":"%s"}\n' \
-            "$total_input" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp_file" 2>/dev/null; then
-            mv -f "$tmp_file" "$tokens_file" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null
+# Find the owning agy PID and inspect its cmdline once:
+# - On `agy --resume <uuid>` before the first turn, statusLine's JSON payload
+#   carries an empty `session_id` and no `agy-sessions/<pid>.json` exists yet
+#   (B-429). Recovering the resumed id from `/proc/<pid>/cmdline` lets us create
+#   the initial `idle` record at the prompt (without clobbering a concurrent hook
+#   record and without marking `-i` auto-starts or `-p` one-shots idle).
+# - After `/clear` (or `/resume`) on a live process, statusLine receives the new
+#   `session_id` before SessionStart runs; updating the PID record unblocks
+#   watch-auto-clear.sh and marks `clearedFrom` (when total_input == 0).
+proc_root="${SET_AGY_PROC_ROOT:-/proc}"
+agy_pid="${SET_AGY_STATUSLINE_PID:-}"
+if [ -z "$agy_pid" ]; then
+    p=$$
+    depth=0
+    while [ "$depth" -lt 12 ] && [ "${p:-0}" -gt 1 ]; do
+        comm=""
+        ppid=""
+        if [ -r "$proc_root/$p/comm" ] && [ -r "$proc_root/$p/stat" ]; then
+            IFS= read -r comm < "$proc_root/$p/comm" 2>/dev/null || comm=""
+            stat_line=$(cat "$proc_root/$p/stat" 2>/dev/null || true)
+            after_paren="${stat_line##*) }"
+            read -r _ ppid _ <<< "$after_paren"
         else
-            rm -f "$tmp_file" 2>/dev/null
+            read -r ppid comm < <(ps -o ppid=,comm= -p "$p" 2>/dev/null || true)
         fi
-    fi
+        [ "$comm" = "agy" ] && agy_pid="$p"
+        [ -n "$ppid" ] && [ "$ppid" != "$p" ] || break
+        p="$ppid"
+        depth=$((depth + 1))
+    done
 fi
 
-# Sync agy-sessions/<pid>.json when /clear (or /resume) switches session_id on the
-# same live agy process. Measured 2026-12-10: agy does not fire SessionStart after /clear
-# until the next user prompt arrives, whereas statusLine receives the new session_id
-# immediately. Updating the PID record here unblocks watch-auto-clear.sh's continue_ready
-# wait and marks `clearedFrom` (when total_input == 0) so SessionStart reloads the handoff.
-if [ -n "$session_id" ]; then
-    agy_pid="${SET_AGY_STATUSLINE_PID:-}"
-    if [ -z "$agy_pid" ]; then
-        p=$$
-        depth=0
-        while [ "$depth" -lt 12 ] && [ "${p:-0}" -gt 1 ]; do
-            comm=""
-            ppid=""
-            if [ -r "/proc/$p/comm" ] && [ -r "/proc/$p/stat" ]; then
-                IFS= read -r comm < "/proc/$p/comm" 2>/dev/null || comm=""
-                stat_line=$(cat "/proc/$p/stat" 2>/dev/null || true)
-                after_paren="${stat_line##*) }"
-                read -r _ ppid _ <<< "$after_paren"
-            else
-                read -r ppid comm < <(ps -o ppid=,comm= -p "$p" 2>/dev/null || true)
+resumed_sid=""
+is_autostart_or_oneshot=0
+if [ -n "$agy_pid" ] && [ -r "$proc_root/$agy_pid/cmdline" ]; then
+    expect_sid=0
+    while IFS= read -r -d '' tok; do
+        if [ "$expect_sid" -eq 1 ]; then
+            if [ -z "$resumed_sid" ] && [ -n "$tok" ] && [ "${tok#-}" = "$tok" ]; then
+                resumed_sid="$tok"
             fi
-            [ "$comm" = "agy" ] && agy_pid="$p"
-            [ -n "$ppid" ] && [ "$ppid" != "$p" ] || break
-            p="$ppid"
-            depth=$((depth + 1))
-        done
-    fi
-    if [ -n "$agy_pid" ]; then
-        rec_dir="${XDG_DATA_HOME:-$HOME/.local/share}/set-core/agy-sessions"
-        rec_file="$rec_dir/$agy_pid.json"
-        if [ -f "$rec_file" ]; then
+            expect_sid=0
+            continue
+        fi
+        case "$tok" in
+            --resume|--conversation|-r)
+                expect_sid=1
+                ;;
+            --resume=*)
+                [ -z "$resumed_sid" ] && resumed_sid="${tok#--resume=}"
+                ;;
+            --conversation=*)
+                [ -z "$resumed_sid" ] && resumed_sid="${tok#--conversation=}"
+                ;;
+            -i|-i=*|--prompt-interactive|--prompt-interactive=*|--initial-prompt|--initial-prompt=*|-p|-p=*|--print|--print=*|--prompt|--prompt=*|--input-format|--input-format=*|--output-format|--output-format=*)
+                is_autostart_or_oneshot=1
+                ;;
+        esac
+    done < "$proc_root/$agy_pid/cmdline"
+fi
+
+rec_dir="${XDG_DATA_HOME:-$HOME/.local/share}/set-core/agy-sessions"
+rec_file=""
+[ -n "$agy_pid" ] && rec_file="$rec_dir/$agy_pid.json"
+
+# Use `resumed_sid` from `/proc/<pid>/cmdline` ONLY when no PID record exists yet:
+# after `/clear`, cmdline still holds the pre-clear `--resume` id and must never
+# overwrite the newer session id in `$rec_file`.
+if [ -n "$agy_pid" ]; then
+    if [ -f "$rec_file" ]; then
+        if [ -n "$session_id" ]; then
             old_sid=$(jq -r '.sessionId // empty' "$rec_file" 2>/dev/null || true)
             if [ -n "$old_sid" ] && [ "$old_sid" != "$session_id" ]; then
                 now_ms=$(( $(date +%s) * 1000 ))
@@ -149,6 +174,57 @@ if [ -n "$session_id" ]; then
                     rm -f "$tmp_rec" 2>/dev/null
                 fi
             fi
+        fi
+    elif [ "$is_autostart_or_oneshot" -eq 0 ]; then
+        init_sid="${session_id:-$resumed_sid}"
+        if [ -n "$init_sid" ]; then
+            [ -z "$session_id" ] && session_id="$init_sid"
+            if mkdir -p "$rec_dir" 2>/dev/null; then
+                now_ms=$(( $(date +%s) * 1000 ))
+                new_tr="$HOME/.gemini/antigravity-cli/brain/$init_sid/.system_generated/logs/transcript_full.jsonl"
+                tmp_rec="${rec_file}.init.$$"
+                if jq -n \
+                      --argjson pid "$agy_pid" \
+                      --arg sid "$init_sid" \
+                      --arg tr "$new_tr" \
+                      --arg cwd "$dir" \
+                      --arg label "${SET_FLEET_LABEL:-}" \
+                      --argjson now "$now_ms" '
+                    {
+                        pid: $pid,
+                        sessionId: $sid,
+                        transcriptPath: $tr,
+                        cwd: (if $cwd != "" then $cwd else null end),
+                        harness: "agy",
+                        status: "idle",
+                        startedAt: $now,
+                        statusUpdatedAt: $now,
+                        updatedAt: $now
+                    } + (if $label != "" then {name: $label} else {} end)
+                ' > "$tmp_rec" 2>/dev/null && [ -s "$tmp_rec" ]; then
+                    chmod 600 "$tmp_rec" 2>/dev/null || true
+                    # Atomic no-clobber: never overwrite a record written concurrently by a hook.
+                    ln "$tmp_rec" "$rec_file" 2>/dev/null || true
+                    rm -f "$tmp_rec" 2>/dev/null || true
+                else
+                    rm -f "$tmp_rec" 2>/dev/null
+                fi
+            fi
+        fi
+    fi
+fi
+
+# Persist live context token count for clear-gate (wait_detect.py / read_run.py).
+if [ -n "$dir" ] && [ -d "$dir" ] && [ "$total_input" -gt 0 ]; then
+    session8=$(printf '%s' "$session_id" | tr -cd 'a-zA-Z0-9' | cut -c1-8)
+    tokens_file="$dir/.set/handoff/.context-tokens${session8:+-$session8}"
+    if mkdir -p "$(dirname "$tokens_file")" 2>/dev/null; then
+        tmp_file="${tokens_file}.tmp.$$"
+        if printf '{"totalInputTokens":%s,"updatedAt":"%s"}\n' \
+            "$total_input" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp_file" 2>/dev/null; then
+            mv -f "$tmp_file" "$tokens_file" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null
+        else
+            rm -f "$tmp_file" 2>/dev/null
         fi
     fi
 fi

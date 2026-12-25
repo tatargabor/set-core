@@ -76,7 +76,7 @@ consumer's name, path, or content.
 - **fixed when:** a request to a project with no desk reaches the new Neon desk, by its seat or by its terminal.
 
 ### B-429 — a resumed `agy` session has no known status until its first turn
-- **state:** open
+- **state:** fixed 2026-12-25 (verified by unit tests; next real owner restart confirms live wake). `bin/set-agy-statusline` now recovers `--resume`/`--conversation`/`-r` from `/proc/<pid>/cmdline` when no `agy-sessions/<pid>.json` exists yet and writes an atomic no-clobber `status: "idle"` record (skipping `-i`/`--prompt-interactive`/`-p` launches and never overwriting an existing record). `owner_restart.caller_pid()` also walks `/proc` for the outermost agent ancestor so an `agy` caller does not block its own restart. Held by `test_b429_agy_statusline_creates_idle_record_for_resumed_session` (`tests/unit/test_agy_harness.py`) and `test_b429_caller_pid_finds_agy_ancestor_when_claude_pid_unset` (`tests/unit/test_fleet_owner_restart.py`).
 - **reported:** 2026-12-25 by this session, after an agent-owner restart.
 - **measured:** that restart woke all 10 Claude sessions and none of the 5 `agy` ones that came back (`set-fleet-owner-restart --status`: `not-idle-in-time`). `wake()` waits for a status record of the new pid; `~/.local/share/set-core/agy-sessions/<pid>.json` did not exist for any of them four minutes later, because `agy` runs no session hook before the first turn.
 - **fail direction:** an interrupted `agy` session stays stopped with only a line in the report; and the next owner restart is refused, because an unknown status counts as busy.
@@ -305,17 +305,7 @@ and the hook's matcher; no walk by either has been seen. Fixed when a probe of e
 - **fixed when:** an idle server shows 0 voluntary context switches/s over 30 s and still lists 9 tools.
 
 ### B-388 — nothing removes an `agy-sessions` record when its process is gone
-- **state:** open
-- **reported:** 2026-12-22 by this session (cost analysis asked for by the user).
-- **measured:** 113 of 115 records in `~/.local/share/set-core/agy-sessions` named a dead pid, the oldest 12 days old; `bin/set-hook-agy-session` writes them and has no removal. Each auto-clear watcher new enough to read that directory starts at least two `jq` per record per minute: a replica of that prefix took 4.7 s of CPU with the records and 1.0 s without. Only the few watchers running the newer script pay it today; a restart or a reboot moves more of them to it.
-- **fail direction:** cost only; it grows with every agy session ever started.
-- **fixed when:** a record whose pid is dead (or is no longer an agy process) is gone after the next hook run, held by a unit test, and a live one is kept.
-
-
-- **state:** fixed 2026-12-23 (change `heavy-wait-for-loaded-host`): a reachable host over its load limit is waited for up to `max_wait_s`; `tests/unit/test_heavy_runs.py::test_a_loaded_host_is_waited_for_under_prefer_remote`.
-
-### B-388 — nothing removes an `agy-sessions` record when its process is gone
-- **state:** open
+- **state:** closed 2026-12-25: `bin/set-hook-agy-session` now prunes `<pid>.json` (plus `.hb-<pid>` and `.arm-warn-<pid>.txt`) on `SessionStart` whenever `/proc/<pid>` is gone or its readable `comm` is no longer `agy`, keeping live `agy` records and unreadable `comm` entries. Held by `test_b388_set_hook_agy_session_prunes_dead_pid_records_on_session_start` (`tests/unit/test_agy_harness.py`).
 - **reported:** 2026-12-22 by this session (cost analysis asked for by the user).
 - **measured:** 113 of 115 records in `~/.local/share/set-core/agy-sessions` named a dead pid, the oldest 12 days old; `bin/set-hook-agy-session` writes them and has no removal. Each auto-clear watcher new enough to read that directory starts at least two `jq` per record per minute: a replica of that prefix took 4.7 s of CPU with the records and 1.0 s without. Only the few watchers running the newer script pay it today; a restart or a reboot moves more of them to it.
 - **fail direction:** cost only; it grows with every agy session ever started.

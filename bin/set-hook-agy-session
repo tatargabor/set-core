@@ -111,6 +111,54 @@ def _take_guard_notice(record_dir: Path, session_id: str) -> Optional[str]:
     return text or None
 
 
+def _prune_dead_records(
+    record_dir: Path,
+    *,
+    proc_root: str = "/proc",
+    current_pid: Optional[int] = None,
+) -> int:
+    """Remove stale `<pid>.json` (and companion `.hb-*`/`.arm-warn-*`) whose PID is gone (B-388)."""
+    proc_path = Path(proc_root)
+    try:
+        if not proc_path.is_dir():
+            return 0
+        if not (proc_path / "self").exists() and not any(p.name.isdigit() for p in proc_path.iterdir()):
+            return 0
+    except OSError:
+        return 0
+    if not record_dir.is_dir():
+        return 0
+    removed = 0
+    try:
+        entries = list(record_dir.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        stem = entry.stem
+        if not stem.isdigit():
+            continue
+        rec_pid = int(stem)
+        if rec_pid <= 1 or rec_pid == current_pid:
+            continue
+        proc_entry = proc_path / stem
+        if proc_entry.exists():
+            try:
+                comm = (proc_entry / "comm").read_text(errors="replace").strip()
+            except OSError:
+                continue  # unreadable comm: err on the side of keeping
+            if comm == "agy":
+                continue
+        for stale in (entry, record_dir / f".hb-{stem}", record_dir / f".arm-warn-{stem}.txt"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        removed += 1
+    return removed
+
+
 def _write_record(record_dir: Path, pid: int, record: Dict[str, Any]) -> None:
     record_dir.mkdir(parents=True, exist_ok=True)
     target = record_dir / f"{pid}.json"
@@ -332,6 +380,10 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
         # silently denying.
         return {"decision": "allow"}
     if event == "SessionStart":
+        try:
+            _prune_dead_records(record_dir, proc_root=proc_root, current_pid=pid)
+        except Exception as exc:  # noqa: BLE001 — pruning must never block session start
+            print(f"set-hook-agy-session: prune failed ({type(exc).__name__})", file=sys.stderr)
         steps = []
         try:
             from set_orch.fleet import agy_ecosystem as eco

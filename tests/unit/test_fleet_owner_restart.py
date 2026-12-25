@@ -306,3 +306,15 @@ def test_an_owner_that_is_not_running_refuses(monkeypatch, tmp_path):
     monkeypatch.setattr(orr, "owner_main_pid", lambda: None)
     monkeypatch.setattr(orr, "STATE_DIR", tmp_path)
     assert orr.main([]) == 3 and launched == []
+
+
+def test_b429_caller_pid_finds_agy_ancestor_when_claude_pid_unset(tmp_path):
+    """When an `agy` session runs `set-fleet-owner-restart`, `CLAUDE_PID` is unset; walking
+    `/proc` must still identify the outermost calling `agy` pid so it does not refuse itself."""
+    proc = tmp_path / "proc"
+    for pid, comm, ppid in [(400, "agy", 1), (500, "agy", 400), (501, "bash", 500), (502, "python3", 501)]:
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "comm").write_text(f"{comm}\n")
+        (proc / str(pid) / "stat").write_text(f"{pid} ({comm}) S {ppid} 1 1 0\n")
+    assert orr.caller_pid({}, proc_root=str(proc), start_pid=502) == 400
+    assert orr.caller_pid({"CLAUDE_PID": "77"}, proc_root=str(proc), start_pid=502) == 77

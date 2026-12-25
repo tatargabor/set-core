@@ -184,9 +184,39 @@ def busy(rows: Sequence[Dict[str, Any]], caller_pid: Optional[int] = None) -> Li
             if r.get("status") not in IDLE_STATUSES and r.get("pid") != caller_pid]
 
 
-def caller_pid(env: Optional[Dict[str, str]] = None) -> Optional[int]:
-    value = ((os.environ if env is None else env).get("CLAUDE_PID") or "").strip()
-    return int(value) if value.isdigit() else None
+def caller_pid(
+    env: Optional[Dict[str, str]] = None,
+    *,
+    proc_root: str = "/proc",
+    start_pid: Optional[int] = None,
+) -> Optional[int]:
+    """PID of the calling agent session (`CLAUDE_PID`, or nearest agent ancestor in `/proc`)."""
+    source = os.environ if env is None else env
+    value = (source.get("CLAUDE_PID") or "").strip()
+    if value.isdigit():
+        return int(value)
+    if env is not None and proc_root == "/proc" and start_pid is None:
+        return None
+    pid = os.getppid() if start_pid is None else start_pid
+    best: Optional[int] = None
+    for _ in range(24):
+        if pid <= 1:
+            break
+        try:
+            comm = Path(proc_root, str(pid), "comm").read_text(errors="replace").strip()
+        except OSError:
+            break
+        if discovery.is_agent_comm(comm):
+            best = pid
+        try:
+            stat_text = Path(proc_root, str(pid), "stat").read_text(errors="replace")
+            ppid = int(stat_text.rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            break
+        if ppid == pid:
+            break
+        pid = ppid
+    return best
 
 
 def restore_keys(rows: Sequence[Dict[str, Any]]) -> Dict[str, List[str]]:
