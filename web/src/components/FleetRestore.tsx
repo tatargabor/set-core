@@ -1039,7 +1039,7 @@ function AcrossProjectRow({ item, now, picked, onPick }: {
       .then(d => {
         if (!live) return
         setReadAt(Date.now() / 1000)
-        setAnswer(d && Array.isArray(d.entries) ? d : 'failed')
+        setAnswer(d && !d.unreadable && Array.isArray(d.entries) ? d : 'failed')
       })
     return () => { live = false }
   }, [open, answer, item.project])
@@ -1051,7 +1051,10 @@ function AcrossProjectRow({ item, now, picked, onPick }: {
   return (
     <li data-fleet-across-project={item.project}>
       <button
-        onClick={() => setOpen(v => !v)}
+        onClick={() => {
+          setOpen(v => !v)
+          if (answer === 'failed') setAnswer(null)
+        }}
         className="flex w-full items-center gap-1.5 text-xs text-left py-0.5"
         data-fleet-across-toggle={open ? 'open' : 'closed'}
       >
@@ -1070,9 +1073,15 @@ function AcrossProjectRow({ item, now, picked, onPick }: {
           {answer === null ? (
             <span className="text-xs text-fg-muted">reading the record…</span>
           ) : answer === 'failed' ? (
-            // A read that failed is not an empty record — say which it is.
-            <span className="text-xs text-amber-400" data-fleet-across-unreadable>
+            // A read that failed is not an empty record — say which it is, and let a retry read again (B-417).
+            <span className="inline-flex items-center gap-2 text-xs text-amber-400" data-fleet-across-unreadable>
               this project's record could not be read
+              <button
+                type="button"
+                onClick={() => setAnswer(null)}
+                data-fleet-across-retry
+                className="text-fg-muted hover:text-fg-strong underline underline-offset-2"
+              >retry</button>
             </span>
           ) : entries.length === 0 ? (
             <span className="text-xs text-fg-ghost">nothing recorded here</span>

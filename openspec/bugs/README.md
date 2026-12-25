@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-431 — notification helpers pass API keys / webhook URLs in curl argv and log TimeoutExpired commands
+- **state:** open
+- **reported:** 2026-12-25 by `set-verdict code-reviewer` during the B-390 review.
+- **measured:** by reading `lib/set_orch/notifications.py` (lines 168, 181, 240, 248) and `lib/notify-email.sh` (line 60): `curl` receives the Resend API key (`-H`) and Discord webhook URL on its command line, and `notifications.py` logs the raw exception object on error (where `subprocess.TimeoutExpired` prints the command list including the secret).
+- **fail direction:** silent: process listings and timeout logs can capture live keys or webhook URLs.
+- **fixed when:** notification transports pass headers/URLs on stdin (`-H @-` / `-K -` or `urllib`) and log only `type(exc).__name__`, held by unit tests.
+
 ### B-430 — a request that starts a Neon desk is never delivered: the desk has no bus seat in time
 - **state:** fixed 2026-12-25 (root cause in `agy_ecosystem.py`; end-to-end Neon desk start still to be observed live on the next cold start). `sac_bus_env()` only read `SET_AGENT_NAME=`/`SET_AGENT_ROOM=` from `<project>/.claude/settings*.json`, returning `None` for every project whose `sac` hooks come from a portable line (no env vars) or an installed Claude plugin (`installed_plugins.json`), so `run_sac_hook` never ran `sac hook session-start`, `heartbeat`, or `stop` in those projects. Now `sac_bus_env()` detects both portable and plugin-wired hooks (including worktrees, failing closed on broken settings and stripping inherited `SET_AGENT_NAME`/`SET_AGENT_ROOM`), `run_sac_hook` checks `bus_env is None`, and `_live_rows()` drops the 10 s seat cache before desk resolution. Held by `test_b430_sac_bus_env_detects_portable_and_plugin_wired_hooks` and `test_b430_run_sac_hook_invokes_sac_when_plugin_wired` in `tests/unit/test_agy_harness.py`.
 - **reported:** 2026-12-25 by this session, handing a project over to a new desk.
@@ -90,7 +97,7 @@ consumer's name, path, or content.
 - **fixed when:** `test_a_renamed_agent_is_recovered_on_its_own_provider_twice` and its three neighbours in `tests/unit/test_fleet_owner_provider.py` pass.
 
 ### B-427 — two overlapping git commands of one session can make its own staged file look foreign
-- **state:** open
+- **state:** closed 2026-12-25: `bin/set-hook-checkout-guard` now serializes per-session state access with an `fcntl.flock` lock, uses a per-PID temp file on `save_state`, and keeps a bounded `pending_pres` queue (matched by `tool_use_id` when present, else FIFO). Held by `test_b427_interleaved_add_pairs_leave_both_files_owned_and_foreign_refused` (`tests/unit/test_checkout_guard.py`).
 - **reported:** 2026-12-25 by the review of the `agy` command guards.
 - **measured:** by reading only. `bin/set-hook-checkout-guard` keeps one `pending_pre` snapshot per session: of two overlapping `git add` calls the first after-command run consumes it and the second records nothing, so a later `git commit -m x` is refused over the session's own file. Both writers also share one `.tmp` name. Whether `agy` or Claude overlaps two shell calls in one session was not measured.
 - **fail direction:** refuses too much; the remedy the message names (commit by path) works.
@@ -122,7 +129,7 @@ and the hook's matcher; no walk by either has been seen. Fixed when a probe of e
 - **fixed when:** a session or subagent that codes a change leaves a row (change, model, requests, cache reads, minutes), and the archive step names a missing one.
 
 ### B-422 — a failed prepare on a host can end in a local run that looks like red tests
-- **state:** open.
+- **state:** closed 2026-12-25: `prepare()` now raises `PrepareError(TransportError)` carrying the prepare exit code (or `EXIT_TIMEOUT` on `RunLimit`), and `run_heavy()` tries any remaining eligible host but stops with the prepare's own exit code and message instead of falling back to a local run when no host can take it. Held by `test_b422_failed_prepare_with_no_other_host_does_not_fall_back_to_local` and `test_b422_failed_prepare_tries_next_host_before_stopping` (`tests/unit/test_heavy_runs.py`).
 - **reported:** 2026-12-25 by a consumer project's session, over the bus: after a failed install on the host, the run went on locally in a worktree with no `node_modules`, and 84 test files were red.
 - **measured:** by reading `lib/set_orch/heavy_runs.py`: a failed prepare raises `TransportError`, the same error as a host that cannot be reached, so the loop skips that host and tries the next one, "else this machine". Nothing asks whether this tree has what the prepare would have installed. The reporter's run itself was not re-measured.
 - **fail direction:** misleading: a missing install reads as the project's failing tests.
@@ -161,7 +168,7 @@ and the hook's matcher; no walk by either has been seen. Fixed when a probe of e
 - **fixed when:** an answer given by the person sets the field and one given by the decider does not, held by a test of each.
 
 ### B-417 — a project's record that failed to load once stays unreadable in the "Reopen recorded sessions" window
-- **state:** open.
+- **state:** open (fixed in code 2026-12-25; pending live browser check per `ui-quality.md`): `AcrossProjectRow` (`web/src/components/FleetRestore.tsx`) resets `answer` from `'failed'` to `null` when toggled, treats `unreadable: true` as `'failed'`, and offers an inline `retry` control beside the unreadable notice. Held by `web/tests/unit/fleetRestoreAcross.test.tsx`.
 - **reported:** 2026-12-24 by the user, with a screenshot: "this project's record could not be read", asked as "where did the projects go".
 - **measured:** the screenshot was taken 29 s after a dashboard restart (14:50:55); at 14:55 `GET /api/fleet/roster/<project>` answered 200 in 0.06 s with all 84 entries. By reading: `AcrossProjectRow` (`web/src/components/FleetRestore.tsx`) reads only while `answer === null`, so `'failed'` is kept until the whole window is closed; folding the project and opening it again reads nothing.
 - **fail direction:** alarming and false: one short outage looks like lost records.
@@ -291,7 +298,7 @@ and the hook's matcher; no walk by either has been seen. Fixed when a probe of e
 - **not covered:** any other headless `claude -p` started inside a project still runs that project's Stop hooks.
 
 ### B-390 — the usage probes pass provider credentials on curl's command line
-- **state:** open
+- **state:** closed 2026-12-25: `usage/glm.py`, `usage/astra.py`, `usage/client.py`, `usage/chrome_scan.py`, and `bin/set-usage` now pass `Authorization` / `Cookie` / `chatgpt-account-id` headers on stdin via `curl -H @-` (stripping `\r`/`\n` once for both curl and urllib), leaving zero credentials in argv. Held by `test_b390_usage_curl_transports_never_pass_credentials_on_command_line` (`tests/unit/test_usage_client.py`).
 - **reported:** 2026-12-22 by this session, seen in a process sample taken for a cost analysis.
 - **measured:** `lib/set_orch/usage/glm.py:183`, `usage/astra.py:161` and `usage/client.py:186` (and the session-cookie branch below it) build `-H "Authorization: …"` as a curl argument; `/proc/<pid>/cmdline` shows the value to every local user while the call runs, about once a minute from set-web.
 - **fail direction:** silent: any process listing, log or transcript that samples the command line keeps a live key.

@@ -233,4 +233,71 @@ describe('the fleet-wide reopen surface', () => {
     await act(async () => { fireEvent.click(container.querySelector('[data-fleet-across-close]') as HTMLElement) })
     expect(dialog()).toBeNull()
   })
+
+  it('B-417: a project whose record failed to load retries when folded and reopened or on retry click', async () => {
+    let calls = 0
+    const f = vi.fn(async (url: string) => {
+      if (url === '/api/fleet/roster') {
+        return { ok: true, status: 200, json: async () => listing } as Response
+      }
+      if (url === '/api/fleet/roster/alpha') {
+        calls += 1
+        if (calls === 1) {
+          return { ok: false, status: 503, json: async () => ({ detail: 'restarting' }) } as Response
+        }
+        return { ok: true, status: 200, json: async () => answer('alpha', [entry('alpha', 'A1')]) } as Response
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response
+    })
+    vi.stubGlobal('fetch', f)
+
+    const { container } = render(<RestoreAcrossProjects />)
+    await openDialog(container)
+
+    const toggle = () => container.querySelector('[data-fleet-across-project="alpha"] [data-fleet-across-toggle]') as HTMLElement
+
+    // First open fails -> shows unreadable notice with retry control.
+    await act(async () => { fireEvent.click(toggle()) })
+    await waitFor(() => expect(container.querySelector('[data-fleet-across-unreadable]')).toBeTruthy())
+    expect(container.querySelector('[data-fleet-across-retry]')).toBeTruthy()
+    expect(calls).toBe(1)
+
+    // Fold and reopen -> retries and shows the entries.
+    await act(async () => { fireEvent.click(toggle()) })
+    await act(async () => { fireEvent.click(toggle()) })
+    await waitFor(() => expect(
+      container.querySelector('[data-fleet-across-project="alpha"] [data-fleet-restore-lineages]'),
+    ).toBeTruthy())
+    expect(calls).toBe(2)
+    expect(container.querySelector('[data-fleet-across-unreadable]')).toBeNull()
+
+    // Retry button on beta also recovers directly from an `unreadable: true` response without folding.
+    let betaCalls = 0
+    const f2 = vi.fn(async (url: string) => {
+      if (url === '/api/fleet/roster/beta') {
+        betaCalls += 1
+        if (betaCalls === 1) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({ project: 'beta', entries: [], record_exists: true, unreadable: true, liveness_known: true }),
+          } as Response
+        }
+        return { ok: true, status: 200, json: async () => answer('beta', [entry('beta', 'B1')]) } as Response
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response
+    })
+    vi.stubGlobal('fetch', f2)
+    const betaToggle = container.querySelector('[data-fleet-across-project="beta"] [data-fleet-across-toggle]') as HTMLElement
+    await act(async () => { fireEvent.click(betaToggle) })
+    const retryBtn = await waitFor(() => {
+      const el = container.querySelector('[data-fleet-across-project="beta"] [data-fleet-across-retry]') as HTMLElement
+      expect(el).toBeTruthy()
+      return el
+    })
+    await act(async () => { fireEvent.click(retryBtn) })
+    await waitFor(() => expect(
+      container.querySelector('[data-fleet-across-project="beta"] [data-fleet-restore-lineages]'),
+    ).toBeTruthy())
+    expect(betaCalls).toBe(2)
+  })
 })
