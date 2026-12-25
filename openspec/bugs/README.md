@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-427 — two overlapping git commands of one session can make its own staged file look foreign
+- **state:** open
+- **reported:** 2026-12-25 by the review of the `agy` command guards.
+- **measured:** by reading only. `bin/set-hook-checkout-guard` keeps one `pending_pre` snapshot per session: of two overlapping `git add` calls the first after-command run consumes it and the second records nothing, so a later `git commit -m x` is refused over the session's own file. Both writers also share one `.tmp` name. Whether `agy` or Claude overlaps two shell calls in one session was not measured.
+- **fail direction:** refuses too much; the remedy the message names (commit by path) works.
+- **fixed when:** a test with two interleaved before/after pairs leaves both files owned.
+
 ### B-426 — auto-clear watchers cannot write their no-dedupe memory and repeat every pass
 Seen 2026-12-25 while looking for B-425: `journalctl` shows about 110 "No such file or directory" lines per 10
 minutes from `watch-auto-clear.sh` of several projects since 08:54 (their `/tmp/set-handoff-no-dedupe-<pid>` folder is

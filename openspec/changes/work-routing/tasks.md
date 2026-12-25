@@ -1,12 +1,12 @@
 ## 1. Guards for agy
 
-- [ ] 1.1 Measure in a throwaway `agy` session: the PreToolUse and PostToolUse payload of `run_command` (id, cwd), what a deny, an empty answer, a crash and a timeout do [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude]
-- [ ] 1.2 `bin/set-hook-agy-guards`: turn the payload into Claude's, run checkout, leak-scan, heavy-run and the installed devkit guard, first refusal wins [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude]
-- [ ] 1.3 "Ask" becomes a refusal that names the owner's decision [REQ: a-question-becomes-a-refusal]
-- [ ] 1.4 Session id and the after-command run for the checkout guard [REQ: the-checkout-guard-knows-the-session-s-own-work-in-agy]
-- [ ] 1.5 Missing, crashed or slow guard: allow, log, tell the session once [REQ: a-guard-that-cannot-run-does-not-stop-work-silently]
-- [ ] 1.6 Unit tests, each shown to fail without its guard; `install.sh` wires the hook beside the disk-scan one [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude]
-- [ ] 1.7 Try every refusal live in a throwaway repository, then wire it on this machine [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude]
+- [x] 1.1 Measure in a throwaway `agy` session: the PreToolUse and PostToolUse payload of `run_command` (id, cwd), what a deny, an empty answer, a crash and a timeout do [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude]
+- [x] 1.2 `bin/set-hook-agy-guards`: turn the payload into Claude's, run checkout, leak-scan, heavy-run and the installed devkit guard, first refusal wins [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude]
+- [x] 1.3 "Ask" becomes a refusal that names the owner's decision [REQ: a-question-becomes-a-refusal]
+- [x] 1.4 Session id and the after-command run for the checkout guard [REQ: the-checkout-guard-knows-the-session-s-own-work-in-agy]
+- [x] 1.5 Missing, crashed or slow guard: allow, log, tell the session once [REQ: a-guard-that-cannot-run-does-not-stop-work-silently]
+- [x] 1.6 Unit tests, each shown to fail without its guard; `install.sh` wires the hook beside the disk-scan one [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude]
+- [x] 1.7 Try every refusal live in a throwaway repository, then wire it on this machine [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude]
 
 ## 2. The configuration
 
@@ -40,12 +40,12 @@
 
 ## Acceptance Criteria (from spec scenarios)
 
-- [ ] AC-1: WHEN an `agy` session runs `git commit` without paths while another session's files are staged THEN the command is refused with the checkout guard's reason [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude, scenario: a-commit-that-would-carry-another-session-s-work]
-- [ ] AC-2: WHEN an `agy` session runs a commit with `--no-verify` and the devkit is installed THEN the command is refused [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude, scenario: skipping-the-git-hooks]
-- [ ] AC-3: WHEN no guard objects THEN the hook prints nothing, so that `agy`'s own permission check still applies [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude, scenario: an-ordinary-command]
-- [ ] AC-4: WHEN an `agy` session runs a force push that the guard asks about in Claude THEN it is refused and the reason names the owner's decision [REQ: a-question-becomes-a-refusal, scenario: a-force-push]
-- [ ] AC-5: WHEN an `agy` session stages a file and then commits it by path THEN the commit is allowed [REQ: the-checkout-guard-knows-the-session-s-own-work-in-agy, scenario: its-own-staged-file]
-- [ ] AC-6: WHEN one guard exits with an unexpected error THEN the other guards still decide, and the session is told once which guard did not run [REQ: a-guard-that-cannot-run-does-not-stop-work-silently, scenario: a-guard-crashes]
+- [x] AC-1: WHEN an `agy` session runs `git commit` without paths while another session's files are staged THEN the command is refused with the checkout guard's reason [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude, scenario: a-commit-that-would-carry-another-session-s-work]
+- [x] AC-2: WHEN an `agy` session runs a commit with `--no-verify` and the devkit is installed THEN the command is refused [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude, scenario: skipping-the-git-hooks]
+- [x] AC-3: WHEN no guard objects THEN the hook prints nothing, so that `agy`'s own permission check still applies [REQ: a-command-in-agy-passes-the-same-guards-as-in-claude, scenario: an-ordinary-command]
+- [x] AC-4: WHEN an `agy` session runs a force push that the guard asks about in Claude THEN it is refused and the reason names the owner's decision [REQ: a-question-becomes-a-refusal, scenario: a-force-push]
+- [x] AC-5: WHEN an `agy` session stages a file and then commits it by path THEN the commit is allowed [REQ: the-checkout-guard-knows-the-session-s-own-work-in-agy, scenario: its-own-staged-file]
+- [x] AC-6: WHEN one guard exits with an unexpected error THEN the other guards still decide, and the session is told once which guard did not run [REQ: a-guard-that-cannot-run-does-not-stop-work-silently, scenario: a-guard-crashes]
 - [ ] AC-7: WHEN neither the machine nor the project has a routing file THEN every kind resolves from the shipped baseline [REQ: every-kind-of-work-has-one-route, scenario: a-fresh-machine-has-routes]
 - [ ] AC-8: WHEN a candidate names an effort THEN the resolved launch carries it, as an argument for a Claude model and as the catalogue's effort variant for an `agy` model [REQ: every-kind-of-work-has-one-route, scenario: effort-is-part-of-the-route]
 - [ ] AC-9: WHEN a machine file names only `coordinate` THEN `coordinate` comes from the machine file and every other kind from the baseline [REQ: layers-override-the-baseline, scenario: another-developer-changes-one-kind]
@@ -65,3 +65,4 @@
 - [ ] AC-23: WHEN two developers with different machine files open the same project THEN each session gets its own machine's routes and the committed rule is the same file [REQ: a-session-is-told-this-machine-s-routes, scenario: two-developers-one-project]
 - [ ] AC-24: WHEN a coordinator on Neon starts a worker as `hard` THEN Connections shows the link, and each end shows its kind, model and effort [REQ: the-fleet-shows-what-each-agent-runs-as, scenario: who-started-whom-and-as-what]
 - [ ] AC-25: WHEN an agent started on `sonnet` is switched to `opus` THEN its row shows both and is marked [REQ: the-fleet-shows-what-each-agent-runs-as, scenario: the-model-was-changed-in-the-window]
+- [ ] AC-26: WHEN `read` is resolved for customer data and its first candidate is on `agy` THEN that candidate is skipped with the customer-data limit as its reason [REQ: a-limit-cannot-be-loosened-silently, scenario: customer-data-in-bulk-reading]

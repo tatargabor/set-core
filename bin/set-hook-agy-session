@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -94,6 +95,20 @@ def _read_existing_record(record_dir: Path, pid: int) -> Optional[Dict[str, Any]
 
 def _arm_warn_path(record_dir: Path, pid: int) -> Path:
     return record_dir / f".arm-warn-{pid}.txt"
+
+
+def _take_guard_notice(record_dir: Path, session_id: str) -> Optional[str]:
+    """What `set-hook-agy-guards` left for this session: a guard that did not run. Delivered once."""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", session_id or "unknown")
+    path = record_dir / f".guard-notice-{safe}"
+    taken = path.with_name(f"{path.name}.{os.getpid()}")
+    try:
+        os.replace(path, taken)  # taken away first: a failure noted meanwhile starts a new file, and is not lost
+        text = taken.read_text(encoding="utf-8").strip()
+        taken.unlink(missing_ok=True)
+    except OSError:
+        return None
+    return text or None
 
 
 def _write_record(record_dir: Path, pid: int, record: Dict[str, Any]) -> None:
@@ -271,6 +286,9 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
     if event == "PreInvocation":
         if payload.get("invocationNum", 0) == 0:
             _maybe_supersede_continuation(payload.get("conversationId"))
+        notice = _take_guard_notice(record_dir, session_id)
+        if notice:
+            return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
         if pid is not None:
             warn_file = _arm_warn_path(record_dir, pid)
             if warn_file.is_file():

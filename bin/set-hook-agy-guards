@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""set-hook-agy-guards — the Claude command guards, for an `agy` (Antigravity CLI) session.
+
+`agy` loads no Claude hooks. This one adapter is wired in `~/.gemini/config/hooks.json` for `run_command`,
+before and after the call; it hands the command to the SAME guard programs a Claude session runs and turns
+their answer into `agy`'s. It holds no rule of its own (change work-routing, spec agy-command-guards).
+
+Measured on agy 1.6.4, 2026-12-25: only `{"decision": "deny", "reason": …}` on stdout refuses a call. Exit code 1,
+exit code 2 and a timeout all let the command RUN, so a Claude guard (exit 2 = refuse) wired directly guards nothing.
+An answer of "allow" would skip agy's own permission check, so on anything it does not refuse this prints nothing.
+
+A guard that is missing, crashes or runs out of time does not stop work: it is logged, and the session is told once
+(`set-hook-agy-session` delivers the notice at the model's next step).
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HERE = Path(__file__).resolve().parent
+
+#: Below the hook's own limit in hooks.json (60 s): past THAT one agy runs the command and nobody is told.
+GUARD_TIMEOUT_S = float(os.environ.get("SET_AGY_GUARD_TIMEOUT_S", "45"))
+NOT_CHECKED = re.compile(r"not\s+checked", re.I)
+OWNER_DECIDES = ("Nobody watches this window for a confirmation, so it is refused here: only the owner can "
+                 "decide it. Say what you wanted to run and why, and go on with other work.")
+
+Guard = Tuple[str, List[str]]
+#: (refusal, failure): at most one of them is set.
+Verdict = Tuple[Optional[str], Optional[str]]
+
+
+def record_dir() -> Path:
+    """The folder `set-hook-agy-session` keeps its records in, and looks for the notice in."""
+    root = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(root) / "set-core" / "agy-sessions"
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    """The file's object; empty when there is no file. A file that is there and unreadable raises: a guard may be
+    declared in it, and leaving that guard out in silence is the one thing this must not do."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} is not an object")
+    return data
+
+
+def project_root(cwd: str) -> Path:
+    try:
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=5)
+        if out.returncode == 0 and out.stdout.strip():
+            return Path(out.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return Path(cwd)
+
+
+def leak_guard(root: Path) -> Optional[Guard]:
+    """The leak-scan hook this project wired for Claude, run exactly as wired (a program or the fail-closed gate
+    script); a project without one has no such gate here either."""
+    for name in ("settings.json", "settings.local.json"):
+        for group in (_read_json(root / ".claude" / name).get("hooks") or {}).get("PreToolUse") or []:
+            for hook in group.get("hooks") or []:
+                command = str(hook.get("command") or "")
+                if "leakscan" in command:
+                    return "leak scan", ["sh", "-c", command]
+    return None
+
+
+def devkit_guard(root: Path) -> Optional[Guard]:
+    """The AI+ devkit's irreversible-command guard: the version this project installed, else the newest one."""
+    plugins = _read_json(Path.home() / ".claude" / "plugins" / "installed_plugins.json").get("plugins") or {}
+    installs = [item for key, items in plugins.items() if key.startswith("aiplus-devkit@") for item in items]
+    if not installs:
+        return None
+    scripts = []
+    for item in installs:
+        script = Path(str(item.get("installPath") or "")) / "hooks" / "bash-guard.mjs"
+        if script.is_file():
+            version = tuple(int(n) for n in re.findall(r"\d+", str(item.get("version") or "")))
+            scripts.append((item.get("projectPath") == str(root), version, str(script)))
+    if not scripts:
+        raise FileNotFoundError("the devkit is installed but its bash-guard.mjs is not there")
+    return "irreversible commands", ["node", max(scripts)[2]]
+
+
+def guards_for(event: str, cwd: str) -> Tuple[List[Guard], List[str]]:
+    """The guards of this event, and a failure for each one whose configuration cannot be read."""
+    checkout: Guard = ("shared checkout", [str(HERE / "set-hook-checkout-guard"), event])
+    if event == "PostToolUse":
+        return [checkout], []
+    root = project_root(cwd)
+    guards: List[Guard] = [checkout, ("heavy runs", [str(HERE / "set-hook-heavy-run")])]
+    failures: List[str] = []
+    for name, find in (("irreversible commands", devkit_guard), ("leak scan", leak_guard)):
+        try:
+            found = find(root)
+        except Exception as exc:  # noqa: BLE001 — a file of any shape; reported, and the others still decide
+            failures.append(f"{name}: its configuration cannot be used ({type(exc).__name__}: {exc})"[:240])
+            continue
+        if found:
+            guards.insert(0, found)
+    return guards, failures
+
+
+def ask(guard: Guard, payload: str, cwd: str, root: str) -> Verdict:
+    """One guard's answer in the Claude protocol: exit 2 with stderr, or a JSON decision on stdout."""
+    name, argv = guard
+    if not (shutil.which(argv[0]) or os.access(argv[0], os.X_OK)):
+        return None, f"{name}: {os.path.basename(argv[0])} is not installed"
+    try:
+        out = subprocess.run(argv, input=payload, capture_output=True, text=True, timeout=GUARD_TIMEOUT_S,
+                             encoding="utf-8", errors="replace", cwd=cwd if os.path.isdir(cwd) else None,
+                             env={**os.environ, "CLAUDE_PROJECT_DIR": root})
+    except subprocess.TimeoutExpired:
+        return None, f"{name}: no answer in {GUARD_TIMEOUT_S:.0f} s"
+    except Exception as exc:  # noqa: BLE001 — one guard's fault must not drop the others' refusals
+        return None, f"{name}: could not run ({type(exc).__name__})"
+    if out.returncode == 2:
+        return out.stderr.strip() or f"refused by the {name} guard", None
+    if out.returncode != 0:
+        return None, f"{name}: ended with exit code {out.returncode}"
+    if NOT_CHECKED.search(out.stderr):
+        return None, f"{name}: {' '.join(out.stderr.split())[:200]}"
+    if not out.stdout.strip():
+        return None, None
+    try:
+        answer = json.loads(out.stdout).get("hookSpecificOutput") or {}
+        decision, reason = answer.get("permissionDecision"), str(answer.get("permissionDecisionReason") or "")
+    except (ValueError, AttributeError):
+        return None, f"{name}: an answer that is not JSON"
+    if decision == "deny":
+        return reason or f"refused by the {name} guard", None
+    if decision == "ask":
+        return f"{reason}\n{OWNER_DECIDES}".strip(), None
+    return None, None
+
+
+def report(failures: List[str], conversation: str) -> None:
+    """Log every failure; leave a notice for the session the first time each guard fails in that way."""
+    print("set-hook-agy-guards: " + "; ".join(failures), file=sys.stderr)
+    folder = record_dir()
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", conversation or "unknown")
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with open(folder / "guards.log", "a", encoding="utf-8") as fh:
+            for failure in failures:
+                fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {safe} {failure}\n")
+        told_file = folder / f".guard-told-{safe}"
+        with open(told_file, "a+", encoding="utf-8") as told:
+            fcntl.flock(told, fcntl.LOCK_EX)  # two commands of one session can fail at the same time
+            told.seek(0)
+            known = set(told.read().splitlines())
+            new = [f for f in failures if f not in known]
+            if not new:
+                return
+            with open(folder / f".guard-notice-{safe}", "a", encoding="utf-8") as fh:
+                fh.write("A command guard did not run, so your command was NOT checked: " + "; ".join(new)
+                         + ". Take the care it would have taken, and tell the owner in your next report.\n")
+            told.writelines(f + "\n" for f in new)
+    except OSError as exc:
+        print(f"set-hook-agy-guards: notice not written ({type(exc).__name__})", file=sys.stderr)
+
+
+def handle(data: Dict[str, Any]) -> Optional[str]:
+    """The refusal's text, or None when nothing objects."""
+    call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
+    if call.get("name") != "run_command":
+        return None
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    command = str(args.get("CommandLine") or "")
+    if not command.strip():
+        return None
+    base = str(data.get("cwd") or os.getcwd())
+    cwd = os.path.normpath(os.path.join(base, str(args.get("Cwd") or "")))
+    event = "PostToolUse" if data.get("hookEventName") == "PostToolUse" else "PreToolUse"
+    conversation = str(data.get("conversationId") or "")
+    payload = json.dumps({"hook_event_name": event, "session_id": f"agy-{conversation}" if conversation else "",
+                          "cwd": cwd, "tool_name": "Bash", "tool_input": {"command": command}})
+    guards, failures = guards_for(event, base)
+    root = str(project_root(base))
+    with ThreadPoolExecutor(max_workers=len(guards)) as pool:
+        answers = list(pool.map(lambda g: ask(g, payload, cwd, root), guards))
+    failures += [failure for _, failure in answers if failure]
+    if failures:
+        report(failures, conversation)
+    return next((refusal for refusal, _ in answers if refusal), None)
+
+
+def main() -> int:
+    data: Any = None
+    try:
+        data = json.load(sys.stdin)
+        refusal = handle(data) if isinstance(data, dict) else None
+    except Exception as exc:  # noqa: BLE001 — a broken adapter must not stop every command
+        report([f"every guard: the adapter failed ({type(exc).__name__})"],
+               str(data.get("conversationId") or "") if isinstance(data, dict) else "")
+        return 0
+    if refusal:
+        print(json.dumps({"decision": "deny", "reason": refusal}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

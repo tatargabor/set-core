@@ -10,7 +10,7 @@
 ## ADDED Requirements
 
 ### Requirement: A command in agy passes the same guards as in Claude
-Before an `agy` session runs a shell command, the system SHALL check it with the checkout guard, the leak-scan guard, the heavy-run guard and, where the AI+ devkit is installed, its irreversible-command guard. It SHALL run the existing guards and SHALL NOT keep a second copy of their rules. A refusal SHALL reach the model with the guard's own reason.
+Before an `agy` session runs a shell command, the system SHALL check it with the checkout guard, the heavy-run guard, the leak-scan guard the project wired for Claude and, where the AI+ devkit is installed, its irreversible-command guard. It SHALL run the existing guards and SHALL NOT keep a second copy of their rules. A refusal SHALL reach the model with the guard's own reason.
 
 #### Scenario: A commit that would carry another session's work
 - **WHEN** an `agy` session runs `git commit` without paths while another session's files are staged
@@ -39,7 +39,7 @@ The hook SHALL pass the guard the `agy` conversation's id and SHALL run it after
 - **THEN** the commit is allowed
 
 ### Requirement: A guard that cannot run does not stop work silently
-When a guard is missing, crashes or exceeds its time, the command SHALL run, and the failure SHALL be logged and reported to the session once.
+When a guard is missing, crashes or exceeds its time, the command SHALL run, and the failure SHALL be logged and reported to the session once for each kind of failure. A guard whose configuration cannot be read counts as one that cannot run.
 
 #### Scenario: A guard crashes
 - **WHEN** one guard exits with an unexpected error

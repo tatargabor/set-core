@@ -27,7 +27,7 @@ def main() -> int:
         command = str((event.get("tool_input") or {}).get("command") or "")
         refusal = hr.gate(command)
     except Exception as exc:  # noqa: BLE001 — a broken gate must never stop work
-        logging.getLogger("set-hook-heavy-run").warning("heavy-run gate failed open (%s)", type(exc).__name__)
+        logging.getLogger("set-hook-heavy-run").warning("heavy-run gate failed open (%s): this command was not checked", type(exc).__name__)
         return 0
     if refusal:
         print(refusal, file=sys.stderr)

@@ -302,16 +302,24 @@ check_prerequisites() {
     success "Prerequisites OK"
 }
 
-# agy loads no Claude hooks: the disk-scan guard gets its own entry in agy's machine-wide hooks file.
-install_agy_disk_scan_hook() {
+# agy loads no Claude hooks: the disk-scan guard and the adapter for the other command guards get their own
+# entries in agy's machine-wide hooks file.
+install_agy_guard_hooks() {
     [[ -d "$HOME/.gemini/config" ]] || return 0
-    python3 - "$HOME/.gemini/config/hooks.json" "$INSTALL_DIR/set-hook-disk-scan" <<'PY' || warn "agy hooks.json not updated (unreadable JSON?)"
+    python3 - "$HOME/.gemini/config/hooks.json" "$INSTALL_DIR" <<'PY' || warn "agy hooks.json not updated (unreadable JSON?)"
 import json, os, sys
-path, hook = sys.argv[1], sys.argv[2]
+path, bindir = sys.argv[1], sys.argv[2]
 data = json.load(open(path)) if os.path.exists(path) else {}
-want = {"PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": hook, "timeout": 10}]}]}
-if data.get("set-core-disk-scan") != want:
-    data["set-core-disk-scan"] = want
+def entry(program, timeout):
+    return [{"matcher": "run_command", "hooks": [
+        {"type": "command", "command": os.path.join(bindir, program), "timeout": timeout}]}]
+want = {
+    "set-core-disk-scan": {"PreToolUse": entry("set-hook-disk-scan", 10)},
+    "set-core-command-guards": {"PreToolUse": entry("set-hook-agy-guards", 60),
+                                "PostToolUse": entry("set-hook-agy-guards", 60)},
+}
+if any(data.get(name) != block for name, block in want.items()):
+    data.update(want)
     with open(path + ".tmp", "w") as fh:
         json.dump(data, fh, indent=2)
     os.replace(path + ".tmp", path)
@@ -324,7 +332,7 @@ install_scripts() {
 
     mkdir -p "$INSTALL_DIR"
 
-    local scripts=(set-common.sh set-paths set-project set-new set-work set-add set-list set-merge set-close set-version set-status set-focus set-config set-control set-control-gui set-control-init set-control-sync set-control-chat set-loop set-usage set-skill-start set-hook-stop set-hook-skill set-hook-activity set-hook-waveboard set-hook-question-relay set-hook-wait-detect set-hook-notify-relay set-hook-permission-relay set-hook-continue-relay set-hook-relay-supersede set-wave-board set-kb set-hook-checkout-guard set-leakscan set-hook-leakscan set-deploy-hooks set-openspec set-audit set-orchestrate set-manual set-e2e-report set-orch-core set-web-install set-discord-setup set-run-logs set-agent-owner set-glm set-glm-read set-glm-review set-glm-night set-gemini set-agy set-agy-statusline set-hook-agy-session set-mcp-server set-verdict set-providers set-now set-fleet-idle-close set-fleet-ask set-fleet-owner-restart set-fleet-mandate set-auto-answer set-relay-backfill set-relay-webhook set-relay-discord set-relay-wire set-progress set-feed-watch set-doctor set-sync set-watchdog set-run-heavy set-hook-heavy-run set-recall set-hook-recall-correction set-hook-handback set-hook-rule-refresh set-hook-read-run set-hook-post-tool set-disk set-hook-disk-scan)
+    local scripts=(set-common.sh set-paths set-project set-new set-work set-add set-list set-merge set-close set-version set-status set-focus set-config set-control set-control-gui set-control-init set-control-sync set-control-chat set-loop set-usage set-skill-start set-hook-stop set-hook-skill set-hook-activity set-hook-waveboard set-hook-question-relay set-hook-wait-detect set-hook-notify-relay set-hook-permission-relay set-hook-continue-relay set-hook-relay-supersede set-wave-board set-kb set-hook-checkout-guard set-leakscan set-hook-leakscan set-deploy-hooks set-openspec set-audit set-orchestrate set-manual set-e2e-report set-orch-core set-web-install set-discord-setup set-run-logs set-agent-owner set-glm set-glm-read set-glm-review set-glm-night set-gemini set-agy set-agy-statusline set-hook-agy-session set-mcp-server set-verdict set-providers set-now set-fleet-idle-close set-fleet-ask set-fleet-owner-restart set-fleet-mandate set-auto-answer set-relay-backfill set-relay-webhook set-relay-discord set-relay-wire set-progress set-feed-watch set-doctor set-sync set-watchdog set-run-heavy set-hook-heavy-run set-recall set-hook-recall-correction set-hook-handback set-hook-rule-refresh set-hook-read-run set-hook-post-tool set-disk set-hook-disk-scan set-hook-agy-guards)
 
     # ── Retire the removed memory subsystem ────────────────────────────────
     # Stopping the SHIPPING of a script does not remove one already on the target's
@@ -1318,7 +1326,7 @@ main() {
     echo ""
 
     install_scripts
-    install_agy_disk_scan_hook
+    install_agy_guard_hooks
     install_doctor_declarations
     echo ""
 
