@@ -852,6 +852,14 @@ class TransportError(Exception):
     """The tree could not be synced or prepared on the host; the run never started there."""
 
 
+class PrepareError(TransportError):
+    """The project's prepare command failed on a host; must not silently fall back to local (B-422)."""
+
+    def __init__(self, message: str, *, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code if exit_code != 0 else 1
+
+
 def _ssh(host: Host, command: str) -> List[str]:
     return ["ssh", *SSH_OPTS, host.ssh, command]
 
@@ -1106,9 +1114,14 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
         code = run_grouped(host, tag, executor_command(host, rules, rdir, ".", rules.prepare, name=tag, image=image),
                            run=run, popen=popen, limit=PREPARE_LIMIT_S)
     except RunLimit:
-        raise TransportError(f"prepare on {host.name} passed {PREPARE_LIMIT_S} s and was stopped")
+        raise PrepareError(
+            f"prepare on {host.name} passed {PREPARE_LIMIT_S} s and was stopped",
+            exit_code=EXIT_TIMEOUT,
+        )
+    if code == 255:
+        raise TransportError(f"prepare on {host.name} lost connection (exit 255)")
     if code != 0:
-        raise TransportError(f"prepare on {host.name} failed (exit {code})")
+        raise PrepareError(f"prepare on {host.name} failed (exit {code})", exit_code=code)
     run(_ssh(host, f"mkdir -p {shlex.quote(os.path.dirname(mark))} && printf %s {shlex.quote(key)} > {shlex.quote(mark)}"),
         capture_output=True, text=True, timeout=30)
     return True
@@ -1594,6 +1607,8 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
     told = False
     blind_told = False
     skipped: List[str] = []
+    last_prepare_err: Optional[PrepareError] = None
+    last_prepare_host = ""
     waited = 0.0  # seconds spent WAITING for a busy host or a blind table, summed over the call; an offload's runtime is not wait
     wait_mark: Optional[float] = None
     while True:
@@ -1611,6 +1626,31 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
             # Accumulated across the call: a host that frees and then fails its offload neither restarts
             # the bound nor lets the offload's own runtime eat it (max_wait_s bounds time spent waiting).
             wait_mark = clock()
+        if last_prepare_err is not None and d.where != "host":
+            rules = project_rules(project, get, root) if root is not None else None
+            more_hosts = bool(
+                rules is not None
+                and any(h.name not in skipped and host_qualifies(h, rules) is None for h in hosts(get))
+            )
+            if d.where == "local" or not more_hosts:
+                if d.slot is not None:
+                    d.slot.release()
+                print(
+                    f"set-run-heavy: {last_prepare_err}; no other host could take {project}, "
+                    "not falling back to a local run",
+                    file=sys.stderr,
+                )
+                logger.warning(
+                    "heavy runs: %s prepare failed on %s (exit %d); refusing local fallback",
+                    project, last_prepare_host, last_prepare_err.exit_code,
+                )
+                record(
+                    {"at": clock(), "project": project, "where": last_prepare_host,
+                     "why": str(last_prepare_err), "wait_s": round(clock() - start, 1),
+                     "run_s": 0.0, "exit": last_prepare_err.exit_code},
+                    base,
+                )
+                return last_prepare_err.exit_code
         if d.where == "local":
             cpus = slot_cpus(d.slot.index, int(_num(get, "cpus_per_slot")), measure_machine().cpus)
             logger.info("heavy runs: %s runs locally in slot %d", project, d.slot.index)
@@ -1632,6 +1672,14 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
             try:
                 code = remote(d.host, project, root, rel, argv, project_rules(project, get, root),
                               limit=run_limit(get, project))
+            except PrepareError as exc:
+                last_prepare_err = exc
+                last_prepare_host = d.host.name
+                print(f"set-run-heavy: {exc}; trying the next host", file=sys.stderr)
+                logger.warning("heavy runs: prepare of %s on %s failed (exit %d)",
+                               project, d.host.name, exc.exit_code)
+                skipped.append(d.host.name)
+                continue
             except (TransportError, OSError, subprocess.TimeoutExpired) as exc:
                 # The next registered host gets its chance (a booked box → the VPS), then this machine.
                 print(f"set-run-heavy: offload to {d.host.name} failed: {exc or type(exc).__name__}; "

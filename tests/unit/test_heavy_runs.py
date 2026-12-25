@@ -2233,3 +2233,89 @@ def test_a_copy_a_run_is_using_is_not_swept(tmp_path, monkeypatch):
         assert copy.exists()
     hr.sweep_gone_copies(host, run=run, base=tmp_path)
     assert not copy.exists()
+
+
+def test_b422_failed_prepare_with_no_other_host_does_not_fall_back_to_local(tmp_path, capsys):
+    """B-422: when prepare fails on the only host (or all hosts), the run must exit with the
+    prepare's own exit code and message rather than running locally in an unprepared tree."""
+    _git_tree(tmp_path)
+    ran = []
+
+    def remote(host, *a, **k):
+        ran.append(host.name)
+        raise hr.PrepareError(f"prepare on {host.name} failed (exit 17)", exit_code=17)
+
+    code = hr.run_heavy(
+        ["npm", "test"], cwd=str(tmp_path), get=cfg(hosts=[HOST], **PREFER),
+        base=tmp_path, sleep=lambda _: None, clock=lambda: 100.0,
+        decide_fn=lambda **k: hr.decide(machine=roomy, probe=lambda h: 0.1, **k),
+        local=lambda *a, **k: ran.append("local") or 0, remote=remote,
+    )
+    err = capsys.readouterr().err
+    assert code == 17
+    assert ran == ["mini"]
+    assert "prepare on mini failed (exit 17)" in err
+    assert "not falling back" in err
+
+
+def test_b422_failed_prepare_tries_next_host_before_stopping(tmp_path):
+    """B-422: a failed prepare on one host still gives another registered host a chance."""
+    _git_tree(tmp_path)
+    other = {**HOST, "name": "other"}
+    ran = []
+
+    def remote(host, *a, **k):
+        ran.append(host.name)
+        if host.name == "mini":
+            raise hr.PrepareError("prepare on mini failed (exit 1)", exit_code=1)
+        return 0
+
+    code = hr.run_heavy(
+        ["npm", "test"], cwd=str(tmp_path), get=cfg(hosts=[HOST, other], **PREFER),
+        base=tmp_path, sleep=lambda _: None, clock=lambda: 100.0,
+        decide_fn=lambda **k: hr.decide(machine=roomy, probe=lambda h: 0.1, **k),
+        local=lambda *a, **k: ran.append("local") or 0, remote=remote,
+    )
+    assert code == 0
+    assert ran == ["mini", "other"]
+
+
+def test_b422_failed_prepare_on_busy_machine_exits_immediately_without_waiting(tmp_path, capsys):
+    """B-422: when prepare fails and no other qualifying host exists, a busy local machine
+    (both with and without `--no-wait`) exits immediately with the prepare's exit code rather
+    than waiting for a local slot it will refuse or returning EXIT_NO_WAIT."""
+    _git_tree(tmp_path)
+    for no_wait in (False, True):
+        sleeps = []
+
+        def remote(host, *a, **k):
+            raise hr.PrepareError(f"prepare on {host.name} failed (exit 23)", exit_code=23)
+
+        code = hr.run_heavy(
+            ["npm", "test"], cwd=str(tmp_path), no_wait=no_wait,
+            get=cfg(hosts=[HOST], offload=True, platforms=["darwin"]),
+            base=tmp_path, sleep=lambda s: sleeps.append(s), clock=lambda: 100.0,
+            decide_fn=lambda **k: hr.decide(machine=busy, probe=lambda h: 0.1, **k),
+            local=lambda *a, **k: 0, remote=remote,
+        )
+        assert code == 23
+        assert sleeps == []
+
+
+def test_b422_prepare_raises_prepare_error_on_command_failure_and_transport_on_255(tmp_path, monkeypatch):
+    """`prepare()` itself raises `PrepareError(exit_code=code)` for a failing prepare command,
+    and plain `TransportError` (not `PrepareError`) for SSH exit 255 (dropped connection)."""
+    _registered_as(monkeypatch, "proj")
+    host = hr.Host(name="mini", ssh="mini-ssh", root=str(tmp_path / "offload"), platform="linux")
+    rules = hr.ProjectRules(True, ["linux"], "", "npm ci", [])
+    ok_run = lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")
+
+    monkeypatch.setattr(hr, "run_grouped", lambda *a, **k: 13)
+    with pytest.raises(hr.PrepareError) as exc_info:
+        hr.prepare(host, "proj", str(tmp_path), rules, run=ok_run)
+    assert exc_info.value.exit_code == 13
+
+    monkeypatch.setattr(hr, "run_grouped", lambda *a, **k: 255)
+    with pytest.raises(hr.TransportError) as exc_255:
+        hr.prepare(host, "proj", str(tmp_path), rules, run=ok_run)
+    assert not isinstance(exc_255.value, hr.PrepareError)

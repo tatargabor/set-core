@@ -150,9 +150,10 @@ when it has one, else the project's `heavy_runs.image` — with the synced tree 
 working directory, as the caller's uid and with `HOME=/tmp`, the host's `/etc/passwd` and `/etc/group` mounted read-only (so that uid resolves to a name), under an init process and a name the runner can stop it by. It SHALL stream stdout and stderr and exit with the command's exit code. It SHALL NOT
 forward the caller's environment; a host entry's `env` (facts of that host, e.g. where its browser
 is) SHALL be set for every run there. The prepare SHALL be keyed by the lockfile hash, the
-prepare command AND the run image's tag, recorded beside the synced tree (inside it `rsync --delete` would remove it). A failure to sync, build, prepare or start — a host's `before` hook refusing included — SHALL be
+prepare command AND the run image's tag, recorded beside the synced tree (inside it `rsync --delete` would remove it). A failure to sync, build, or start — a host's `before` hook refusing or a dropped ssh connection (exit 255) included — SHALL be
 named on stderr, never reported as a pass, and the run SHALL be decided again without that host:
 the next registered host that qualifies and has room, else the local decision (a slot or waiting; a wait for a full host is bounded by `heavy_runs.max_wait_s`, then this machine when it has room).
+A failed `prepare` command SHALL try any remaining qualifying host; if no other qualifying host can take the run, it SHALL exit immediately with the prepare's own exit code and message instead of falling back to a local run in an unprepared tree (B-422).
 
 #### Scenario: uncommitted work is tested
 - **WHEN** the caller has an uncommitted edit and a new untracked test file
