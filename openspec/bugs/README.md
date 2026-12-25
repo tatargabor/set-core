@@ -68,6 +68,18 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-426 — auto-clear watchers cannot write their no-dedupe memory and repeat every pass
+Seen 2026-12-25 while looking for B-425: `journalctl` shows about 110 "No such file or directory" lines per 10
+minutes from `watch-auto-clear.sh` of several projects since 08:54 (their `/tmp/set-handoff-no-dedupe-<pid>` folder is
+gone while they run). Cause not measured. Fixed when the journal stays free of these lines for an hour with watchers up.
+
+### B-425 — /tmp/claude-<uid>/s, every session's scratchpad, is removed while sessions run
+Reported 2026-12-25 by itline-ai-plus, twice that day (00:43, about 15:37); only `s` goes. Measured from transcripts:
+used successfully at 15:37:24 CET, missing at 15:37:30. Not named by any `rm` in a Claude transcript of the window;
+no local heavy run overlapped. The remover is not known. A temporary user unit `set-scratch-watch`
+(`~/.local/state/set-core/scratch-watch/`) logs all processes when an entry of `s` goes. Fixed when the remover is
+named and stopped; remove the unit then.
+
 ### B-424 — two headless paths can still search the whole disk
 Reported 2026-12-25 (from the disk-scan guard work). `set-hook-disk-scan` covers `run_command` for `agy`, not its
 native `find_by_name`/`grep_search` tools (their argument names are not measured); the auto-answer decider fork runs
