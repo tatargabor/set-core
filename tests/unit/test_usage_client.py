@@ -294,3 +294,69 @@ def test_an_oauth_failure_is_unreachable_without_an_organization_call():
 
     assert usage.outcome == OUTCOME_UNREACHABLE
     assert transport.calls == ["https://api.anthropic.com/api/oauth/usage"]
+
+
+def test_b390_usage_curl_transports_never_pass_credentials_on_command_line(monkeypatch):
+    """B-390: every usage curl fallback must pass auth/cookie headers on stdin (`-H @-`)
+    with exact header shape and stripped CR/LF, never in argv."""
+    import importlib.machinery
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+    from set_orch.usage import astra as astra_mod
+    from set_orch.usage import chrome_scan as chrome_mod
+    from set_orch.usage import client as client_mod
+    from set_orch.usage import glm as glm_mod
+
+    secret = "tok-super-secret-b390"
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((list(cmd), kwargs.get("input")))
+        out = '[{"uuid":"org-1","name":"Org"}]' if "organizations" in cmd[-1] else '{"ok":true}'
+        if "-w" in cmd:
+            out += "\n200"
+        return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    set_usage_path = Path(__file__).resolve().parents[2] / "bin" / "set-usage"
+    loader = importlib.machinery.SourceFileLoader("set_usage_b390", str(set_usage_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    set_usage_mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(set_usage_mod)
+
+    monkeypatch.setattr(glm_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(astra_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(client_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(client_mod, "cffi_requests", None)
+    monkeypatch.setattr(chrome_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(set_usage_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(set_usage_mod.urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("force curl")))
+    monkeypatch.setitem(sys.modules, "curl_cffi", None)
+
+    assert glm_mod.GlmUsageClient()._default_transport("https://example.invalid/u", secret) == {"ok": True}
+    assert astra_mod.AstraUsageClient()._default_transport("https://example.invalid/u", secret, "acc-1") == {"ok": True}
+    assert client_mod.UsageClient()._default_transport("https://example.invalid/u", _account(kind=KIND_CC, credential=secret)) == {"ok": True}
+    assert client_mod.UsageClient()._default_transport("https://example.invalid/u", _account(kind=KIND_WEB, credential=secret)) == {"ok": True}
+    assert chrome_mod._validate_session(secret)[0] == "valid"
+    assert set_usage_mod.api_get("https://example.invalid/u", secret) == {"ok": True}
+
+    expected_stdins = [
+        f"Authorization: {secret}\n",
+        f"Authorization: Bearer {secret}\nchatgpt-account-id: acc-1\n",
+        f"Authorization: Bearer {secret}\n",
+        f"Cookie: sessionKey={secret}\n",
+        f"Cookie: sessionKey={secret}\n",
+        f"Cookie: sessionKey={secret}\n",
+    ]
+    assert len(calls) == len(expected_stdins)
+    for (argv, stdin_text), expected in zip(calls, expected_stdins):
+        assert not any(secret in str(tok) or "acc-1" in str(tok) for tok in argv), f"leaked in argv: {argv}"
+        assert "-H" in argv and "@-" in argv, f"expected -H @- in {argv}"
+        assert stdin_text == expected
+
+    # Newline injection is stripped so a malformed token cannot forge a second header.
+    calls.clear()
+    injected = "tok\r\nX-Evil: 1"
+    assert glm_mod.GlmUsageClient()._default_transport("https://example.invalid/u", injected) == {"ok": True}
+    assert calls[0][1] == "Authorization: tokX-Evil: 1\n"

@@ -77,10 +77,11 @@ def load_session_key():
 
 def api_get(url, session_key):
     """Make API GET request with session key."""
+    safe_key = str(session_key).replace("\r", "").replace("\n", "")
     headers = {
         "User-Agent": "Mozilla/5.0 set-core/1.0",
         "Accept": "application/json",
-        "Cookie": f"sessionKey={session_key}",
+        "Cookie": f"sessionKey={safe_key}",
     }
     try:
         req = urllib.request.Request(url, headers=headers)
@@ -90,19 +91,20 @@ def api_get(url, session_key):
     except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, OSError):
         pass
 
-    # Fallback: curl
+    # Fallback: curl (cookie on stdin via `-H @-`, never in argv — B-390)
     try:
         result = subprocess.run(
             ["curl", "-s",
-             "-H", f"Cookie: sessionKey={session_key}",
+             "-H", "@-",
              "-H", "Accept: application/json",
              "-H", "User-Agent: set-core/1.0",
              "--max-time", "15", url],
+            input=f"Cookie: sessionKey={safe_key}\n",
             capture_output=True, text=True, timeout=20
         )
         if result.returncode == 0 and result.stdout.strip():
             return json.loads(result.stdout)
-    except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError):
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError, OSError):
         pass
     return None
 

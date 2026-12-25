@@ -178,16 +178,21 @@ class GlmUsageClient:
     def _default_transport(self, url: str, token: str) -> Optional[Any]:
         """curl → urllib. No TLS impersonation: this is a plain JSON API, and
         the live probe answered through urllib untouched."""
+        safe_token = token.replace("\r", "").replace("\n", "")
         cmd = [
             "curl", "-s",
-            "-H", f"Authorization: {token}",
+            "-H", "@-",
             "-H", "Accept: application/json",
             "-H", f"User-Agent: {_USER_AGENT}",
             "--max-time", str(_TIMEOUT),
             url,
         ]
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=_TIMEOUT + 5)
+            result = subprocess.run(
+                cmd,
+                input=f"Authorization: {safe_token}\n",
+                capture_output=True, text=True, timeout=_TIMEOUT + 5,
+            )
             if result.returncode == 0 and result.stdout.strip():
                 return json.loads(result.stdout)
         except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError, OSError) as exc:
@@ -197,7 +202,7 @@ class GlmUsageClient:
             req = urllib.request.Request(
                 url,
                 headers={
-                    "Authorization": token,
+                    "Authorization": safe_token,
                     "Accept": "application/json",
                     "User-Agent": _USER_AGENT,
                 },

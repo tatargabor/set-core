@@ -225,14 +225,16 @@ def _validate_session(session_key: str) -> tuple[str, str | None]:
     except ImportError:
         pass
     except Exception as e:
-        logger.debug("curl_cffi network error: %s", e)
+        logger.debug("curl_cffi network error: %s", type(e).__name__)
 
     # Fallback: try curl subprocess with HTTP status code extraction
     try:
+        safe_key = session_key.replace("\r", "").replace("\n", "")
         result = subprocess.run(
             ["curl", "-s", "-m", "10", "-w", "\n%{http_code}",
-             "-b", f"sessionKey={session_key}",
+             "-H", "@-",
              "https://claude.ai/api/organizations"],
+            input=f"Cookie: sessionKey={safe_key}\n",
             capture_output=True, text=True, timeout=15,
         )
         lines = result.stdout.rsplit("\n", 1)
@@ -251,7 +253,7 @@ def _validate_session(session_key: str) -> tuple[str, str | None]:
                 return ("expired", None)
             return _parse_org_response(orgs)
     except Exception as e:
-        logger.debug("curl subprocess error: %s", e)
+        logger.debug("curl subprocess error: %s", type(e).__name__)
 
     return ("error", None)
 

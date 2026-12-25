@@ -156,17 +156,22 @@ class AstraUsageClient:
 
     def _default_transport(self, url: str, token: str, account_id: str) -> Optional[Any]:
         """curl → urllib, the same order and the same fall-through as GLM's."""
+        safe_token = token.replace("\r", "").replace("\n", "")
+        safe_account_id = account_id.replace("\r", "").replace("\n", "")
         cmd = [
             "curl", "-s",
-            "-H", f"Authorization: Bearer {token}",
-            "-H", f"chatgpt-account-id: {account_id}",
+            "-H", "@-",
             "-H", "Accept: application/json",
             "-H", f"User-Agent: {_USER_AGENT}",
             "--max-time", str(_TIMEOUT),
             url,
         ]
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=_TIMEOUT + 5)
+            result = subprocess.run(
+                cmd,
+                input=f"Authorization: Bearer {safe_token}\nchatgpt-account-id: {safe_account_id}\n",
+                capture_output=True, text=True, timeout=_TIMEOUT + 5,
+            )
             if result.returncode == 0 and result.stdout.strip():
                 return json.loads(result.stdout)
         except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError, OSError) as exc:
@@ -174,8 +179,8 @@ class AstraUsageClient:
 
         try:
             req = urllib.request.Request(url, headers={
-                "Authorization": f"Bearer {token}",
-                "chatgpt-account-id": account_id,
+                "Authorization": f"Bearer {safe_token}",
+                "chatgpt-account-id": safe_account_id,
                 "Accept": "application/json",
                 "User-Agent": _USER_AGENT,
             })

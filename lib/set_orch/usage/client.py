@@ -165,13 +165,14 @@ class UsageClient:
         past the Cloudflare front; the other two are there so a machine without
         it degrades to unreachable rather than to a crash.
         """
+        safe_cred = account.credential.replace("\r", "").replace("\n", "")
         headers = {"Accept": "application/json", "User-Agent": _USER_AGENT}
         if account.is_oauth:
-            headers["Authorization"] = f"Bearer {account.credential}"
+            headers["Authorization"] = f"Bearer {safe_cred}"
             headers["anthropic-beta"] = _OAUTH_BETA
             cookies = None
         else:
-            cookies = {"sessionKey": account.credential}
+            cookies = {"sessionKey": safe_cred}
 
         if cffi_requests is not None:
             try:
@@ -191,15 +192,19 @@ class UsageClient:
             self._cffi_warned = True
             logger.warning("curl_cffi not installed — the usage API may be unreachable")
 
-        cmd = ["curl", "-s", "-H", "Accept: application/json", "-H", f"User-Agent: {_USER_AGENT}"]
+        cmd = ["curl", "-s", "-H", "@-", "-H", "Accept: application/json", "-H", f"User-Agent: {_USER_AGENT}"]
         if account.is_oauth:
-            cmd += ["-H", f"Authorization: Bearer {account.credential}",
-                    "-H", f"anthropic-beta: {_OAUTH_BETA}"]
+            cmd += ["-H", f"anthropic-beta: {_OAUTH_BETA}"]
+            auth_header = f"Authorization: Bearer {safe_cred}\n"
         else:
-            cmd += ["-H", f"Cookie: sessionKey={account.credential}"]
+            auth_header = f"Cookie: sessionKey={safe_cred}\n"
         cmd += ["--max-time", str(_TIMEOUT), url]
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=_TIMEOUT + 5)
+            result = subprocess.run(
+                cmd,
+                input=auth_header,
+                capture_output=True, text=True, timeout=_TIMEOUT + 5,
+            )
             if result.returncode == 0 and result.stdout.strip():
                 return json.loads(result.stdout)
         except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError, OSError) as exc:
@@ -208,7 +213,7 @@ class UsageClient:
         try:
             req = urllib.request.Request(url, headers=headers)
             if cookies:
-                req.add_header("Cookie", f"sessionKey={account.credential}")
+                req.add_header("Cookie", f"sessionKey={safe_cred}")
             with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
                 if resp.status == 200:
                     return json.loads(resp.read().decode())
