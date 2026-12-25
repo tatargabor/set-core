@@ -1,0 +1,47 @@
+# The shipped routes: which kind of work runs on which model, at which effort. The same for everybody.
+#
+# Do not edit this for one machine or one project. Change it there:
+#   this machine              ~/.config/set-core/routing.yaml           set-route set <kind> <candidates>
+#   one project, all its devs <project>/.claude/routing.yaml (commit)   set-route set <kind> <candidates> --in-project
+#   one project, this machine `projects:` in the machine file           set-route set <kind> <candidates> --project <name>
+#
+# A candidate is provider/model@effort. The first one this machine has, and the limits allow, is used.
+kinds:
+  coordinate:
+    for: steers a project - a desk, a lead, a session that hands out work and answers the bus
+    use: [agy/gemini-4-neon@high, anthropic/sonnet@medium]
+    duties:
+      - Decide what is next, split it into bounded pieces, and give each piece the kind of work it is.
+      - Hand a piece to an agent of that kind; do small steps yourself, and never the hard ones.
+      - Check what comes back by its trace - a commit, a test result, a file - not by its report.
+      - Never give a verdict yourself. Ask for one with `set-verdict`.
+  read:
+    for: reading in bulk - many files, a log, test output, a large diff - for a short digest
+    use: [agy/gemini-4-neon@high, anthropic/sonnet@low]
+  bulk:
+    for: mechanical work a command or a reviewer checks - gathering, scans, first drafts, test vectors
+    use: [agy/gemini-4-neon@high, anthropic/sonnet@low]
+  fix:
+    for: a bounded fix or feature whose test defines "done"; its diff gets a `review` before the commit
+    use: [agy/gemini-4-neon@high, anthropic/sonnet@medium]
+  hard:
+    for: a cross-cutting or difficult change, a plan, a design, a migration, permissions, a security fix
+    use: [anthropic/opus@high]
+  review:
+    for: reading a diff for defects before it is committed
+    use: [anthropic/sonnet@high]
+  verdict:
+    for: an answer others act on without checking - pass or fail, approved, ready to archive
+    use: [anthropic/sonnet@high]
+  subagent:
+    for: a helper inside a session when nothing more specific was said - search, a survey, one bounded step
+    use: [anthropic/sonnet@medium]
+
+# Which models a kind may run on at all. Any file may narrow one. Only the machine file may widen one, with a reason.
+limits:
+  review:
+    only: [anthropic/*]
+  verdict:
+    only: [anthropic/*]
+  customer-data:
+    only: [anthropic/*]

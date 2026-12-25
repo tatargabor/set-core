@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""set-route — which kind of work runs on which model, at which effort.
+
+    set-route show [--json]                 every kind on this machine, for this project
+    set-route resolve <kind> [--json]       one answer: provider/model@effort
+    set-route explain <kind>                every layer that names it, the winner, what was skipped and why
+    set-route set <kind> <candidate>...     write it: for this machine, or
+              --project <name>              ... for one project on this machine, or
+              --in-project                  ... into the project's own committed .claude/routing.yaml
+    set-route check                         older settings that still decide a route; exit 1 when a route is broken
+
+A candidate is provider/model@effort, e.g. agy/gemini-4-neon@high or anthropic/sonnet@medium. Give several: the first
+one a machine has, and the limits allow, is used. `--customer-data` on show and resolve applies that limit too.
+Kinds, purposes and limits: lib/set_orch/routing/baseline.yaml. Exit codes: 0 answered, 1 no route or a broken file.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+from set_orch import local_config, routing  # noqa: E402
+from set_orch.providers.errors import ProviderError  # noqa: E402
+from set_orch.routing import store  # noqa: E402
+from set_orch.routing.resolver import provider_settings  # noqa: E402
+
+
+def _root(start: str) -> Path:
+    out = subprocess.run(["git", "-C", start, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(out.stdout.strip() if out.returncode == 0 else start)
+
+
+def _place(args) -> tuple:
+    """(project name, its folder). A name given by hand has no folder here, unless it is this project's own."""
+    root, own = _root(os.getcwd()), local_config.default_project()
+    name = getattr(args, "project", None)
+    return (own, root) if name in (None, own) else (name, _registered(name))
+
+
+def _registered(name: str):
+    raw = store.read_file(local_config.config_dir() / "projects.json") or {}  # JSON is YAML
+    entry = (raw.get("projects") or {}).get(name)
+    if not isinstance(entry, dict) or not entry.get("path"):
+        raise routing.RoutingError(f"{name} is not a registered project (set-project list)")
+    return Path(entry["path"])
+
+
+def show(args) -> int:
+    project, root = _place(args)
+    found = routing.routes(project, root, customer_data=args.customer_data)
+    if args.json:
+        print(json.dumps({"project": project, "kinds": {
+            k: r.as_dict() if isinstance(r, routing.Route) else {"kind": k, "error": str(r)}
+            for k, r in found.items()}}, ensure_ascii=False, indent=2))
+    else:
+        for kind, r in found.items():
+            if not isinstance(r, routing.Route):
+                print(f"{kind:<11} NO ROUTE: {r}")
+                continue
+            print(f"{kind:<11} {r.chosen.text:<30} {r.layer:<22} {r.purpose}")
+            for s in r.skipped:
+                print(f"{'':<11} skipped {s.candidate}: {s.reason}")
+            for limit in r.limits:
+                if limit["reason"]:
+                    print(f"{'':<11} limit {limit['limit']} WIDENED to {', '.join(limit['only'])} in {limit['source']}: "
+                          f"{limit['reason']}")
+    return 0 if all(isinstance(r, routing.Route) for r in found.values()) else 1
+
+
+def resolve(args) -> int:
+    project, root = _place(args)
+    route = routing.resolve(args.kind, project, root, customer_data=args.customer_data)
+    if args.json:
+        print(json.dumps(route.as_dict(), ensure_ascii=False))
+        return 0
+    print(route.chosen.text)
+    print(f"from: {route.layer} ({route.source})", file=sys.stderr)
+    for s in route.skipped:
+        print(f"skipped {s.candidate}: {s.reason}", file=sys.stderr)
+    return 0
+
+
+def explain(args) -> int:
+    project, root = _place(args)
+    layers = store.layers(project, root, provider_settings())
+    if args.kind not in layers[-1].kinds:
+        raise routing.RoutingError(f"unknown kind {args.kind!r}; known: {', '.join(layers[-1].kinds)}")
+    print(f"{args.kind}: {layers[-1].kinds[args.kind].purpose}\nlayers, strongest first:")
+    won = False
+    for layer in layers:
+        entry = layer.kinds.get(args.kind)
+        use = entry.use if entry else None
+        print(f"  {'->' if use and not won else '  '} {layer.name:<22} {', '.join(use) if use else '-'}   ({layer.source})")
+        won = won or bool(use)
+    route = routing.resolve(args.kind, project, root)
+    for limit in route.limits:
+        print(f"limit {limit['limit']}: only {', '.join(limit['only'])} ({limit['source']})"
+              + (f", widened because: {limit['reason']}" if limit["reason"] else ""))
+    for s in route.skipped:
+        print(f"skipped {s.candidate}: {s.reason}")
+    for duty in route.duties:
+        print(f"duty: {duty}")
+    print(f"uses: {route.chosen.text}")
+    return 0
+
+
+def set_(args) -> int:
+    if args.in_project and args.project:
+        raise routing.RoutingError("--in-project and --project name two different places; give one")
+    project, root = _place(args)
+    path = store.project_file(root) if args.in_project else store.machine_file()
+    before = path.read_bytes() if path.exists() else None
+    store.write_use(path, args.kind, args.candidates, None if args.in_project else args.project)
+    try:
+        route = routing.resolve(args.kind, project, root)
+    except (routing.RoutingError, ProviderError):
+        if before is None:
+            path.unlink()
+        else:
+            path.write_bytes(before)
+        print("nothing was changed:", file=sys.stderr)
+        raise
+    print(f"{path}: {args.kind} = {', '.join(args.candidates)}")
+    print(f"here it now resolves to {route.chosen.text} (from: {route.layer})")
+    for s in route.skipped:
+        print(f"skipped {s.candidate}: {s.reason}")
+    if route.source.split(": projects.")[0] != str(path):
+        print(f"note: {route.source} is stronger for {project} and still decides")
+    return 0
+
+
+def check(args) -> int:
+    code = show(argparse.Namespace(project=args.project, json=False, customer_data=False))
+    for source, remedy in routing.legacy_notes(provider_settings()):
+        print(f"older setting still decides: {source}\n  replace it: {remedy}")
+    return code
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="set-route", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="verb", required=True)
+    for name, run in (("show", show), ("resolve", resolve), ("explain", explain), ("set", set_), ("check", check)):
+        p = sub.add_parser(name)
+        p.set_defaults(run=run)
+        if name in ("resolve", "explain", "set"):
+            p.add_argument("kind")
+        if name == "set":
+            p.add_argument("candidates", nargs="+")
+            p.add_argument("--in-project", action="store_true")
+        if name in ("show", "resolve"):
+            p.add_argument("--json", action="store_true")
+            p.add_argument("--customer-data", action="store_true")
+        p.add_argument("--project", metavar="NAME")
+    args = parser.parse_args(argv)
+    try:
+        return args.run(args)
+    except (routing.RoutingError, ProviderError) as exc:
+        print(f"set-route: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

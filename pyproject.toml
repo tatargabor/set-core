@@ -89,6 +89,9 @@ set_workcycle = "lib/set_workcycle"
 include = ["set_tools*", "set_orch*", "set_workcycle*", "gui*"]
 where = [".", "lib"]
 
+[tool.setuptools.package-data]
+"set_orch.routing" = ["*.yaml"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
