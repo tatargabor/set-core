@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-430 — a request that starts a Neon desk is never delivered: the desk has no bus seat in time
+- **state:** open
+- **reported:** 2026-12-25 by this session, handing a project over to a new desk.
+- **measured:** `set-fleet-ask <project> …` started the desk on `agy` and then said `not sent — desk-not-ready: the desk did not obtain a bus seat within 60 seconds`. The desk ran and was working; `/api/fleet/agents` still gave its row `seat: null` about four minutes later. Of five other Neon coordinators, three had a seat at that moment and two (one 50 minutes old) had none. Why some never get one was not looked for. B-393 is the same refusal for a cleared desk.
+- **fail direction:** loud for the caller, but the started desk works without the request it was started for; and an unattended caller (a timer) loses the request. Coordinators default to Neon now, so this is the ordinary case.
+- **fixed when:** a request to a project with no desk reaches the new Neon desk, by its seat or by its terminal.
+
 ### B-429 — a resumed `agy` session has no known status until its first turn
 - **state:** open
 - **reported:** 2026-12-25 by this session, after an agent-owner restart.
