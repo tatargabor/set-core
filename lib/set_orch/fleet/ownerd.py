@@ -745,6 +745,8 @@ class OwnerDaemon:
         )
         self._attach_drain(agent)
         payload = _agent_payload(agent)
+        # A new agent under this name: what an earlier agent RENAMED to it ran on is not its record.
+        await asyncio.to_thread(self._forget_renamed, agent.unit)
         if plan is not None:
             # THE single point. Recorded after the start succeeded and before the
             # answer is returned: recording earlier would leave an entry for an
@@ -786,7 +788,25 @@ class OwnerDaemon:
         # recorded agent into an unrecorded one for no reason.
         if result.get("found"):
             await asyncio.to_thread(provider_record.forget, unit)
+            await asyncio.to_thread(self._forget_renamed, scopes.unit_name(label))
         return result
+
+    @staticmethod
+    def _copy_record(entry: Dict[str, Any], key: str) -> None:
+        """Write one agent's record under another key. A failure is logged, never raised: the agent runs."""
+        try:
+            provider_record.record(key, provider=entry["provider"], model=entry.get("model"),
+                                   provenance=entry.get("provenance"), project=entry.get("project"),
+                                   kind=entry.get("kind"), effort=entry.get("effort"))
+        except OSError as exc:
+            logger.warning("fleet providers: could not record %s: %s", key, exc)
+
+    @staticmethod
+    def _forget_renamed(unit: str) -> None:
+        try:
+            provider_record.forget(provider_record.renamed_key(unit))
+        except OSError as exc:
+            logger.warning("fleet providers: could not forget the renamed entry of %s: %s", unit, exc)
 
     async def _do_rename(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Rename a held agent. Nothing is stopped, started or resumed.
@@ -799,6 +819,16 @@ class OwnerDaemon:
         agent = self.owner.rename(label, new_label)
         if agent.label != label:
             self._rekey(label, agent.label)
+            # A restore looks the record up by the CURRENT label, and the unit keeps the old one. Without this
+            # a renamed agent comes back unrecorded, on the CLI's default: an `agy` one is then resumed
+            # by `claude`, which does not know the conversation and exits (B-428).
+            target = scopes.unit_name(agent.label)
+            recorded = provider_record.get(agent.unit)
+            self._forget_renamed(scopes.unit_name(label))
+            if target == agent.unit or not (recorded and recorded.get("provider")):
+                self._forget_renamed(target)
+            else:
+                self._copy_record(recorded, provider_record.renamed_key(target))
         return _agent_payload(
             agent,
             tail_len=len(self._tails.get(agent.label, b"")),
@@ -826,7 +856,9 @@ class OwnerDaemon:
         # to the ambient default — the exact defect 6.7 fixed, reappearing
         # through the one path that legitimately changes the name.
         record_unit = params.get("provider_unit") or unit
-        recorded = await asyncio.to_thread(provider_record.get, record_unit)
+        # An agent renamed to this name comes first: the unit of the same name can be another agent's.
+        renamed = await asyncio.to_thread(provider_record.get, provider_record.renamed_key(record_unit))
+        recorded = renamed or await asyncio.to_thread(provider_record.get, record_unit)
         if recorded and recorded.get("provider"):
             plan = await asyncio.to_thread(
                 providers.resolve,
@@ -901,15 +933,12 @@ class OwnerDaemon:
             payload["harness"] = plan.harness
             payload["provenance"] = dict(plan.provenance)
             payload["kind"], payload["effort"] = recorded.get("kind"), recorded.get("effort")
-            if agent.unit != record_unit:
+            if renamed or agent.unit != record_unit:
                 # Restored under another name: without a record of its own the NEXT resume would find none and
                 # come back on the CLI's default.
-                try:
-                    provider_record.record(agent.unit, provider=recorded["provider"], model=recorded.get("model"),
-                                           provenance=recorded.get("provenance"), project=recorded.get("project"),
-                                           kind=recorded.get("kind"), effort=recorded.get("effort"))
-                except OSError as exc:
-                    logger.warning("fleet providers: could not record %s: %s", agent.unit, exc)
+                await asyncio.to_thread(self._copy_record, recorded, agent.unit)
+            if renamed and agent.unit == record_unit:
+                await asyncio.to_thread(self._forget_renamed, record_unit)
         return payload
 
     async def _do_write(self, params: Dict[str, Any]) -> Dict[str, Any]:

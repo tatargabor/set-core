@@ -765,3 +765,80 @@ def test_this_owner_declares_every_parameter_a_caller_may_send(monkeypatch, tmp_
     assert 'params.get("requested_by")' in src
     assert 'params.get("effort")' in src and 'params.get("kind")' in src
     assert 'params.get("mandate_id")' in src
+
+
+# --------------------------------------------------------------------------- #
+# B-428: a renamed agent is restored by its new name, on its own provider
+# --------------------------------------------------------------------------- #
+
+
+class _Renaming:
+    def __init__(self, *agents):
+        self.agents = list(agents)
+
+    def owned(self):
+        return self.agents
+
+    def rename(self, label, new_label):
+        agent = next(a for a in self.agents if a.label == label)
+        agent.label = new_label
+        return agent
+
+
+def _held(name, label=None):
+    return owner_mod.OwnedAgent(label=label or name, unit=f"set-agent-{name}.scope", pid=1, cwd="/tmp",
+                                master_fd=-1)
+
+
+def _recovering(monkeypatch, tmp_path, *agents):
+    monkeypatch.setattr(provider_record, "default_record_path", lambda: str(tmp_path / "fleet-providers.json"))
+    asked = []
+    monkeypatch.setattr(ownerd_mod.providers, "resolve", lambda **kw: (asked.append(kw["provider"]), _plan())[1])
+    monkeypatch.setattr(ownerd_mod, "recover", lambda owner, **kw: owner_mod.OwnedAgent(
+        label=kw["label"], unit=kw["unit"], pid=2, cwd="/tmp", master_fd=-1))
+    return ownerd_mod.OwnerDaemon(str(tmp_path / "o.sock"), owner=_Renaming(*agents)), asked
+
+
+def _recover(daemon, name):
+    return _run(daemon._do_recover({"unit": f"set-agent-{name}.scope", "session_id": "s", "cwd": "/tmp",
+                                    "label": name}))
+
+
+def test_a_renamed_agent_is_recovered_on_its_own_provider_twice(monkeypatch, tmp_path):
+    daemon, asked = _recovering(monkeypatch, tmp_path, _held("old"))
+    provider_record.record("set-agent-old.scope", provider="agy", model="m", project="p", kind="fix")
+    _run(daemon._do_rename({"label": "old", "new_label": "new"}))
+    _recover(daemon, "new")
+    _recover(daemon, "new")
+    assert asked == ["agy", "agy"]
+    entry = provider_record.get("set-agent-new.scope")
+    assert (entry["provider"], entry["project"], entry["kind"]) == ("agy", "p", "fix")
+
+
+def test_a_rename_onto_a_name_whose_unit_lives_on_keeps_both_records(monkeypatch, tmp_path):
+    """`b` was renamed to `c` and still runs in the unit of `b`; then `a` takes the name `b`."""
+    daemon, asked = _recovering(monkeypatch, tmp_path, _held("a"), _held("b"))
+    provider_record.record("set-agent-a.scope", provider="agy", model="m")
+    provider_record.record("set-agent-b.scope", provider="glm", model="m")
+    _run(daemon._do_rename({"label": "b", "new_label": "c"}))
+    _run(daemon._do_rename({"label": "a", "new_label": "b"}))
+    assert provider_record.get("set-agent-b.scope")["provider"] == "glm"
+    _recover(daemon, "c")
+    _recover(daemon, "b")
+    assert asked == ["glm", "agy"]
+
+
+def test_a_rename_of_an_unrecorded_agent_does_not_borrow_an_older_entry(monkeypatch, tmp_path):
+    daemon, _ = _recovering(monkeypatch, tmp_path, _held("old"))
+    provider_record.record(provider_record.renamed_key("set-agent-new.scope"), provider="glm", model="m")
+    _run(daemon._do_rename({"label": "old", "new_label": "new"}))
+    assert provider_record.get(provider_record.renamed_key("set-agent-new.scope")) is None
+
+
+def test_a_new_start_under_the_name_drops_the_renamed_entry(monkeypatch, tmp_path):
+    monkeypatch.setattr(provider_record, "default_record_path", lambda: str(tmp_path / "fleet-providers.json"))
+    provider_record.record(provider_record.renamed_key("set-agent-a5.scope"), provider="agy", model="m")
+    daemon, _ = _daemon(monkeypatch, tmp_path, plan=_plan())
+    _run(daemon._do_start({"label": "a5", "cwd": "/tmp", "provider": "glm"}))
+    assert provider_record.get(provider_record.renamed_key("set-agent-a5.scope")) is None
+    assert provider_record.get("set-agent-a5.scope")["provider"] == "glm"

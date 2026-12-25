@@ -28,6 +28,10 @@ also the half that is safe.
 Keyed on the **unit**, not the label: a label can be renamed while the agent
 keeps running, and the unit is what `recover()` addresses and what survives in
 systemd across this service's restart.
+
+A restore, however, only knows the CURRENT label. So a rename also writes the
+entry under `renamed_key()` of the unit that label would have: a key of its own,
+because the unit of that name can belong to another, still running agent (B-428).
 """
 
 from __future__ import annotations
@@ -147,6 +151,11 @@ def get(unit: str, *, path: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """
     entry = _load(path or default_record_path())["agents"].get(str(unit))
     return dict(entry) if entry else None
+
+
+def renamed_key(unit: str) -> str:
+    """Where the entry of an agent RENAMED to this unit's label is kept (B-428)."""
+    return f"renamed:{unit}"
 
 
 def forget(unit: str, *, path: Optional[str] = None) -> bool:
