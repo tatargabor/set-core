@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-421 — nothing keeps a prepare from rebuilding node_modules under another run's tests
+- **state:** open. Two narrower holes on the same path are closed in this entry's commit: a prepare that dies halfway no longer leaves a mark (`test_a_prepare_that_dies_halfway_leaves_no_mark_that_skips_the_next_one`), and a sync no longer deletes an install directory made after its listing (`test_a_sync_keeps_an_install_directory_made_after_its_listing`).
+- **reported:** 2026-12-25 by a consumer project's session, over the bus: 88 test files of one shard failed with `ERR_MODULE_NOT_FOUND` although the packages stood in the copy.
+- **measured:** the failing shard ran on the native Linux host from 01:59:39 to 02:00:27 (ledger, and `/home/…` paths in its log, not the container's `/w`), not in the container that was looked at. That copy's `node_modules` was rewritten and its mark written at 02:01:58, so an install ran in the same copy within two minutes. What broke the tree at 01:59 is NOT measured: npm's logs there had rotated, and the ledger does not name the tree a run came from. In the code, `_run_on_synced` takes no per-copy lock, so one run's `npm ci` can empty `node_modules` while another run of the same tree is testing.
+- **fail direction:** misleading: a red suite for no reason of the project's.
+- **fixed when:** a prepare waits until no run uses the copy and a run waits out a prepare, held by a test; and the ledger names the tree.
+
 ### B-420 — what a heavy run leaves running on a host stays there after the run
 - **state:** open.
 - **reported:** 2026-12-24 by a consumer project's session, over the bus, as 1787 leftover login sessions on the Linux host.

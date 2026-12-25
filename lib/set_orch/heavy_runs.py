@@ -995,6 +995,9 @@ def sync(host: Host, project: str, root: str, run=subprocess.run) -> None:
         # moment of a concurrent local git command, never state. A worktree's `.git` pointer is
         # left out: its directory is built below.
         _rsync(host, ["rsync", "-a", "--delete", "--exclude=/.git/**.lock", f"--exclude-from={excludes}",
+                      # `ignored` is one moment's listing: a prepare of another run in this copy can
+                      # make an install directory after it. Protected from deletion whenever it appears.
+                      *[f"--filter=P {name}/***" for name in sorted(INSTALL_DIRS)],
                       *(["--exclude=/.git"] if worktree else []),
                       *ssh_e, root.rstrip("/") + "/", f"{host.ssh}:{rdir}/"], run)
     finally:
@@ -1092,6 +1095,11 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
     if seen.returncode == 0 and seen.stdout.strip() == key:
         return False
     print(f"set-run-heavy: preparing {project} on {host.name} (lockfiles changed)", file=sys.stderr)
+    # The mark goes BEFORE the install: `npm ci` empties node_modules first, so a prepare that dies
+    # halfway must not leave a mark that lets a later run with the old key use that tree.
+    dropped = run(_ssh(host, f"rm -f {shlex.quote(mark)}"), capture_output=True, text=True, timeout=30)
+    if dropped.returncode != 0:
+        raise TransportError(f"could not clear the prepare mark on {host.name} (exit {dropped.returncode})")
     tag = run_tag(project) + "-prepare"
     try:
         code = run_grouped(host, tag, executor_command(host, rules, rdir, ".", rules.prepare, name=tag, image=image),

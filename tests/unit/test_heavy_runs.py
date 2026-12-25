@@ -891,6 +891,23 @@ def test_each_synced_copy_of_a_project_is_prepared_on_its_own(tmp_path, monkeypa
     assert len(ran) == 2
 
 
+def test_a_prepare_that_dies_halfway_leaves_no_mark_that_skips_the_next_one(tmp_path, monkeypatch):
+    """`npm ci` empties node_modules first; the old mark let a run with the old lockfile use the rest."""
+    _registered_as(monkeypatch, "proj")
+    host, popen, run = _fake_host(tmp_path)
+    codes = iter([0, 1, 0])
+    monkeypatch.setattr(hr, "run_grouped", lambda *a, **k: next(codes))
+
+    def prep(command):
+        rules = hr.ProjectRules(True, ["linux"], "", command, [])
+        return hr.prepare(host, "proj", str(tmp_path), rules, run=run, popen=popen)
+
+    assert prep("old") is True
+    with pytest.raises(hr.TransportError):
+        prep("new")
+    assert prep("old") is True
+
+
 # --------------------------------------------------------------------------- prefer remote (change heavy-run-prefer-remote)
 
 def test_a_machine_that_prefers_remote_sends_an_idle_run_to_a_free_host(tmp_path):
@@ -1911,6 +1928,32 @@ def test_a_sync_keeps_what_only_the_host_installed_and_still_deletes_what_the_tr
     hr.sync(host, "p", str(src), run=run)
     assert (rdir / ".venv" / "x").is_file() and (rdir / "sub" / "node_modules" / "x").is_file()
     assert not (rdir / "dropped.txt").exists() and not (rdir / "dist").exists()
+
+
+def test_a_sync_keeps_an_install_directory_made_after_its_listing(tmp_path):
+    """Another run's prepare can make node_modules between the ignored listing and the rsync."""
+    src, rdir = tmp_path / "src", tmp_path / "host" / "copy"
+    src.mkdir()
+    (src / "kept.txt").write_text("k")
+    _git("init", "-q", cwd=src)
+    _git("add", "-A", cwd=src)
+    _git("commit", "-qm", "x", cwd=src)
+    host = hr.Host(name="h", ssh="h", root="host")
+    rdir = tmp_path / hr.remote_dir(host, "p", str(src))
+
+    def run(cmd, **kw):
+        if cmd[0] == "ssh":
+            return subprocess.run(["bash", "-c", cmd[-1]], cwd=tmp_path, **kw)
+        if cmd[0] == "rsync":
+            (rdir / "node_modules").mkdir(parents=True, exist_ok=True)  # the other run, right now
+            (rdir / "node_modules" / "x").write_text("installed there")
+            local = [a for i, a in enumerate(cmd) if a != "-e" and cmd[i - 1] != "-e"]
+            local[-1] = str(tmp_path / local[-1].split(":", 1)[1]) + "/"
+            return subprocess.run(local, **kw)
+        return subprocess.run(cmd, **kw)
+
+    hr.sync(host, "p", str(src), run=run)
+    assert (rdir / "node_modules" / "x").is_file()
 
 
 def test_a_built_trees_copy_leaves_the_host_with_the_last_run_that_used_it(tmp_path, monkeypatch):
