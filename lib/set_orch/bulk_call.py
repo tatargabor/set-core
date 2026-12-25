@@ -36,7 +36,6 @@ logger = logging.getLogger(__name__)
 
 AGY = "agy"
 GLM = "glm"
-DEFAULT_AGY_MODEL = "gemini-4-neon-high"
 
 #: Everything that changes something or leaves the machine.
 DENY_ACTIONS = ("write_file(*)", "command(*)", "mcp(*)",
@@ -72,16 +71,17 @@ class Choice:
     """The route of a kind as far as a background caller can follow it: `provider` is agy, glm, or empty with `why`."""
     provider: str
     model: str = ""
+    effort: str = ""
     why: str = ""
     later: str = ""
 
 
-def choice(get: Getter = local_config.get, kind: str = "bulk") -> Choice:
-    """What the `kind`'s route says here. These callers can run agy (confined) and GLM; a route that names another
+def choice(get: Getter = local_config.get, kind: str = "bulk", cwd: Optional[str] = None) -> Choice:
+    """What the `kind`'s route says for the project at `cwd` (the folder the work is about, not the caller's own). These callers can run agy (confined) and GLM; a route that names another
     provider is a decision, not a fault, so they stop and say it instead of going to a model it does not list."""
     from . import routing
     from .providers.errors import ProviderError
-    project, root = routing.place(None)
+    project, root = routing.place(cwd)
     try:
         route = routing.resolve(kind, project, root, get=get)
     except (routing.RoutingError, ProviderError) as exc:
@@ -90,17 +90,9 @@ def choice(get: Getter = local_config.get, kind: str = "bulk") -> Choice:
     later = route.later[0].text if route.later else ""
     if route.chosen.provider not in (AGY, GLM):
         return Choice("", why=f"the {kind} route is {route.chosen.text} on this machine; use that model for it", later=later)
-    return Choice(route.chosen.provider, route.chosen.model, later=later)
+    return Choice(route.chosen.provider, route.chosen.model, route.chosen.effort or "", later=later)
 
 
-def provider(get: Getter = local_config.get, kind: str = "bulk") -> str:
-    """Which caller to use. A route neither can follow answers agy: `call_agy` refuses there and says why."""
-    return choice(get, kind).provider or AGY
-
-
-def agy_model(get: Getter = local_config.get, kind: str = "bulk") -> str:
-    found = choice(get, kind)
-    return found.model if found.provider == AGY else DEFAULT_AGY_MODEL
 
 
 def agy_args(model: str, *, reads: bool, home: Optional[Path] = None) -> List[str]:
@@ -189,7 +181,7 @@ def call_agy(prompt: str, *, reads: bool, timeout: float, cwd: Optional[str] = N
         return BulkResult("too-large", "", f"the prompt is {size} bytes; agy cuts one above {MAX_PROMPT_BYTES}")
     later = ""
     if model is None:
-        found = choice(get, kind)
+        found = choice(get, kind, cwd)
         if found.provider != AGY:
             return BulkResult("missing", "", found.why or f"the {kind} route is {found.provider}/{found.model}")
         model, later = found.model, found.later

@@ -170,10 +170,16 @@ def read(question: str, paths: Sequence[str] = (), *, cwd: Optional[str] = None,
         logger.info("glm read: refused in %s (glm_read.deny %s)", project, entry)
         return ReadResult(EXIT_REFUSED, "", f"the bulk reader is not allowed in {project} (glm_read.deny: {entry}); "
                                             "read it yourself or ask a Sonnet subagent")
-    if bulk_call.provider(get, "read") == bulk_call.AGY:
+    route = bulk_call.choice(get, "read", root)
+    if route.provider == bulk_call.AGY:
         return _read_agy(question, paths, root, project, get, run, timeout)
-    model = str(get("glm_read.model", default=DEFAULT_MODEL) or DEFAULT_MODEL)
+    if route.provider != bulk_call.GLM:
+        logger.info("bulk read: %s stopped, %s", project, route.why)
+        return ReadResult(EXIT_REFUSED, "", f"{route.why}; read it yourself or with a subagent on that model")
+    model = str(get("glm_read.model", default=None) or route.model)
     args = build_args(build_prompt(question, paths, max_words(get)), model)
+    if route.effort:
+        args += ["--effort", route.effort]
     began = time.monotonic()
     try:
         out = run(args, cwd=root, capture_output=True, text=True, timeout=timeout,
@@ -319,15 +325,16 @@ def main_read(argv: Sequence[str]) -> int:
     ap.add_argument("paths", nargs="*", help="files or directories to read first")
     ap.add_argument("--print-args", action="store_true", help="print the arguments of the model call and stop")
     ns = ap.parse_args(list(argv))
-    on_agy = bulk_call.provider(kind="read") == bulk_call.AGY
+    route = bulk_call.choice(kind="read")
+    on_agy = route.provider == bulk_call.AGY
     if ns.print_args and on_agy:
-        print("\n".join(["agy", *bulk_call.agy_args(bulk_call.agy_model(kind="read"), reads=True)]))
+        print("\n".join(["agy", *bulk_call.agy_args(route.model, reads=True)]))
         return 0
     if ns.print_args:
         for a in build_args(build_prompt(ns.question, ns.paths, max_words())):
             print(a)
         return 0
-    if not on_agy and not shutil.which("set-glm"):
+    if route.provider == bulk_call.GLM and not shutil.which("set-glm"):
         print("set-glm-read: set-glm is not on PATH", file=sys.stderr)
         return 1
     result = read(ns.question, ns.paths)

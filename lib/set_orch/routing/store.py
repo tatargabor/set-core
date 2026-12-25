@@ -101,6 +101,23 @@ def _section(raw: Dict[str, Any], where: str) -> Tuple[Dict[str, Kind], Dict[str
     return kinds, limits
 
 
+class _Strict(yaml.SafeLoader):
+    """SafeLoader that refuses a key written twice: YAML keeps the last one, and the first block - a limit, say - would
+    be gone without a word."""
+
+
+def _no_twins(loader: _Strict, node: yaml.MappingNode, deep: bool = False) -> Dict[Any, Any]:
+    seen = set()
+    for key, _ in node.value:
+        if key.value in seen:
+            raise yaml.constructor.ConstructorError(None, None, f"{key.value!r} is written twice", key.start_mark)
+        seen.add(key.value)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep)
+
+
+_Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_twins)
+
+
 def read_file(path: Path) -> Optional[Dict[str, Any]]:
     """The file's content; None when there is no file. Anything else that is wrong raises."""
     try:
@@ -110,10 +127,11 @@ def read_file(path: Path) -> Optional[Dict[str, Any]]:
     except (OSError, UnicodeDecodeError) as exc:
         raise RoutingError(f"{path}: cannot be read ({type(exc).__name__})") from exc
     try:
-        return _mapping(yaml.safe_load(text), str(path))
+        return _mapping(yaml.load(text, Loader=_Strict), str(path))
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
-        raise RoutingError(f"{path}: not valid YAML" + (f" at line {mark.line + 1}" if mark else "")) from exc
+        what = getattr(exc, "problem", None) or "not valid YAML"
+        raise RoutingError(f"{path}: not valid YAML ({what})" + (f" at line {mark.line + 1}" if mark else "")) from exc
 
 
 def _older_bulk(get: Callable[..., Any] = local_config.get) -> Optional[Layer]:
@@ -127,10 +145,11 @@ def _older_bulk(get: Callable[..., Any] = local_config.get) -> Optional[Layer]:
 
 def _older_project(project: str, providers: Any) -> Optional[Layer]:
     override = providers.projects.get(project) if providers is not None else None
-    if override is None or not override.provider:
+    provider = (override.provider or (providers.default_provider if override.model else None)) if override else None
+    if not provider:
         return None
     return Layer(OLDER, f"projects.{project} in {providers.source}",
-                 {"coordinate": Kind(use=(f"{override.provider}/{override.model or ''}",))})
+                 {"coordinate": Kind(use=(f"{provider}/{override.model or ''}",))})
 
 
 def layers(project: Optional[str] = None, root: "str | os.PathLike[str] | None" = None,
@@ -220,29 +239,44 @@ def write_use(path: Path, kind: str, use: List[str], project: Optional[str] = No
 
 def _put(text: str, keys: List[str], value: str) -> str:
     """`text` with the value at `keys` replaced, or added under the deepest key that is there already."""
-    node = yaml.compose(text, Loader=yaml.SafeLoader)
+    node: Any = yaml.compose(text, Loader=yaml.SafeLoader)
     depth, indent, at = 0, 0, len(text)
     while isinstance(node, yaml.MappingNode) and depth < len(keys):
-        if node.flow_style:
+        if node.flow_style and node.value:
             raise RoutingError(f"{'.'.join(keys[:depth]) or 'the file'} is written in {{…}} form; edit it by hand")
-        indent = node.start_mark.column
+        indent = node.start_mark.column if node.value else indent
         found = next(((k, v) for k, v in node.value if k.value == keys[depth]), None)
         if found is None:
-            at = node.value[-1][1].end_mark.index if node.value else len(text)
+            at = _line_end(text, _content_end(node))
             break
         key, node = found
         depth += 1
+        colon = text.index(":", key.end_mark.index) + 1
         if depth == len(keys):
-            end = node.end_mark.index
-            tail = text[node.start_mark.index:end]
-            return text[:key.end_mark.index] + ": " + value + tail[len(tail.rstrip()):] + text[end:]
-        if not isinstance(node, yaml.MappingNode):  # `kinds:` with nothing under it
-            if node.value not in ("", "~", "null"):
+            return text[:colon] + " " + value + text[_content_end(node):]
+        if not isinstance(node, yaml.MappingNode) or not node.value:  # `kinds:`, `kinds: ~`, `kinds: {}`
+            if isinstance(node, yaml.SequenceNode) or getattr(node, "value", None) not in ("", "~", "null", []):
                 raise RoutingError(f"{'.'.join(keys[:depth])} is not a mapping")
-            indent, at = key.start_mark.column + 2, key.end_mark.index + 1
+            text = text[:colon] + text[max(colon, _content_end(node)):]
+            indent, at = key.start_mark.column + 2, _line_end(text, colon)
             break
-    # A block's end mark can sit past blank lines and comments: step back to the end of its last line.
-    head = text[:at].rstrip()
-    rest = text[len(head):]
+    head, rest = text[:at].rstrip(), text[at:]
     added = "".join(f"\n{' ' * (indent + 2 * i)}{key}:" for i, key in enumerate(keys[depth:]))
     return head + (added if head else added.lstrip("\n")) + " " + value + (rest if rest.startswith("\n") else "\n" + rest)
+
+
+def _content_end(node: Any) -> int:
+    """Where a value's own text ends. A block's end mark lies past the comments that follow it, so it is not used."""
+    if isinstance(node, yaml.MappingNode) and node.value and not node.flow_style:
+        return _content_end(node.value[-1][1])
+    if isinstance(node, yaml.SequenceNode) and node.value and not node.flow_style:
+        return _content_end(node.value[-1])
+    return node.end_mark.index
+
+
+def _line_end(text: str, at: int) -> int:
+    """The end of the line `at` is on, when only blanks or a comment follow it there."""
+    end = text.find("\n", at)
+    end = len(text) if end < 0 else end
+    rest = text[at:end].strip()
+    return end if not rest or rest.startswith("#") else at

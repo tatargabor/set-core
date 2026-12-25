@@ -89,8 +89,9 @@ def _registry() -> Dict[str, Any]:
 
 def run_bulk(prompt: str, timeout: float = TIMEOUT_S, get=local_config.get) -> Optional[str]:
     """The triage call on the configured bulk model: agy with no tool at all, or GLM."""
-    if bulk_call.provider(get) == bulk_call.GLM:
-        return run_glm(prompt, timeout)
+    route = bulk_call.choice(get)
+    if route.provider == bulk_call.GLM:
+        return run_glm(prompt, timeout, model=route.model, effort=route.effort)
     t0 = time.monotonic()
     got = bulk_call.call_agy(prompt, reads=False, timeout=timeout, get=get)
     took = time.monotonic() - t0
@@ -101,7 +102,7 @@ def run_bulk(prompt: str, timeout: float = TIMEOUT_S, get=local_config.get) -> O
     return got.text
 
 
-def run_glm(prompt: str, timeout: float = TIMEOUT_S) -> Optional[str]:
+def run_glm(prompt: str, timeout: float = TIMEOUT_S, model: str = "", effort: str = "") -> Optional[str]:
     exe = shutil.which("set-glm")
     if not exe:
         logger.warning("watchdog triage: no set-glm on PATH; findings stay untriaged")
@@ -110,7 +111,8 @@ def run_glm(prompt: str, timeout: float = TIMEOUT_S) -> Optional[str]:
     # the triage prompt is self-contained, and GLM's credit window is spent on the baseline otherwise.
     from ..fleet.wait_detect import LEAN_HEADLESS_ARGS
     cmd = [exe, "-p", "--output-format", "json", "--settings", json.dumps({"disableAllHooks": True}),
-           "--no-session-persistence", *LEAN_HEADLESS_ARGS]
+           "--no-session-persistence", *LEAN_HEADLESS_ARGS,
+           *(["--model", model] if model else []), *(["--effort", effort] if effort else [])]
     t0 = time.monotonic()
     try:
         res = subprocess.run(cmd, input=prompt, text=True, capture_output=True, timeout=timeout,

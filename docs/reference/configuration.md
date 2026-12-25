@@ -177,6 +177,49 @@ Supported editors: `zed` (primary), `vscode`, `cursor`, `windsurf`.
 
 ![set-config editor list](../images/auto/cli/set-config-editor-list.png)
 
+## Work routing
+
+Which kind of work runs on which model, and at which effort. One configuration in layers; `set-route` reads and writes it.
+
+| layer, strongest first | file | who it is for |
+|---|---|---|
+| the project on this machine | `projects.<name>` in `~/.config/set-core/routing.yaml` | you, in that project |
+| the project | `<project>/.claude/routing.yaml`, committed | everybody who works on it |
+| this machine | `~/.config/set-core/routing.yaml` | you, everywhere |
+| the baseline | `lib/set_orch/routing/baseline.yaml` | everybody; do not edit it for one machine |
+
+You start with the baseline and write only what differs at yours:
+
+```yaml
+# ~/.config/set-core/routing.yaml
+kinds:
+  coordinate:
+    use: [anthropic/sonnet@medium]            # the first one this machine has, and the limits allow
+    duties: [Finish what is half done first.] # added to the shipped duties
+projects:
+  my-shop:
+    kinds:
+      fix:
+        use: [anthropic/opus@high]
+```
+
+- **A candidate** is `provider/model@effort`. Efforts: `low`, `medium`, `high`, `xhigh`, `max`. On `agy` the effort is part of
+  the model's name, so `agy/gemini-4-neon@high` is `gemini-4-neon-high`.
+- **What the machine lacks is skipped**: a provider not in `providers.json`, no credential, no CLI, `agy` not signed in.
+  `set-route explain <kind>` says which and why. No candidate left: the start is refused.
+- **Limits** say which models a kind may run on at all (`verdict`, `review` and `customer-data` ship as `anthropic/*`). Any
+  layer may narrow one. Only the machine file may widen one, and it needs a `reason`; `set-route show` prints it every time.
+- **A mistake fails**, naming the file and the entry. It is never answered from a weaker layer.
+- **Older settings** (`bulk_model.*`, `projects.<name>.provider` in `providers.json`) are still followed below the file that
+  replaces them. `set-route check` lists them with the command that moves them. `set-doctor` runs the same check.
+
+```bash
+set-route show                                    # every kind, here
+set-route set coordinate anthropic/sonnet@medium  # this machine
+set-route set fix anthropic/opus@high --project my-shop
+set-route set fix anthropic/opus@high --in-project   # writes .claude/routing.yaml, to be committed
+```
+
 ## Provider Configuration (providers.json)
 
 One machine-level file holds every provider credential: **`~/.config/set-core/providers.json`**,

@@ -234,7 +234,7 @@ def review_project(project: str, root: str, *, since: Optional[str] = None, dry_
     def get_wide(key: str, default: Any = None) -> Any:
         return FINDING_WORDS if key == "glm_read.max_words" else get(key, default=default)
 
-    on_agy = bulk_call.provider(get, "read") == bulk_call.AGY
+    on_agy = bulk_call.choice(get, "read", root).provider == bulk_call.AGY
     for sha, *parents in entries:
         if dry_run:
             rep.commits += 1

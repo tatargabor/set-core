@@ -11,7 +11,7 @@ from typing import Any, List, Mapping, Optional, Tuple
 from .. import local_config
 from ..providers.errors import ProviderError
 from .errors import RoutingError
-from .resolver import Route, resolve, routes
+from .resolver import Route, check_named, resolve, routes
 
 logger = logging.getLogger(__name__)
 
@@ -33,20 +33,13 @@ class StartChoice:
 def choose_start(kind: Optional[str], provider: Optional[str], model: Optional[str], *,
                  project: Optional[str], root: Optional[str]) -> StartChoice:
     """What a new agent runs on. A named provider or model wins; otherwise its kind's route, `coordinate` when the
-    start names nothing. Raises RoutingError when the kind has no route: nothing may start on an unlisted model."""
+    start names nothing. A limit holds for a named one too. Raises RoutingError when the kind has no route: nothing may start on an unlisted model."""
     if provider or model:
         if kind:
-            resolve_known(kind)
+            check_named(kind, provider, model, project, root)
         return StartChoice(kind, provider, model, None)
     route = resolve(kind or COORDINATE, project, root)
     return StartChoice(route.kind, route.chosen.provider, route.chosen.model, route.chosen.effort)
-
-
-def resolve_known(kind: str) -> None:
-    from . import store
-    known = store.layers()[-1].kinds
-    if kind not in known:
-        raise RoutingError(f"unknown kind {kind!r}; known: {', '.join(known)}")
 
 
 def place(cwd: Optional[str]) -> Tuple[Optional[str], Optional[str]]:

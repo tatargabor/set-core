@@ -22,7 +22,8 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 - answer about the whole fleet from an MCP client (a meeting assistant, Claude Desktop) → MCP `fleet_overview` / `fleet_project` / `fleet_waiting`
 - watch the fleet for quiet failures → `set-watchdog` (`status`; 🩺 in the fleet header)
 - restart the agent owner without losing the fleet → `set-fleet-owner-restart` (`--dry-run` first)
-- start a new fleet terminal agent (claude or agy) → `set-fleet-start <label> --title "<few words>" --goal "<what>"`
+- which model does which work, and change it → `set-route show` / `explain <kind>` / `set <kind> <provider/model@effort>`
+- start a new fleet terminal agent → `set-fleet-start <label> --kind <kind> --title "<few words>" --goal "<what>"`
 - which agent does what, who started it, what has finished → the fleet column's `work` mode / `GET /api/fleet/work`
 - deploy set-core into a project → `set-project init` (`--dry-run` first)
 - bring every local repository level with upstream, clone missing allowlisted ones → `set-sync` (`--dry-run` first; skill `repo-sync`)

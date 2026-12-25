@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .. import local_config
 from ..providers import config as providers_config
 from ..providers.defaults import ANTHROPIC_MODEL_NAMES
+from ..providers.resolver import resolve as providers_resolve
 from . import store
 from .errors import RoutingError
 
@@ -108,9 +109,12 @@ def _installed(program: str) -> bool:
     return bool(shutil.which(program)) or os.access(Path.home() / ".local" / "bin" / program, os.X_OK)
 
 
-def _missing(candidate: Candidate, providers: providers_config.ProvidersConfig) -> Optional[str]:
+def _missing(candidate: Candidate, providers: providers_config.ProvidersConfig,
+             project: Optional[str] = None) -> Optional[str]:
     """Why this machine cannot start it. Quota is not asked: only a call can tell."""
-    if not providers.providers[candidate.provider].is_usable():
+    own = providers.projects.get(project) if project else None
+    has_own = own is not None and own.credential is not None and own.provider in (None, candidate.provider)
+    if not providers.providers[candidate.provider].is_usable() and not has_own:
         return f"{candidate.provider} has no credential on this machine"
     program = "agy" if candidate.harness == providers_config.HARNESS_AGY else "claude"
     if not _installed(program):
@@ -152,7 +156,7 @@ def _refused(candidate: Candidate, limits: List[Dict[str, Any]]) -> Optional[str
 
 
 def _one(kind: str, layers: List[store.Layer], providers: providers_config.ProvidersConfig,
-         customer_data: bool) -> Route:
+         customer_data: bool, project: Optional[str] = None) -> Route:
     base = layers[-1].kinds.get(kind)
     if base is None:
         raise RoutingError(f"unknown kind {kind!r}; known: {', '.join(layers[-1].kinds)}")
@@ -162,7 +166,7 @@ def _one(kind: str, layers: List[store.Layer], providers: providers_config.Provi
     usable: List[Candidate] = []
     for text in layer.kinds[kind].use or ():
         candidate, why = _read(text, providers, f"{layer.source}: kinds.{kind}", strict=layer.name != store.SHIPPED)
-        reason = why or _refused(candidate, limits) or _missing(candidate, providers)
+        reason = why or _refused(candidate, limits) or _missing(candidate, providers, project)
         if reason:
             skipped.append(Skipped(text, reason))
         else:
@@ -186,7 +190,7 @@ def routes(project: Optional[str] = None, root: "str | os.PathLike[str] | None" 
     out: Dict[str, "Route | RoutingError"] = {}
     for kind in layers[-1].kinds:
         try:
-            out[kind] = _one(kind, layers, providers, customer_data)
+            out[kind] = _one(kind, layers, providers, customer_data, project)
         except RoutingError as exc:
             out[kind] = exc
     return out
@@ -196,4 +200,18 @@ def resolve(kind: str, project: Optional[str] = None, root: "str | os.PathLike[s
             customer_data: bool = False, get: Callable[..., Any] = local_config.get) -> Route:
     """The one route of `kind`, or RoutingError saying why there is none."""
     providers = provider_settings()
-    return _one(kind, store.layers(project, root, providers, get), providers, customer_data)
+    return _one(kind, store.layers(project, root, providers, get), providers, customer_data, project)
+
+
+def check_named(kind: str, provider: Optional[str], model: Optional[str], project: Optional[str],
+                root: "str | os.PathLike[str] | None") -> None:
+    """Refuse a provider or model named by hand for a kind whose limit does not allow it. Naming one replaces the
+    route's preference; it does not widen a limit."""
+    providers = provider_settings()
+    layers = store.layers(project, root, providers)
+    if kind not in layers[-1].kinds:
+        raise RoutingError(f"unknown kind {kind!r}; known: {', '.join(layers[-1].kinds)}")
+    plan = providers_resolve(project=project, provider=provider, model=model, config=providers)
+    why = _refused(Candidate(plan.provider, plan.model, None, plan.harness), _limits(kind, layers))
+    if why:
+        raise RoutingError(f"{plan.provider}/{plan.model} cannot do {kind!r}: {why}")

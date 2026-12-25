@@ -900,6 +900,16 @@ class OwnerDaemon:
             payload["model"] = plan.model
             payload["harness"] = plan.harness
             payload["provenance"] = dict(plan.provenance)
+            payload["kind"], payload["effort"] = recorded.get("kind"), recorded.get("effort")
+            if agent.unit != record_unit:
+                # Restored under another name: without a record of its own the NEXT resume would find none and
+                # come back on the CLI's default.
+                try:
+                    provider_record.record(agent.unit, provider=recorded["provider"], model=recorded.get("model"),
+                                           provenance=recorded.get("provenance"), project=recorded.get("project"),
+                                           kind=recorded.get("kind"), effort=recorded.get("effort"))
+                except OSError as exc:
+                    logger.warning("fleet providers: could not record %s: %s", agent.unit, exc)
         return payload
 
     async def _do_write(self, params: Dict[str, Any]) -> Dict[str, Any]:

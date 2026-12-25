@@ -1930,7 +1930,7 @@ def test_the_default_reader_passes_the_prompt_on_stdin_and_never_in_argv(tmp_pat
     assert outcome.status == "ok"
     argv, kwargs = fake.seen[0]
     assert argv[0] == "set-glm" and argv[1] == "-p"
-    assert "--model" in argv and "glm-5.3" in argv
+    assert argv[argv.index("--model") + 1] == "glm-5.3-flash"  # the route's own model
     assert "--restricted" in argv and "--permission-mode" in argv
     assert kwargs["input"] == "SECRET DIGEST WORDS"
     assert all("SECRET DIGEST WORDS" not in str(a) for a in argv)

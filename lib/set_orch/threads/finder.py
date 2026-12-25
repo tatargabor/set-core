@@ -187,7 +187,9 @@ class Settings:
     glm_effort: str = DEFAULT_GLM_EFFORT
     asks: bool = False
     asks_reader: str = DEFAULT_ASKS_READER
+    #: agy, glm, or empty: the route names a model this reader cannot run, and `bulk_why` says which.
     bulk_provider: str = bulk_call.GLM
+    bulk_why: str = ""
 
 
 #: Bytes / 3, as `_batch` counts them for agy: 135 000 bytes, which leaves room for the prompt. A larger batch would be refused every night.
@@ -195,17 +197,18 @@ MAX_AGY_BATCH_TOKENS = 45_000.0
 
 
 def settings(get: Getter) -> Settings:
-    on_agy = bulk_call.provider(get) == bulk_call.AGY
+    route = bulk_call.choice(get)
+    on_agy = route.provider == bulk_call.AGY
     return Settings(
-        bulk_provider=bulk_call.AGY if on_agy else bulk_call.GLM,
+        bulk_provider=route.provider,
+        bulk_why=route.why,
         settle_s=_num(get, "threads.find.settle_hours", DEFAULT_SETTLE_HOURS) * 3600.0,
         window_s=_num(get, "threads.find.window_days", DEFAULT_WINDOW_DAYS) * 86400.0,
         batch_tokens=min(_num(get, "threads.find.batch_tokens", DEFAULT_BATCH_TOKENS),
                          MAX_AGY_BATCH_TOKENS if on_agy else float("inf")),
         max_calls=max(1, int(_num(get, "threads.find.max_calls", DEFAULT_MAX_CALLS))),
         timeout_s=_num(get, "threads.find.timeout_s", DEFAULT_TIMEOUT_S),
-        glm_model=bulk_call.agy_model(get) if on_agy else
-        _str(get, "threads.find.glm_model", DEFAULT_GLM_MODEL),
+        glm_model=route.model if on_agy else _str(get, "threads.find.glm_model", route.model or DEFAULT_GLM_MODEL),
         sonnet_model=_str(get, "threads.find.sonnet_model", DEFAULT_SONNET_MODEL),
         digest_chars=int(_num(get, "threads.find.digest_chars", DEFAULT_DIGEST_CHARS)),
         markers=_markers(get),
@@ -278,9 +281,11 @@ def default_reader(get: Getter, directory: Path,
                            type(exc).__name__)
             return ReadOutcome("failed", "")
         env: Optional[Dict[str, str]] = None
+        if kind == READER_GLM and not conf.bulk_provider:
+            logger.warning("threads find: nothing sent, %s", conf.bulk_why)
+            return ReadOutcome("reader-missing", "")
         if kind == READER_GLM and conf.bulk_provider == bulk_call.AGY:
-            got = bulk_call.call_agy(prompt, reads=False, timeout=conf.timeout_s,
-                                     model=conf.glm_model, get=get, run=run)
+            got = bulk_call.call_agy(prompt, reads=False, timeout=conf.timeout_s, get=get, run=run)
             if got.status != "ok":
                 logger.warning("threads find: agy %s (%s)", got.status, got.detail)
             return ReadOutcome({"missing": "reader-missing", "too-large": "failed"}.get(got.status, got.status),

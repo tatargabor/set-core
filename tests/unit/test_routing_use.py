@@ -59,6 +59,13 @@ def test_a_named_provider_or_model_wins_over_the_route(routed):
     assert use.choose_start(None, None, "opus", project=None, root=None) == use.StartChoice(None, None, "opus", None)
 
 
+def test_a_named_provider_does_not_get_past_a_limit():
+    for named in (("agy", None), ("glm", "glm-5.3-flash")):
+        with pytest.raises(routing.RoutingError, match="verdict limit"):
+            use.choose_start("verdict", *named, project=None, root=None)
+    assert use.choose_start("verdict", "anthropic", "opus", project=None, root=None).model == "opus"
+
+
 def test_a_mistyped_kind_is_refused_even_beside_a_provider(routed):
     with pytest.raises(routing.RoutingError, match="harrd"):
         use.choose_start("harrd", "anthropic", None, project=None, root=None)
@@ -144,12 +151,37 @@ def test_the_committed_rule_is_the_same_everywhere():
 
 def test_a_reader_follows_the_route_and_stops_at_one_it_cannot_run(routed):
     routed["read"] = route("read", NEON, later=(SONNET,))
-    assert (bulk_call.provider(kind="read"), bulk_call.agy_model(kind="read")) == ("agy", "gemini-4-neon-high")
+    assert bulk_call.choice(kind="read") == bulk_call.Choice("agy", "gemini-4-neon-high", "high",
+                                                             later="anthropic/sonnet@medium")
     routed["read"] = route("read", Candidate("glm", "glm-5.3", None))
-    assert bulk_call.provider(kind="read") == "glm"
+    assert bulk_call.choice(kind="read").provider == "glm"
     routed["read"] = route("read", SONNET)
     got = bulk_call.call_agy("q", reads=False, timeout=1, kind="read", run=lambda *a, **k: pytest.fail("called"))
     assert got.status == "missing" and "anthropic/sonnet@medium" in got.detail
+
+
+def test_every_reader_stops_when_the_route_is_not_its_to_run(routed, tmp_path, monkeypatch):
+    """The finder used to turn "no route I can run" into Neon, and sent session text there."""
+    from set_orch import glm_read
+    from set_orch.fleet_watchdog import triage
+    from set_orch.threads import finder
+    routed["bulk"] = routed["read"] = route("read", SONNET)
+    never = lambda args, **k: pytest.fail(f"called {args[0]}")  # noqa: E731
+    none = lambda key, project=None, default=None: default  # noqa: E731
+    assert finder.default_reader(none, tmp_path, run=never)("glm", "x").status == "reader-missing"
+    monkeypatch.setattr(triage, "run_glm", lambda *a, **k: pytest.fail("called"))
+    assert triage.run_bulk("x", get=none) is None
+    monkeypatch.setattr(glm_read, "repo_root", lambda cwd, run=None: "/shop")
+    got = glm_read.read("q", cwd="/shop", get=none, run=never, project_of=lambda _: "shop")
+    assert got.code == glm_read.EXIT_REFUSED and "anthropic/sonnet@medium" in got.note
+
+
+def test_a_reader_asks_for_the_route_of_the_project_it_reads(routed, monkeypatch):
+    asked = []
+    monkeypatch.setattr(routing, "place", lambda cwd: asked.append(cwd) or ("shop", cwd))
+    routed["read"] = route("read", SONNET)
+    bulk_call.call_agy("q", reads=True, cwd="/elsewhere/shop", timeout=1, kind="read")
+    assert asked == ["/elsewhere/shop"]
 
 
 def verdict_module():
@@ -196,3 +228,21 @@ def test_an_older_owner_still_starts_the_right_model_and_nothing_false_is_record
     assert asked["env"] == {use.ENV_KIND: "hard"} and asked["model"] == "opus"
     assert {k: asked[k] for k in ("effort", "kind") if k in asked} == sent
     assert ("older than work routing" in caplog.text) is not bool(sent)
+
+
+# -- the doctor ---------------------------------------------------------------------- #
+
+def test_the_doctor_reports_a_missing_route_an_older_setting_and_a_broken_file(routed, monkeypatch):
+    from set_doctor import checks
+    monkeypatch.setattr(routing, "legacy_notes", lambda *_: [])
+    assert checks.check_routing(None)[0].status == "ok"
+    monkeypatch.setattr(routing, "legacy_notes", lambda *_: [("bulk_model.* in x", "set-route set …")])
+    assert checks.check_routing(None)[0].status == "warn"
+    routed["fix"] = routing.RoutingError("nothing on this machine can do 'fix'")
+    failed = checks.check_routing(None)[0]
+    assert failed.status == "fail" and "fix" in failed.detail
+
+    def broken(*a, **k):
+        raise routing.RoutingError("/m/routing.yaml: not valid YAML")
+    monkeypatch.setattr(routing, "routes", broken)
+    assert "/m/routing.yaml" in checks.check_routing(None)[0].detail

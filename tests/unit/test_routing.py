@@ -191,6 +191,7 @@ def test_customer_data_keeps_any_kind_off_outside_providers(box):
     (use("fix", "sonnet"), ["kinds.fix", "provider/model@effort"]),
     ("kinds:\n  fix:\n    uses: [anthropic/sonnet]\n", ["kinds.fix", "uses"]),
     ("kinds: [\n", ["not valid YAML"]),
+    ("limits:\n  fix:\n    only: [anthropic/*]\nlimits: {}\n", ["'limits' is written twice", "line 4"]),
     ("limits:\n  verdit:\n    only: [anthropic/*]\n", ["verdit"]),
 ])
 def test_a_mistake_fails_with_the_file_and_the_entry(box, text, parts):
@@ -223,6 +224,17 @@ def test_an_older_project_choice_decides_who_coordinates_there(box):
     box.providers({**PROVIDERS, "projects": {"shop": {"provider": "anthropic", "model": "opus"}}})
     assert box.route("coordinate").chosen.model == "opus"
     assert routing.resolve("coordinate", "other").chosen.provider == "agy"
+    box.providers({**PROVIDERS, "projects": {"shop": {"model": "opus"}}})
+    assert box.route("coordinate").chosen.text == "anthropic/opus"
+
+
+def test_a_projects_own_credential_makes_its_provider_available_there(box):
+    own = {"token": "t", "base_url": "https://gw.invalid"}
+    box.providers({**PROVIDERS, "projects": {"shop": {"provider": "glm", "credential": own}}})
+    assert box.route("coordinate").chosen.text == "glm/glm-5.3"
+    box.machine.write_text(use("fix", "glm/glm-5.3", "anthropic/sonnet"))
+    assert box.route("fix").chosen.provider == "glm"
+    assert routing.resolve("fix", "other").chosen.provider == "anthropic"
 
 
 # -- writing ------------------------------------------------------------------ #
@@ -262,6 +274,21 @@ def test_set_adds_what_is_missing_without_touching_the_rest(box, start, project)
         assert line in box.machine.read_text().splitlines()
     for kind, body in (old.get("kinds") or {}).items():
         assert new["kinds"][kind] == body
+
+
+@pytest.mark.parametrize("before,after", [
+    ("kinds:\n  read:\n    use:\n      - anthropic/opus\n      - anthropic/haiku\n  # why fix is narrow\n  fix:\n    use: [anthropic/opus]\n",
+     "kinds:\n  read:\n    use: [anthropic/sonnet@low]\n  # why fix is narrow\n  fix:\n    use: [anthropic/opus]\n"),
+    ("kinds:\n  fix:\n    use: [anthropic/opus]   # for now\n\n# about limits\nlimits: {}\n",
+     "kinds:\n  fix:\n    use: [anthropic/opus]   # for now\n  read:\n    use: [anthropic/sonnet@low]\n\n# about limits\nlimits: {}\n"),
+    ("kinds: ~\n# end\n", "kinds:\n  read:\n    use: [anthropic/sonnet@low]\n# end\n"),
+    ("kinds:  # mine\n", "kinds:  # mine\n  read:\n    use: [anthropic/sonnet@low]\n"),
+    ('"kinds":\n  "read":\n    "use": ["anthropic/opus"]', '"kinds":\n  "read":\n    "use": [anthropic/sonnet@low]'),
+])
+def test_set_leaves_comments_where_they_were(box, before, after):
+    box.machine.write_text(before)
+    store.write_use(box.machine, "read", ["anthropic/sonnet@low"])
+    assert box.machine.read_text() == after
 
 
 # -- the command ---------------------------------------------------------------- #

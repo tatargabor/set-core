@@ -705,6 +705,32 @@ def check_provider(ctx: Context) -> list:
     return out
 
 
+def check_routing(ctx: Context) -> list:
+    """Every kind of work has a model on this machine, and no older setting decides one unseen (work-routing)."""
+    try:
+        from set_orch import routing
+        from set_orch.providers.errors import ProviderError
+        from set_orch.routing.resolver import provider_settings
+    except ImportError as e:
+        return [Check("providers", "routes", "skip", f"routing not importable: {e}")]
+    try:
+        found = routing.routes()
+        older = routing.legacy_notes(provider_settings())
+    except (routing.RoutingError, ProviderError) as e:
+        return [Check("providers", "routes", "fail", f"the routing configuration is refused: {str(e)[:300]}",
+                      sh("set-route check"))]
+    missing = {k: r for k, r in found.items() if not isinstance(r, routing.Route)}
+    if missing:
+        kind, why = next(iter(missing.items()))
+        return [Check("providers", "routes", "fail", f"no model for {', '.join(missing)}; {kind}: {str(why)[:300]}",
+                      sh("set-route show"))]
+    if older:
+        return [Check("providers", "routes", "warn", f"{len(older)} older setting(s) still decide a route",
+                      sh("set-route check"))]
+    return [Check("providers", "routes", "ok",
+                  "; ".join(f"{k} {r.chosen.text}" for k, r in found.items() if k in ("coordinate", "hard", "verdict")))]
+
+
 def github_reachable(env: dict, timeout: int = 10) -> bool:
     """True when api.github.com answers at all (any HTTP status), through the env's proxy.
 
@@ -861,6 +887,7 @@ def run_all(ctx: Context, workers: int = 8) -> list:
     finally:
         mod_pool.shutdown(wait=True)
     checks += check_provider(ctx)
+    checks += check_routing(ctx)
     checks += check_github(ctx)
     for c in checks:
         assert c.status in STATUSES, c

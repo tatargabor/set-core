@@ -250,7 +250,8 @@ def test_the_family_doctors_repository_findings_reach_their_projects(box):
 
 def quiet_machine(monkeypatch, ck):
     """Only the module and project paths matter here; the machine sections are other tests'."""
-    for f in ("check_install", "check_checkout", "check_tools", "check_mcp_probe", "check_provider", "check_github"):
+    for f in ("check_install", "check_checkout", "check_tools", "check_mcp_probe", "check_provider", "check_routing",
+              "check_github"):
         monkeypatch.setattr(ck, f, lambda ctx: [])
     monkeypatch.setattr(ck, "check_relay", lambda ctx: Check("bus", "relay", "skip", "test"))
 

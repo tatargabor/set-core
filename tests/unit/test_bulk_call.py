@@ -71,11 +71,11 @@ def prompt_of(kw):
 
 
 def test_agy_with_neon_is_the_default_and_glm_a_setting():
-    assert bc.provider(cfg()) == "agy" and bc.agy_model(cfg()) == "gemini-4-neon-high"
-    assert bc.provider(cfg(**{"bulk_model.provider": " GLM "})) == "glm"
+    assert (bc.choice(cfg()).provider, bc.choice(cfg()).model) == ("agy", "gemini-4-neon-high")
+    assert bc.choice(cfg(**{"bulk_model.provider": " GLM "})).provider == "glm"
     typo = bc.call_agy("q", reads=False, timeout=5, get=cfg(**{"bulk_model.provider": "typo"}), run=FakeRun())
     assert typo.status == "missing" and "typo" in typo.detail
-    assert bc.agy_model(cfg(**{"bulk_model.model": "gemini-4-neon-low"})) == "gemini-4-neon-low"
+    assert bc.choice(cfg(**{"bulk_model.model": "gemini-4-neon-low"})).model == "gemini-4-neon-low"
 
 
 def test_a_reading_call_is_denied_every_action_that_changes_or_leaves():
@@ -310,8 +310,8 @@ def test_triage_runs_without_tools_on_agy(monkeypatch):
     monkeypatch.setattr(bc, "call_agy", fake)
     assert triage.run_bulk("p", get=cfg()) == '{"findings": []}'
     assert seen["reads"] is False
-    monkeypatch.setattr(triage, "run_glm", lambda prompt, timeout: "from glm")
-    assert triage.run_bulk("p", get=cfg(**{"bulk_model.provider": "glm"})) == "from glm"
+    monkeypatch.setattr(triage, "run_glm", lambda prompt, timeout, model, effort: f"from {model}")
+    assert triage.run_bulk("p", get=cfg(**{"bulk_model.provider": "glm"})) == "from glm-5.3-flash"
 
 
 @pytest.mark.parametrize("status, outcome", [
@@ -326,7 +326,8 @@ def test_the_thread_finder_reads_on_agy_and_keeps_its_outcomes(monkeypatch, tmp_
     monkeypatch.setattr(bc, "call_agy", fake)
     reader = finder.default_reader(cfg(), tmp_path, run=lambda *a, **k: SimpleNamespace())
     assert reader("glm", "digest").status == outcome
-    assert seen["reads"] is False and seen["model"] == "gemini-4-neon-high"
+    # No model of its own: the call follows the route, and stops where the route says so.
+    assert seen["reads"] is False and "model" not in seen
 
 
 def test_a_finder_batch_stays_under_the_size_the_call_refuses():
