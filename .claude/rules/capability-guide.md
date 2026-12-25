@@ -36,6 +36,7 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 - change how much memory one fleet agent may use before the kernel stops its largest process →
   `set-config set fleet.agent_slice.agent_memory_max <16G>`
 - a remote host's token usage in the fleet chart → `set-config set usage_history.hosts '[…]'`
+- leave an unused Claude subscription out of the usage strip → `set-config set usage.excluded_accounts '[…]'`
 
 ## Reading, searching, running
 

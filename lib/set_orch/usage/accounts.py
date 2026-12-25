@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .. import local_config
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -82,7 +84,7 @@ def _load_json(path: Path):
             return None
         with open(path) as fh:
             return json.load(fh)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:  # bad JSON, or bytes that are not UTF-8
         logger.warning("credential store unreadable: %s (%s)", path.name, type(exc).__name__)
         return None
 
@@ -183,6 +185,35 @@ def logged_in_email(identity_path: Path | None = None) -> Optional[str]:
     return (owner.get("emailAddress") if isinstance(owner, dict) else None) or None
 
 
+#: Machine config key: account names left out of the measurement, as a JSON list.
+EXCLUDED_KEY = "usage.excluded_accounts"
+
+
+def excluded_names(config) -> set:
+    """The names in `usage.excluded_accounts`, case-folded.
+
+    `set-config set` stores the list as a JSON string, a hand edit as a list; both are read.
+    A value that is neither leaves nobody out, with a warning: an account too many on the
+    strip is visible, one silently missing is not.
+    """
+    if config is None:
+        return set()
+    if not isinstance(config, dict):
+        logger.warning("the machine config is not a JSON object, %s is not read", EXCLUDED_KEY)
+        return set()
+    raw = config.get(EXCLUDED_KEY)
+    if raw is None:
+        return set()
+    try:
+        names = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        names = None
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        logger.warning("%s is not a JSON list of names, no account is left out", EXCLUDED_KEY)
+        return set()
+    return {n.strip().casefold() for n in names}
+
+
 def discover_accounts(directory: Path | None = None,
                       live_path: Path | None = None,
                       identity_path: Path | None = None) -> List[Account]:
@@ -191,6 +222,9 @@ def discover_accounts(directory: Path | None = None,
     An entry with no credential is not an account: reporting it would make the
     list longer without making anything measurable, and a row that can never
     carry a figure is indistinguishable on screen from one that failed today.
+
+    An account named in `usage.excluded_accounts` is left out as well. Its credential stays in
+    the store: a Chrome rescan would bring a deleted one back, the exclusion outlives it.
 
     `live_path` and `identity_path` exist for tests: the live CLI store is machine state,
     and a fixture must be able to stand in for it the same way `directory` stands in
@@ -202,8 +236,16 @@ def discover_accounts(directory: Path | None = None,
     live_email = logged_in_email(identity_path) if identity_path or not (directory or live_path) else None
     web = _web_accounts(_load_json(base / "claude-session.json"))
     cc = _cc_accounts(_load_json(base / "cc-accounts.json"), live_token, live_email)
-    logger.debug("discovered %d account(s): %d web, %d cc", len(web) + len(cc), len(web), len(cc))
-    return web + cc
+    # The file `set-config set` writes, unless a caller or a test points this reader elsewhere.
+    stand_in = directory or os.environ.get("WT_CONFIG_DIR")
+    excluded = excluded_names(_load_json(base / "config.json" if stand_in else local_config.machine_file()))
+    # The account the CLI runs on is spending now, so it is measured whatever the list says.
+    # Without a live token nobody is logged in, and the store's `active` mark is only a memory.
+    found = [a for a in web + cc
+             if (live_token and a.active) or a.name.casefold() not in excluded]
+    logger.debug("discovered %d account(s): %d web, %d cc, %d left out by %s",
+                 len(found), len(web), len(cc), len(web) + len(cc) - len(found), EXCLUDED_KEY)
+    return found
 
 
 # ---- purging -------------------------------------------------------------

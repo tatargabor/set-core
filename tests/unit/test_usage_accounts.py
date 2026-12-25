@@ -205,3 +205,77 @@ def test_the_live_token_is_named_by_who_is_logged_in(tmp_path):
         found = discover_accounts(tmp_path, live_path=live, identity_path=who)
         assert [(a.name, a.credential, a.active) for a in found] == [
             ("old@example.invalid", "live", True), ("now@example.invalid", "stored-now", False)]
+
+
+def _two_named_accounts(directory: Path) -> None:
+    _write(directory, "claude-session.json", {"accounts": [
+        {"name": "kept@example.invalid", "sessionKey": "sk-1", "source": "chrome-scan"},
+        {"name": "Unused@example.invalid", "sessionKey": "sk-2", "source": "chrome-scan"},
+    ]})
+    _write(directory, "cc-accounts.json", {"accounts": [
+        {"email": "unused@example.invalid", "credentials": {"claudeAiOauth": {"accessToken": "tok"}}},
+    ]})
+
+
+def test_an_excluded_account_is_not_measured_by_either_route(tmp_path):
+    _two_named_accounts(tmp_path)
+    names = ["unused@example.invalid"]
+    # `set-config set` writes the list as a string; a hand edit writes a list.
+    for value in (names, json.dumps(names)):
+        _write(tmp_path, "config.json", {"usage.excluded_accounts": value})
+        assert [a.name for a in discover_accounts(tmp_path)] == ["kept@example.invalid"]
+    # The stored credential is untouched, so taking the name off the list brings it back.
+    _write(tmp_path, "config.json", {})
+    assert len(discover_accounts(tmp_path)) == 3
+
+
+def test_a_broken_exclusion_list_leaves_nobody_out(tmp_path, caplog):
+    _two_named_accounts(tmp_path)
+    for broken in ("unused@example.invalid", {"a": 1}, [1], "5"):
+        caplog.clear()
+        _write(tmp_path, "config.json", {"usage.excluded_accounts": broken})
+        assert len(discover_accounts(tmp_path)) == 3
+        assert "usage.excluded_accounts" in caplog.text
+
+
+def test_the_account_the_cli_runs_on_cannot_be_excluded(tmp_path):
+    _two_named_accounts(tmp_path)
+    _write(tmp_path, "config.json", {"usage.excluded_accounts": ["unused@example.invalid"]})
+    _write(tmp_path, "live.json", {"claudeAiOauth": {"accessToken": "live"}})
+    _write(tmp_path, "who.json", {"oauthAccount": {"emailAddress": "unused@example.invalid"}})
+    found = discover_accounts(tmp_path, live_path=tmp_path / "live.json", identity_path=tmp_path / "who.json")
+    assert [(a.name, a.kind) for a in found] == [
+        ("kept@example.invalid", KIND_WEB), ("unused@example.invalid", KIND_CC)]
+
+
+def test_a_stale_active_mark_does_not_keep_an_excluded_account(tmp_path):
+    # Nobody is logged in, and the store still remembers who was.
+    _two_named_accounts(tmp_path)
+    store = json.loads((tmp_path / "cc-accounts.json").read_text())
+    _write(tmp_path, "cc-accounts.json", {**store, "active": "unused@example.invalid"})
+    _write(tmp_path, "config.json", {"usage.excluded_accounts": ["unused@example.invalid"]})
+    found = discover_accounts(tmp_path, live_path=tmp_path / "missing.json")
+    assert [a.name for a in found] == ["kept@example.invalid"]
+
+
+def test_an_unreadable_machine_config_leaves_nobody_out(tmp_path, caplog):
+    _two_named_accounts(tmp_path)
+    for content in ("[]".encode(), '{"x": "é"}'.encode("latin-1"), b"{"):
+        caplog.clear()
+        (tmp_path / "config.json").write_bytes(content)
+        assert len(discover_accounts(tmp_path, live_path=tmp_path / "missing.json")) == 3
+        assert caplog.records
+
+
+def test_the_list_is_read_from_the_file_set_config_writes(tmp_path, monkeypatch):
+    from set_orch import local_config
+    from set_orch.usage import accounts
+    stores, config = tmp_path / "stores", tmp_path / "config"
+    stores.mkdir(), config.mkdir()
+    _two_named_accounts(stores)
+    monkeypatch.delenv("WT_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("SET_CONFIG_DIR", str(config))
+    monkeypatch.setattr(accounts, "config_dir", lambda: stores)
+    local_config.set_value("usage.excluded_accounts", '["unused@example.invalid"]')
+    found = discover_accounts(live_path=tmp_path / "missing.json")
+    assert [a.name for a in found] == ["kept@example.invalid"]
