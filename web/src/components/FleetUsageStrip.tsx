@@ -370,8 +370,12 @@ export default function FleetUsageStrip() {
         if (!r.ok) throw new Error(d?.detail ?? `HTTP ${r.status}`)
         if (d?.snapshot) { setSnapshot(d.snapshot); setNow(Date.now()) }
         const found: string[] = Array.isArray(d?.found) ? d.found : []
+        const inactive: { name: string; status: string }[] = Array.isArray(d?.inactive) ? d.inactive : []
+        const counted = found.filter(n => !inactive.some(i => i.name === n))
+        const left = inactive.map(i => `${i.name} (${i.status.replace(/_/g, ' ')})`).join(', ')
         setRescanNote(found.length
-          ? { ok: true, text: `found ${found.length}: ${found.join(', ')}` }
+          ? { ok: true, text: `found ${found.length}, counted: ${counted.join(', ') || 'none'}`
+              + (left ? ` · left out, not paid: ${left}` : '') }
           : { ok: false, text: d?.reason ?? 'nothing found — the stored sessions were kept' })
       })
       .catch(e => setRescanNote({ ok: false, text: `rescan failed: ${String(e?.message ?? e)}` }))

@@ -47,6 +47,7 @@ __all__ = [
     "UsageClient",
     "UsageWindow",
     "WindowScope",
+    "pick_organization",
     "OUTCOME_MEASURED",
     "OUTCOME_UNMEASURED",
     "OUTCOME_UNREACHABLE",
@@ -127,6 +128,15 @@ def _as_float(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value)
+
+
+def pick_organization(orgs: Any) -> Dict[str, Any]:
+    """The organization whose figures stand for the account: the Max one, else the first."""
+    known = [org for org in orgs if isinstance(org, dict)] if isinstance(orgs, list) else []
+    for org in known:
+        if "claude_max" in (org.get("capabilities") or []) and org.get("uuid"):
+            return org
+    return known[0] if known else {}
 
 
 class UsageClient:
@@ -231,13 +241,7 @@ class UsageClient:
         orgs = self._transport(f"{API_BASE}/organizations", account)
         if not isinstance(orgs, list) or not orgs:
             return None
-        chosen = None
-        for org in orgs:
-            if isinstance(org, dict) and "claude_max" in (org.get("capabilities") or []):
-                chosen = org.get("uuid")
-                break
-        if not chosen and isinstance(orgs[0], dict):
-            chosen = orgs[0].get("uuid")
+        chosen = pick_organization(orgs).get("uuid")
         if chosen:
             self._org_cache[self._cache_key(account)] = chosen
         return chosen

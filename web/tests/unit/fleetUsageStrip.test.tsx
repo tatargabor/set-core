@@ -635,7 +635,8 @@ describe('the Claude pool and the rescan', () => {
       calls.push(`${init?.method ?? 'GET'} ${u}`)
       if (u.endsWith('/api/usage/accounts/rescan')) {
         return Promise.resolve({ ok: true, json: () => Promise.resolve({
-          found: ['a@x.invalid'], written: true, reason: null, snapshot: fresh }) } as Response)
+          found: ['a@x.invalid', 'late@x.invalid'], inactive: [{ name: 'late@x.invalid', status: 'past_due' }],
+          written: true, reason: null, snapshot: fresh }) } as Response)
       }
       return Promise.resolve({ ok: true, json: () => Promise.resolve(dead) } as Response)
     }))
@@ -647,7 +648,8 @@ describe('the Claude pool and the rescan', () => {
     fireEvent.click(container.querySelector('[data-fleet-usage-toggle]')!)
     fireEvent.click(container.querySelector('[data-fleet-usage-rescan-button]')!)
     await waitFor(() => {
-      expect(container.querySelector('[data-fleet-usage-rescan-note="found"]')?.textContent).toMatch(/a@x\.invalid/)
+      expect(container.querySelector('[data-fleet-usage-rescan-note="found"]')?.textContent)
+        .toContain('found 2, counted: a@x.invalid · left out, not paid: late@x.invalid (past due)')
       expect(container.querySelector('[data-fleet-usage-compact="a@x.invalid"]')).toBeTruthy()
     })
     expect(calls).toContain('POST /api/usage/accounts/rescan')

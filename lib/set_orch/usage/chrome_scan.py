@@ -21,8 +21,11 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from .accounts import NOT_PAID, logged_in_email
 
 __all__ = [
     "scan_chrome_sessions",
@@ -357,15 +360,55 @@ def merge_scan_results(scan_results: list[dict], existing_accounts: list[dict]) 
 
     Preserves only explicitly manual accounts. Legacy accounts (no source field)
     and chrome-scan accounts are replaced by fresh scan results.
+
+    The subscription state follows the account: a manual entry with a scanned cookie takes the
+    scan's, and a scan that did not ask (the desktop Control Center's) keeps the stored one, so
+    it cannot bring an unpaid account back.
     """
     # Keep only explicitly manual accounts
-    merged = [a for a in existing_accounts if a.get("source") == "manual"]
+    merged = [dict(a) for a in existing_accounts if a.get("source") == "manual"]
     # Add scan results, but skip if sessionKey already exists in manual accounts
-    manual_keys = {a.get("sessionKey") for a in merged}
+    manual = {a.get("sessionKey"): a for a in merged}
+    stored = {a.get("name"): a["subscription"] for a in existing_accounts if a.get("subscription")}
     for sr in scan_results:
-        if sr.get("sessionKey") not in manual_keys:
+        by_hand = manual.get(sr.get("sessionKey"))
+        if by_hand is not None:
+            if "subscription" in sr:
+                by_hand["subscription"] = sr["subscription"]
+        elif "subscription" not in sr and sr.get("name") in stored:
+            merged.append({**sr, "subscription": stored[sr["name"]]})
+        else:
             merged.append(sr)
     return merged
+
+
+def subscription_state(session_key: str) -> Optional[str]:
+    """What the account service says about the subscription: `free`, its own status, or None.
+
+    None means it did not say: no answer, or a team member who may not read the billing.
+    Measured 2026-12-25: the organization list calls an account with an overdue payment an
+    ordinary Max subscription with no billing issue; only `subscription_details` says `past_due`.
+    """
+    from .client import API_BASE, pick_organization
+    try:
+        from curl_cffi import requests as cffi_requests
+
+        def read(url: str) -> Any:
+            r = cffi_requests.get(url, cookies={"sessionKey": session_key},
+                                  impersonate="chrome", timeout=10)
+            return r.json() if r.status_code == 200 else None
+
+        org = pick_organization(read(f"{API_BASE}/organizations"))
+        if org.get("analytics_subscription_plan") == "claude_free":
+            return "free"
+        if not org.get("uuid"):
+            return None
+        details = read(f"{API_BASE}/organizations/{org['uuid']}/subscription_details")
+        status = details.get("status") if isinstance(details, dict) else None
+        return status if isinstance(status, str) else None
+    except Exception as exc:  # a missing dependency, the network, an answer that is not JSON
+        logger.warning("subscription state not read: %s", type(exc).__name__)
+        return None
 
 
 # ---- rescan from the dashboard -------------------------------------------
@@ -409,8 +452,9 @@ def _write_store(path: Path, entries: List[Dict[str, Any]]) -> None:
 def rescan(directory: Optional[Path] = None, scan=None) -> Dict[str, Any]:
     """Scan Chrome, merge into the browser session store, and say what was found.
 
-    Returns `{"found": [names], "written": bool, "reason": str | None}` — names only, never a
-    cookie. A scan that finds nothing or cannot run does NOT write the store: an empty result
+    Returns `{"found": [names], "inactive": [{name, status}], "written": bool, "reason": str | None}`
+    — names only, never a cookie. `inactive` are the found accounts nobody pays for; they are
+    stored with that state and the measurement leaves them out until a rescan finds them paid. A scan that finds nothing or cannot run does NOT write the store: an empty result
     is just as likely a locked keyring as a logged-out browser, and writing it would wipe
     cookies that still work. Raises `RescanBusy` when another rescan holds the lock.
     """
@@ -424,18 +468,27 @@ def rescan(directory: Optional[Path] = None, scan=None) -> Dict[str, Any]:
             results = (scan or scan_chrome_sessions)(force_refresh=True, existing_accounts=existing)
         except ImportError:
             logger.warning("rescan: pycookiecheat is not installed")
-            return {"found": [], "written": False,
+            return {"found": [], "inactive": [], "written": False,
                     "reason": "pycookiecheat is not installed for the dashboard's Python"}
         if not results:
             logger.info("rescan: no Claude session found in any Chrome profile — store left as it was")
-            return {"found": [], "written": False,
+            return {"found": [], "inactive": [], "written": False,
                     "reason": "no Claude session was found in any Chrome profile "
                               "(or the keyring could not be read)"}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            states = list(pool.map(lambda r: subscription_state(r["sessionKey"]), results))
+        results = [{**r, "subscription": state} for r, state in zip(results, states)]
         merged = merge_scan_results(results, existing)
         _write_store(path, merged)
         names = [r.get("name") or "unknown" for r in results]
-        logger.info("rescan: %d session(s) found, store rewritten with %d entr%s",
-                    len(results), len(merged), "y" if len(merged) == 1 else "ies")
-        return {"found": names, "written": True, "reason": None}
+        # The account the CLI runs on is measured whatever its state, so it is not named as left out.
+        in_use = (logged_in_email() or "").casefold() if directory is None else ""
+        inactive = [{"name": r.get("name") or "unknown", "status": r["subscription"]}
+                    for r in results if r["subscription"] in NOT_PAID
+                    and str(r.get("name")).casefold() != in_use]
+        logger.info("rescan: %d session(s) found, %d without a paid subscription, store rewritten "
+                    "with %d entr%s", len(results), len(inactive), len(merged),
+                    "y" if len(merged) == 1 else "ies")
+        return {"found": names, "inactive": inactive, "written": True, "reason": None}
     finally:
         _RESCAN_LOCK.release()

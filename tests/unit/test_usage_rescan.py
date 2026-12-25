@@ -15,16 +15,29 @@ import subprocess
 import sys
 import textwrap
 import threading
+import types
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import set_orch.api.usage as usage_api
 from set_orch.usage import chrome_scan
+from set_orch.usage.accounts import discover_accounts
+
+ASK_THE_SERVICE = chrome_scan.subscription_state
 
 FRESH = "sk-fresh-cookie-value"
 STALE = "sk-stale-cookie-value"
 MANUAL = "sk-manual-cookie-value"
+
+
+@pytest.fixture(autouse=True)
+def states(monkeypatch):
+    """The account service's answer per cookie. No test here may ask the real one."""
+    answers = {}
+    monkeypatch.setattr(chrome_scan, "subscription_state", answers.get)
+    return answers
 
 
 def _store(tmp_path, entries):
@@ -50,11 +63,89 @@ def test_fresh_cookies_replace_expired_ones_and_the_file_is_owner_only(tmp_path)
     out = chrome_scan.rescan(tmp_path, scan=_scan_returning([
         {"name": "a@example.invalid", "sessionKey": FRESH, "source": "chrome-scan"},
     ]))
-    assert out == {"found": ["a@example.invalid"], "written": True, "reason": None}
+    assert out == {"found": ["a@example.invalid"], "inactive": [], "written": True, "reason": None}
     entries = json.loads(path.read_text())["accounts"]
     assert {(e["name"], e["sessionKey"]) for e in entries} == {
         ("a@example.invalid", FRESH), ("hand@example.invalid", MANUAL)}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def _scanned(name, key):
+    return {"name": name, "sessionKey": key, "source": "chrome-scan"}
+
+
+def test_an_account_nobody_pays_for_is_named_and_left_out_until_it_is_paid(tmp_path, states):
+    _store(tmp_path, [])
+    (tmp_path / "cc-accounts.json").write_text(json.dumps({"accounts": [
+        {"email": "late@example.invalid", "credentials": {"claudeAiOauth": {"accessToken": "tok"}}}]}))
+    scan = _scan_returning([_scanned(f"{n}@example.invalid", f"sk-{n}") for n in ("paid", "late", "free", "unknown")])
+    states.update({"sk-paid": "active", "sk-late": "past_due", "sk-free": "free"})
+
+    out = chrome_scan.rescan(tmp_path, scan=scan)
+    assert len(out["found"]) == 4
+    assert out["inactive"] == [{"name": "late@example.invalid", "status": "past_due"},
+                               {"name": "free@example.invalid", "status": "free"}]
+    # The one that did not say is counted, and the CLI's copy of the overdue one is not.
+    assert [a.name for a in discover_accounts(tmp_path)] == ["paid@example.invalid", "unknown@example.invalid"]
+
+    states["sk-late"] = "active"
+    assert [i["name"] for i in chrome_scan.rescan(tmp_path, scan=scan)["inactive"]] == ["free@example.invalid"]
+    assert [a.name for a in discover_accounts(tmp_path)].count("late@example.invalid") == 2
+
+
+def test_the_state_follows_the_account_through_a_merge(tmp_path, states):
+    _store(tmp_path, [{"name": "hand@example.invalid", "sessionKey": MANUAL, "source": "manual"}])
+    states[MANUAL], states["sk-late"] = "unpaid", "past_due"
+    late = _scanned("late@example.invalid", "sk-late")
+    chrome_scan.rescan(tmp_path, scan=_scan_returning([_scanned("x@example.invalid", MANUAL), late]))
+    assert discover_accounts(tmp_path) == []
+
+    # The desktop's scan does not ask for the state: it must not bring the account back.
+    stored = json.loads((tmp_path / "claude-session.json").read_text())["accounts"]
+    kept = chrome_scan.merge_scan_results([{**late, "sessionKey": "sk-new"}], stored)
+    assert [(e["sessionKey"], e["subscription"]) for e in kept] == [(MANUAL, "unpaid"), ("sk-new", "past_due")]
+
+
+def test_the_account_the_cli_runs_on_is_not_named_as_left_out(monkeypatch, tmp_path, states):
+    _store(tmp_path, [])
+    monkeypatch.setenv("WT_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(chrome_scan, "logged_in_email", lambda: "Late@example.invalid")
+    states["sk-late"] = "past_due"
+    out = chrome_scan.rescan(scan=_scan_returning([_scanned("late@example.invalid", "sk-late")]))
+    assert out["found"] == ["late@example.invalid"] and out["inactive"] == []
+
+
+class _Answer:
+    def __init__(self, body, status_code=200):
+        self.body, self.status_code = body, status_code
+
+    def json(self):
+        if isinstance(self.body, Exception):
+            raise self.body
+        return self.body
+
+
+@pytest.mark.parametrize("orgs, details, expected", [
+    # The overdue account of 2026-12-25: the list shows an ordinary Max plan beside an API one.
+    ([{"uuid": "api", "capabilities": ["api"]}, {"uuid": "max", "capabilities": ["claude_max", "chat"]}],
+     _Answer({"status": "past_due"}), "past_due"),
+    ([{"uuid": "max", "capabilities": ["claude_max"]}], _Answer({"status": "active"}), "active"),
+    ([{"uuid": "f", "capabilities": ["chat"], "analytics_subscription_plan": "claude_free"}], None, "free"),
+    # A team member may not read the billing: not known, which is not "unpaid".
+    ([{"uuid": "t", "capabilities": ["chat", "raven"]}], _Answer({"type": "error"}, 403), None),
+    ([{"uuid": "t", "capabilities": ["chat"]}], _Answer(ValueError("html")), None),
+    ([], None, None),
+])
+def test_what_the_service_says_about_a_subscription(monkeypatch, orgs, details, expected):
+    asked = []
+
+    def get(url, **kwargs):
+        asked.append(url)
+        return _Answer(orgs) if url.endswith("/organizations") else details
+    monkeypatch.setitem(sys.modules, "curl_cffi", types.SimpleNamespace(requests=types.SimpleNamespace(get=get)))
+    assert ASK_THE_SERVICE("sk-any") == expected
+    if expected == "past_due":
+        assert asked[-1].endswith("/organizations/max/subscription_details")
 
 
 def test_an_empty_or_impossible_scan_writes_nothing(tmp_path):

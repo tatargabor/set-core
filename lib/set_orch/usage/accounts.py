@@ -214,6 +214,19 @@ def excluded_names(config) -> set:
     return {n.strip().casefold() for n in names}
 
 
+#: Subscription states a rescan stores that mean nobody pays for the account now. `free` is ours
+#: (the account has no paid plan), the rest are the billing service's own words. A state not listed
+#: here, or none, counts as paid: an account too many is visible, one silently missing is not.
+NOT_PAID = frozenset({"free", "past_due", "unpaid", "canceled", "incomplete", "incomplete_expired", "paused"})
+
+
+def unpaid_names(sessions) -> set:
+    """Names the last rescan found without a paid subscription, case-folded."""
+    entries = sessions.get("accounts") if isinstance(sessions, dict) else None
+    return {str(e.get("name")).casefold() for e in entries or []
+            if isinstance(e, dict) and e.get("subscription") in NOT_PAID}
+
+
 def discover_accounts(directory: Path | None = None,
                       live_path: Path | None = None,
                       identity_path: Path | None = None) -> List[Account]:
@@ -223,7 +236,8 @@ def discover_accounts(directory: Path | None = None,
     list longer without making anything measurable, and a row that can never
     carry a figure is indistinguishable on screen from one that failed today.
 
-    An account named in `usage.excluded_accounts` is left out as well. Its credential stays in
+    An account named in `usage.excluded_accounts`, or found without a paid subscription by the
+    last rescan, is left out as well. Its credential stays in
     the store: a Chrome rescan would bring a deleted one back, the exclusion outlives it.
 
     `live_path` and `identity_path` exist for tests: the live CLI store is machine state,
@@ -234,17 +248,19 @@ def discover_accounts(directory: Path | None = None,
     live = _load_json(live_path or LIVE_CC_STORE)
     live_token = (live or {}).get("claudeAiOauth", {}).get("accessToken") or None
     live_email = logged_in_email(identity_path) if identity_path or not (directory or live_path) else None
-    web = _web_accounts(_load_json(base / "claude-session.json"))
+    sessions = _load_json(base / "claude-session.json")
+    web = _web_accounts(sessions)
     cc = _cc_accounts(_load_json(base / "cc-accounts.json"), live_token, live_email)
     # The file `set-config set` writes, unless a caller or a test points this reader elsewhere.
     stand_in = directory or os.environ.get("WT_CONFIG_DIR")
     excluded = excluded_names(_load_json(base / "config.json" if stand_in else local_config.machine_file()))
+    excluded |= unpaid_names(sessions)
     # The account the CLI runs on is spending now, so it is measured whatever the list says.
     # Without a live token nobody is logged in, and the store's `active` mark is only a memory.
     found = [a for a in web + cc
              if (live_token and a.active) or a.name.casefold() not in excluded]
-    logger.debug("discovered %d account(s): %d web, %d cc, %d left out by %s",
-                 len(found), len(web), len(cc), len(web) + len(cc) - len(found), EXCLUDED_KEY)
+    logger.debug("discovered %d account(s): %d web, %d cc, %d left out",
+                 len(found), len(web), len(cc), len(web) + len(cc) - len(found))
     return found
 
 
