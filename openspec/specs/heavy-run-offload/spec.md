@@ -501,7 +501,13 @@ listed host SHALL NOT qualify for the project, and the skip reason SHALL say so.
 Before syncing a tree to a host, the runner SHALL read the free space of the host's copy root, home
 directory and `/tmp`. When the smallest is under the host's `min_free_gb` (default 3; 0 turns the
 check off), the runner SHALL NOT run there, SHALL say how much is free, and SHALL go on to the next
-host as for any failed offload. Space that cannot be read SHALL NOT refuse the host.
+host as for any failed offload. Space that cannot be read SHALL NOT refuse the host. Before it refuses, the runner SHALL remove idle copies of
+trees that still exist on this machine, least recently used first, until the host has twice
+`min_free_gb`; it SHALL NOT remove the run's own copy or a copy another run holds.
+
+#### Scenario: A full host gives up an idle copy
+- **WHEN** a host is under `min_free_gb` and holds an idle copy of a tree that is still on this machine
+- **THEN** the copy is removed, and the host takes the run once enough space is free
 
 #### Scenario: A full host
 - **WHEN** a chosen host has less free than its bound on `/tmp` or where the copies go

@@ -33,7 +33,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -1293,7 +1293,7 @@ def _remove_copy(host: Host, project: str, rdir: str, run=subprocess.run) -> boo
         return False
     mark = f"{host.root.rstrip('/')}/{PREPARE_MARKS}/{name}"
     try:
-        res = run(_ssh(host, f"rm -rf -- {shlex.quote(rdir)} {shlex.quote(mark)}"),
+        res = run(_ssh(host, f"rm -f -- {shlex.quote(mark)} && rm -rf -- {shlex.quote(rdir)}"),
                   capture_output=True, text=True, timeout=300)
         failed = res.returncode != 0
     except (OSError, subprocess.TimeoutExpired):
@@ -1327,6 +1327,20 @@ echo END
 """
 
 
+def _hold_record(record_file: Path):
+    """The copy record, opened and locked shared. A sweep that removed the copy while this waited
+    unlinked the file, and a lock on an unlinked file protects nothing: open the new one then."""
+    while True:
+        fh = os.fdopen(os.open(record_file, os.O_RDWR | os.O_CREAT, 0o600), "r+")
+        fcntl.flock(fh, fcntl.LOCK_SH)
+        try:
+            if os.stat(record_file).st_ino == os.fstat(fh.fileno()).st_ino:
+                return fh
+        except FileNotFoundError:
+            pass
+        fh.close()
+
+
 @contextmanager
 def tracked_copy(host: Host, project: str, root: str, run=subprocess.run, base: Optional[Path] = None):
     """Note which tree a synced copy came from, so the copy can follow that tree out (B-419), and
@@ -1334,19 +1348,21 @@ def tracked_copy(host: Host, project: str, root: str, run=subprocess.run, base: 
     project's own checkout, nor for a built tree (`passing_copy` removes that one)."""
     name = os.path.basename(remote_dir(host, project, root))
     main = None if name == project or derived_from(root) is not None else main_checkout(root, run=run)
-    if not main:
+    record_file = (base or state_dir()) / "synced" / f"{host.name}--{name}"
+    if not main and not record_file.exists():
         yield
         return
-    record_file = (base or state_dir()) / "synced" / f"{host.name}--{name}"
     try:
         record_file.parent.mkdir(parents=True, exist_ok=True)
-        fh = os.fdopen(os.open(record_file, os.O_RDWR | os.O_CREAT, 0o600), "r+")
+        fh = _hold_record(record_file)
     except OSError as exc:
         logger.warning("heavy runs: copy record not written (%s)", type(exc).__name__)
         yield
         return
     with fh:
-        fcntl.flock(fh, fcntl.LOCK_SH)  # waits out a sweep that is removing this copy right now
+        if not main:  # an earlier run recorded it: hold that record, change nothing in it
+            yield
+            return
         # Overwritten in place, never appended: runs sharing the tree write the same bytes.
         fh.write(json.dumps({"project": project, "rdir": remote_dir(host, project, root),
                              "root": os.path.realpath(root), "main": main}))
@@ -1437,11 +1453,51 @@ def check_free_space(host: Host, run=subprocess.run) -> None:
         raise TransportError(f"{host.name} has only {gb:.1f} GB free (needs {host.min_free_gb:g} GB)")
 
 
+def make_room(host: Host, keep: str, run=subprocess.run, base: Optional[Path] = None) -> None:
+    """check_free_space, and before it refuses: remove idle copies, least recently used first, until
+    the host has twice `min_free_gb`. Only a recorded copy whose tree is still here goes, because the
+    next run syncs it again; `keep` (this run's own) and a copy a run holds stay."""
+    try:
+        return check_free_space(host, run=run)
+    except TransportError as exc:
+        short = exc
+    records = sorted(((base or state_dir()) / "synced").glob(f"{host.name}--*"), key=lambda f: f.stat().st_mtime)
+    roomy = replace(host, min_free_gb=2 * host.min_free_gb)
+    for record_file in records:
+        try:
+            with open(record_file, "r+") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                entry = json.loads(fh.read())
+                rdir = str(entry["rdir"])
+                if rdir == keep or entry.get("kept") or not os.path.exists(os.path.join(str(entry["root"]), ".git")):
+                    continue
+                if not _remove_copy(host, str(entry["project"]), rdir, run):
+                    continue
+                record_file.unlink()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("heavy runs: a synced copy record failed (%s)", type(exc).__name__)
+            continue
+        print(f"set-run-heavy: {host.name}: removed the idle copy {os.path.basename(rdir)} to make room",
+              file=sys.stderr)
+        logger.info("heavy runs: removed idle copy %s from %s to make room", os.path.basename(rdir), host.name)
+        try:
+            return check_free_space(roomy, run=run)
+        except TransportError:
+            continue
+    try:
+        check_free_space(host, run=run)
+    except TransportError:
+        raise short
+
+
 def _run_remote_inner(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
                       run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
     sweep_copies(host, run=run)
     sweep_gone_copies(host, run=run)  # before the space check: it is what frees the space
-    check_free_space(host, run=run)
+    make_room(host, remote_dir(host, project, root), run=run)
     with passing_copy(host, project, root, run=run):
         return _run_on_copy(host, project, root, rel, argv, rules, run=run, popen=popen, limit=limit)
 

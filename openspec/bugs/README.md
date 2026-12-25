@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-423 — a change coded outside the apply-cycle leaves no ledger row, so its cost is invisible per change
+- **state:** open. A wish, advisory.
+- **reported:** 2026-12-25 by a consumer project's session, over the bus.
+- **measured:** by the reporter, not re-measured here: one change coded by a session took 80 requests in 37 minutes re-reading 17.3 M cached tokens, and the ledger has no row for it.
+- **fail direction:** quiet: the cost of such a change is counted nowhere.
+- **fixed when:** a session or subagent that codes a change leaves a row (change, model, requests, cache reads, minutes), and the archive step names a missing one.
+
 ### B-422 — a failed prepare on a host can end in a local run that looks like red tests
 - **state:** open.
 - **reported:** 2026-12-25 by a consumer project's session, over the bus: after a failed install on the host, the run went on locally in a worktree with no `node_modules`, and 84 test files were red.

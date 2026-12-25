@@ -7,6 +7,7 @@ under test. The live checks (Mac mini over ssh, Docker) are recorded in the chan
 
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 import shutil
@@ -1970,7 +1971,7 @@ def test_a_built_trees_copy_leaves_the_host_with_the_last_run_that_used_it(tmp_p
         with hr.passing_copy(host, "source", root, run=run, base=tmp_path):
             pass
         assert removed == []  # the outer run still uses the copy
-    assert len(removed) == 1 and removed[0].startswith("rm -rf -- off/source--tree-")
+    assert len(removed) == 1 and "&& rm -rf -- off/source--tree-" in removed[0]
     assert f"off/{hr.PREPARE_MARKS}/source--tree-" in removed[0]
     removed.clear()
     with pytest.raises(RuntimeError):
@@ -2128,6 +2129,53 @@ def test_a_gone_worktrees_copy_is_removed_from_the_host(tmp_path):
     (copy / "same.txt").write_text("one\n")  # untracked, content the repository has
     hr.sweep_gone_copies(host, run=run, base=tmp_path)
     assert not copy.exists() and not record.exists()
+
+
+@pytest.mark.parametrize("own,held,removed", [(False, False, True), (True, False, False), (False, True, False)])
+def test_a_full_host_gives_up_an_idle_copy_before_it_refuses(tmp_path, own, held, removed):
+    host, real, wt, copy, record = _gone_worktree(tmp_path)
+
+    def run(cmd, **kw):
+        if cmd[0] == "ssh" and cmd[-1].startswith("df "):
+            kb = 1_000_000 if copy.exists() else 50_000_000
+            return _df(kb, kb)(cmd)
+        return real(cmd, **kw)
+
+    keep = str(copy) if own else "another"
+    with open(record) as fh:
+        if held:
+            fcntl.flock(fh, fcntl.LOCK_SH)
+        if removed:
+            hr.make_room(host, keep, run=run, base=tmp_path)
+        else:
+            with pytest.raises(hr.TransportError, match="GB free"):
+                hr.make_room(host, keep, run=run, base=tmp_path)
+    assert copy.exists() is not removed and record.exists() is not removed
+
+
+def test_a_directory_left_by_a_removed_worktree_is_not_evicted(tmp_path):
+    host, real, wt, copy, record = _gone_worktree(tmp_path)
+    (wt / ".git").unlink()
+    with pytest.raises(hr.TransportError):
+        hr.make_room(host, "another", run=lambda cmd, **kw: _df(1_000, 1_000)(cmd), base=tmp_path)
+    assert copy.exists() and record.exists()
+
+
+def test_a_record_unlinked_while_a_run_waited_is_opened_again(tmp_path, monkeypatch):
+    record = tmp_path / "r"
+    record.write_text("old")
+    flock, calls = fcntl.flock, []
+
+    def unlink_then_lock(fh, how):
+        if not calls:
+            record.unlink()
+        calls.append(how)
+        flock(fh, how)
+
+    monkeypatch.setattr(hr.fcntl, "flock", unlink_then_lock)
+    with hr._hold_record(record) as fh:
+        assert os.fstat(fh.fileno()).st_ino == os.stat(record).st_ino
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("name", ["a.txt", "new file.txt"])
