@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-429 — a resumed `agy` session has no known status until its first turn
+- **state:** open
+- **reported:** 2026-12-25 by this session, after an agent-owner restart.
+- **measured:** that restart woke all 10 Claude sessions and none of the 5 `agy` ones that came back (`set-fleet-owner-restart --status`: `not-idle-in-time`). `wake()` waits for a status record of the new pid; `~/.local/share/set-core/agy-sessions/<pid>.json` did not exist for any of them four minutes later, because `agy` runs no session hook before the first turn.
+- **fail direction:** an interrupted `agy` session stays stopped with only a line in the report; and the next owner restart is refused, because an unknown status counts as busy.
+- **fixed when:** after a restart a resumed `agy` session at its prompt reads as idle and gets the wake line.
+
+### B-428 — a renamed agent came back from a restart on the wrong provider
+- **state:** closed (`d6d0d904`); in force from the next start of the agent owner
+- **reported:** 2026-12-25 by this session: one of 16 sessions was missing after an agent-owner restart.
+- **measured:** the provider record is kept under the unit the agent was started in, a restore looks it up by the current label, and a rename changed only the label. The renamed `agy` agent was found unrecorded, resumed with `claude --resume`, and exited with code 1 after 1.1 s. That it had been renamed is inferred (roster and the earlier restart report); the log of that day is gone. Its conversation was intact; it was restored by hand on `agy`.
+- **fail direction:** the agent is lost from the fleet, or resumes on another account without a word.
+- **fixed when:** `test_a_renamed_agent_is_recovered_on_its_own_provider_twice` and its three neighbours in `tests/unit/test_fleet_owner_provider.py` pass.
+
 ### B-427 — two overlapping git commands of one session can make its own staged file look foreign
 - **state:** open
 - **reported:** 2026-12-25 by the review of the `agy` command guards.
