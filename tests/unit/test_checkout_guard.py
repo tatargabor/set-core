@@ -50,9 +50,11 @@ class Session:
     def __init__(self, name, repo, state_dir):
         self.name, self.repo, self.state_dir = name, repo, state_dir
 
-    def _call(self, cmd, event):
+    def _call(self, cmd, event, *, tool_use_id=None):
         payload = {"session_id": self.name, "cwd": str(self.repo),
                    "hook_event_name": event, "tool_input": {"command": cmd}}
+        if tool_use_id is not None:
+            payload["tool_use_id"] = tool_use_id
         env = dict(os.environ, SET_CHECKOUT_GUARD_STATE_DIR=str(self.state_dir))
         proc = subprocess.run([sys.executable, str(HOOK), event],
                               input=json.dumps(payload), capture_output=True,
@@ -440,3 +442,71 @@ def test_the_exemption_ends_with_the_merge(repo, alice, bob):
     rc, err = alice.check("git commit -m x")
     assert rc == REFUSE
     assert "bob.txt" in err
+
+
+def test_b427_interleaved_add_pairs_leave_both_files_owned_and_foreign_refused(repo, alice, bob):
+    """B-427: two overlapping `git add` calls of one session must not overwrite each other's
+    `pending_pre` snapshot, and must still keep another session's already-staged file foreign."""
+    (repo / "bob.txt").write_text("bob\n")
+    bob.run("git add bob.txt")
+    (repo / "a.txt").write_text("a\n")
+    (repo / "b.txt").write_text("b\n")
+
+    # Interleaved Pre 1, Pre 2, add a, Post 1, add b, Post 2
+    assert alice._call("git add a.txt", "PreToolUse")[0] == ALLOW
+    assert alice._call("git add b.txt", "PreToolUse")[0] == ALLOW
+    git(repo, "add", "a.txt")
+    assert alice._call("git add a.txt", "PostToolUse")[0] == ALLOW
+    git(repo, "add", "b.txt")
+    assert alice._call("git add b.txt", "PostToolUse")[0] == ALLOW
+
+    # Bob's file is still foreign; neither a.txt nor b.txt is reported as foreign.
+    rc, err = alice.check("git commit -m x")
+    assert rc == REFUSE
+    foreign_block = err.split("Staged, but not staged by this session:")[1].split("\n\n")[0]
+    foreign_files = [line.strip() for line in foreign_block.splitlines() if line.strip()]
+    assert foreign_files == ["bob.txt"]
+
+    # Without bob's file staged, committing both overlapping files without pathspec is allowed.
+    git(repo, "reset", "-q", "HEAD", "--", "bob.txt")
+    rc2, err2 = alice.check("git commit -m x")
+    assert rc2 == ALLOW, err2
+
+
+def test_b427_orphaned_pre_does_not_credit_later_foreign_stage(repo, alice, bob):
+    """An orphaned PreToolUse (denied/failed command with no Post) must not be popped by a
+    later command's Post and credit another session's intervening staged file to alice."""
+    (repo / "a.txt").write_text("a\n")
+    (repo / "bob.txt").write_text("bob\n")
+
+    # Orphaned Pre (no Post runs for it)
+    assert alice._call("git add a.txt", "PreToolUse")[0] == ALLOW
+    # Meanwhile bob stages bob.txt
+    bob.run("git add bob.txt")
+    # Later alice runs a real add (without tool_use_id); LIFO pops alice's fresh Pre, not the orphan.
+    alice.run("git add a.txt")
+
+    rc, err = alice.check("git commit -m x")
+    assert rc == REFUSE
+    foreign_block = err.split("Staged, but not staged by this session:")[1].split("\n\n")[0]
+    assert [line.strip() for line in foreign_block.splitlines() if line.strip()] == ["bob.txt"]
+
+
+def test_b427_tool_use_id_handles_out_of_order_and_duplicate_posts(repo, alice, bob):
+    """With `tool_use_id`, out-of-order Posts match their own snapshot and a duplicate Post
+    never steals another in-flight command's snapshot."""
+    (repo / "a.txt").write_text("a\n")
+    (repo / "b.txt").write_text("b\n")
+
+    assert alice._call("git add a.txt", "PreToolUse", tool_use_id="t1")[0] == ALLOW
+    assert alice._call("git add b.txt", "PreToolUse", tool_use_id="t2")[0] == ALLOW
+    git(repo, "add", "b.txt")
+    # t2 finishes first, AND fires Post twice (duplicate hook registration)
+    assert alice._call("git add b.txt", "PostToolUse", tool_use_id="t2")[0] == ALLOW
+    assert alice._call("git add b.txt", "PostToolUse", tool_use_id="t2")[0] == ALLOW
+    # t1 finishes afterwards; its snapshot must still be intact
+    git(repo, "add", "a.txt")
+    assert alice._call("git add a.txt", "PostToolUse", tool_use_id="t1")[0] == ALLOW
+
+    rc, err = alice.check("git commit -m x")
+    assert rc == ALLOW, err

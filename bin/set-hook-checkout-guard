@@ -34,12 +34,15 @@ Referenced by name in .claude/settings.json, on BOTH events:
 Exit 0 = allow, exit 2 = refuse (stderr is shown to the model).
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import time
 
 # Session-scoped state. `/tmp` is right HERE precisely because the state is
 # session-scoped: a session does not survive a reboot either. (The opposite call
@@ -61,6 +64,7 @@ WRAPPERS = {"xargs", "env", "time", "nice", "sudo", "command", "nohup", "stdbuf"
 ENV_ASSIGN_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 SNAPSHOT_VERBS = {"add", "commit", "stash", "reset", "restore", "rm", "mv"}
+PENDING_MAX_AGE_S = 1800.0
 
 HEREDOC_START = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 CD_RX = re.compile(r"""(?:^|[;&|\n])\s*cd\s+("[^"]+"|'[^']+'|[^;&|\s]+)""")
@@ -234,14 +238,58 @@ def load_state(session_id):
         return {}
 
 
+@contextlib.contextmanager
+def session_lock(session_id):
+    """Serialize read-modify-write of one session's ownership record (B-427).
+
+    Never turns the guard off on a lock failure: if the lock file cannot be opened
+    or locked, warn on stderr and proceed unlocked rather than failing open.
+    """
+    lock_path = state_path(session_id) + ".lock"
+    lock_fh = None
+    try:
+        os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+        lock_fh = open(lock_path, "a+")
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+    except OSError as exc:
+        print(f"set-hook-checkout-guard: lock unavailable ({exc}); running check unlocked",
+              file=sys.stderr)
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+            lock_fh = None
+    try:
+        yield
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+
+
 def save_state(session_id, state):
     # Read and write are separate statements on purpose. Opening a file for
     # writing inside the expression that reads it truncates it first; that
-    # mistake cost a 290 KB log on this project's agent channel.
-    tmp = state_path(session_id) + ".tmp"
-    with open(tmp, "w") as fh:
-        json.dump(state, fh)
-    os.replace(tmp, state_path(session_id))
+    # mistake cost a 290 KB log on this project's agent channel. Unique per-pid
+    # temp path prevents two overlapping hooks of one session colliding (B-427).
+    tmp = f"{state_path(session_id)}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, state_path(session_id))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def owned_paths(state, repo):
@@ -453,36 +501,54 @@ def handle_pre(payload, cmd, invocations, repo, session_id):
                 "`git commit -a` stages every tracked modification in the checkout.",
                 "git add <your paths> && git commit -- <your paths>")
 
-    state = load_state(session_id)
-    owned = owned_paths(state, repo)
+    with session_lock(session_id):
+        state = load_state(session_id)
+        owned = owned_paths(state, repo)
 
-    for sub, args in verbs:
-        if sub == "commit" and not has_pathspec(args, COMMIT_VALUE_OPTS):
-            # A merge/cherry-pick/revert commit cannot name paths at all, so the
-            # refusal below would have no remedy. See `mid_sequencer`.
-            if mid_sequencer(repo):
-                continue
-            staged = staged_paths(repo)
-            if staged is None:
-                return 0
-            foreign = staged - owned
-            # A staging step earlier in the SAME command has not run yet, so its
-            # paths cannot be in the index and cannot be owned. Refusing is the
-            # right answer: the remedy composes into the same command.
-            if foreign or stages_first:
-                return refuse_foreign_commit(foreign, owned, compound=stages_first)
+        for sub, args in verbs:
+            if sub == "commit" and not has_pathspec(args, COMMIT_VALUE_OPTS):
+                # A merge/cherry-pick/revert commit cannot name paths at all, so the
+                # refusal below would have no remedy. See `mid_sequencer`.
+                if mid_sequencer(repo):
+                    continue
+                staged = staged_paths(repo)
+                if staged is None:
+                    return 0
+                foreign = staged - owned
+                # A staging step earlier in the SAME command has not run yet, so its
+                # paths cannot be in the index and cannot be owned. Refusing is the
+                # right answer: the remedy composes into the same command.
+                if foreign or stages_first:
+                    return refuse_foreign_commit(foreign, owned, compound=stages_first)
 
-        if sub == "stash" and stash_takes_work(args):
-            dirty = uncommitted_paths(repo)
-            if dirty:
-                return refuse_stash(dirty)
+            if sub == "stash" and stash_takes_work(args):
+                dirty = uncommitted_paths(repo)
+                if dirty:
+                    return refuse_stash(dirty)
 
-    # Nothing refused: remember the index as it stands, so the PostToolUse pass
-    # can measure what THIS command changed.
-    entry = state.setdefault(repo, {})
-    before = staged_paths(repo)
-    entry["pending_pre"] = sorted(before) if before is not None else None
-    save_state(session_id, state)
+        # Nothing refused: remember the index as it stands, so the PostToolUse pass
+        # can measure what THIS command changed. Kept as a bounded list with timestamps
+        # so overlapping git commands of one session do not overwrite each other's
+        # snapshot, and orphaned Pre entries expire (B-427).
+        entry = state.setdefault(repo, {})
+        before = staged_paths(repo)
+        if before is not None:
+            now = time.time()
+            pending = [
+                item for item in (entry.get("pending_pres") or [])
+                if isinstance(item, dict)
+                and (not isinstance(item.get("ts"), (int, float)) or now - item["ts"] <= PENDING_MAX_AGE_S)
+            ]
+            legacy = entry.pop("pending_pre", None)
+            if legacy is not None:
+                pending.append({"id": None, "pre": legacy, "ts": now})
+            pending.append({
+                "id": payload.get("tool_use_id") or None,
+                "pre": sorted(before),
+                "ts": now,
+            })
+            entry["pending_pres"] = pending[-32:]
+            save_state(session_id, state)
     return 0
 
 
@@ -490,29 +556,62 @@ def handle_post(payload, cmd, invocations, repo, session_id):
     if not any(sub in SNAPSHOT_VERBS for sub, _ in invocations):
         return 0
 
-    state = load_state(session_id)
-    entry = state.get(repo)
-    if not entry or entry.get("pending_pre") is None:
-        return 0
+    with session_lock(session_id):
+        state = load_state(session_id)
+        entry = state.get(repo)
+        if not entry:
+            return 0
 
-    before = set(entry.pop("pending_pre") or [])
-    after = staged_paths(repo)
-    if after is None:
+        now = time.time()
+        pending = [
+            item for item in (entry.get("pending_pres") or [])
+            if isinstance(item, dict)
+            and (not isinstance(item.get("ts"), (int, float)) or now - item["ts"] <= PENDING_MAX_AGE_S)
+        ]
+        legacy = entry.pop("pending_pre", None)
+        if legacy is not None:
+            pending.append({"id": None, "pre": legacy, "ts": now})
+
+        tool_use_id = payload.get("tool_use_id") or None
+        picked = None
+        if tool_use_id:
+            # Match ONLY this tool call's snapshot (or a legacy id-less entry if no
+            # id-bearing snapshots are pending), so a duplicate Post never consumes
+            # another overlapping command's snapshot.
+            for idx in range(len(pending) - 1, -1, -1):
+                if pending[idx].get("id") == tool_use_id:
+                    picked = pending.pop(idx)
+                    break
+            if picked is None and pending and all(item.get("id") is None for item in pending):
+                picked = pending.pop()
+        elif pending:
+            # Without a tool_use_id, LIFO avoids popping an orphaned older Pre
+            # whose Post never ran (denied/failed command) and crediting foreign stages.
+            picked = pending.pop()
+        if picked is None:
+            entry["pending_pres"] = pending
+            save_state(session_id, state)
+            return 0
+
+        entry["pending_pres"] = pending
+        before = set(picked.get("pre") or [])
+        after = staged_paths(repo)
+        if after is None:
+            save_state(session_id, state)
+            return 0
+
+        owned = set(entry.get("owned") or [])
+        # Arrivals are this command's doing, so they are this session's. Departures
+        # leave the record, or a claim outlives the fact and a neighbour who stages
+        # the same path later is mistaken for us.
+        #
+        # The attribution is NOT exact: another session staging between these two
+        # snapshots is credited here. The window is one command long — the narrowest
+        # this design reaches — but it is not zero, and it errs PERMISSIVE.
+        owned = (owned & after) | (after - before)
+        entry["owned"] = sorted(owned)
+        state[repo] = entry
         save_state(session_id, state)
-        return 0
-
-    owned = set(entry.get("owned") or [])
-    # Arrivals are this command's doing, so they are this session's. Departures
-    # leave the record, or a claim outlives the fact and a neighbour who stages
-    # the same path later is mistaken for us.
-    #
-    # The attribution is NOT exact: another session staging between these two
-    # snapshots is credited here. The window is one command long — the narrowest
-    # this design reaches — but it is not zero, and it errs PERMISSIVE.
-    owned = (owned & after) | (after - before)
-    entry["owned"] = sorted(owned)
-    state[repo] = entry
-    save_state(session_id, state)
     return 0
 
 
