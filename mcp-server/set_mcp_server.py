@@ -13,6 +13,9 @@ import os
 import re
 import sys
 import uuid
+import weakref
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
@@ -25,7 +28,35 @@ import logging
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 logger = logging.getLogger(__name__)
 
-mcp = FastMCP(name="set-core")
+
+class _NoDocketFastMCP(FastMCP):
+    """FastMCP without the idle Docket background-task worker (B-389).
+
+    fastmcp 2.14.x starts an in-memory Docket Worker inside `_docket_lifespan`
+    that wakes ~100 times/s per idle server even when no tool uses background
+    tasks. Keeping only the `_current_server` ContextVar eliminates the idle
+    polling while preserving CurrentFastMCP dependencies and all tools/resources.
+    """
+
+    @asynccontextmanager
+    async def _docket_lifespan(self) -> AsyncIterator[None]:
+        try:
+            from fastmcp.server.dependencies import _current_server
+        except ImportError as exc:
+            logger.warning(
+                "B-389: fastmcp _current_server unavailable (%s); continuing without ContextVar",
+                type(exc).__name__,
+            )
+            yield
+            return
+        server_token = _current_server.set(weakref.ref(self))
+        try:
+            yield
+        finally:
+            _current_server.reset(server_token)
+
+
+mcp = _NoDocketFastMCP(name="set-core")
 
 #: Lets a client tell the reading tools from the one that sends.
 READ_ONLY = {"readOnlyHint": True}

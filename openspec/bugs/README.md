@@ -312,11 +312,11 @@ and the hook's matcher; no walk by either has been seen. Fixed when a probe of e
 - **fixed when:** no credential is in the argument list (headers on stdin, `curl -H @-`), held by a test that inspects the argv each transport builds.
 
 ### B-389 — every idle set-core MCP server wakes about 100 times a second
-- **state:** open
+- **state:** closed 2026-12-26: `mcp-server/set_mcp_server.py` now subclasses `FastMCP` as `_NoDocketFastMCP` and overrides `_docket_lifespan` to set/reset only the `_current_server` ContextVar without starting Docket or its Worker. Measured live on `mcp-server/.venv/bin/python mcp-server/set_mcp_server.py` (fastmcp 2.14.4) after `initialize` + `tools/list`: 12 tools listed, `delta_vcs=0` over `30.00 s` (`0.000/s`). Held by `tests/unit/test_kb_mcp.py` (including real-venv `Client(srv.mcp)` check) and reviewed `GO` via `set-verdict code-reviewer`.
 - **reported:** 2026-12-22 by this session (cost analysis asked for by the user).
 - **measured:** fastmcp 2.14.4 starts a Docket worker in `_docket_lifespan` for background tasks this server does not use. Two copies side by side for 30 s: as is 0.97 % CPU and 102 wakeups/s; with that lifespan replaced by an empty one 0.00 % and 0, both listing the same 9 tools. 14 servers were live.
 - **fail direction:** cost only, about 1 % of a core per open session, for as long as it is open.
-- **fixed when:** an idle server shows 0 voluntary context switches/s over 30 s and still lists 9 tools.
+- **fixed when:** an idle server shows 0 voluntary context switches/s over 30 s and still lists 9 tools (now 12 tools with `fleet_*`).
 
 ### B-388 — nothing removes an `agy-sessions` record when its process is gone
 - **state:** closed 2026-12-25: `bin/set-hook-agy-session` now prunes `<pid>.json` (plus `.hb-<pid>` and `.arm-warn-<pid>.txt`) on `SessionStart` whenever `/proc/<pid>` is gone or its readable `comm` is no longer `agy`, keeping live `agy` records and unreadable `comm` entries. Held by `test_b388_set_hook_agy_session_prunes_dead_pid_records_on_session_start` (`tests/unit/test_agy_harness.py`).

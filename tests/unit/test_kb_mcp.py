@@ -139,3 +139,84 @@ def test_kb_get_error_surfaces(tmp_path, monkeypatch):
     mod = load_server()
     out = mod.kb_get("notes/absent.md")
     assert "not in the index" in out
+
+
+def test_b389_no_docket_lifespan_sets_current_server_without_worker(monkeypatch):
+    """AC (B-389): _NoDocketFastMCP._docket_lifespan preserves _current_server
+    ContextVar without starting Docket or any background worker."""
+    import asyncio
+    from contextvars import ContextVar
+
+    mod = load_server()
+    assert isinstance(mod.mcp, mod._NoDocketFastMCP)
+
+    fake_var = ContextVar("_current_server", default=None)
+    deps = types.ModuleType("fastmcp.server.dependencies")
+    deps._current_server = fake_var
+    srv = types.ModuleType("fastmcp.server")
+    srv.dependencies = deps
+    pkg = types.ModuleType("fastmcp")
+    pkg.server = srv
+    monkeypatch.setitem(sys.modules, "fastmcp", pkg)
+    monkeypatch.setitem(sys.modules, "fastmcp.server", srv)
+    monkeypatch.setitem(sys.modules, "fastmcp.server.dependencies", deps)
+
+    seen_inside = []
+
+    async def _exercise():
+        assert fake_var.get() is None
+        async with mod.mcp._docket_lifespan():
+            ref = fake_var.get()
+            seen_inside.append(ref() if ref is not None else None)
+        assert fake_var.get() is None
+
+    asyncio.run(_exercise())
+    assert seen_inside == [mod.mcp]
+    assert getattr(mod.mcp, "_docket", None) is None
+    assert getattr(mod.mcp, "_worker", None) is None
+
+
+def test_b389_no_docket_lifespan_handles_missing_dependencies_module(monkeypatch, caplog):
+    """If a future fastmcp removes fastmcp.server.dependencies, lifespan logs a warning and yields."""
+    import asyncio
+    import logging
+
+    mod = load_server()
+    monkeypatch.setitem(sys.modules, "fastmcp.server.dependencies", None)
+
+    entered = []
+
+    async def _exercise():
+        async with mod.mcp._docket_lifespan():
+            entered.append(True)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(_exercise())
+    assert entered == [True]
+    assert "_current_server unavailable" in caplog.text
+
+
+def test_b389_real_fastmcp_uses_override_and_leaves_docket_none():
+    """Verify against the real mcp-server/.venv fastmcp (skipped when that venv is absent)."""
+    import subprocess
+    import pytest
+
+    venv_py = SERVER.parent / ".venv" / "bin" / "python"
+    if not venv_py.is_file():
+        pytest.skip("mcp-server/.venv not installed in this checkout")
+
+    probe = (
+        "import asyncio, sys\n"
+        f"sys.path.insert(0, {str(SERVER.parent)!r})\n"
+        "from fastmcp import Client, FastMCP\n"
+        "import set_mcp_server as srv\n"
+        "assert '_docket_lifespan' in FastMCP.__dict__, 'FastMCP renamed _docket_lifespan'\n"
+        "async def main():\n"
+        "    async with Client(srv.mcp) as client:\n"
+        "        tools = await client.list_tools()\n"
+        "        assert len(tools) >= 12, f'expected >=12 tools, got {len(tools)}'\n"
+        "        assert srv.mcp._docket is None and srv.mcp._worker is None\n"
+        "asyncio.run(main())\n"
+    )
+    res = subprocess.run([str(venv_py), "-c", probe], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr or res.stdout
