@@ -28,12 +28,12 @@
 ## 4. The graph
 
 - [x] 4.1 Record kind and route with the agent; give them out in the work and agents APIs [REQ: the-fleet-shows-what-each-agent-runs-as]
-- [ ] 4.2 Kind, model and effort on the row and in Connections, with the mark for a different running model; web tests, build, a look at the live page [REQ: the-fleet-shows-what-each-agent-runs-as]
+- [x] 4.2 Kind, model and effort on the row and in Connections, with the mark for a different running model; web tests, build, a look at the live page [REQ: the-fleet-shows-what-each-agent-runs-as]
 
 ## 5. Rollout
 
-- [ ] 5.1 `set-doctor` runs `set-route check`; capability row and index line; `docs/reference/configuration.md` [REQ: the-answer-says-where-it-came-from]
-- [ ] 5.2 The owner's machine file, with "finish what is half done first" as a duty; `coordinate` on Neon for new starts; tell the progress driver [REQ: a-fleet-start-follows-a-route]
+- [x] 5.1 `set-doctor` runs `set-route check`; capability row and index line; `docs/reference/configuration.md` [REQ: the-answer-says-where-it-came-from]
+- [x] 5.2 The owner's machine file, with "finish what is half done first" as a duty; `coordinate` on Neon for new starts; tell the progress driver [REQ: a-fleet-start-follows-a-route]
 - [ ] 5.3 Deploy the new rule to the active projects after a dry run [REQ: a-session-is-told-this-machine-s-routes]
 - [ ] 5.4 Ask the AI+ base to read `set-route resolve` in its apply-cycle [REQ: background-readers-and-verdicts-follow-their-routes]
 - [ ] 5.5 Draft the note for the other developer (what is there, how to change it) and put it to the owner [REQ: layers-override-the-baseline]
@@ -57,12 +57,12 @@
 - [x] AC-15: WHEN a routing file names a model the provider's catalogue does not have THEN resolution fails and names the file, the kind and the model [REQ: a-broken-routing-file-is-reported-not-skipped, scenario: a-mistyped-model]
 - [x] AC-16: WHEN the developer runs `set-route explain coordinate` THEN it prints each layer that names the kind, the one that won, and the skipped candidates [REQ: the-answer-says-where-it-came-from, scenario: asking-why]
 - [x] AC-17: WHEN `bulk_model.provider` is set and no routing file names `read` or `bulk` THEN the key is followed, and `check` names it with the command that replaces it [REQ: the-answer-says-where-it-came-from, scenario: an-older-key-still-decides]
-- [ ] AC-18: WHEN the fleet starts a desk and `coordinate` resolves to `agy/gemini-4-neon@high` THEN the desk runs on that model [REQ: a-fleet-start-follows-a-route, scenario: a-desk-starts-on-the-coordinator-s-route]
-- [ ] AC-19: WHEN the kind of a start has no available candidate THEN no process is created and the refusal names the kind [REQ: a-fleet-start-follows-a-route, scenario: a-route-that-does-not-resolve]
-- [ ] AC-20: WHEN a recorded Claude session is reopened after the coordinator's route moved to `agy` THEN it reopens on Claude [REQ: a-fleet-start-follows-a-route, scenario: a-claude-session-is-restored]
-- [ ] AC-21: WHEN the machine file adds a duty to `coordinate` THEN the next coordinator started on that machine receives the shipped duties and the added one [REQ: a-coordinator-knows-its-role, scenario: a-duty-added-on-one-machine]
-- [ ] AC-22: WHEN the machine file sets `verdict` to `anthropic/opus@high` THEN `set-verdict` runs on `opus` at `high` effort [REQ: background-readers-and-verdicts-follow-their-routes, scenario: the-verdict-s-model-is-changed]
-- [ ] AC-23: WHEN two developers with different machine files open the same project THEN each session gets its own machine's routes and the committed rule is the same file [REQ: a-session-is-told-this-machine-s-routes, scenario: two-developers-one-project]
-- [ ] AC-24: WHEN a coordinator on Neon starts a worker as `hard` THEN Connections shows the link, and each end shows its kind, model and effort [REQ: the-fleet-shows-what-each-agent-runs-as, scenario: who-started-whom-and-as-what]
-- [ ] AC-25: WHEN an agent started on `sonnet` is switched to `opus` THEN its row shows both and is marked [REQ: the-fleet-shows-what-each-agent-runs-as, scenario: the-model-was-changed-in-the-window]
+- [x] AC-18: WHEN the fleet starts a desk and `coordinate` resolves to `agy/gemini-4-neon@high` THEN the desk runs on that model [REQ: a-fleet-start-follows-a-route, scenario: a-desk-starts-on-the-coordinator-s-route]
+- [x] AC-19: WHEN the kind of a start has no available candidate THEN no process is created and the refusal names the kind [REQ: a-fleet-start-follows-a-route, scenario: a-route-that-does-not-resolve]
+- [x] AC-20: WHEN a recorded Claude session is reopened after the coordinator's route moved to `agy` THEN it reopens on Claude [REQ: a-fleet-start-follows-a-route, scenario: a-claude-session-is-restored]
+- [x] AC-21: WHEN the machine file adds a duty to `coordinate` THEN the next coordinator started on that machine receives the shipped duties and the added one [REQ: a-coordinator-knows-its-role, scenario: a-duty-added-on-one-machine]
+- [x] AC-22: WHEN the machine file sets `verdict` to `anthropic/opus@high` THEN `set-verdict` runs on `opus` at `high` effort [REQ: background-readers-and-verdicts-follow-their-routes, scenario: the-verdict-s-model-is-changed]
+- [x] AC-23: WHEN two developers with different machine files open the same project THEN each session gets its own machine's routes and the committed rule is the same file [REQ: a-session-is-told-this-machine-s-routes, scenario: two-developers-one-project]
+- [x] AC-24: WHEN a coordinator on Neon starts a worker as `hard` THEN Connections shows the link, and each end shows its kind, model and effort [REQ: the-fleet-shows-what-each-agent-runs-as, scenario: who-started-whom-and-as-what]
+- [x] AC-25: WHEN an agent started on `sonnet` is switched to `opus` THEN its row shows both and is marked [REQ: the-fleet-shows-what-each-agent-runs-as, scenario: the-model-was-changed-in-the-window]
 - [x] AC-26: WHEN `read` is resolved for customer data and its first candidate is on `agy` THEN that candidate is skipped with the customer-data limit as its reason [REQ: a-limit-cannot-be-loosened-silently, scenario: customer-data-in-bulk-reading]

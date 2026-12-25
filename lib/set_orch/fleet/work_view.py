@@ -32,6 +32,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
+from ..providers.defaults import DEFAULT_MODEL_IDS, DEFAULT_MODEL_IDS_PROVIDER
 from . import cards as cards_mod
 from . import memory_kills
 from . import requester as requester_mod
@@ -228,6 +229,50 @@ def _project_of(row: Mapping[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# What it runs as
+# --------------------------------------------------------------------------- #
+
+_WINDOW = re.compile(r"(\[1m\]|-\d{8})+$")
+#: A name specific enough to be compared: a family with a version, not a shorthand.
+_FULL_ID = re.compile(r"^(claude|gemini|glm)-.*\d")
+_EFFORT = re.compile(r"-(low|medium|high|xhigh|max)$")
+
+
+def _other_model(recorded: str, running: str, effort: Optional[str], table: Mapping[str, str]) -> bool:
+    """True only when both names can be told and they are two models."""
+    asked = _WINDOW.sub("", recorded)
+    asked = _WINDOW.sub("", table.get(asked, asked))
+    seen = _WINDOW.sub("", running)
+    seen = _WINDOW.sub("", table.get(seen, seen))
+    if asked == seen or not _FULL_ID.match(asked):
+        return False
+    # `agy` keeps the effort at the end of the name; a record may hold it apart.
+    if asked.startswith("gemini-") and not _EFFORT.search(asked):
+        return (_EFFORT.sub("", seen) if not effort else seen) != (asked if not effort else f"{asked}-{effort}")
+    return True
+
+
+def runs_of(row: Mapping[str, Any],
+            model_ids: Optional[Mapping[str, Mapping[str, str]]] = None) -> Dict[str, Any]:
+    """What the start record says the agent runs as, beside the model it is measured to run.
+
+    `model_ids` is each provider's catalogue-name table; without one the shipped table is used.
+    """
+    record = row.get("provider") or {}
+    if not record.get("recorded"):
+        record = {}
+    running = next((m for m in ((row.get(key) or {}).get("model") for key in ("context", "cache"))
+                    if m and not str(m).startswith("<")), None)
+    provider, model = record.get("provider"), record.get("model")
+    table = (model_ids or {}).get(provider or DEFAULT_MODEL_IDS_PROVIDER)
+    if table is None:
+        table = DEFAULT_MODEL_IDS if provider in (None, DEFAULT_MODEL_IDS_PROVIDER) else {}
+    return {"kind": record.get("kind"), "provider": provider, "model": model, "effort": record.get("effort"),
+            "running_model": running,
+            "differs": bool(model and running and _other_model(model, running, record.get("effort"), table))}
+
+
+# --------------------------------------------------------------------------- #
 # The arrangement
 # --------------------------------------------------------------------------- #
 
@@ -241,6 +286,7 @@ def arrange(
     closed_since: Optional[float] = None,
     kills: Optional[Mapping[str, List[memory_kills.Kill]]] = None,
     tags: Callable[[str, str], Optional[List[str]]] = tags_containing,
+    model_ids: Optional[Mapping[str, Mapping[str, str]]] = None,
 ) -> Dict[str, Any]:
     """`{"groups": […], "counts": {…}, "closed_count": n}` — see the module docstring.
 
@@ -321,6 +367,7 @@ def arrange(
             "needed_seconds": row.get("input_wait_seconds") if state == NEED else None,
             "background_running": bool(row.get("background_running")),
             "memory_kill_at": kill.at if kill else None,
+            "runs": runs_of(row, model_ids),
         }
 
     groups: Dict[Tuple[str, str], Dict[str, Any]] = {}

@@ -408,3 +408,50 @@ def test_when_the_agent_spoke_last_is_told_only_for_a_turn_that_is_over(tmp_path
     assert _said(tmp_path, report, call, status="busy").said_at is None
     asking = entry("assistant", "2026-12-24T13:58:00Z", {"type": "tool_use", "id": "q", "name": "AskUserQuestion", "input": {}})
     assert _said(tmp_path, report, asking, status="waiting").said_at is None
+
+
+# -- what each runs as ------------------------------------------------------------- #
+
+def runs(recorded, running, provider="anthropic", effort=None, **kw):
+    node = row(1, "a", context={"state": "measured", "model": running},
+               provider={"recorded": True, "provider": provider, "model": recorded,
+                         "kind": "hard", "effort": effort})
+    return arrange(node, **kw)["groups"][0]["agents"][0]["runs"]
+
+
+@pytest.mark.parametrize("recorded,running,provider,effort", [
+    ("sonnet", "claude-sonnet-5-6", "anthropic", None),
+    ("opus-5-6", "claude-opus-5-6[1m]", "anthropic", None),
+    ("opus-1m", "claude-opus-5-6", "anthropic", None),
+    ("haiku", "claude-haiku-5-5-20251001", "anthropic", None),
+    ("gemini-4-neon-high", "gemini-4-neon-high", "agy", None),
+    ("gemini-4-neon", "gemini-4-neon-high", "agy", "high"),
+    ("fable", "claude-fable-5-2", "anthropic", None),
+    ("sonnet", "glm-5.3", "glm", None),
+    ("opus", "<synthetic>", "anthropic", None),
+])
+def test_two_spellings_of_one_model_are_no_difference(recorded, running, provider, effort):
+    assert runs(recorded, running, provider, effort)["differs"] is False
+
+
+@pytest.mark.parametrize("recorded,running,provider,effort", [
+    ("sonnet", "claude-opus-5-6", "anthropic", None),
+    ("claude-opus-5-5", "claude-opus-5-6", "anthropic", None),
+    ("gemini-4-neon", "gemini-4-neon-low", "agy", "high"),
+])
+def test_another_model_than_the_recorded_one_is_marked(recorded, running, provider, effort):
+    said = runs(recorded, running, provider, effort)
+    assert said["differs"] is True
+    assert (said["kind"], said["model"], said["running_model"]) == ("hard", recorded, running)
+
+
+def test_the_machine_s_own_table_decides_what_a_name_means():
+    assert runs("sonnet", "claude-sonnet-5-5",
+                model_ids={"anthropic": {"sonnet": "claude-sonnet-5-5"}})["differs"] is False
+
+
+def test_an_agent_without_a_record_shows_its_model_and_no_kind():
+    node = row(1, "a", cache={"model": "claude-opus-5-6"}, provider={"recorded": False, "kind": "x"})
+    assert arrange(node)["groups"][0]["agents"][0]["runs"] == {
+        "kind": None, "provider": None, "model": None, "effort": None,
+        "running_model": "claude-opus-5-6", "differs": False}

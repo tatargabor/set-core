@@ -4,7 +4,7 @@ import { History, Pencil } from 'lucide-react'
 import { age } from '../lib/fleetAge'
 import { hasNewText, useSeen } from '../lib/fleetSeen'
 import {
-  agentsIn, closedWhy, filterGroups, place, starterNote, stateOf, talliesOf, treesOf, WORK_STATES,
+  agentsIn, closedWhy, filterGroups, place, runsText, starterNote, stateOf, talliesOf, treesOf, WORK_STATES,
   type ClosedAgent, type Placed, type TreeNode, type WorkAgent, type WorkGroup, type WorkPayload,
 } from '../lib/fleetWorkView'
 
@@ -83,6 +83,20 @@ export function ClosedToggle({ on, count, onClick }: { on: boolean; count: numbe
 const Mark = ({ state }: { state: WorkAgent['state'] }) =>
   <span aria-hidden className={`inline-block h-2 w-2 shrink-0 ${stateOf(state).mark}`} />
 
+/**
+ * Its two parts are flex items of the line they stand in (`contents`): where the line is too short,
+ * the kind is cut first, then the name beside it, and the model last.
+ */
+function Runs({ runs, className = '' }: { runs: ReturnType<typeof runsText>; className?: string }) {
+  return runs && (
+    <span data-fleet-work-runs={runs.differs ? 'differs' : 'same'} title={runs.full}
+          className={`contents ${runs.differs ? 'text-amber-400' : 'text-fg-faint'} ${className}`}>
+      {runs.kind && <span className="min-w-[2ch] shrink-[100] truncate">{runs.kind}</span>}
+      <span className="shrink-0 whitespace-pre">{runs.kind ? ' · ' : ''}{runs.model}</span>
+    </span>
+  )
+}
+
 const Notice = ({ children }: { children: ReactNode }) =>
   <div data-fleet-work-notice className="px-2 py-1 text-xs text-amber-400">{children}</div>
 
@@ -159,13 +173,14 @@ function AgentRow({ agent, where, asks, focused, picked, works, onPick, onChange
   const note = starterNote(agent)
   const since = age(agent.needed_seconds ?? agent.last_movement_seconds)
   const here = focused === agent.pid
+  const runs = runsText(agent.runs)
   const under = [agent.label ?? agent.name, where].filter((w, i, all) => w && w !== agent.title && all.indexOf(w) === i)
   return (
     <div data-fleet-work-agent={agent.pid} data-fleet-work-state={agent.state} data-fleet-work-here={here || undefined}
          style={{ paddingLeft: asks || where !== undefined ? 0 : Math.min(agent.depth, 4) * 14 }}>
       <button type="button" onClick={() => onPick(agent)} aria-expanded={asks ? undefined : open}
               title={[agent.title, [agent.label ?? agent.name, s.word].filter(Boolean).join(' · ') + (agent.line && `: ${agent.line}`), note,
-                agent.goal && `Goal: ${agent.goal}`, agent.done_when && `Done when: ${agent.done_when}`].filter(Boolean).join('\n\n')}
+                runs && `Runs as: ${runs.full}`, agent.goal && `Goal: ${agent.goal}`, agent.done_when && `Done when: ${agent.done_when}`].filter(Boolean).join('\n\n')}
               aria-current={here || undefined}
               className={`block w-full rounded border-l-2 px-2 py-0.5 text-left ${here ? 'border-l-sky-400 bg-sky-400/10'
                 : `border-l-transparent ${open ? 'bg-surface-raised' : 'hover:bg-surface-raised/60'}`}`}>
@@ -174,12 +189,19 @@ function AgentRow({ agent, where, asks, focused, picked, works, onPick, onChange
           <span className="sr-only">{s.word}</span>
           <span className={`min-w-0 truncate text-sm ${agent.state === 'quiet' && !here ? 'text-fg-muted' : 'text-fg-loud'}`}>{agent.title}</span>
           {hasNewText(agent) && <NewText />}
+          {/* Without a second line it goes here, so that no row grows by one. */}
+          {under.length === 0 && <span className="flex min-w-0 text-xs"><Runs runs={runs} /></span>}
           <span className={`ml-auto shrink-0 whitespace-nowrap text-xs tabular-nums ${agent.state === 'over' || agent.brief && agent.state === 'work' ? 'text-orange-400' : 'text-fg-faint'}`}
                 data-fleet-work-brief>
             {agent.brief ?? (agent.state === 'over' ? s.word : since)}
           </span>
         </span>
-        {under.length > 0 && <span data-fleet-work-name className="block truncate pl-4 text-xs text-fg-faint">{under.join(' · ')}</span>}
+        {under.length > 0 && (
+          <span className="flex pl-4 text-xs text-fg-faint">
+            <span data-fleet-work-name className={`truncate ${under.join(' · ').length > 8 ? 'min-w-[8ch]' : 'min-w-0'}`}>{under.join(' · ')}</span>
+            {runs && <><span aria-hidden className="shrink-0 whitespace-pre"> · </span><Runs runs={runs} /></>}
+          </span>
+        )}
       </button>
       {asks && agent.line && <div className="line-clamp-2 break-words pl-6 pr-2 text-xs text-fg-muted">{agent.line}</div>}
       {/* An alarm is never left to the details. */}
@@ -325,7 +347,9 @@ function GroupCard({ group, folded, row }: { group: WorkGroup; folded: Placed['d
 function FoldFlags({ agents }: { agents: WorkAgent[] }) {
   const fresh = agents.filter(hasNewText).length
   const killed = agents.filter(a => a.memory_kill_at != null).length
+  const switched = agents.filter(a => a.runs?.differs).length
   return <>
+    {switched > 0 && <span className="text-amber-400">{switched} on another model</span>}
     {fresh > 0 && <span className="text-sky-300">{fresh} with new text</span>}
     {killed > 0 && <span className="text-red-400">{killed} with a process killed</span>}
   </>
@@ -445,13 +469,15 @@ function Branch({ children }: { children: ReactNode[] }) {
 function Node({ node, onOpen }: { node: TreeNode; onOpen?: (project: string, pid: number) => void }) {
   const a = node.agent
   const s = stateOf(a.state)
+  const runs = runsText(a.runs)
+  const named = a.label !== a.title
   return (
     <div className="flex items-center">
       <button type="button" data-fleet-work-node={a.pid} onClick={() => onOpen?.(a.project, a.pid)} title={a.goal ?? undefined}
               className={`w-64 shrink-0 rounded border border-l-[3px] border-surface-line bg-surface-panel px-2 py-1 text-left hover:bg-surface-raised ${EDGE[a.state]}`}>
         <span className="block break-words text-xs text-fg-loud">{a.title}</span>
-        {a.label !== a.title && <span className="block break-words text-xs text-fg-faint">{a.label}</span>}
-        <span className="line-clamp-2 break-words text-xs text-fg-muted"><span className={s.text}>{s.word}</span>{a.line && `: ${a.line}`}</span>
+        {named && <span className="block break-words text-xs text-fg-faint">{a.label}{runs && <> · <Runs runs={runs} /></>}</span>}
+        <span className="line-clamp-2 break-words text-xs text-fg-muted">{!named && runs && <><Runs runs={runs} /> · </>}<span className={s.text}>{s.word}</span>{a.line && `: ${a.line}`}</span>
       </button>
       {node.children.length > 0 && <Branch>{node.children.map(c => <Node key={c.agent.pid} node={c} onOpen={onOpen} />)}</Branch>}
     </div>

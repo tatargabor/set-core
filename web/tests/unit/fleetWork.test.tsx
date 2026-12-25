@@ -359,3 +359,40 @@ describe('connections', () => {
     expect(openerSummary(null, false).kind).toBe('asking')
   })
 })
+
+describe('what each runs as', () => {
+  const runs = (over: Partial<NonNullable<WorkAgent['runs']>>) => ({ kind: 'coordinate', provider: 'agy', model: 'gemini-4-neon-high',
+    effort: null, running_model: 'gemini-4-neon-high', differs: false, ...over })
+  const agents = [
+    agent(1, 'Lead', { state: 'work', runs: runs({}) }),
+    agent(2, 'Worker', { state: 'work', depth: 1, parent_pid: 1, started_by: by('l1'), runs: runs({ kind: 'hard', provider: 'anthropic',
+      model: 'sonnet', effort: 'high', running_model: 'claude-opus-5-6', differs: true }) }),
+    agent(3, 'Old', { state: 'work', runs: runs({ kind: null, provider: null, model: null, running_model: 'claude-opus-5-6[1m]' }) }),
+  ]
+  const work = payload({ groups: [{ ...GROUP, agents }] })
+  const text = (at: string) => $(`${at} [data-fleet-work-runs]`)!.textContent
+
+  it.each([['column', 'data-fleet-work-agent'], ['connections', 'data-fleet-work-node']])(
+    'says kind, model and effort in the %s, and marks a switched model', async (where, key) => {
+      serve({ work })
+      render(where === 'column' ? <WorkColumn query="" onOpen={() => {}} /> : <WorkConnections />)
+      await found(`[${key}="1"]`)
+      expect(text(`[${key}="1"]`)).toBe('coordinate · neon · high')
+      expect(text(`[${key}="2"]`)).toBe('hard · sonnet → opus · high')
+      expect(text(`[${key}="3"]`)).toBe('opus')
+      const marked = $(`[${key}="2"] [data-fleet-work-runs]`)!
+      expect(marked.className).toContain('text-amber-400')
+      expect(marked.title).toBe('Started on anthropic/sonnet, runs on claude-opus-5-6')
+      expect($(`[${key}="1"] [data-fleet-work-runs]`)!.className).not.toContain('amber')
+    })
+
+  it('tells two releases of one family apart, and says it on a fold', async () => {
+    const switched = runs({ kind: 'hard', model: 'claude-opus-5-5', running_model: 'claude-opus-5-6', differs: true })
+    serve({ work: payload({ groups: [{ ...GROUP, agents: [agent(1, 'Lead', { state: 'work' }), agent(5, 'Asleep', { runs: switched })] }] }) })
+    await column()
+    const fold = $('[data-fleet-work-quiet-fold]')!
+    expect(fold.textContent).toContain('1 on another model')
+    fireEvent.click(fold)
+    expect(text('[data-fleet-work-agent="5"]')).toBe('hard · opus-5-5 → opus-5-6')
+  })
+})

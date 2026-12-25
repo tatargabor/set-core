@@ -10,6 +10,16 @@ export type WorkState = 'need' | 'work' | 'over' | 'wait' | 'quiet' | 'done'
 
 export interface WorkStarter { ref: string; state: 'live' | 'ended' | 'unresolved'; pid: number | null; label: string | null }
 
+/** What the start record says an agent runs as, beside the model it is measured to run. */
+export interface WorkRuns {
+  kind: string | null
+  provider: string | null
+  model: string | null
+  effort: string | null
+  running_model: string | null
+  differs: boolean
+}
+
 export interface WorkAgent {
   pid: number
   label: string | null
@@ -36,6 +46,7 @@ export interface WorkAgent {
   background_running: boolean
   /** When the system killed a process of this running agent because memory ran out. */
   memory_kill_at?: number | null
+  runs?: WorkRuns
   depth: number
   parent_pid: number | null
 }
@@ -65,6 +76,33 @@ export interface WorkPayload {
   closed_hours: number
   sources: { cards: boolean; mandates: boolean; closes: boolean }
   generated_at: number
+}
+
+const EFFORT = /-(low|medium|high|xhigh|max)$/
+/** The family alone: no vendor, version, window or effort. */
+const shortModel = (m: string) => m.replace(/\[1m\]$/, '').replace(/^claude-|^gemini-[\d.]+-/, '')
+  .replace(EFFORT, '').replace(/(-(\d[\d.]*|1m))+$/, '')
+
+/** `kind · model · effort` in a few letters, and the full names for a tooltip. Null = nothing known. */
+export function runsText(r: WorkRuns | undefined): { kind: string | null; model: string; full: string; differs: boolean } | null {
+  const model = r?.model ?? r?.running_model
+  if (!r || !model) return null
+  let shown = shortModel(model)
+  if (r.differs && r.running_model) {
+    let other = shortModel(r.running_model)
+    // Two releases of one family: the short name would read `opus → opus`.
+    if (other === shown) { shown = model.replace(/^claude-/, ''); other = r.running_model.replace(/^claude-/, '') }
+    shown = `${shown} → ${other}`
+  }
+  const effort = r.effort ?? EFFORT.exec(model)?.[1]
+  const name = [r.provider, model].filter(Boolean).join('/')
+  return {
+    kind: r.kind,
+    model: [shown, effort].filter(Boolean).join(' · '),
+    full: r.differs ? `Started on ${name}, runs on ${r.running_model}`
+      : [r.kind, name, r.effort, r.running_model && r.running_model !== model && `runs ${r.running_model}`].filter(Boolean).join(' · '),
+    differs: r.differs,
+  }
 }
 
 /** The order of the tally, and the one word plus colour each state has everywhere. */

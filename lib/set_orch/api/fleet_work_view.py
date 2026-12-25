@@ -21,6 +21,8 @@ from ..fleet import mandate as fleet_mandate
 from ..fleet import requester as fleet_requester
 from ..fleet.discovery import discover_agent
 from ..fleet.state import read_state
+from ..providers import config as providers_config
+from ..providers.errors import ProviderError
 from . import fleet as fleet_api
 from . import fleet_mandate as fleet_mandate_api
 
@@ -30,6 +32,16 @@ router = APIRouter()
 
 def _rows(listing: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [row for group in listing.get("projects") or [] for row in group.get("agents") or []]
+
+
+def _model_ids() -> Optional[Dict[str, Dict[str, str]]]:
+    """Each provider's catalogue-name table, or None: the shipped table is then used."""
+    try:
+        cfg, _ = providers_config.load_or_legacy()
+    except ProviderError as exc:
+        logger.info("fleet work view: the providers could not be read (%s)", type(exc).__name__)
+        return None
+    return {name: provider.effective_model_ids() for name, provider in cfg.providers.items()}
 
 
 @router.get("/api/fleet/work")
@@ -57,7 +69,7 @@ def fleet_work_view(closed_hours: float = Query(0, ge=0, le=24 * 30)) -> Dict[st
         closes, sources["closes"] = read["rows"], all(read["measured"].values())
     answer = work_view.arrange(listing, cards=held, closes=closes, mandates=mandates,
                                sessions=fleet_requester.recorded_sessions(), closed_since=since,
-                               kills=memory_kills.recent())
+                               kills=memory_kills.recent(), model_ids=_model_ids())
     return {**answer, "closed_hours": closed_hours, "sources": sources, "generated_at": time.time()}
 
 
