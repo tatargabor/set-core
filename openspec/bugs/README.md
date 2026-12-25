@@ -76,7 +76,7 @@ consumer's name, path, or content.
 - **fixed when:** a run whose command leaves a detached child behind ends with no process of that run on the host, held by a test; and a run stopped on the way does the same (see B-412).
 
 ### B-419 — the runner never removes its copies from a host, so the host's disk fills up
-- **state:** open. Cleaned by hand twice on 2026-12-24: 9 copies in the morning, 5 more and 8 old images in the afternoon.
+- **state:** fixed 2026-12-25 (change `heavy-run-gone-worktree-copies`): the runner records each copy's source tree and removes the copies of gone ones, held by `test_a_gone_worktrees_copy_is_removed_from_the_host` and its two neighbours. Copies without a record (synced before the fix) on a host other than box2host are not touched; box2host's were cleaned by hand the same day, three kept for files git does not know.
 - **reported:** 2026-12-24 by a consumer project's session, over the bus: two test suites had failed there with 1 GB free of 109 GB, and the host was taken out of the list.
 - **measured:** `~/set-offload` held 30 copies, 12 GB, 220 MB to 1.7 GB each; 5 belonged to worktrees that no longer exist here. Copies deleted by hand had left their mark in `.set-heavy-prepared`, and a mark without its copy makes a later run of the same path skip the install.
 - **careful:** a copy can hold the only trace of a deleted worktree's uncommitted work. One of the five had 26 changed files; they were compared with a release tag before it was deleted.

@@ -2052,3 +2052,93 @@ def test_space_check_lets_a_roomy_or_unreadable_host_through_and_zero_turns_it_o
     hr.check_free_space(off, run=_df(1, 1))
     raw = [{"name": "a", "ssh": "x", "min_free_gb": 0}, {"name": "b", "ssh": "y"}]
     assert [h.min_free_gb for h in hr.hosts(lambda key, **kw: raw)] == [0.0, 3.0]
+
+
+def _gone_worktree(tmp_path):
+    """A main checkout, a worktree of it, and a "host copy" of that worktree as a local directory."""
+    main, wt, copy = tmp_path / "main", tmp_path / "wt", tmp_path / "off" / "p--wt-1"
+    main.mkdir()
+    _git("init", "-q", cwd=main)
+    (main / "a.txt").write_text("one\n")
+    _git("add", "a.txt", cwd=main)
+    _git("commit", "-qm", "x", cwd=main)
+    _git("worktree", "add", "-q", str(wt), cwd=main)
+    copy.parent.mkdir()
+    subprocess.run(["git", "clone", "-q", str(main), str(copy)], check=True)
+
+    def run(cmd, **kw):
+        if cmd[0] == "ssh":  # the host's shell, here
+            return subprocess.run(["bash", "-c", cmd[-1]], capture_output=True, text=True)
+        return subprocess.run(cmd, **kw)
+
+    record = tmp_path / "synced" / "h--p--wt-1"
+    record.parent.mkdir()
+    record.write_text(json.dumps({"project": "p", "rdir": str(copy), "root": str(wt), "main": str(main)}))
+    return hr.Host(name="h", ssh="h", root=str(copy.parent)), run, wt, copy, record
+
+
+def test_a_gone_worktrees_copy_is_removed_from_the_host(tmp_path):
+    host, run, wt, copy, record = _gone_worktree(tmp_path)
+    hr.sweep_gone_copies(host, run=run, base=tmp_path)
+    assert copy.exists()  # the worktree is still here
+    shutil.rmtree(wt)
+    (copy / "same.txt").write_text("one\n")  # untracked, content the repository has
+    hr.sweep_gone_copies(host, run=run, base=tmp_path)
+    assert not copy.exists() and not record.exists()
+
+
+@pytest.mark.parametrize("name", ["a.txt", "new file.txt"])
+def test_a_copy_with_content_the_repository_lacks_is_kept(tmp_path, name):
+    host, run, wt, copy, record = _gone_worktree(tmp_path)
+    shutil.rmtree(wt)
+    (copy / name).write_text("only here\n")
+    hr.sweep_gone_copies(host, run=run, base=tmp_path)
+    assert (copy / name).exists() and json.loads(record.read_text())["kept"] is True
+
+
+def test_a_copy_that_cannot_be_checked_is_left(tmp_path):
+    host, run, wt, copy, record = _gone_worktree(tmp_path)
+    shutil.rmtree(wt)
+    (copy / ".git" / "index").write_text("broken")
+    hr.sweep_gone_copies(host, run=run, base=tmp_path)
+    assert copy.exists() and "kept" not in json.loads(record.read_text())
+
+
+def test_a_hidden_edit_or_a_staged_only_blob_keeps_the_copy(tmp_path):
+    for case in ("skip-worktree", "dangling"):
+        base = tmp_path / case
+        base.mkdir()
+        host, run, wt, copy, record = _gone_worktree(base)
+        shutil.rmtree(wt)
+        if case == "skip-worktree":
+            _git("update-index", "--skip-worktree", "a.txt", cwd=copy)
+            (copy / "a.txt").write_text("hidden edit\n")
+        else:
+            (base / "main" / "s.txt").write_text("staged only\n")
+            _git("add", "s.txt", cwd=base / "main")
+            _git("rm", "-qf", "s.txt", cwd=base / "main")
+            (copy / "s.txt").write_text("staged only\n")
+        hr.sweep_gone_copies(host, run=run, base=base)
+        assert copy.exists(), case
+
+
+def test_a_copy_without_its_own_repository_is_not_judged_by_one_above_it(tmp_path):
+    host, run, wt, copy, record = _gone_worktree(tmp_path)
+    shutil.rmtree(wt)
+    shutil.rmtree(copy / ".git")
+    (copy / ".git").mkdir()  # a first sync that died halfway
+    _git("init", "-q", cwd=copy.parent)
+    hr.sweep_gone_copies(host, run=run, base=tmp_path)
+    assert copy.exists()
+
+
+def test_a_copy_a_run_is_using_is_not_swept(tmp_path, monkeypatch):
+    host, run, wt, copy, record = _gone_worktree(tmp_path)
+    monkeypatch.setattr(hr, "derived_from", lambda r, registry=None, run=None: None)
+    monkeypatch.setattr(hr, "tree_name", lambda *a, **k: "p--wt-1")
+    with hr.tracked_copy(host, "p", str(wt), base=tmp_path):
+        shutil.rmtree(wt)
+        hr.sweep_gone_copies(host, run=run, base=tmp_path)
+        assert copy.exists()
+    hr.sweep_gone_copies(host, run=run, base=tmp_path)
+    assert not copy.exists()

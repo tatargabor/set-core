@@ -1281,7 +1281,7 @@ def sweep_copies(host: Host, run=subprocess.run, base: Optional[Path] = None) ->
 def _remove_copy(host: Host, project: str, rdir: str, run=subprocess.run) -> bool:
     name = os.path.basename(rdir)
     if name == project or not name.startswith(f"{project}-"):  # never a project's own copy
-        logger.warning("heavy runs: %s is not a built tree's copy; left on %s", name, host.name)
+        logger.warning("heavy runs: %s is a project's own copy; left on %s", name, host.name)
         return False
     mark = f"{host.root.rstrip('/')}/{PREPARE_MARKS}/{name}"
     try:
@@ -1293,8 +1293,117 @@ def _remove_copy(host: Host, project: str, rdir: str, run=subprocess.run) -> boo
     if failed:
         print(f"set-run-heavy: the copy {rdir} could not be removed from {host.name} yet; "
               "the next run there tries again", file=sys.stderr)
-        logger.warning("heavy runs: could not remove a built tree's copy from %s", host.name)
+        logger.warning("heavy runs: could not remove a copy from %s", host.name)
     return not failed
+
+
+#: Run on the host, in a copy: the git blob id of every changed or untracked file there. `END` says
+#: the list is complete; without it nothing is concluded.
+_COPY_BLOBS = r"""set -o pipefail
+[ -d "$1" ] || { echo END; exit 0; }
+cd "$1" || exit 3
+[ -d .git ] || exit 3
+t=$(mktemp) || exit 4
+trap 'rm -f "$t"' EXIT
+# Only this copy's own .git: never a repository found above it.
+g() { git --git-dir=.git --work-tree=. "$@"; }
+g ls-files -v > "$t" || exit 6
+if grep -q '^[a-zS] ' "$t"; then echo unknown; fi  # an index flag hides edits from status
+g status --porcelain -z --no-renames -uall > "$t" || exit 5
+while IFS= read -r -d '' e; do
+  p=${e:3}
+  if [ -L "$p" ]; then printf %s "$(readlink "$p")" | git hash-object --stdin || echo unknown
+  elif [ -e "$p" ]; then git hash-object -- "$p" 2>/dev/null || echo unknown; fi
+done < "$t"
+echo END
+"""
+
+
+@contextmanager
+def tracked_copy(host: Host, project: str, root: str, run=subprocess.run, base: Optional[Path] = None):
+    """Note which tree a synced copy came from, so the copy can follow that tree out (B-419), and
+    hold the note shared while a run uses the copy, so no sweep removes it meanwhile. Not for the
+    project's own checkout, nor for a built tree (`passing_copy` removes that one)."""
+    name = os.path.basename(remote_dir(host, project, root))
+    main = None if name == project or derived_from(root) is not None else main_checkout(root, run=run)
+    if not main:
+        yield
+        return
+    record_file = (base or state_dir()) / "synced" / f"{host.name}--{name}"
+    try:
+        record_file.parent.mkdir(parents=True, exist_ok=True)
+        fh = os.fdopen(os.open(record_file, os.O_RDWR | os.O_CREAT, 0o600), "r+")
+    except OSError as exc:
+        logger.warning("heavy runs: copy record not written (%s)", type(exc).__name__)
+        yield
+        return
+    with fh:
+        fcntl.flock(fh, fcntl.LOCK_SH)  # waits out a sweep that is removing this copy right now
+        # Overwritten in place, never appended: runs sharing the tree write the same bytes.
+        fh.write(json.dumps({"project": project, "rdir": remote_dir(host, project, root),
+                             "root": os.path.realpath(root), "main": main}))
+        fh.truncate()
+        fh.flush()
+        yield
+
+
+def unknown_in_copy(host: Host, rdir: str, main: str, run=subprocess.run) -> Optional[int]:
+    """How many changed or untracked files of a host copy hold content the repository at `main`
+    does not have. None when it could not be measured — never read as zero."""
+    try:
+        res = run(_ssh(host, f"bash -c {shlex.quote(_COPY_BLOBS)} - {shlex.quote(rdir)}"),
+                  capture_output=True, text=True, timeout=300)
+        lines = str(res.stdout or "").split()
+        if res.returncode != 0 or not lines or lines[-1] != "END":
+            return None
+        blobs = lines[:-1]
+        if not blobs:
+            return 0
+        # Reachable only: a blob that was added and never committed goes with the next gc.
+        known = run(["git", "-C", main, "rev-list", "--objects", "--all"],
+                    capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if known.returncode != 0:
+        return None
+    have = {line.split(" ", 1)[0] for line in str(known.stdout or "").splitlines()}
+    return sum(1 for blob in blobs if blob not in have)
+
+
+def sweep_gone_copies(host: Host, run=subprocess.run, base: Optional[Path] = None) -> None:
+    """Remove the copies of trees that are gone from this machine. A copy can hold the only trace of
+    a deleted worktree's uncommitted work, so one with content the repository lacks stays, is named
+    once, and is not asked about again."""
+    for record_file in sorted(((base or state_dir()) / "synced").glob(f"{host.name}--*")):
+        try:
+            with open(record_file, "r+") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue  # a run is using the copy
+                _sweep_one(host, record_file, json.loads(fh.read()), run)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("heavy runs: a synced copy record failed (%s)", type(exc).__name__)
+
+
+def _sweep_one(host: Host, record_file: Path, entry: Dict[str, Any], run) -> None:
+    root, main, rdir = str(entry["root"]), str(entry["main"]), str(entry["rdir"])
+    if entry.get("kept") or os.path.isdir(root) or not os.path.isdir(main):
+        return
+    unknown = unknown_in_copy(host, rdir, main, run=run)
+    if unknown is None:
+        logger.warning("heavy runs: could not check the copy %s on %s; left there",
+                       os.path.basename(rdir), host.name)
+    elif unknown:
+        print(f"set-run-heavy: {host.name}:{rdir} is kept: its worktree is gone and {unknown} "
+              "file(s) there hold content the repository does not have", file=sys.stderr)
+        logger.warning("heavy runs: kept %s on %s (%d unknown files)",
+                       os.path.basename(rdir), host.name, unknown)
+        record_file.write_text(json.dumps({**entry, "kept": True}))
+    elif _remove_copy(host, str(entry["project"]), rdir, run):
+        logger.info("heavy runs: removed %s from %s; its worktree is gone",
+                    os.path.basename(rdir), host.name)
+        record_file.unlink()
 
 
 def check_free_space(host: Host, run=subprocess.run) -> None:
@@ -1323,6 +1432,7 @@ def check_free_space(host: Host, run=subprocess.run) -> None:
 def _run_remote_inner(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
                       run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
     sweep_copies(host, run=run)
+    sweep_gone_copies(host, run=run)  # before the space check: it is what frees the space
     check_free_space(host, run=run)
     with passing_copy(host, project, root, run=run):
         return _run_on_copy(host, project, root, rel, argv, rules, run=run, popen=popen, limit=limit)
@@ -1330,6 +1440,12 @@ def _run_remote_inner(host: Host, project: str, root: str, rel: str, argv: Seque
 
 def _run_on_copy(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
                  run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
+    with tracked_copy(host, project, root):  # before the sync: a sync that fails halfway left a copy too
+        return _run_on_synced(host, project, root, rel, argv, rules, run=run, popen=popen, limit=limit)
+
+
+def _run_on_synced(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
+                   run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
     sync(host, project, root, run=run)
     try:
         image = ensure_image(host, project, root, rules, run=run, popen=popen) if host.executor == "docker" else None
