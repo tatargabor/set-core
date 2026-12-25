@@ -29,6 +29,11 @@ The orchestrator SHALL send Discord notifications via webhook POST when a webhoo
 - WHEN urgency is "critical"
 - THEN the embed color SHALL be red (0xE74C3C)
 
+#### Scenario: Webhook URL validation and secret-safe transport (B-431)
+- WHEN a webhook URL does not use `https://`, contains control or whitespace characters, or is malformed
+- THEN delivery SHALL be skipped with a warning and SHALL NOT raise or log the webhook URL
+- AND delivery SHALL NOT pass the webhook URL in a subprocess command line or follow HTTP redirects
+
 ### Requirement: Webhook URL resolution
 
 The system SHALL resolve the webhook URL from multiple sources in priority order.

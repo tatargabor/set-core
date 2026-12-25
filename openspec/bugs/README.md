@@ -68,8 +68,15 @@ consumer's name, path, or content.
 
 ## Open
 
-### B-431 — notification helpers pass API keys / webhook URLs in curl argv and log TimeoutExpired commands
+### B-432 — milestone completion email silently skips because `notifications.send_email` does not exist
 - **state:** open
+- **reported:** 2026-12-26 by `set-verdict code-reviewer` during the B-431 review.
+- **measured:** by reading `lib/set_orch/milestone.py:171` (`from .notifications import send_email` inside `except (ImportError, AttributeError): return`); `lib/set_orch/notifications.py` defines `_send_email` and `send_summary_email`, not `send_email`.
+- **fail direction:** silent: milestone completion emails are never sent and nothing is logged.
+- **fixed when:** `_send_milestone_email` calls an existing notification function and a unit test verifies delivery is invoked.
+
+### B-431 — notification helpers pass API keys / webhook URLs in curl argv and log TimeoutExpired commands
+- **state:** closed 2026-12-26: `lib/set_orch/notifications.py` now sends Resend emails and Discord webhooks via a no-redirect `urllib.request` opener (no `curl` subprocess / argv exposure, `https://`-only and control/whitespace-free webhook URLs, CR/LF stripped from API key, logs only exception class + HTTP status), and `lib/notify-email.sh` passes the sanitized `Authorization` header on stdin via `curl -H @-`. Held by 15 unit tests in `tests/unit/test_discord_webhook.py` (passed on `itldev1`) and reviewed `GO` via `set-verdict code-reviewer`.
 - **reported:** 2026-12-25 by `set-verdict code-reviewer` during the B-390 review.
 - **measured:** by reading `lib/set_orch/notifications.py` (lines 168, 181, 240, 248) and `lib/notify-email.sh` (line 60): `curl` receives the Resend API key (`-H`) and Discord webhook URL on its command line, and `notifications.py` logs the raw exception object on error (where `subprocess.TimeoutExpired` prints the command list including the secret).
 - **fail direction:** silent: process listings and timeout logs can capture live keys or webhook URLs.

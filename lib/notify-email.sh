@@ -54,10 +54,18 @@ send_email() {
         --arg html "$body" \
         '{from: $from, to: [$to], subject: $subject, html: $html}')
 
+    local clean_key="${RESEND_API_KEY//$'\r'/}"
+    clean_key="${clean_key//$'\n'/}"
+    if [[ -z "$clean_key" ]]; then
+        echo "[email] RESEND_API_KEY empty after sanitization — skipping email" >&2
+        return 1
+    fi
+
     local response http_code
-    response=$(curl -s -w "\n%{http_code}" \
+    response=$(printf 'Authorization: Bearer %s\n' "$clean_key" | curl -s -w "\n%{http_code}" \
+        --connect-timeout 5 --max-time 15 \
         -X POST "https://api.resend.com/emails" \
-        -H "Authorization: Bearer $RESEND_API_KEY" \
+        -H @- \
         -H "Content-Type: application/json" \
         -d "$payload" 2>&1)
 

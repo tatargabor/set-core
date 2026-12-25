@@ -7,15 +7,35 @@ Migrated from: lib/orchestration/state.sh send_notification() L365-399
 Supports desktop (notify-send) and email (Resend API) channels.
 """
 
+import http.client
 import json
 import logging
 import os
 import shutil
 import subprocess
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so POST auth headers and webhook bodies are never forwarded."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _format_http_error(exc: Exception) -> str:
+    """Return a secret-safe error summary (exception class + HTTP status if any)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"{type(exc).__name__} (HTTP {exc.code})"
+    return type(exc).__name__
 
 
 def send_notification(
@@ -51,8 +71,8 @@ def send_notification(
                 capture_output=True,
                 timeout=5,
             )
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        except (subprocess.TimeoutExpired, OSError) as e:
+            logger.debug("Desktop notification failed: %s", type(e).__name__)
 
     # Email channel: Resend API
     if "email" in channels:
@@ -159,26 +179,33 @@ def _send_email(
             f"{ts} | {project_name} | {urgency}</p>"
         )
 
+    clean_key = api_key.replace("\r", "").replace("\n", "").strip()
+    if not clean_key:
+        logger.warning("Email notification skipped: empty API key after sanitization")
+        return
+
+    payload = json.dumps({
+        "from": from_addr,
+        "to": [to_addr],
+        "subject": subject,
+        "html": html_body,
+    }).encode("utf-8")
+
     try:
-        # Use curl subprocess to avoid requests dependency
-        subprocess.run(
-            [
-                "curl", "-s", "-X", "POST",
-                "https://api.resend.com/emails",
-                "-H", f"Authorization: Bearer {api_key}",
-                "-H", "Content-Type: application/json",
-                "-d", json.dumps({
-                    "from": from_addr,
-                    "to": [to_addr],
-                    "subject": subject,
-                    "html": html_body,
-                }),
-            ],
-            capture_output=True,
-            timeout=10,
+        req = urllib.request.Request(
+            "https://api.resend.com/emails",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {clean_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "set-core/1.0",
+            },
+            method="POST",
         )
-    except (subprocess.TimeoutExpired, OSError) as e:
-        logger.warning("Email notification failed: %s", e)
+        with _NO_REDIRECT_OPENER.open(req, timeout=10):
+            pass
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
+        logger.warning("Email notification failed: %s", _format_http_error(e))
 
 
 _webhook_url_cache: str | None = None
@@ -225,6 +252,14 @@ def _send_discord_webhook(
     colors = {"normal": 0x2ECC71, "critical": 0xE74C3C, "info": 0x3498DB}
     color = colors.get(urgency, 0x2ECC71)
 
+    clean_url = url.strip()
+    if (
+        not clean_url.startswith("https://")
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in clean_url)
+    ):
+        logger.warning("Discord webhook skipped: invalid URL scheme or control/whitespace characters")
+        return
+
     payload = json.dumps({
         "embeds": [{
             "title": title[:256],
@@ -232,20 +267,22 @@ def _send_discord_webhook(
             "color": color,
             "footer": {"text": project_name},
         }],
-    })
+    }).encode("utf-8")
 
     try:
-        subprocess.run(
-            [
-                "curl", "-s", "-X", "POST", url,
-                "-H", "Content-Type: application/json",
-                "-d", payload,
-            ],
-            capture_output=True,
-            timeout=10,
+        req = urllib.request.Request(
+            clean_url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "set-core/1.0",
+            },
+            method="POST",
         )
-    except (subprocess.TimeoutExpired, OSError) as e:
-        logger.warning("Discord webhook failed: %s", e)
+        with _NO_REDIRECT_OPENER.open(req, timeout=10):
+            pass
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
+        logger.warning("Discord webhook failed: %s", _format_http_error(e))
 
 
 def _send_discord_sync(
@@ -280,7 +317,7 @@ def _send_discord_sync(
             embed.set_footer(text=project_name)
             await bot.channel.send(embed=embed)
         except Exception as e:
-            logger.debug("Discord notification failed: %s", e)
+            logger.debug("Discord notification failed: %s", type(e).__name__)
 
     try:
         loop = asyncio.get_running_loop()
