@@ -35,8 +35,8 @@
 - [x] 5.1 `set-doctor` runs `set-route check`; capability row and index line; `docs/reference/configuration.md` [REQ: the-answer-says-where-it-came-from]
 - [x] 5.2 The owner's machine file, with "finish what is half done first" as a duty; `coordinate` on Neon for new starts; tell the progress driver [REQ: a-fleet-start-follows-a-route]
 - [ ] 5.3 Deploy the new rule to the active projects after a dry run [REQ: a-session-is-told-this-machine-s-routes]
-- [ ] 5.4 Ask the AI+ base to read `set-route resolve` in its apply-cycle [REQ: background-readers-and-verdicts-follow-their-routes]
-- [ ] 5.5 Draft the note for the other developer (what is there, how to change it) and put it to the owner [REQ: layers-override-the-baseline]
+- [x] 5.4 Ask the AI+ base to read `set-route resolve` in its apply-cycle [REQ: background-readers-and-verdicts-follow-their-routes]
+- [x] 5.5 Draft the note for the other developer (what is there, how to change it) and put it to the owner [REQ: layers-override-the-baseline]
 
 ## Acceptance Criteria (from spec scenarios)
 
