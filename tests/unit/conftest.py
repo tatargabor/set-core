@@ -175,3 +175,13 @@ def sock_dir(tmp_path):
         yield directory
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _routes_not_read_from_the_machine(request, monkeypatch):
+    """Every start, reader and verdict resolves a route. Read from the machine, a test's answer would depend on which
+    CLIs and routing files the host has: measured 2026-12-25, 23 tests failed on a host without them and passed on
+    another. `test_routing.py` builds its own machine and is left alone."""
+    if request.module.__name__.rsplit(".", 1)[-1] != "test_routing":
+        from _routing_machine import routable_machine
+        routable_machine(monkeypatch)
