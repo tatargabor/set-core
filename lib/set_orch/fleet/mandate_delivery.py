@@ -38,6 +38,7 @@ import shlex
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from .. import routing
 from . import mandate
 
 logger = logging.getLogger(__name__)
@@ -264,23 +265,32 @@ def hook_output(
     if not mandate_id:
         return None
     try:
+        payload = json.loads(stdin_text or "{}")
+        payload = payload if isinstance(payload, dict) else {}
+    except ValueError:
+        payload = {}
+    parts = [_mandate_text(mandate_id, payload.get("session_id"), store)]
+    try:
+        parts.append(routing.brief(payload.get("cwd"), environ))
+    except Exception as exc:  # noqa: BLE001 — see the docstring
+        logger.warning("fleet mandate hook: no routes for %s (%s)", mandate_id, type(exc).__name__)
+    text = "\n\n".join(p for p in parts if p)
+    if not text:
+        return None
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
+
+
+def _mandate_text(mandate_id: str, session_id: Any, store: Optional[mandate.MandateStore]) -> Optional[str]:
+    """The mandate's text, with the side effects `hook_output` names; None when there is none to tell."""
+    try:
         store = store or mandate.MandateStore()
         record = store.get(mandate_id)
         if record is None:
             return None
-        try:
-            session_id = json.loads(stdin_text or "{}").get("session_id")
-        except (ValueError, AttributeError):
-            session_id = None
         if isinstance(session_id, str) and session_id:
             store.observe_session(mandate_id, session_id)
         store.mark_delivered(mandate_id)
-        return json.dumps({
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": render_context(record),
-            }
-        })
+        return render_context(record)
     except Exception as exc:  # noqa: BLE001 — see the docstring: never fail a session start
         logger.warning("fleet mandate hook: could not deliver %s (%s)", mandate_id, type(exc).__name__)
         return None

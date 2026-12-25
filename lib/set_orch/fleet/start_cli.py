@@ -6,11 +6,9 @@ Calls `POST /api/fleet/agents` (never `OwnerClient` directly), so the start goes
 through the same location guard, provider resolver, mandate store and owner
 handshake as the Fleet UI.
 
-Harness inheritance: when `--provider` is omitted and the caller is itself an
-Antigravity CLI (`agy`) session (`ANTIGRAVITY_AGENT` set in the environment),
-the new agent defaults to `--provider agy`; pass `--provider default` to use the
-machine/project default instead, or name any declared provider (`anthropic`,
-`glm`, `agy`, ...).
+Which model: `--kind` names the kind of work and its route decides provider, model
+and effort on this machine (`set-route show`). A named `--provider` or `--model`
+wins over the route. An agent that starts another has to give one of them.
 """
 
 from __future__ import annotations
@@ -81,10 +79,8 @@ def default_provider(
       one declared provider (e.g. `opus-5-6` -> `anthropic`, `glm-5.3` -> `glm`,
       `claude-opus-5-5-high` -> `agy`), pick that provider so `--model opus-5-6` works
       even when called from an `agy` session.
-    - Otherwise, inside an `agy` session (`ANTIGRAVITY_AGENT` set) -> `"agy"`, so an
-      `agy` agent spawning a sibling starts another `agy` terminal rather than
-      silently falling back to the machine's `claude` default.
-    - Otherwise -> `None`.
+    - Otherwise -> `None`: the kind of work decides (`--kind`, `set-route show`). A caller on `agy` used to
+      hand its own provider on; a coordinator there must be able to start a `hard` piece on another one.
     """
     if explicit is not None:
         val = explicit.strip()
@@ -95,8 +91,6 @@ def default_provider(
         matched = _provider_for_model(model.strip())
         if matched:
             return matched
-    if environ.get("ANTIGRAVITY_AGENT"):
-        return "agy"
     return None
 
 
@@ -147,6 +141,9 @@ def start_body(
         body["provider"] = provider
     if model:
         body["model"] = model
+    kind = (getattr(args, "kind", None) or "").strip()
+    if kind:
+        body["kind"] = kind
     for name in ("title", "work"):
         value = (getattr(args, name, None) or "").strip()
         if value:
@@ -184,9 +181,11 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--cwd", help="project root or worktree directory (default: current git checkout root)")
     parser.add_argument(
         "--provider",
-        help="provider name (e.g. agy, anthropic, glm; 'default' forces machine default; "
-             "defaults to 'agy' when run inside an agy session)",
+        help="provider name (e.g. agy, anthropic, glm), over the kind's route",
     )
+    parser.add_argument("--kind", help="the kind of work: coordinate, read, bulk, fix, hard, review, verdict or subagent "
+                                       "(set-route show). Its route gives provider, model and effort. An agent that "
+                                       "starts another must give it, or a provider")
     parser.add_argument("--model", help="model name from the provider's catalogue (e.g. gemini-4-neon-high, opus-5-6)")
     parser.add_argument("--path", action="append", default=[], help="scope path for the mandate (repeatable)")
     parser.add_argument("--change", help="OpenSpec change name for the mandate")
@@ -221,6 +220,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if body.get("requested_by") and not (body.get("kind") or body.get("provider") or body.get("model")):
+        print(
+            "refused: starting a peer agent requires --kind <kind of work>, which decides its model and effort: "
+            "fix (a bounded change whose test defines done), hard (cross-cutting, design, migration, security), "
+            "review, read, bulk, or coordinate (it hands work out itself). See `set-route show`.",
+            file=sys.stderr,
+        )
+        return 2
     url = _api_base() + "/api/fleet/agents"
     request = urllib.request.Request(
         url,
@@ -251,6 +258,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     harness = answer.get("harness") or body.get("provider") or "default"
     mandate_id = (answer.get("mandate") or {}).get("id")
     parts = [f"started {label} (pid {pid}, harness {harness})"]
+    if answer.get("kind"):
+        effort = f" at {answer['effort']}" if answer.get("effort") else ""
+        parts.append(f"{answer['kind']} on {answer.get('provider')}/{answer.get('model')}{effort}")
     if mandate_id:
         parts.append(f"mandate {mandate_id}")
     print(" — ".join(parts))

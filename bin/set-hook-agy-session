@@ -353,6 +353,11 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
         context = _mandate_context(session_id=session_id)
         if context:
             steps.append({"systemMessage": {"systemMessage": context}})
+        try:
+            from set_orch import routing
+            steps.append({"systemMessage": {"systemMessage": routing.brief(cwd)}})
+        except Exception as exc:  # noqa: BLE001 — a session start must not fail for it
+            print(f"set-hook-agy-session: no routes ({type(exc).__name__})", file=sys.stderr)
         if steps:
             return {"injectSteps": steps}
     return {}

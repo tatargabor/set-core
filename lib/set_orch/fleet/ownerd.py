@@ -49,6 +49,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from . import lean_start, mandate_delivery, provider_record, scopes
 from ..providers import HARNESS_CLAUDE
 from ..providers import resolver as providers
+from ..routing import ENV_KIND
 from ..providers.errors import (
     ConfigError, IncompleteCredential, MissingCredential, ProviderError,
     UnknownModel, UnknownProvider,
@@ -89,7 +90,17 @@ DEFAULT_AGENT_ARGV = ("claude", "--dangerously-skip-permissions")
 #: owner, the agent would start without the session-start carrier and without the
 #: id in its environment — a running agent whose tile claims a mandate it was never
 #: told and that nothing can join back to its record.
-FEATURES = frozenset({"provider-selection", "unit-origin", "mandate", "harness-selection"})
+#:
+#: `work-routing` covers `effort` and `kind`. Dropped silently, an agent would run at the CLI's default effort while
+#: the screen shows its route's.
+FEATURES = frozenset({"provider-selection", "unit-origin", "mandate", "harness-selection", "work-routing"})
+
+def _effort_args(harness: str, effort: Any, argv: Sequence[str]) -> List[str]:
+    """`--effort` for a Claude launch that does not carry one; `agy` keeps the effort in the model's name."""
+    if not effort or harness != HARNESS_CLAUDE or "--effort" in argv:
+        return []
+    return ["--effort", str(effort)]
+
 
 #: Resolution refusals, as KINDS rather than as prose. A caller that has to grep
 #: the sentence to tell "you named a provider that does not exist" from "this
@@ -631,6 +642,8 @@ class OwnerDaemon:
             payload["provider"] = (recorded or {}).get("provider")
             payload["model"] = (recorded or {}).get("model")
             payload["provenance"] = (recorded or {}).get("provenance") or {}
+            payload["kind"] = (recorded or {}).get("kind")
+            payload["effort"] = (recorded or {}).get("effort")
             rows.append(payload)
         return rows
 
@@ -680,7 +693,10 @@ class OwnerDaemon:
             env = {**(env or {}), **plan.env}
             unset = plan.unset
             argv = argv + list(plan.launch_args(argv))
+            argv = argv + _effort_args(harness, params.get("effort"), argv)
             logger.info("fleet owner: %s -> %s", label, plan.describe())
+        if params.get("kind"):
+            env = {**(env or {}), ENV_KIND: str(params["kind"])}
 
         # Lean start: machine-local list of plugins/servers to switch off. Before the
         # mandate on purpose (the opening line must stay the last element).
@@ -738,6 +754,7 @@ class OwnerDaemon:
                 provider_record.record(
                     agent.unit, provider=plan.provider, model=plan.model,
                     provenance=plan.provenance, project=params.get("project"),
+                    kind=params.get("kind"), effort=params.get("effort"),
                 )
             except OSError as exc:
                 # The agent IS running. Failing the start here would report a
@@ -752,6 +769,7 @@ class OwnerDaemon:
             payload["model"] = plan.model
             payload["harness"] = plan.harness
             payload["provenance"] = dict(plan.provenance)
+            payload["kind"], payload["effort"] = params.get("kind"), params.get("effort")
         return payload
 
     async def _do_stop(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -823,6 +841,9 @@ class OwnerDaemon:
             # the CLI's default model while the record named another.
             extra = plan.launch_args(base)
             resume_argv = base + list(extra)
+            resume_argv += _effort_args(harness, recorded.get("effort"), resume_argv)
+            if recorded.get("kind"):
+                env = {**env, ENV_KIND: str(recorded["kind"])}
             logger.info("fleet owner: recovering %s (record %s) -> %s",
                         unit, record_unit, plan.describe())
 

@@ -2,8 +2,10 @@
 
 `providers` knows how to launch a model; this package decides which one a piece of work gets.
 """
-from .resolver import Candidate, Route, RoutingError, Skipped, resolve, routes
+from .errors import RoutingError
+from .resolver import Candidate, Route, Skipped, resolve, routes
 from .store import Layer, layers, legacy_notes, machine_file, project_file
+from .use import COORDINATE, ENV_KIND, StartChoice, brief, choose_start, place
 
-__all__ = ["Candidate", "Layer", "Route", "RoutingError", "Skipped", "layers", "legacy_notes", "machine_file",
-           "project_file", "resolve", "routes"]
+__all__ = ["COORDINATE", "Candidate", "ENV_KIND", "Layer", "Route", "RoutingError", "Skipped", "StartChoice", "brief",
+           "choose_start", "layers", "legacy_notes", "machine_file", "place", "project_file", "resolve", "routes"]

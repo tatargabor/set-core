@@ -170,7 +170,7 @@ def read(question: str, paths: Sequence[str] = (), *, cwd: Optional[str] = None,
         logger.info("glm read: refused in %s (glm_read.deny %s)", project, entry)
         return ReadResult(EXIT_REFUSED, "", f"the bulk reader is not allowed in {project} (glm_read.deny: {entry}); "
                                             "read it yourself or ask a Sonnet subagent")
-    if bulk_call.provider(get) == bulk_call.AGY:
+    if bulk_call.provider(get, "read") == bulk_call.AGY:
         return _read_agy(question, paths, root, project, get, run, timeout)
     model = str(get("glm_read.model", default=DEFAULT_MODEL) or DEFAULT_MODEL)
     args = build_args(build_prompt(question, paths, max_words(get)), model)
@@ -208,7 +208,7 @@ def _read_agy(question: str, paths: Sequence[str], root: str, project: str, get:
                                      "(paths count from its root)")
     began = time.monotonic()
     got = bulk_call.call_agy(build_prompt(question, paths, max_words(get), shell=False),
-                             reads=True, cwd=root, timeout=timeout, get=get, run=run)
+                             reads=True, cwd=root, timeout=timeout, get=get, kind="read", run=run)
     logger.info("bulk read: %s %s on agy, %.0f s, %d chars", project, got.status,
                 time.monotonic() - began, len(got.text))
     if got.status == "ok":
@@ -311,17 +311,17 @@ def main_read(argv: Sequence[str]) -> int:
     import argparse
     ap = argparse.ArgumentParser(
         prog="set-glm-read",
-        description="Ask the bulk model (Gemini Neon on agy; `set-config set bulk_model.provider glm` for "
-                    "GLM) one question about this repository; prints a short digest with path:line "
+        description="Ask the bulk model (the `read` route, "
+                    "`set-route explain read`) one question about this repository; prints a short digest with path:line "
                     "references. Read-only, no verdicts. Exit 3: not allowed here; exit 4: out of "
                     "quota or credit (use Sonnet).")
     ap.add_argument("question")
     ap.add_argument("paths", nargs="*", help="files or directories to read first")
     ap.add_argument("--print-args", action="store_true", help="print the arguments of the model call and stop")
     ns = ap.parse_args(list(argv))
-    on_agy = bulk_call.provider() == bulk_call.AGY
+    on_agy = bulk_call.provider(kind="read") == bulk_call.AGY
     if ns.print_args and on_agy:
-        print("\n".join(["agy", *bulk_call.agy_args(bulk_call.agy_model(), reads=True)]))
+        print("\n".join(["agy", *bulk_call.agy_args(bulk_call.agy_model(kind="read"), reads=True)]))
         return 0
     if ns.print_args:
         for a in build_args(build_prompt(ns.question, ns.paths, max_words())):

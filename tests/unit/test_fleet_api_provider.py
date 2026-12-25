@@ -26,12 +26,15 @@ from set_orch.providers.config import Credential, Provider, ProvidersConfig
 from set_orch.providers.errors import ConfigError, UnknownProvider
 from set_orch.fleet import state as attention_state
 
+from _routing_machine import routable_machine
+
 SECRET = "sk-do-not-let-this-out-0123456789"
 
 
 @pytest.fixture
 def _here(monkeypatch, tmp_path):
     """A cwd the screen accepts, so every test below is about the provider."""
+    routable_machine(monkeypatch)
     monkeypatch.setattr(fleet_api, "_known_roots",
                         lambda: {os.path.realpath(str(tmp_path))})
     monkeypatch.setattr(fleet_api, "_project_for", lambda cwd: "some-project")
@@ -102,12 +105,27 @@ def test_the_start_body_still_refuses_an_argv_or_an_environment(monkeypatch, _he
 
 
 # AC-43
-def test_a_start_naming_nothing_sends_no_provider(monkeypatch, _here):
+def test_a_start_naming_nothing_is_a_coordinator_on_its_route(monkeypatch, _here):
     owner = _Owner()
     monkeypatch.setattr(fleet_api, "OwnerClient", lambda *a, **k: owner)
     fleet_api.fleet_start_agent(StartAgentBody(label="x", cwd=_here))
-    assert owner.calls[0]["provider"] is None
-    assert owner.calls[0]["model"] is None
+    sent = {k: owner.calls[0][k] for k in ("kind", "provider", "model", "effort")}
+    assert sent == {"kind": "coordinate", "provider": "agy", "model": "gemini-4-neon-high", "effort": "high"}
+
+
+def test_a_start_of_a_kind_takes_that_kinds_route(monkeypatch, _here):
+    owner = _Owner()
+    monkeypatch.setattr(fleet_api, "OwnerClient", lambda *a, **k: owner)
+    fleet_api.fleet_start_agent(StartAgentBody(label="x", cwd=_here, kind="hard"))
+    assert (owner.calls[0]["provider"], owner.calls[0]["model"], owner.calls[0]["effort"]) == ("anthropic", "opus", "high")
+
+
+def test_a_kind_without_a_route_starts_nothing(monkeypatch, _here):
+    owner = _Owner()
+    monkeypatch.setattr(fleet_api, "OwnerClient", lambda *a, **k: owner)
+    with pytest.raises(HTTPException) as exc:
+        fleet_api.fleet_start_agent(StartAgentBody(label="x", cwd=_here, kind="harrd"))
+    assert exc.value.status_code == 400 and "harrd" in exc.value.detail and not owner.calls
 
 
 # --------------------------------------------------------------------------- #
@@ -167,6 +185,7 @@ def test_an_absent_owner_is_still_503_with_a_provider_named(monkeypatch, _here):
 # --------------------------------------------------------------------------- #
 
 def test_the_catalogue_says_whether_a_credential_is_configured_and_never_what(monkeypatch):
+    routable_machine(monkeypatch)
     monkeypatch.setattr(fleet_api.providers_config, "load", lambda: _config())
 
     answer = fleet_api.fleet_providers()
@@ -279,25 +298,16 @@ def test_the_catalogue_resolves_the_project_default_with_its_own_resolver(monkey
     start would spend against, in the one place this change exists to make
     visible. The fix is not a better client-side model; it is not having one.
     """
+    from set_orch.providers.config import ProjectOverride
     monkeypatch.setattr(fleet_api.providers_config, "load", lambda: _config())
-    asked = {}
-
-    def _resolve(**kw):
-        asked.update(kw)
-        from set_orch.providers.resolver import LaunchPlan
-        return LaunchPlan(provider="glm", model="glm-4.5-air", env={"X": "1"},
-                          unset=(), args=(),
-                          provenance={"provider": "project", "model": "project"})
-
-    monkeypatch.setattr(fleet_api, "providers_resolve", _resolve)
+    routable_machine(monkeypatch, **{"some-project": ProjectOverride("glm", "glm-5.3-flash")})
     answer = fleet_api.fleet_providers(project="some-project")
 
-    assert asked == {"project": "some-project"}
-    assert answer["resolved"]["provider"] == "glm"
-    assert answer["resolved"]["provenance"]["provider"] == "project"
+    assert (answer["resolved"]["provider"], answer["resolved"]["kind"]) == ("glm", "coordinate")
+    assert answer["resolved"]["provenance"]["provider"] == "older setting"
+    assert fleet_api.fleet_providers(project="another")["resolved"]["provider"] == "agy"
     # The ENVIRONMENT never travels — only the names and the levels.
     assert "env" not in answer["resolved"]
-    assert "X" not in str(answer["resolved"])
 
 
 def test_an_unresolvable_default_is_a_gap_and_not_a_missing_catalogue(monkeypatch):
@@ -309,10 +319,10 @@ def test_an_unresolvable_default_is_a_gap_and_not_a_missing_catalogue(monkeypatc
     """
     monkeypatch.setattr(fleet_api.providers_config, "load", lambda: _config())
 
-    def _boom(**kw):
+    def _boom(*a, **kw):
         raise UnknownProvider("no provider requested and no 'default.provider' declared")
 
-    monkeypatch.setattr(fleet_api, "providers_resolve", _boom)
+    monkeypatch.setattr(fleet_api.routing, "resolve", _boom)
     answer = fleet_api.fleet_providers()
     assert answer["resolved"] is None
     assert len(answer["providers"]) == 3

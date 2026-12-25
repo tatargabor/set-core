@@ -1937,7 +1937,12 @@ def test_the_default_reader_passes_the_prompt_on_stdin_and_never_in_argv(tmp_pat
     assert kwargs["capture_output"] is True and kwargs["text"] is True
 
 
-def test_the_default_reader_turns_a_timeout_into_a_timeout_outcome(tmp_path):
+def test_the_default_reader_turns_a_timeout_into_a_timeout_outcome(tmp_path, monkeypatch):
+    from _routing_machine import routable_machine
+    routable_machine(monkeypatch)
+    monkeypatch.setattr("set_orch.bulk_call._find", lambda name: f"/x/{name}")
+    monkeypatch.setattr("set_orch.bulk_call._plan", lambda model: SimpleNamespace(
+        binary="agy", env={}, model=model, model_ids={}))
     fake = FakeRun(raise_exc=subprocess.TimeoutExpired(cmd="set-glm", timeout=900))
     reader = tfinder.default_reader(Store(), tmp_path, run=fake)
     assert reader("glm", "x").status == "timeout"

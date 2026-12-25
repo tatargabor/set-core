@@ -11,7 +11,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -116,8 +116,8 @@ def read_file(path: Path) -> Optional[Dict[str, Any]]:
         raise RoutingError(f"{path}: not valid YAML" + (f" at line {mark.line + 1}" if mark else "")) from exc
 
 
-def _older_bulk() -> Optional[Layer]:
-    provider, model = local_config.get("bulk_model.provider"), local_config.get("bulk_model.model")
+def _older_bulk(get: Callable[..., Any] = local_config.get) -> Optional[Layer]:
+    provider, model = get("bulk_model.provider", default=None), get("bulk_model.model", default=None)
     if provider is None and model is None:
         return None
     provider = str(provider or "agy").strip().lower()
@@ -134,7 +134,7 @@ def _older_project(project: str, providers: Any) -> Optional[Layer]:
 
 
 def layers(project: Optional[str] = None, root: "str | os.PathLike[str] | None" = None,
-           providers: Any = None) -> List[Layer]:
+           providers: Any = None, get: Callable[..., Any] = local_config.get) -> List[Layer]:
     """Every layer that exists, strongest first; the baseline is always the last one."""
     out: List[Layer] = []
     machine_path = machine_file()
@@ -160,7 +160,7 @@ def layers(project: Optional[str] = None, root: "str | os.PathLike[str] | None" 
             out.append(Layer(PROJECT, str(path), *_section(raw, str(path))))
     if machine is not None:
         out.append(Layer(MACHINE, str(machine_path), *_section(machine, str(machine_path))))
-    older_bulk = _older_bulk()
+    older_bulk = _older_bulk(get)
     if older_bulk:
         out.append(older_bulk)
     out.append(Layer(SHIPPED, str(BASELINE), *_section(read_file(BASELINE) or {}, str(BASELINE))))

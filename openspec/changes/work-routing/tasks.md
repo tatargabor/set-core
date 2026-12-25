@@ -19,15 +19,15 @@
 
 ## 3. Who follows it
 
-- [ ] 3.1 `--kind` in `set-fleet-start` and the start API; effort reaches the launch; restore keeps its provider [REQ: a-fleet-start-follows-a-route]
-- [ ] 3.2 Desks start as `coordinate` [REQ: a-fleet-start-follows-a-route]
-- [ ] 3.3 Coordinator duties and hand-out routes in the mandate [REQ: a-coordinator-knows-its-role]
-- [ ] 3.4 Bulk readers on `read` and `bulk`, `set-verdict` on `verdict` [REQ: background-readers-and-verdicts-follow-their-routes]
-- [ ] 3.5 Static rule text; resolved routes at session start for Claude and `agy` [REQ: a-session-is-told-this-machine-s-routes]
+- [x] 3.1 `--kind` in `set-fleet-start` and the start API; effort reaches the launch; restore keeps its provider [REQ: a-fleet-start-follows-a-route]
+- [x] 3.2 Desks start as `coordinate` [REQ: a-fleet-start-follows-a-route]
+- [x] 3.3 Coordinator duties and hand-out routes in the mandate [REQ: a-coordinator-knows-its-role]
+- [x] 3.4 Bulk readers on `read` and `bulk`, `set-verdict` on `verdict` [REQ: background-readers-and-verdicts-follow-their-routes]
+- [x] 3.5 Static rule text; resolved routes at session start for Claude and `agy` [REQ: a-session-is-told-this-machine-s-routes]
 
 ## 4. The graph
 
-- [ ] 4.1 Record kind and route with the agent; give them out in the work and agents APIs [REQ: the-fleet-shows-what-each-agent-runs-as]
+- [x] 4.1 Record kind and route with the agent; give them out in the work and agents APIs [REQ: the-fleet-shows-what-each-agent-runs-as]
 - [ ] 4.2 Kind, model and effort on the row and in Connections, with the mark for a different running model; web tests, build, a look at the live page [REQ: the-fleet-shows-what-each-agent-runs-as]
 
 ## 5. Rollout

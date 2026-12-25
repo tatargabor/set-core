@@ -7,8 +7,9 @@ import shutil
 from dataclasses import asdict, dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .. import local_config
 from ..providers import config as providers_config
 from ..providers.defaults import ANTHROPIC_MODEL_NAMES
 from . import store
@@ -54,11 +55,13 @@ class Route:
     skipped: Tuple[Skipped, ...] = ()
     duties: Tuple[str, ...] = ()
     limits: Tuple[Dict[str, Any], ...] = field(default=())
+    #: What a caller goes on to when a call on the chosen one fails for quota.
+    later: Tuple[Candidate, ...] = ()
 
     def as_dict(self) -> Dict[str, Any]:
         return {"kind": self.kind, "for": self.purpose, **asdict(self.chosen), "route": self.chosen.text,
                 "layer": self.layer, "source": self.source, "skipped": [asdict(s) for s in self.skipped],
-                "duties": list(self.duties), "limits": [dict(x) for x in self.limits]}
+                "duties": list(self.duties), "later": [c.text for c in self.later], "limits": [dict(x) for x in self.limits]}
 
 
 def provider_settings() -> providers_config.ProvidersConfig:
@@ -100,12 +103,17 @@ def _read(text: str, providers: providers_config.ProvidersConfig, where: str,
     return Candidate(name, model, effort or None, declared.harness), ""
 
 
+def _installed(program: str) -> bool:
+    """On PATH, or where both CLIs install themselves: a service's or a timer's PATH often lacks that folder."""
+    return bool(shutil.which(program)) or os.access(Path.home() / ".local" / "bin" / program, os.X_OK)
+
+
 def _missing(candidate: Candidate, providers: providers_config.ProvidersConfig) -> Optional[str]:
     """Why this machine cannot start it. Quota is not asked: only a call can tell."""
     if not providers.providers[candidate.provider].is_usable():
         return f"{candidate.provider} has no credential on this machine"
     program = "agy" if candidate.harness == providers_config.HARNESS_AGY else "claude"
-    if not shutil.which(program):
+    if not _installed(program):
         return f"{program} is not installed"
     if program == "agy" and not (Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").exists():
         return "agy is not signed in"
@@ -151,22 +159,23 @@ def _one(kind: str, layers: List[store.Layer], providers: providers_config.Provi
     layer = next(x for x in layers if x.kinds.get(kind) and x.kinds[kind].use)
     limits = _limits(kind, layers) + (_limits(CUSTOMER_DATA, layers) if customer_data else [])
     skipped: List[Skipped] = []
-    chosen: Optional[Candidate] = None
+    usable: List[Candidate] = []
     for text in layer.kinds[kind].use or ():
         candidate, why = _read(text, providers, f"{layer.source}: kinds.{kind}", strict=layer.name != store.SHIPPED)
         reason = why or _refused(candidate, limits) or _missing(candidate, providers)
         if reason:
             skipped.append(Skipped(text, reason))
-        elif chosen is None:
-            chosen = candidate
-    if chosen is None:
+        else:
+            usable.append(candidate)
+    if not usable:
         raise RoutingError(f"nothing on this machine can do {kind!r} ({layer.source}): "
                            + "; ".join(f"{s.candidate}: {s.reason}" for s in skipped))
     if skipped:
-        logger.info("routing: %s -> %s, skipped %s", kind, chosen.text, [s.candidate for s in skipped])
+        logger.info("routing: %s -> %s, skipped %s", kind, usable[0].text, [s.candidate for s in skipped])
     purpose = next(x.kinds[kind].purpose for x in layers if kind in x.kinds and x.kinds[kind].purpose)
     duties = tuple(d for x in reversed(layers) if kind in x.kinds for d in x.kinds[kind].duties)
-    return Route(kind, purpose, chosen, layer.name, layer.source, tuple(skipped), duties, tuple(limits))
+    return Route(kind, purpose, usable[0], layer.name, layer.source, tuple(skipped), duties, tuple(limits),
+                 tuple(usable[1:]))
 
 
 def routes(project: Optional[str] = None, root: "str | os.PathLike[str] | None" = None, *,
@@ -184,7 +193,7 @@ def routes(project: Optional[str] = None, root: "str | os.PathLike[str] | None" 
 
 
 def resolve(kind: str, project: Optional[str] = None, root: "str | os.PathLike[str] | None" = None, *,
-            customer_data: bool = False) -> Route:
+            customer_data: bool = False, get: Callable[..., Any] = local_config.get) -> Route:
     """The one route of `kind`, or RoutingError saying why there is none."""
     providers = provider_settings()
-    return _one(kind, store.layers(project, root, providers), providers, customer_data)
+    return _one(kind, store.layers(project, root, providers, get), providers, customer_data)

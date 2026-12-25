@@ -6,7 +6,7 @@ Usage:
     set-verdict <agent> "<prompt>" [claude args…]   headless: claude -p --agent <agent>
     set-verdict --print-env                         what would be set and unset (no secrets)
 
-The model is `sonnet` unless `--model NAME` is passed. Everything else is passed
+The model and effort come from the `verdict` route (`set-route explain verdict`) unless `--model NAME` is passed. Everything else is passed
 through to `claude` untouched.
 
 WHY THIS EXISTS
@@ -32,6 +32,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from set_orch import routing  # noqa: E402
 from set_orch.providers import is_secret_env_key, resolve  # noqa: E402
 from set_orch.providers.config import load_or_legacy  # noqa: E402
 from set_orch.providers.errors import ProviderError  # noqa: E402
@@ -39,7 +40,6 @@ from set_orch.providers.errors import ProviderError  # noqa: E402
 logger = logging.getLogger("set-verdict")
 
 PROVIDER = "anthropic"
-DEFAULT_MODEL = "sonnet"
 DIM, RED, RESET = "\033[2m", "\033[31m", "\033[0m"
 
 
@@ -52,10 +52,20 @@ def die(message: str) -> int:
     return 1
 
 
+def routed():
+    """(model, effort) of the `verdict` route. This command runs Anthropic models only, whatever a file says."""
+    project, root = routing.place(None)
+    route = routing.resolve("verdict", project, root)
+    if route.chosen.provider != PROVIDER:
+        raise ValueError(f"the verdict route is {route.chosen.text} ({route.source}); set-verdict runs only on "
+                         f"{PROVIDER}. Name a model with --model, or change the route with set-route")
+    return route.chosen.model, route.chosen.effort
+
+
 def build(argv, environ):
     """Return (plan, child_env, claude_argv). Raises ProviderError, ValueError."""
     args = list(argv)
-    model = DEFAULT_MODEL
+    model = None
     for i, a in enumerate(args):
         if a == "--model":
             if i + 1 >= len(args):
@@ -73,6 +83,9 @@ def build(argv, environ):
     cfg, notice = load_or_legacy()
     if notice:
         note(notice)
+    effort = None
+    if model is None:
+        model, effort = routed()
     plan = resolve(provider=PROVIDER, model=model, config=cfg)
     child_env = dict(environ)
     for key in plan.unset:
@@ -83,6 +96,8 @@ def build(argv, environ):
         raise ValueError(f"the resolved environment did not survive: {', '.join(lost)}")
     agent, prompt, rest = args[0], args[1], args[2:]
     claude_argv = ["claude", "-p", prompt, "--agent", agent, *rest]
+    if effort and "--effort" not in rest:
+        claude_argv += ["--effort", effort]
     from set_orch.providers.resolver import merge_settings_args
     claude_argv = merge_settings_args(claude_argv + list(plan.launch_args(claude_argv[1:])))
     return plan, child_env, claude_argv
@@ -97,7 +112,7 @@ def main(argv) -> int:
     try:
         if want_env:
             cfg, _ = load_or_legacy()
-            plan = resolve(provider=PROVIDER, model=DEFAULT_MODEL, config=cfg)
+            plan = resolve(provider=PROVIDER, model=routed()[0], config=cfg)
             for key in sorted(plan.env):
                 v = plan.env[key]
                 print(f"{key}={'<masked>' if is_secret_env_key(key) else v}")
@@ -105,7 +120,7 @@ def main(argv) -> int:
             print(f"# {plan.describe()}")
             return 0
         plan, child_env, claude_argv = build(argv, os.environ)
-    except (ProviderError, ValueError) as exc:
+    except (ProviderError, routing.RoutingError, ValueError) as exc:
         return die(str(exc))
     # Visible on purpose: a verdict whose model is not on the screen cannot be
     # weighed by the reader.

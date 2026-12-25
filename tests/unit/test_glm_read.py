@@ -194,14 +194,14 @@ def test_a_denied_job_is_skipped_not_fatal(tmp_path):
 # -- the deployed rule ----------------------------------------------------------------
 
 
-def test_the_deployed_rule_names_the_reader_and_the_steering_split():
+def test_the_deployed_rule_names_the_reader_and_who_steers():
     """AC-6."""
     from pathlib import Path
     rule = (Path(__file__).resolve().parents[2] / "templates/core/rules/model-routing.md").read_text()
     reading = next(line for line in rule.splitlines() if "reading in bulk" in line).lower()
     assert "set-glm-read" in reading and "exit 3" in reading and "exit 4" in reading
-    steering = next(line for line in rule.splitlines() if line.startswith("| steering"))
-    assert "`sonnet`" in steering and "`fable` subagent" in steering and "review" in steering
+    steering = next(line for line in rule.splitlines() if line.startswith("| `coordinate`"))
+    assert "desk" in steering and "`set-route show`" in rule
 
 
 # --------------------------------------------------------------------------- the deny list as stored

@@ -2,7 +2,7 @@
 
 Owner, 2026-12-22: „GLM helyett legyen alap beállítás az agy/neon". The bulk reader, the
 commit reviewer, the watchdog triage and the thread finder went to GLM through `set-glm`;
-they now go to Gemini Neon through `set-agy` unless `bulk_model.provider` says `glm`.
+they now go to Gemini Neon through `set-agy` unless the `bulk` or `read` route names another model (`set-route show`).
 
 Two walls, both measured on 2026-12-22 with `gemini-4-neon-high`/`-medium`:
 
@@ -36,9 +36,6 @@ logger = logging.getLogger(__name__)
 
 AGY = "agy"
 GLM = "glm"
-KEY_PROVIDER = "bulk_model.provider"
-KEY_MODEL = "bulk_model.model"
-DEFAULT_PROVIDER = AGY
 DEFAULT_AGY_MODEL = "gemini-4-neon-high"
 
 #: Everything that changes something or leaves the machine.
@@ -70,16 +67,40 @@ class BulkResult:
     detail: str = ""
 
 
-def provider(get: Getter = local_config.get) -> str:
-    raw = str(get(KEY_PROVIDER, default=DEFAULT_PROVIDER) or DEFAULT_PROVIDER).strip().lower()
-    if raw not in (AGY, GLM):
-        logger.warning("bulk model: %s is neither agy nor glm; using %s", KEY_PROVIDER, DEFAULT_PROVIDER)
-        return DEFAULT_PROVIDER
-    return raw
+@dataclass
+class Choice:
+    """The route of a kind as far as a background caller can follow it: `provider` is agy, glm, or empty with `why`."""
+    provider: str
+    model: str = ""
+    why: str = ""
+    later: str = ""
 
 
-def agy_model(get: Getter = local_config.get) -> str:
-    return str(get(KEY_MODEL, default=DEFAULT_AGY_MODEL) or DEFAULT_AGY_MODEL)
+def choice(get: Getter = local_config.get, kind: str = "bulk") -> Choice:
+    """What the `kind`'s route says here. These callers can run agy (confined) and GLM; a route that names another
+    provider is a decision, not a fault, so they stop and say it instead of going to a model it does not list."""
+    from . import routing
+    from .providers.errors import ProviderError
+    project, root = routing.place(None)
+    try:
+        route = routing.resolve(kind, project, root, get=get)
+    except (routing.RoutingError, ProviderError) as exc:
+        logger.warning("bulk model: no route for %s (%s)", kind, exc)
+        return Choice("", why=f"no route for {kind}: {exc}")
+    later = route.later[0].text if route.later else ""
+    if route.chosen.provider not in (AGY, GLM):
+        return Choice("", why=f"the {kind} route is {route.chosen.text} on this machine; use that model for it", later=later)
+    return Choice(route.chosen.provider, route.chosen.model, later=later)
+
+
+def provider(get: Getter = local_config.get, kind: str = "bulk") -> str:
+    """Which caller to use. A route neither can follow answers agy: `call_agy` refuses there and says why."""
+    return choice(get, kind).provider or AGY
+
+
+def agy_model(get: Getter = local_config.get, kind: str = "bulk") -> str:
+    found = choice(get, kind)
+    return found.model if found.provider == AGY else DEFAULT_AGY_MODEL
 
 
 def agy_args(model: str, *, reads: bool, home: Optional[Path] = None) -> List[str]:
@@ -157,7 +178,7 @@ def _find(name: str) -> Optional[str]:
 
 
 def call_agy(prompt: str, *, reads: bool, timeout: float, cwd: Optional[str] = None,
-             model: Optional[str] = None, get: Getter = local_config.get,
+             model: Optional[str] = None, get: Getter = local_config.get, kind: str = "bulk",
              run: Runner = subprocess.run) -> BulkResult:
     """Ask the bulk model once. `reads=False` leaves it no tool and an empty folder;
     `reads=True` needs `cwd`, the one folder it may read. Never raises for the call's failure."""
@@ -166,14 +187,20 @@ def call_agy(prompt: str, *, reads: bool, timeout: float, cwd: Optional[str] = N
     size = len(prompt.encode("utf-8"))
     if size > MAX_PROMPT_BYTES:
         return BulkResult("too-large", "", f"the prompt is {size} bytes; agy cuts one above {MAX_PROMPT_BYTES}")
+    later = ""
+    if model is None:
+        found = choice(get, kind)
+        if found.provider != AGY:
+            return BulkResult("missing", "", found.why or f"the {kind} route is {found.provider}/{found.model}")
+        model, later = found.model, found.later
     try:
-        plan = _plan(model or agy_model(get))
+        plan = _plan(model)
     except Exception as exc:                    # noqa: BLE001 — provider refused
         return BulkResult("missing", "", f"the agy provider is not usable ({type(exc).__name__})")
     bwrap, binary = _find("bwrap"), _find(plan.binary)
     if not bwrap or not binary:
         return BulkResult("missing", "", f"{'bwrap' if not bwrap else plan.binary} is not installed here; "
-                                         f"agy runs confined or not at all ({KEY_PROVIDER} glm is the other choice)")
+                                         f"agy runs confined or not at all (`set-route set {kind} …` names another model)")
     folder = os.path.realpath(cwd) if reads and cwd else None
     if folder and Path(os.path.realpath(Path.home())).is_relative_to(folder):
         # Mounted, it would cover the empty home with the real one: every project, every key.
@@ -198,4 +225,5 @@ def call_agy(prompt: str, *, reads: bool, timeout: float, cwd: Optional[str] = N
     # The model's own words are not an error report: an answer may talk about quota.
     said = (out.stderr or "") + "\n" + json.dumps({k: v for k, v in (result or {}).items() if k == "status" or "error" in k})
     status = "no-credit" if NO_QUOTA.search(said) else "failed"
-    return BulkResult(status, "", f"agy exit {out.returncode}, status {(result or {}).get('status')}")
+    said_next = f"; next on this route: {later}" if later and status == "no-credit" else ""
+    return BulkResult(status, "", f"agy exit {out.returncode}, status {(result or {}).get('status')}{said_next}")

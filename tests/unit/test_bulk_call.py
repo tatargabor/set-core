@@ -25,6 +25,8 @@ from set_orch import glm_review
 from set_orch.fleet_watchdog import triage
 from set_orch.threads import finder
 
+from _routing_machine import routable_machine
+
 
 def cfg(**values):
     def get(key, project=None, default=None):
@@ -57,6 +59,7 @@ def installed(monkeypatch):
     monkeypatch.setattr(bc, "_find", lambda name: f"/x/{name}")
     monkeypatch.setattr(bc, "_plan", lambda model: SimpleNamespace(
         binary="agy", env={}, model=model, model_ids={}))
+    routable_machine(monkeypatch)
 
 
 def denied(args):
@@ -70,7 +73,8 @@ def prompt_of(kw):
 def test_agy_with_neon_is_the_default_and_glm_a_setting():
     assert bc.provider(cfg()) == "agy" and bc.agy_model(cfg()) == "gemini-4-neon-high"
     assert bc.provider(cfg(**{"bulk_model.provider": " GLM "})) == "glm"
-    assert bc.provider(cfg(**{"bulk_model.provider": "typo"})) == "agy"
+    typo = bc.call_agy("q", reads=False, timeout=5, get=cfg(**{"bulk_model.provider": "typo"}), run=FakeRun())
+    assert typo.status == "missing" and "typo" in typo.detail
     assert bc.agy_model(cfg(**{"bulk_model.model": "gemini-4-neon-low"})) == "gemini-4-neon-low"
 
 

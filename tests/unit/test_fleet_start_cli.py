@@ -33,7 +33,7 @@ def _load_script(name: str, rel_path: str):
 # --------------------------------------------------------------------------- #
 
 
-def test_start_body_inside_agy_inherits_agy_and_validates(tmp_path: Path):
+def test_start_body_inside_agy_leaves_the_model_to_the_kind_and_validates(tmp_path: Path):
     args = start_cli._parse_args([
         "proj-worker",
         "--goal", "Fix audio sync and answer comments",
@@ -41,6 +41,7 @@ def test_start_body_inside_agy_inherits_agy_and_validates(tmp_path: Path):
         "--path", "src/audio.py",
         "--change", "audio-sync",
         "--done-when", "tests green",
+        "--kind", "fix",
     ])
     env = {"ANTIGRAVITY_AGENT": "1", "SET_FLEET_LABEL": "proj-main"}
     body = start_cli.start_body(args, environ=env)
@@ -48,7 +49,7 @@ def test_start_body_inside_agy_inherits_agy_and_validates(tmp_path: Path):
     # Must match the route's extra="forbid" Pydantic schema verbatim.
     parsed = StartAgentBody.model_validate(body)
     assert parsed.label == "proj-worker"
-    assert parsed.provider == "agy"
+    assert (parsed.kind, parsed.provider) == ("fix", None)
     assert parsed.requested_by == "proj-main"
     assert parsed.mandate is not None
     assert parsed.mandate.goal == "Fix audio sync and answer comments"
@@ -100,7 +101,7 @@ def test_start_body_bare_omits_requester_and_mandate(tmp_path: Path):
     parsed = StartAgentBody.model_validate(body)
     assert parsed.requested_by is None
     assert parsed.mandate is None
-    assert parsed.provider == "agy"
+    assert parsed.provider is None
 
 
 def test_start_cli_refuses_peer_start_without_goal(tmp_path: Path, monkeypatch, capsys):
@@ -152,10 +153,11 @@ def test_start_cli_posts_and_prints_summary(tmp_path: Path, monkeypatch, capsys)
         return _Resp()
 
     monkeypatch.setattr(start_cli.urllib.request, "urlopen", fake_urlopen)
-    rc = start_cli.main(["proj-worker", "--goal", "Do work", "--title", "Work", "--cwd", str(tmp_path)])
+    rc = start_cli.main(["proj-worker", "--goal", "Do work", "--title", "Work", "--kind", "fix",
+                         "--cwd", str(tmp_path)])
     assert rc == 0
     assert captured["url"].endswith("/api/fleet/agents")
-    assert captured["body"]["provider"] == "agy"
+    assert captured["body"]["kind"] == "fix" and "provider" not in captured["body"]
     out = capsys.readouterr().out
     assert "started proj-worker" in out
     assert "m-abc123" in out

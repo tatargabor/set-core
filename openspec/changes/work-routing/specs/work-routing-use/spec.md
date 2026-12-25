@@ -12,7 +12,7 @@
 ## ADDED Requirements
 
 ### Requirement: A fleet start follows a route
-`set-fleet-start` and the start API SHALL accept a kind of work and take provider, model and effort from its route. An explicit provider or model SHALL win over the route. A desk SHALL start as `coordinate`. A start that names neither a kind nor a provider SHALL be `coordinate`. A resumed or restored session SHALL keep its own provider.
+`set-fleet-start` and the start API SHALL accept a kind of work and take provider, model and effort from its route. An explicit provider or model SHALL win over the route. A desk SHALL start as `coordinate`. A start that names neither a kind nor a provider SHALL be `coordinate`; `set-fleet-start` SHALL refuse such a start when another agent asks for it, and name the kinds. A resumed or restored session SHALL keep its own provider.
 
 #### Scenario: A desk starts on the coordinator's route
 - **WHEN** the fleet starts a desk and `coordinate` resolves to `agy/gemini-4-neon@high`
@@ -34,7 +34,7 @@ The `coordinate` route SHALL carry the coordinator's duties: what it does itself
 - **THEN** the next coordinator started on that machine receives the shipped duties and the added one
 
 ### Requirement: Background readers and verdicts follow their routes
-The bulk readers SHALL use the `read` and `bulk` routes and `set-verdict` the `verdict` route. A call that fails for quota SHALL move to the next candidate that caller can run. `set-verdict` SHALL refuse a route outside its limit.
+The bulk readers SHALL use the `read` and `bulk` routes and `set-verdict` the `verdict` route. A background reader SHALL stop and name the route when it names a model that reader cannot run, and SHALL name the route's next candidate when a call fails for quota. `set-verdict` SHALL refuse a route that is not on Anthropic.
 
 #### Scenario: The verdict's model is changed
 - **WHEN** the machine file sets `verdict` to `anthropic/opus@high`

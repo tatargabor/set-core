@@ -30,6 +30,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 
+from .. import routing
+from ..providers.errors import ProviderError
 from ..fleet import close_record
 from ..fleet import desk as fleet_desk
 from ..fleet import engagement as fleet_engagement
@@ -182,8 +184,13 @@ def _start_desk(*, label: str, cwd: str, project: str, mandate_id: str,
                 mandate_kind: str, requested_by: Optional[str]) -> Dict[str, Any]:
     """Start a desk through the owner, mapping its answers onto the resolver's two errors."""
     try:
+        choice = routing.choose_start(routing.COORDINATE, None, None, project=project, root=cwd)
+    except (routing.RoutingError, ProviderError) as exc:
+        raise fleet_desk.StartFailed("start-refused", f"the desk has no route: {exc}") from exc
+    try:
         return OwnerClient().start(
             label=label, cwd=cwd, project=project, requested_by=requested_by,
+            provider=choice.provider, model=choice.model, effort=choice.effort, kind=choice.kind,
             mandate_id=mandate_id, mandate_kind=mandate_kind,
         )
     except OwnerUnavailable as exc:

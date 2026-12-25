@@ -457,10 +457,26 @@ def handle(event: dict, env: Optional[dict] = None, home: Optional[str] = None,
     return _output(name, render(changes))
 
 
+def _with_routes(event: dict, out: Optional[dict], env: Optional[dict] = None) -> Optional[dict]:
+    """At a session's start, add which model does which work on this machine (change work-routing). The deployed rule
+    cannot carry that: it is one committed file, and two developers' machines answer differently. An agent the fleet
+    started gets the same text with its mandate, so it is left out here."""
+    if event.get("hook_event_name") != "SessionStart" or (os.environ if env is None else env).get("SET_FLEET_MANDATE"):
+        return out
+    try:
+        from set_orch import routing
+        text = routing.brief(event.get("cwd"))
+    except Exception as exc:  # noqa: BLE001 — a session start must not fail for it
+        text = f"Which model does which work could not be read ({type(exc).__name__}); run `set-route show`."
+    told = ((out or {}).get("hookSpecificOutput") or {}).get("additionalContext")
+    return _output("SessionStart", f"{told}\n\n{text}" if told else text)
+
+
 def main(stdin=None, stdout=None) -> int:
     try:
         event = json.load(stdin or sys.stdin)
-        out = handle(event if isinstance(event, dict) else {})
+        event = event if isinstance(event, dict) else {}
+        out = _with_routes(event, handle(event))
         if out:
             print(json.dumps(out, ensure_ascii=True), file=stdout or sys.stdout)
     except Exception as exc:  # noqa: BLE001 — never block or fail a tool call

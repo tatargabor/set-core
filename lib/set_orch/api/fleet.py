@@ -74,6 +74,7 @@ from ..fleet import roster
 from ..fleet import restore as fleet_restore
 from ..fleet.discovery import live_session_ids as fleet_live_session_ids
 from ..fleet.layout import LayoutConflict
+from .. import routing
 from ..providers import config as providers_config
 from ..providers.resolver import resolve as providers_resolve
 from ..providers.errors import ProviderError
@@ -472,6 +473,8 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
         "provider": held.get("provider"),
         "model": held.get("model"),
         "provenance": held.get("provenance") or {},
+        "kind": held.get("kind"),
+        "effort": held.get("effort"),
     }
     parent = (
         {"seat": requested_by, "source": "recorded"} if requested_by
@@ -1399,6 +1402,9 @@ class StartAgentBody(BaseModel):
     #: record still said the provider's name — a false value about who pays.
     provider: Optional[str] = None
     model: Optional[str] = None
+    #: The kind of work, whose route gives provider, model and effort (`set-route show`). A named provider or model
+    #: wins over the route; a start that names nothing is `coordinate`.
+    kind: Optional[str] = None
     #: A few words saying what it does, and the work it is part of (`fleet/cards.py`).
     title: Optional[str] = None
     work: Optional[str] = None
@@ -1795,10 +1801,11 @@ def fleet_providers(project: Optional[str] = None) -> Dict[str, Any]:
     # stop the catalogue from being listed, and a gap here is rendered as one.
     resolved: Optional[Dict[str, Any]] = None
     try:
-        plan = providers_resolve(project=project)
-        resolved = {"provider": plan.provider, "model": plan.model,
-                    "provenance": dict(plan.provenance)}
-    except ProviderError as exc:
+        root = next((str(p.get("path")) for p in _safe_registry() if project and p.get("name") == project), None)
+        route = routing.resolve(routing.COORDINATE, project, root)
+        resolved = {"provider": route.chosen.provider, "model": route.chosen.model, "effort": route.chosen.effort,
+                    "kind": route.kind, "provenance": {"provider": route.layer, "model": route.layer}}
+    except (ProviderError, routing.RoutingError) as exc:
         logger.info("fleet api: no resolvable default for %s: %s", project or "-", exc)
 
     return {
@@ -1889,7 +1896,12 @@ def fleet_start_agent(body: StartAgentBody) -> Dict[str, Any]:
 
     # An owner predating harness-selection would silently launch `claude` with an `agy`
     # model name rather than `agy`. Check before creating a mandate or asking the owner.
-    resolved_harness = _resolved_harness_for(provider=body.provider, model=body.model, project=project)
+    try:
+        choice = routing.choose_start(body.kind, body.provider, body.model, project=project, root=cwd)
+    except (routing.RoutingError, ProviderError) as exc:
+        logger.info("fleet api: refused %s, no route for kind %s", body.label, body.kind or routing.COORDINATE)
+        raise HTTPException(status_code=400, detail=f"no route for this start: {exc}") from exc
+    resolved_harness = _resolved_harness_for(provider=choice.provider, model=choice.model, project=project)
     if resolved_harness != providers_config.HARNESS_CLAUDE and not _owner_supports_harness():
         raise HTTPException(
             status_code=503,
@@ -1919,7 +1931,8 @@ def fleet_start_agent(body: StartAgentBody) -> Dict[str, Any]:
         agent = OwnerClient().start(
             label=body.label, cwd=cwd, rows=body.rows, cols=body.cols,
             requested_by=body.requested_by,
-            provider=body.provider, model=body.model,
+            provider=choice.provider, model=choice.model,
+            effort=choice.effort, kind=choice.kind,
             project=project,
             # Sent only when there is something to send: a start without a
             # carrier is byte-for-byte the request it was before mandates existed.

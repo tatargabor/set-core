@@ -158,10 +158,16 @@ def test_a_clear_rotates_the_session_and_the_hook_records_the_new_one(store):
     assert store.get(made["id"])["session_ids"] == ["sess-1", "sess-2"]
 
 
-@pytest.mark.parametrize("environ", [{}, {mandate.ENV_MANDATE: ""}, {mandate.ENV_MANDATE: "m-unknown"}])
+@pytest.mark.parametrize("environ", [{}, {mandate.ENV_MANDATE: ""}])
 def test_the_hook_prints_nothing_when_there_is_no_mandate(store, environ):
     _work(store)
     assert mandate_delivery.hook_output(environ, "{}", store) is None
+
+
+def test_an_unknown_mandate_gets_the_routes_and_no_mandate_text(store):
+    out = mandate_delivery.hook_output({mandate.ENV_MANDATE: "m-unknown"}, "{}", store)
+    text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "Which model does which work" in text and "Your mandate" not in text
 
 
 def test_the_hook_survives_garbage_on_stdin(store):
@@ -174,8 +180,9 @@ def test_a_broken_store_costs_the_agent_nothing(store):
     made = _work(store)
     with open(store.path, "w") as handle:
         handle.write("{ truncated")
-    # No exception, no output: the session starts without a mandate rather than not at all.
-    assert mandate_delivery.hook_output({mandate.ENV_MANDATE: made["id"]}, "{}", store) is None
+    # No exception: the session starts without a mandate rather than not at all.
+    out = mandate_delivery.hook_output({mandate.ENV_MANDATE: made["id"]}, "{}", store)
+    assert out is None or "Your mandate" not in out
 
 
 def test_the_cli_hook_always_exits_zero(monkeypatch, capsys, tmp_path):
@@ -185,7 +192,7 @@ def test_the_cli_hook_always_exits_zero(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv(mandate.ENV_MANDATE, "m-nothing")
     monkeypatch.setattr("sys.stdin", open(os.devnull))
     assert mandate_cli.main(["hook"]) == 0
-    assert capsys.readouterr().out == ""
+    assert "Your mandate" not in capsys.readouterr().out
 
     def boom(*a, **k):
         raise RuntimeError("store exploded")

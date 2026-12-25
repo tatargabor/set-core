@@ -238,7 +238,10 @@ def test_main_prints_the_json_and_exits_zero(world, monkeypatch):
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(world.project))
     ev = lambda n: io.StringIO(json.dumps({"hook_event_name": n, "session_id": "m", "cwd": str(world.project)}))
     out = io.StringIO()
-    assert rr.main(ev("SessionStart"), out) == 0 and out.getvalue() == ""
+    assert rr.main(ev("SessionStart"), out) == 0
+    told = json.loads(out.getvalue())["hookSpecificOutput"]
+    assert told["hookEventName"] == "SessionStart" and "Which model does which work" in told["additionalContext"]
+    out = io.StringIO()
     world.write(world.project / "CLAUDE.md", "changed\n")
     assert rr.main(ev("PostToolUse"), out) == 0
     assert json.loads(out.getvalue())["hookSpecificOutput"]["hookEventName"] == "PostToolUse"

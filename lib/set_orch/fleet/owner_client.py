@@ -26,6 +26,7 @@ import socket
 import sys
 from typing import Any, Dict, List, Optional
 
+from ..routing import ENV_KIND
 from .protocol import Request, Response
 
 logger = logging.getLogger(__name__)
@@ -187,6 +188,8 @@ class OwnerClient:
         project: Optional[str] = None,
         mandate_id: Optional[str] = None,
         mandate_kind: Optional[str] = None,
+        effort: Optional[str] = None,
+        kind: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Ask the owner to start an agent.
 
@@ -222,6 +225,18 @@ class OwnerClient:
             params["model"] = model
         if project:
             params["project"] = project
+        if kind:
+            # In the environment too: every owner passes that on, and the session-start hook reads it there.
+            params["env"] = {**params.get("env", {}), ENV_KIND: kind}
+        if effort or kind:
+            # Not a refusal, unlike the provider: an older owner starts the RIGHT model, at the CLI's own effort, and
+            # restarting it would interrupt every agent it holds. Not sent and not recorded, so no tile claims it.
+            if self.has_feature("work-routing"):
+                params.update({k: v for k, v in (("effort", effort), ("kind", kind)) if v})
+            else:
+                logger.warning("fleet owner is older than work routing: %s starts without effort %s, and its kind "
+                               "%s is not recorded; restart it with set-fleet-owner-restart when the agents are idle",
+                               label, effort, kind)
         if mandate_id:
             # ASK FIRST, for the reason above: an owner that does not know the
             # parameter drops it, and the agent starts without the carrier and
