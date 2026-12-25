@@ -1,0 +1,448 @@
+{
+ "comment": "Shared cases of the disk-wide search guard (base devkit/plugin/hooks/disk-scan-guard.mjs; set-core reuses them).",
+ "deny": [
+  [
+   "Bash",
+   {
+    "command": "find / -name \"initdb*\" -not -path \"/proc/*\""
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find / -name initdb -not -path /proc/*"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find \"/\" -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find '/' -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find /usr -name initdb"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "du -sh /var"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find /data -type f"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find /home/someone -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find ~ -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find \"$HOME\" -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find ${HOME} -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "grep -r needle /usr"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "sudo find /mnt/disk -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "cd a && find / -name x"
+   }
+  ],
+  [
+   "Grep",
+   {
+    "pattern": "x",
+    "path": "/"
+   }
+  ],
+  [
+   "Glob",
+   {
+    "pattern": "**/initdb",
+    "path": "/usr"
+   }
+  ],
+  [
+   "Glob",
+   {
+    "pattern": "/**/initdb"
+   }
+  ],
+  [
+   "Glob",
+   {
+    "pattern": "/usr/**/initdb"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "fd x /"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "fd -t f initdb /"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "cd / && find . -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "cd / && grep -r x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "x=`find / -name x`"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "echo $(find / -name x)"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find /* -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find /. -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find // -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "ls -R /"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "ls -lR /usr"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "tree /"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "grep -r 'a|b' /"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "grep -r 'a;b' /usr"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "bash -c 'find / -name x'"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find src / -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "sudo -u root find /"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "timeout 60 find -L / -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "if find / -name x; then :; fi"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "while find /; do :; done"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "eval 'find / -name x'"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "setsid find /"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "set-run-heavy -- find / -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "set-run-heavy -- 'cd a && find / -name x'"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "2>/dev/null find / -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "# don't stop\nfind / -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "x=\"$(find / -name x)\""
+   }
+  ],
+  [
+   "Glob",
+   {
+    "pattern": "/{usr,opt}/**"
+   }
+  ]
+ ],
+ "allow": [
+  [
+   "Bash",
+   {
+    "command": "find . -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find /usr/lib/postgresql -name initdb"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "ls /usr/lib/postgresql/*/bin"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "du -sh /home/someone/code/repo"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "grep -r needle src"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "echo \"find / -name x\""
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "command -v initdb"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "dpkg -L postgresql-16"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find /var/log/nginx -name x"
+   }
+  ],
+  [
+   "Grep",
+   {
+    "pattern": "/",
+    "path": "/usr/share/doc"
+   }
+  ],
+  [
+   "Grep",
+   {
+    "pattern": "x"
+   }
+  ],
+  [
+   "Glob",
+   {
+    "pattern": "**/*.ts"
+   }
+  ],
+  [
+   "Glob",
+   {
+    "pattern": "/usr/lib/postgresql/*/bin/initdb"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "cd / && ls"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "cd /home/someone/code/repo && find . -name x"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "ls /usr"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "ls -R src"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "command -v find"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "cat > a.sh <<'EOF'\nfind / -name x\nEOF"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "grep -rn '/' src"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "find . -path '*/usr' -prune"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "git commit -m 'never find /'"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "cd sub && ls; cd - && grep -rn foo ."
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "(cd / && ls); grep -rn foo ."
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "grep -rne /usr/ devkit"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "grep -r -A 3 / src"
+   }
+  ],
+  [
+   "Bash",
+   {
+    "command": "ls # find / -name x"
+   }
+  ]
+ ]
+}

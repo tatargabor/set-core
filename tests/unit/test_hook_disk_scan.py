@@ -101,3 +101,25 @@ def test_agy_protocol():
     assert json.loads(run(call("find / -name initdb")))["decision"] == "deny"
     # Nothing, never "allow": an allow would skip agy's permission check.
     assert run(call("git status")) == ""
+
+
+CASES = json.loads((Path(__file__).parent / "fixtures" / "disk-scan-cases.json").read_text())
+
+
+@pytest.mark.parametrize("tool,args", CASES["deny"])
+def test_shared_case_refused(tool, args):
+    assert "deny" in run({"tool_name": tool, "tool_input": args})
+
+
+@pytest.mark.parametrize("tool,args", CASES["allow"])
+def test_shared_case_allowed(tool, args):
+    assert run({"tool_name": tool, "tool_input": args}) == ""
+
+
+@pytest.mark.parametrize("name", ["copy.mjs", "copy.cjs"])
+def test_a_copy_runs_as_either_module_kind(tmp_path, name):
+    copy = tmp_path / name
+    copy.write_text(HOOK.read_text())
+    res = subprocess.run(["node", str(copy), "--always"], capture_output=True, text=True, timeout=20,
+                         input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "find / -name x"}}))
+    assert res.returncode == 0 and "deny" in res.stdout, res.stderr
