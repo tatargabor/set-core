@@ -28,7 +28,8 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from urllib.parse import urlparse
 
 from . import bulk_call, local_config
 
@@ -106,6 +107,125 @@ def denied_by(project: str, get: Getter = local_config.get) -> Optional[str]:
         if fnmatch.fnmatchcase(project, entry):
             return entry
     return None
+
+
+def is_glm_session(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether the calling process runs on a non-Anthropic provider bound by `glm_read.deny` (B-351).
+
+    Checks the explicit `SET_PROVIDER` exported by `providers.resolve` (any value other than
+    `anthropic` — including `glm`, `agy`, `gemini`, or a custom alias — returns True; an
+    explicit `anthropic` still falls through to base-URL and model-alias checks), and falls
+    back to GLM model aliases or a non-Anthropic `ANTHROPIC_BASE_URL` for sessions started
+    before `SET_PROVIDER` existed.
+    """
+    env = os.environ if environ is None else environ
+    explicit = str(env.get("SET_PROVIDER") or "").strip().lower()
+    if explicit and explicit != "anthropic":
+        return True
+    for key in ("ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL"):
+        val = str(env.get(key) or "").strip().lower()
+        if val.startswith("glm"):
+            return True
+    base_url = str(env.get("ANTHROPIC_BASE_URL") or "").strip()
+    if base_url:
+        host = (urlparse(base_url).hostname or "").lower()
+        if host and host != "anthropic.com" and not host.endswith(".anthropic.com"):
+            return True
+    return False
+
+
+def project_denied_in_session(name: str, path: Optional[str] = None, *,
+                              get: Getter = local_config.get,
+                              environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether `name` (or its directory basename) must be hidden from the calling session (B-351).
+
+    Always False outside a GLM session. Inside a GLM session, checks `glm_read.deny`
+    against both the registry name and the path basename (failing closed on an unreadable
+    deny list, matching `denied_by`).
+    """
+    if not is_glm_session(environ):
+        return False
+    if name and denied_by(name, get) is not None:
+        return True
+    if path:
+        base = Path(str(path)).name
+        if base and denied_by(base, get) is not None:
+            return True
+    return False
+
+
+def denied_registry_sets(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    get: Getter = local_config.get,
+    environ: Optional[Mapping[str, str]] = None,
+) -> tuple[set[str], set[str]]:
+    """`(denied_names, denied_paths)` for a project registry in the calling session (B-351).
+
+    Denial is decided per resolved path across ALL registered names pointing at that path
+    plus the directory basename: if ANY name or basename of a path matches `glm_read.deny`,
+    EVERY name pointing at that path and the resolved path itself are denied. Empty sets
+    outside a non-Anthropic session.
+    """
+    if not is_glm_session(environ):
+        return set(), set()
+    by_path: Dict[str, List[str]] = {}
+    no_path_names: List[str] = []
+    for entry in entries or ():
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("name") or "").strip()
+        path_text = str(entry.get("path") or "").strip()
+        if path_text:
+            try:
+                resolved = os.path.realpath(path_text)
+            except OSError:
+                resolved = path_text
+            by_path.setdefault(resolved, [])
+            if name:
+                by_path[resolved].append(name)
+        elif name:
+            no_path_names.append(name)
+    denied_names: set[str] = set()
+    denied_paths: set[str] = set()
+    for resolved, names in by_path.items():
+        base = os.path.basename(resolved)
+        candidates = list(names) + ([base] if base else [])
+        if any(denied_by(c, get) is not None for c in candidates):
+            denied_paths.add(resolved)
+            denied_names.update(names)
+            if base:
+                denied_names.add(base)
+    for name in no_path_names:
+        if denied_by(name, get) is not None:
+            denied_names.add(name)
+    return denied_names, denied_paths
+
+
+def is_denied(
+    name: str = "",
+    path: Optional[str] = None,
+    *,
+    denied_names: Sequence[str] | set[str] = (),
+    denied_paths: Sequence[str] | set[str] = (),
+    get: Getter = local_config.get,
+    environ: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Whether `name` or `path` is denied in this session, consulting path-wide registry sets
+    first and falling back to `project_denied_in_session` (B-351)."""
+    if not is_glm_session(environ):
+        return False
+    if name and name in denied_names:
+        return True
+    if path:
+        try:
+            resolved = os.path.realpath(str(path))
+        except OSError:
+            resolved = str(path)
+        if resolved in denied_paths:
+            return True
+    return project_denied_in_session(name, path, get=get, environ=environ)
 
 
 def max_words(get: Getter = local_config.get) -> int:

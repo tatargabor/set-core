@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from .. import local_config
+from .. import glm_read, local_config
 from ..fleet.close_record import CloseStore, CloseStoreUnreadable
 from ..fleet.engagement import EngagementStore, EngagementStoreUnreadable
 from ..fleet.mandate import MandateStore, MandateStoreUnreadable
@@ -414,6 +414,7 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
         w.out("✗ the state directory cannot be read")
         return 1
     rows: List[Dict[str, Any]] = []
+    denied_names, denied_paths = tview._denied_sets(w)
     for file in files:
         if index is not None and file.stem not in index:
             continue        # archived, skip-matched or no longer registered: hidden
@@ -424,11 +425,14 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
         for record in (ledger.get("threads") or {}).values():
             if record.get("state") != "candidate":
                 continue
+            if glm_read.is_denied(str(record.get("project") or ""),
+                                  denied_names=denied_names, denied_paths=denied_paths, get=w.get):
+                continue
             if args.project and record.get("project") != args.project:
                 continue
             if asks and record.get("said_by") not in tfinder.PERSON_SAID:
                 continue
-            rows.append(record)
+            rows.append(_sanitize_record_for_session(record, w.get, denied_names, denied_paths))
     rows.sort(key=lambda r: (str(r.get("project")), float(r.get("first_seen") or 0)))
     if asks:
         # the person's instructions: newest said first inside each project
@@ -489,6 +493,37 @@ def _list_candidates(args: argparse.Namespace, w: World) -> int:
     return 0
 
 
+def _sanitize_record_for_session(record: Dict[str, Any], get: Any,
+                                 denied_names: set[str],
+                                 denied_paths: set[str]) -> Dict[str, Any]:
+    """Strip denied project references (`about_project`, `about_projects`, `links`) from an
+    allowed record inside a non-Anthropic session (B-351)."""
+    if not glm_read.is_glm_session():
+        return record
+    clean = dict(record)
+    about = clean.get("about_project")
+    if isinstance(about, str) and glm_read.is_denied(about, denied_names=denied_names,
+                                                     denied_paths=denied_paths, get=get):
+        clean["about_project"] = None
+    abouts = clean.get("about_projects")
+    if isinstance(abouts, list):
+        clean["about_projects"] = [
+            a for a in abouts
+            if not (isinstance(a, str) and glm_read.is_denied(a, denied_names=denied_names,
+                                                              denied_paths=denied_paths, get=get))
+        ]
+    links = clean.get("links")
+    if isinstance(links, list):
+        clean["links"] = [
+            lk for lk in links
+            if not (isinstance(lk, dict)
+                    and glm_read.is_denied(str(lk.get("project") or ""),
+                                           denied_names=denied_names,
+                                           denied_paths=denied_paths, get=get))
+        ]
+    return clean
+
+
 def _likely_about(record: Dict[str, Any]) -> Optional[str]:
     """``likely about: <project> · <kind> <path> › <heading>`` — the project only when it
     differs from the session's, the link as a lead. None when there is nothing to say."""
@@ -506,6 +541,13 @@ def _list_about(args: argparse.Namespace, w: World) -> int:
     ``--about P:<capability>``, newest said first, grouped by the first link, each row
     naming the project it was said in."""
     target, _sep, capability = str(args.about).partition(":")
+    denied_names, denied_paths = tview._denied_sets(w)
+    if glm_read.is_denied(target, denied_names=denied_names, denied_paths=denied_paths, get=w.get):
+        if args.json:
+            w.out("[]")
+        else:
+            w.out("0 ask(s)")
+        return 0
     directory = w.state_dir or th.state_dir()
     index = tview._registry_index(w)
     try:
@@ -526,13 +568,16 @@ def _list_about(args: argparse.Namespace, w: World) -> int:
         for record in (ledger.get("threads") or {}).values():
             if record.get("about_project") != target or record.get("state") == "closed":
                 continue
+            if glm_read.is_denied(str(record.get("project") or ""),
+                                  denied_names=denied_names, denied_paths=denied_paths, get=w.get):
+                continue
             if capability and not any(
                     isinstance(link, dict) and link.get("project") == target
                     and link.get("kind") == "capability"
                     and str(link.get("path")).startswith(f"openspec/specs/{capability}/")
                     for link in (record.get("links") or [])):
                 continue
-            rows.append(record)
+            rows.append(_sanitize_record_for_session(record, w.get, denied_names, denied_paths))
     rows.sort(key=lambda r: str(r.get("said_at") or ""), reverse=True)
     if args.json:
         w.out(json.dumps([{
@@ -584,6 +629,7 @@ def list_threads(args: argparse.Namespace, w: World) -> int:
         w.out("✗ the state directory cannot be read")
         return 1
     fallback = tview._project_paths(w) if index is None else {n: p for n, p in index.values()}
+    denied_names, denied_paths = tview._denied_sets(w)
     rows: List[Tuple[Dict[str, Any], Optional[Path]]] = []
     for file in files:
         if index is not None and file.stem not in index:
@@ -595,13 +641,16 @@ def list_threads(args: argparse.Namespace, w: World) -> int:
             continue
         base = index.get(file.stem, (None, None))[1] if index is not None else None
         for record in (ledger.get("threads") or {}).values():
+            if glm_read.is_denied(str(record.get("project") or ""),
+                                  denied_names=denied_names, denied_paths=denied_paths, get=w.get):
+                continue
             if args.project and record.get("project") != args.project:
                 continue
             if args.source and record.get("source") != args.source:
                 continue
             if not args.all and not th.open_for_display(record, now):
                 continue
-            rows.append((record, base))
+            rows.append((_sanitize_record_for_session(record, w.get, denied_names, denied_paths), base))
     rows.sort(key=lambda r: (str(r[0].get("project")), str(r[0].get("source")),
                              float(r[0].get("first_seen") or 0)))
     if args.json:
@@ -673,6 +722,7 @@ def status(w: World) -> int:
             and not (cursor is not None and cursor.get("last_run")):
         w.out("no scan has run yet")
         return 0
+    denied_names, denied_paths = tview._denied_sets(w)
     find_shown: set = set()
     for file in files:
         if index is not None and file.stem not in index:
@@ -682,6 +732,8 @@ def status(w: World) -> int:
             unreadable += 1
             continue
         name = str(ledger.get("project") or "unknown")
+        if glm_read.is_denied(name, denied_names=denied_names, denied_paths=denied_paths, get=w.get):
+            continue
         last = ledger.get("last_scan")
         try:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last))) \
@@ -716,15 +768,28 @@ def status(w: World) -> int:
         if index is not None and pkey not in index:
             continue
         name = index.get(pkey, (pkey, None))[0] if index is not None else pkey
+        if glm_read.is_denied(name, denied_names=denied_names, denied_paths=denied_paths, get=w.get):
+            continue
         if pkey in find_reasons:
             w.out(f"{name} · find: " + tfinder._reasons_line(find_reasons[pkey]) + " unread")
         if pkey in dropped_only:
             w.out(f"{name} · find: {dropped_only[pkey]} read session(s) whose candidate "
                   f"lines were all dropped")
     try:
-        registered = [tview._text(e.get("name")) for e in (w.projects() or [])]
-        dead = tlinks.alias_problems(tlinks.link_settings(w.get).aliases, registered)
-        short = tlinks.short_aliases(tlinks.link_settings(w.get).aliases)
+        registered = [
+            tview._text(e.get("name")) for e in (w.projects() or [])
+            if not glm_read.is_denied(
+                tview._text(e.get("name")), tview._text(e.get("path")) or None,
+                denied_names=denied_names, denied_paths=denied_paths, get=w.get
+            )
+        ]
+        aliases = {
+            k: v for k, v in tlinks.link_settings(w.get).aliases.items()
+            if not glm_read.is_denied(v, denied_names=denied_names,
+                                      denied_paths=denied_paths, get=w.get)
+        }
+        dead = tlinks.alias_problems(aliases, registered)
+        short = tlinks.short_aliases(aliases)
     except Exception as exc:                        # noqa: BLE001 - status never dies of this
         logger.warning("threads: the aliases could not be checked (%s)", type(exc).__name__)
         dead, short = [], []

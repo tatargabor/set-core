@@ -636,15 +636,32 @@ _KB_TIMEOUT_S = 600
 
 def _kb_project(name: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """(registry name, directory, None) for a loosely given project name, else
-    (None, None, why). Matched as `fleet_project` matches it, archived ones out."""
+    (None, None, why). Matched as `fleet_project` matches it, archived and session-denied
+    projects out (B-351)."""
     brief = _fleet_brief()
     from set_kb.lifecycle import ProjectError, registry_path, registry_project_root
     from set_kb.project import resolve_root
+    from set_orch import glm_read
 
     try:
         with open(registry_path(), encoding="utf-8") as f:
             entries = json.load(f).get("projects") or {}
-        names = sorted(n for n, e in entries.items() if not (isinstance(e, dict) and e.get("archived")))
+        reg_list = [
+            {"name": n, "path": os.path.expanduser(str(e["path"]))}
+            for n, e in entries.items()
+            if isinstance(e, dict) and e.get("path")
+        ]
+        denied_names, denied_paths = glm_read.denied_registry_sets(reg_list)
+        names = sorted(
+            n for n, e in entries.items()
+            if not (isinstance(e, dict) and e.get("archived"))
+            and not glm_read.is_denied(
+                n,
+                os.path.expanduser(str(e["path"])) if isinstance(e, dict) and e.get("path") else None,
+                denied_names=denied_names,
+                denied_paths=denied_paths,
+            )
+        )
     except (OSError, ValueError, AttributeError) as e:
         return None, None, f"the project registry could not be read: {e}"
     found = brief.match_projects(name, names)
@@ -657,6 +674,8 @@ def _kb_project(name: str) -> tuple[Optional[str], Optional[str], Optional[str]]
         top = resolve_root(root)
     except ProjectError as e:
         return None, None, str(e)
+    if glm_read.is_denied(found[0], root, denied_names=denied_names, denied_paths=denied_paths):
+        return None, None, f"no registered project matches {name!r}"
     # set-kb serves the whole repository around its cwd: a folder registered
     # inside another repository would answer with the parent's documents.
     if os.path.realpath(top) != os.path.realpath(root):

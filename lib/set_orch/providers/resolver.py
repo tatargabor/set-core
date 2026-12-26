@@ -99,6 +99,10 @@ SECRET_ENV_KEYS: Tuple[str, ...] = (
     "ANTHROPIC_AUTH_TOKEN",
 )
 
+#: Non-secret provider identity exported into every launched agent so registry-wide
+#: CLI tools can enforce `glm_read.deny` inside GLM sessions (B-351).
+ENV_PROVIDER = "SET_PROVIDER"
+
 #: Model-steering keys whose value names a MODEL, not a setting. `CLAUDE_CODE_SUBAGENT_MODEL`
 #: outranks the provider's alias map inside the child, so a machine-wide Anthropic id (B-272,
 #: user settings, 2026-11-28) made a GLM session's subagents ask the GLM endpoint for
@@ -413,6 +417,7 @@ def resolve(
 
     # -- the environment ------------------------------------------------ #
     env: Dict[str, str] = dict(declared.env)
+    env[ENV_PROVIDER] = chosen
     # The alias map, as environment. A subagent declared `model: sonnet` chooses
     # its model INSIDE the running CLI, so nothing this framework puts on a
     # command line can reach it — B-115. What it does inherit is the process

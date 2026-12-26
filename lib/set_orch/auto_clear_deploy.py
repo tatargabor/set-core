@@ -241,20 +241,42 @@ def overriding_flags(exec_start: str) -> list:
     return [f"{f} {v}" for f in OVERRIDING for v in re.findall(rf"{f}[ =](\S+)", exec_start)]
 
 
-def install_unit(name: str, tree: Path, home: Path, env: dict, dry_run: bool) -> list:
+def _read_exec_start(unit_path: Path) -> str:
+    try:
+        for line in unit_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("ExecStart="):
+                return line[len("ExecStart="):].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def install_unit(name: str, tree: Path, home: Path, env: dict, dry_run: bool,
+                 pkg: Optional[Path] = None) -> list:
     unit_dir = home / ".config" / "systemd" / "user"
     unit_name = f"{name}-auto-clear.service"
     existing = ac.watcher_units(str(home), str(tree)) + ac.package_units(str(home), str(tree))
     if (unit_dir / unit_name).is_file() and not any(u == unit_name for u, _ in existing):
-        existing.append((unit_name, ""))
+        existing.append((unit_name, _read_exec_start(unit_dir / unit_name)))
     if existing:
         lines = []
         for unit, cmd in existing:
+            missing_script = ac.missing_exec_script(cmd, home=str(home))
             flags = overriding_flags(cmd)
+            if missing_script:
+                pkg_cmd = ac.package_route_command(str(pkg), str(tree)) if pkg else None
+                pkg_hint = (
+                    f"; switch ExecStart to `{pkg_cmd}` "
+                    f"and run `systemctl --user daemon-reload && systemctl --user restart {unit}`"
+                    if pkg_cmd else ""
+                )
+                lines.append(
+                    f"  ⚠ auto-clear unit: {unit} points to missing script {missing_script}{pkg_hint}"
+                )
             if flags:
                 lines.append(f"  auto-clear unit: {unit} exists, left as is; it pins {', '.join(flags)} — "
                              f"remove them from {unit_dir / unit} and restart it to get the package defaults")
-            else:
+            if not missing_script and not flags:
                 lines.append(f"  auto-clear unit: {unit} exists, left as is")
         return lines
     reload_wired, _, _ = ac.hooks_wired(str(tree))
@@ -299,7 +321,7 @@ def deploy(name: str, tree: Path, registry: dict, home: Path, env: dict, dry_run
         lines.append("  auto-clear hooks: package route — reload and arm come from an enabled plugin, left as is")
     else:
         lines += merge_hooks(tree, dry_run)
-    lines += install_unit(name, tree, home, env, dry_run)
+    lines += install_unit(name, tree, home, env, dry_run, pkg=Path(pkg))
     return lines
 
 

@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 from typing import Optional
 
@@ -239,6 +240,46 @@ def package_units(home: str, tree: str) -> list:
     return out
 
 
+def package_route_command(pkg: str, tree: str) -> Optional[str]:
+    """The ExecStart command that runs the package's own watcher for `tree` (B-265),
+    or None if the package checkout does not contain both watcher scripts."""
+    watcher = os.path.join(pkg, "templates", "watch-auto-clear.sh")
+    gate = os.path.join(pkg, "templates", "clear-gate.mjs")
+    if not (os.path.isfile(watcher) and os.path.isfile(gate)):
+        return None
+    return (f"/bin/bash {shlex.quote(watcher)} "
+            f"--gate {shlex.quote(gate)} --dir {shlex.quote(tree)}")
+
+
+def _resolve_unit_script(token: str, home: Optional[str]) -> Optional[str]:
+    if token.startswith("/"):
+        return token
+    if token.startswith("%h/"):
+        base = home or os.path.expanduser("~")
+        return os.path.join(base, token[3:])
+    return None
+
+
+def missing_exec_script(cmd: str, home: Optional[str] = None) -> Optional[str]:
+    """First watcher or gate script path named in `ExecStart` that does not exist on disk (B-265)."""
+    if not cmd:
+        return None
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        words = cmd.split()
+    for i, w in enumerate(words):
+        resolved = _resolve_unit_script(w, home)
+        if resolved and (resolved.endswith("/watch-auto-clear.sh") or resolved.endswith("/clear-gate.mjs")):
+            if not os.path.isfile(resolved):
+                return resolved
+        if w == "--gate" and i + 1 < len(words):
+            gate = _resolve_unit_script(words[i + 1], home)
+            if gate and not os.path.isfile(gate):
+                return gate
+    return None
+
+
 def unit_active(unit: str, env: dict) -> Optional[bool]:
     try:
         r = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True,
@@ -300,6 +341,20 @@ def check(name: str, entry: dict, tree: str, registry: Optional[dict], home: str
         problems.append("no watcher unit runs this tree's watch-auto-clear.sh")
         fix = fix or init_fix
     for unit, cmd in units:
+        missing_script = missing_exec_script(cmd, home=home)
+        if missing_script:
+            pkg_cmd = package_route_command(pkg, tree)
+            if pkg_cmd:
+                problems.append(
+                    f"{unit} ExecStart points to missing script {missing_script}; "
+                    f"use package route: {pkg_cmd}"
+                )
+                fix = fix or (f"update ExecStart in ~/.config/systemd/user/{unit} to `{pkg_cmd}`, "
+                              f"then `systemctl --user daemon-reload && systemctl --user restart {unit}`")
+            else:
+                problems.append(f"{unit} ExecStart points to missing script {missing_script}")
+                fix = fix or (f"update ExecStart in ~/.config/systemd/user/{unit} to a valid watcher "
+                              f"script, then `systemctl --user daemon-reload && systemctl --user restart {unit}`")
         active = unit_active(unit, env)
         if active is False:
             problems.append(f"{unit} is not active")

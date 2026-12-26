@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .. import glm_read
 from . import ledger as th
 from . import transcripts
 
@@ -122,13 +123,27 @@ def _quarantined_ledger_count(directory: Path,
     return count
 
 
+def _denied_sets(w: Any) -> Tuple[set[str], set[str]]:
+    """Path-wide `(denied_names, denied_paths)` from the registry for this session (B-351)."""
+    try:
+        entries = list(w.projects() or [])
+    except Exception:                               # noqa: BLE001
+        entries = []
+    return glm_read.denied_registry_sets(entries, get=w.get)
+
+
 def _project_paths(w: Any) -> Dict[str, Path]:
     paths: Dict[str, Path] = {}
     try:
-        for entry in w.projects() or []:
+        entries = list(w.projects() or [])
+        denied_names, denied_paths = glm_read.denied_registry_sets(entries, get=w.get)
+        for entry in entries:
             name = _text(entry.get("name"))
             path_text = _text(entry.get("path"))
             if name and path_text:
+                if glm_read.is_denied(name, path_text, denied_names=denied_names,
+                                      denied_paths=denied_paths, get=w.get):
+                    continue
                 try:
                     paths.setdefault(name, Path(path_text).resolve())
                 except OSError:
@@ -148,11 +163,14 @@ def _registry_index(w: Any) -> Optional[Dict[str, Tuple[str, Path]]]:
         entries = list(w.projects() or [])
     except Exception:                               # noqa: BLE001 — the registry is not the ledger's problem here
         return None
+    denied_names, denied_paths = glm_read.denied_registry_sets(entries, get=w.get)
     index: Dict[str, Tuple[str, Path]] = {}
     for entry in entries:
         name = _text(entry.get("name"))
         path_text = _text(entry.get("path"))
-        if not name or not path_text or entry.get("archived") or skipped(name, w.get):
+        if (not name or not path_text or entry.get("archived") or skipped(name, w.get)
+                or glm_read.is_denied(name, path_text, denied_names=denied_names,
+                                      denied_paths=denied_paths, get=w.get)):
             continue
         try:
             resolved = Path(path_text).resolve()

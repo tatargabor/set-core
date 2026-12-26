@@ -1374,6 +1374,10 @@ def _find_body(w: Any, args: Any, conf: Settings, directory: Path, dry: bool,
     if dry:
         total_sessions = total_calls = 0
         for project in projects:
+            proj_path = str(name_paths.get(project.name) or "") or None
+            if any(glm_read.project_denied_in_session(nm, proj_path, get=w.get)
+                   for nm in (project.names or (project.name,))):
+                continue
             readers = sorted({s.reader for s in project.plan}) or ["none"]
             total_sessions += len(project.plan) + len(project.auto)
             total_calls += len(project.batches)

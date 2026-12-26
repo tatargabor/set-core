@@ -808,3 +808,57 @@ def test_partials_are_capped_in_count_and_length(env):
         store.add_partial(rec["id"], f"{i} " + "z" * 600)
     kept = store.get(rec["id"])["partials"]
     assert len(kept) == 50 and kept[0]["line"].startswith("5 ") and len(kept[0]["line"]) == 500
+
+
+def test_b302_done_refuses_unverified_claim_that_findings_were_sent(env, tmp_path, capsys):
+    """B-302: when the bus is measured and the agent never addressed its requester, a done line
+    claiming results were delivered elsewhere is refused (exit 3) without posting, ending, or
+    stopping; ordinary descriptions, negated wording, and unmeasured bus reads pass through;
+    once the agent addresses its requester on the bus, the same done line succeeds."""
+    store, calls, make = env
+    root = _bus(tmp_path, {"p#5eed1234": WORKER_SESSION})
+    rec = make(session_id=WORKER_SESSION)
+
+    for claimed in (
+        "GO, 5 minor findings sent to requester on the bus",
+        "reported to set-core#abcd1234",
+        "results are in the room",
+        "posted findings in the dm",
+        "bug report sent to requester",
+        "error report sent on the bus",
+        "crash analysis posted to the room",
+    ):
+        rc = mandate_cli.main(["done", claimed])
+        assert rc == 3, claimed
+        err = capsys.readouterr().err
+        assert "no bus message" in err and "--partial" in err
+        assert calls == [] and store.get(rec["id"])["ended"] is None
+
+    # Non-claims and negated wording must NOT be falsely refused.
+    for safe in (
+        "fixed the mail being sent twice",
+        "findings NOT sent; nothing to report",
+        "fixed routing on the bus",
+        "fixed bug reported to set-core",
+    ):
+        assert mandate_cli._claims_sent_elsewhere(safe) is False, safe
+
+    # Unreadable bus store (missing channels/ or unreadable registry) -> measured=False,
+    # so it must NOT refuse claiming "no bus message was found".
+    (root / "registry.json").unlink()
+    ts_val, measured = mandate_cli._check_already_reported(rec, REQUESTER)
+    assert ts_val is None and measured is False
+    # Restore registry, drop channels/ -> still unmeasured
+    _bus(tmp_path, {"p#5eed1234": WORKER_SESSION})
+    (root / "channels").rmdir()
+    ts_val, measured = mandate_cli._check_already_reported(rec, REQUESTER)
+    assert ts_val is None and measured is False
+
+    # Restore bus store and write a real addressed entry -> done succeeds quietly.
+    root = _bus(tmp_path, {"p#5eed1234": WORKER_SESSION})
+    _write(root, "dm-p--other", "p#5eed1234", f"## {_ts(1)} — ANSWER → {REQUESTER}")
+    rc2 = mandate_cli.main(["done", "GO, 5 minor findings sent to requester on the bus"])
+    assert rc2 == 0
+    assert [c[0] for c in calls] == ["post", "stop"]
+    assert calls[0][3] is True  # quiet, because already reported
+    assert store.get(rec["id"])["ended"]["reason"] == "agent-done"

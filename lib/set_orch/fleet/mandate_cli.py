@@ -223,31 +223,84 @@ def _post_to_requester(requester: str, text: str, *, quiet: bool = False) -> Opt
     return None
 
 
-def already_reported(record: Dict[str, Any], requester: str,
-                     environ: Optional[Dict[str, str]] = None) -> Optional[str]:
-    """When this agent's own seat addressed the requester since the mandate was declared,
-    the timestamp of that entry; else None.
+#: Done-line wording that claims results were already delivered elsewhere (B-302).
+#: Requires a delivery-claim shape (artifact + delivery verb/location, or delivery verb +
+#: recipient/bus/room) rather than bare "sent" or "on the bus", so ordinary descriptions
+#: like "fixed mail being sent twice" or "fixed routing on the bus" pass through.
+_CLAIMS_SENT_ELSEWHERE = re.compile(
+    r"\b(?:"
+    r"(?:findings|report|results?|summary|review|verdict|details|answer|analysis|output|notes)"
+    r"\s+(?:were\s+|have\s+been\s+|are\s+|is\s+)?"
+    r"(?:(?:sent|posted|delivered|shared|reported)\b|(?:on|over)\s+the\s+bus\b|in\s+the\s+(?:room|dm|channel)\b)"
+    r"|(?:sent|posted|delivered|shared|reported)"
+    r"\s+(?:the\s+|my\s+|our\s+|full\s+|all\s+|a\s+)?"
+    r"(?:findings|report|results?|summary|review|verdict|details|answer|analysis|reply|response)\b"
+    r"|(?:sent|posted|delivered|reported|replied)"
+    r"\s+(?:(?:it|them|this|that)\s+)?"
+    r"(?:to\s+(?:the\s+)?(?:requester|coordinator|desk|caller|sender|owner|room|channel|dm|[A-Za-z0-9_.-]+#[0-9a-f]+)\b"
+    r"|(?:on|over)\s+the\s+bus\b|in\s+the\s+(?:room|dm|channel)\b)"
+    r"|(?:reported|replied)\s+to\s+(?!(?:the\s+)?(?:bug|issue|defect|error|crash|failure)\b)"
+    r"(?:the\s+)?[A-Za-z0-9_.-]+"
+    r")",
+    re.IGNORECASE,
+)
+
+#: Negation immediately before any delivery phrase ("findings NOT sent", "have not posted
+#: findings") so we do not mistake a negation for a delivery claim.
+_NEGATION_PREFIX = re.compile(
+    r"\b(?:not|never|no|didn't|did\s+not|haven't|have\s+not|hasn't|has\s+not|without"
+    r"|failed\s+to|unable\s+to)\s+(?:been\s+|yet\s+)?$",
+    re.IGNORECASE,
+)
+
+#: Defect noun immediately before "reported/replied to X" ("fixed bug reported to set-core").
+#: Applied ONLY when the match starts with "reported"/"replied", never to artifact claims
+#: like "bug report sent to requester" or "crash analysis posted to the room".
+_DEFECT_NOUN_PREFIX = re.compile(
+    r"\b(?:bug|issue|defect|error|crash|failure)\s+$",
+    re.IGNORECASE,
+)
+
+
+def _claims_sent_elsewhere(line: str) -> bool:
+    text = line or ""
+    for match in _CLAIMS_SENT_ELSEWHERE.finditer(text):
+        prefix = text[max(0, match.start() - 32):match.start()]
+        if _NEGATION_PREFIX.search(prefix):
+            continue
+        if (match.group(0).lower().startswith(("reported", "replied"))
+                and _DEFECT_NOUN_PREFIX.search(prefix)):
+            continue
+        return True
+    return False
+
+
+def _check_already_reported(record: Dict[str, Any], requester: str,
+                            environ: Optional[Dict[str, str]] = None) -> Tuple[Optional[str], bool]:
+    """`(timestamp_or_None, measured)` — whether this agent's own seat addressed the requester
+    since the mandate was declared, and whether the bus measurement succeeded.
 
     Measured 2026-11-30: the done line arrived 4-6 s after the worker's own report to the
     same requester, and each one cost the requester a whole turn. A done line that follows
-    a report is a closer, so it goes quiet. Anything unmeasured answers None, which keeps
-    the done line waking — a wrong "already reported" would silence the only report.
+    a report is a closer, so it goes quiet. Anything unmeasured answers `(None, False)`,
+    which keeps the done line waking — a wrong "already reported" would silence the only
+    report, and an unmeasured bus never triggers the B-302 unverified-claim refusal.
     """
     env = os.environ if environ is None else environ
     since = record.get("declared_at")
     if not isinstance(since, (int, float)):
-        return None
+        return None, False
     sessions = list(record.get("session_ids") or [])
     own = env.get("CLAUDE_CODE_SESSION_ID")
     if own and own not in sessions:
         sessions.append(own)
     try:
-        seats = bus_addressed.seats_of_sessions(sessions)
-        return bus_addressed.addressed_since(seats, requester, float(since))
+        seats = bus_addressed.seats_of_sessions(sessions, strict=True)
+        return bus_addressed.addressed_since(seats, requester, float(since), strict=True), True
     except Exception as exc:  # noqa: BLE001 — a failed measurement keeps the line waking
         logger.warning("set-fleet-mandate done: could not tell whether the requester was "
                        "already addressed (%s)", type(exc).__name__)
-        return None
+        return None, False
 
 
 def _stop_label(label: str) -> Optional[str]:
@@ -597,7 +650,21 @@ def _done(args: argparse.Namespace) -> int:
     if running is None:
         print(f"background work was not measured ({running_why})")
 
-    reported_at = already_reported(record, requester)
+    reported_at, report_measured = _check_already_reported(record, requester)
+    if report_measured and reported_at is None and _claims_sent_elsewhere(line):
+        # B-302: measured 2026-12-03 — review workers posted "[done] ... findings sent to
+        # requester on the bus" without ever sending a message, then stop-on-done ended
+        # the sessions and lost the findings. Refuse so the session stays alive to send them.
+        print(
+            f"refused: your done line claims results were delivered elsewhere, but no bus message "
+            f"from this session to {requester} was found since mandate {mandate_id} started. "
+            f"Nothing was posted, ended or stopped. Send the full result to {requester} on "
+            f"the bus first, write the concrete outcome directly without claiming a separate bus "
+            f"post, or report unfinished work with `set-fleet-mandate done --partial \"<what is left>\"`.",
+            file=sys.stderr,
+        )
+        logger.info("set-fleet-mandate done: %s refused (unverified claimed report)", mandate_id)
+        return 3
     why_not = _post_to_requester(requester, f"[done] {label} (mandate {mandate_id}): {line}",
                                  quiet=reported_at is not None)
     if why_not:

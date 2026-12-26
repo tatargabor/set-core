@@ -642,19 +642,161 @@ def clear_waiting_for(session_id: str, cid: str, base: Path) -> None:
     _clear_waiting(session_id, base, record_end=not (isinstance(current, dict) and current.get("id") == cid))
 
 
+#: How long a channel answer is kept for an identical re-ask from the same session
+#: after a parallel PreToolUse hook denied the first call (B-287).
+REASK_CACHE_TTL_S = 600.0
+
+
+def _reask_key(tool_input: Dict[str, Any]) -> str:
+    """Stable hash of the question texts, headers, option labels/descriptions, and multiSelect flags."""
+    canon = [
+        {
+            "header": str(q.get("header") or ""),
+            "question": str(q.get("question") or ""),
+            "multiSelect": bool(q.get("multiSelect")),
+            "options": [
+                {
+                    "label": str(o.get("label") or ""),
+                    "description": str(o.get("description") or ""),
+                }
+                for o in (q.get("options") or [])
+                if isinstance(o, dict)
+            ],
+        }
+        for q in questions_of(tool_input)
+    ]
+    blob = json.dumps(canon, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:24]
+
+
+def _recent_path(session_id: str, q_key: str, base: Path) -> Path:
+    return base / "recent" / f"{_safe_id(session_id)}__{q_key}.json"
+
+
+def _save_recent_answer(session_id: str, q_key: str, tool_use_id: str,
+                        texts: List[str], sources: List[Optional[str]],
+                        base: Path, now: float) -> None:
+    if not session_id or not tool_use_id:
+        return
+    try:
+        _write_json_private(_recent_path(session_id, q_key, base), {
+            "session_id": session_id,
+            "q_key": q_key,
+            "tool_use_id": tool_use_id,
+            "texts": list(texts),
+            "sources": list(sources),
+            "answered_at": float(now),
+        })
+    except OSError as exc:
+        logger.debug("question relay: could not cache recent answer: %s", type(exc).__name__)
+
+
+def _tool_result_text(block: Dict[str, Any]) -> str:
+    content = block.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return ""
+
+
+def _previous_call_denied_by_hook(transcript_path: Any, prev_tool_use_id: str) -> bool:
+    """True only when the transcript positively proves `prev_tool_use_id` received an error
+    tool_result from a PreToolUse hook (B-287).
+
+    Fail direction: missing/unreadable transcript, evicted tail, non-error result, or a
+    non-hook error all return False so the question is handed over normally instead of
+    replaying a stale approval.
+    """
+    if not transcript_path or not prev_tool_use_id:
+        return False
+    for entry in transcript_entries(transcript_path):
+        for block in _blocks(entry, "tool_result"):
+            if str(block.get("tool_use_id") or "") != prev_tool_use_id:
+                continue
+            if not bool(block.get("is_error")):
+                return False
+            text = _tool_result_text(block).lstrip().lower()
+            return text.startswith("pretooluse:askuserquestion hook")
+    return False
+
+
+def _take_recent_answer(session_id: str, q_key: str, transcript_path: Any,
+                        base: Path, now: float) -> Optional[Tuple[List[str], List[Optional[str]]]]:
+    """Consume a recent channel answer for an identical re-ask from `session_id` (B-287).
+
+    Replays ONLY when the transcript positively proves the earlier call was denied by a
+    PreToolUse hook, and consumes the cache file atomically (`unlink()` without
+    `missing_ok`) so at most one concurrent caller can win and a failed delete never
+    replays twice.
+    """
+    if not session_id:
+        return None
+    path = _recent_path(session_id, q_key, base)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+    answered_at = data.get("answered_at")
+    if not isinstance(answered_at, (int, float)) or now - float(answered_at) > REASK_CACHE_TTL_S:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+    texts = data.get("texts")
+    sources = data.get("sources")
+    prev_tool_use_id = str(data.get("tool_use_id") or "")
+    if not prev_tool_use_id or not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+    if not isinstance(sources, list) or len(sources) != len(texts):
+        sources = [None] * len(texts)
+    if not _previous_call_denied_by_hook(transcript_path, prev_tool_use_id):
+        return None
+    try:
+        path.unlink()
+    except OSError as exc:
+        logger.warning("question relay: could not consume recent answer (%s); not replaying",
+                       type(exc).__name__)
+        return None
+    return texts, [s if isinstance(s, str) else None for s in sources]
+
+
 def prune_answers(base: Path, now: float) -> int:
     """Answers that arrived for released questions are never read; drop them after a week."""
     folder = base / "answers"
     removed = 0
-    if not folder.is_dir():
-        return 0
-    for path in folder.glob("*.json"):
-        try:
-            if now - path.stat().st_mtime > ANSWER_RETENTION_S:
-                path.unlink()
-                removed += 1
-        except OSError:
-            continue
+    if folder.is_dir():
+        for path in folder.glob("*.json"):
+            try:
+                if now - path.stat().st_mtime > ANSWER_RETENTION_S:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+    recent = base / "recent"
+    if recent.is_dir():
+        for path in recent.glob("*.json"):
+            try:
+                if now - path.stat().st_mtime > REASK_CACHE_TTL_S:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
     if removed:
         logger.info("question relay: pruned %d stale answer file(s)", removed)
     return removed
@@ -1792,8 +1934,16 @@ def _relay(hook_input: Dict[str, Any], *,
     unpark(session_id, base)
     answer_dir = base / "answers"
     answer_dir.mkdir(parents=True, exist_ok=True)
-    prune_answers(base, wall())
-    cid = call_id(session_id, str(hook_input.get("tool_use_id") or wall()))
+    now_ts = wall()
+    prune_answers(base, now_ts)
+    q_key = _reask_key(tool_input)
+    cached = _take_recent_answer(session_id, q_key, hook_input.get("transcript_path"), base, now_ts)
+    if cached is not None:
+        cached_texts, cached_sources = cached
+        if len(cached_texts) == count:
+            logger.info("question relay [%s]: reusing recent channel answer for identical re-ask (B-287)", sid)
+            return answer_output(tool_input, cached_texts, cached_sources)
+    cid = call_id(session_id, str(hook_input.get("tool_use_id") or now_ts))
     envelope = build_envelope(tool_input, cid, _text(get(KEY_AUDIENCE)), f"{project} · {sid}", answer_dir)
     try:
         code = _hand(run, _text(get(KEY_COMMAND)), json.dumps(envelope, ensure_ascii=False),
@@ -1822,9 +1972,14 @@ def _relay(hook_input: Dict[str, Any], *,
             if all(t is not None for t in texts):
                 logger.info("question relay [%s]: answered on the channel (%s)", sid, cid)
                 sources = collect_sources(answer_dir, cid, count)
+                clean_texts = [t for t in texts if t is not None]
+                _save_recent_answer(
+                    session_id, q_key, str(hook_input.get("tool_use_id") or ""),
+                    clean_texts, sources, base, wall(),
+                )
                 for i in range(1, count + 1):
                     answer_file(answer_dir, cid, f"Q{i}").unlink(missing_ok=True)
-                return answer_output(tool_input, [t for t in texts if t is not None], sources)
+                return answer_output(tool_input, clean_texts, sources)
             if not readiness(get)["enabled"]:
                 logger.info("question relay [%s]: switch turned off while waiting; released", sid)
                 return None

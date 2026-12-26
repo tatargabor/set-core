@@ -301,12 +301,50 @@ def search_project(
     )
 
 
+class _DeniedLink(ProjectError):
+    """A linked project hidden by `glm_read.deny` in the calling session (B-351)."""
+
+
+def _registry_entries() -> list:
+    try:
+        with open(registry_path(), encoding="utf-8") as f:
+            reg = json.load(f)
+    except (OSError, ValueError):
+        return []
+    projects = reg.get("projects") if isinstance(reg, dict) else None
+    if not isinstance(projects, dict):
+        return []
+    return [
+        {"name": name, "path": os.path.expanduser(str(entry["path"]))}
+        for name, entry in projects.items()
+        if isinstance(entry, dict) and entry.get("path")
+    ]
+
+
+def _denied_in_session(name: str, root: Optional[str] = None) -> bool:
+    """Whether `name` (or its checkout basename / co-registered path alias) is hidden by
+    `glm_read.deny` in this session (B-351)."""
+    try:
+        from set_orch import glm_read
+    except ImportError:
+        logger.warning("kb linked: set_orch.glm_read unavailable; glm_read.deny not enforced for %s", name)
+        return False
+    if not glm_read.is_glm_session():
+        return False
+    denied_names, denied_paths = glm_read.denied_registry_sets(_registry_entries())
+    return glm_read.is_denied(name, root, denied_names=denied_names, denied_paths=denied_paths)
+
+
 def linked_project(project: Project, name: str) -> Project:
     """A project this one links to, loaded with ITS OWN configuration. Only a
     name listed in `linked` resolves — the link is the permission."""
     if name not in {ln.project for ln in project.config.linked}:
         raise ProjectError(f"{name!r} is not a linked project of {project.root} (config.linked)")
+    if _denied_in_session(name):
+        raise _DeniedLink(f"{name!r} is denied by glm_read.deny in this session")
     root = registry_project_root(name)
+    if _denied_in_session(name, root):
+        raise _DeniedLink(f"{name!r} is denied by glm_read.deny in this session")
     if os.path.realpath(root) == os.path.realpath(project.root):
         raise ProjectError(f"{name!r} is this project itself")
     return load_project(root)
@@ -319,11 +357,15 @@ def search_linked(project: Project, query: str, limit: int = 10, lane: bool = Tr
     the caller's own page must still come back."""
     out: list = []
     for ln in project.config.linked:
+        if _denied_in_session(ln.project):
+            continue
         item = LinkedSearch(project=ln.project, scope=ln.scope, about=ln.about)
         try:
             lp = linked_project(project, ln.project)
             item.search = search_project(lp, query, limit=limit, scope=ln.scope, lane=lane, no_reindex=no_reindex)
             logger.info("kb linked: %s searched (%d hits)", ln.project, len(item.search.hits))
+        except _DeniedLink:
+            continue
         except Exception as e:  # noqa: BLE001 — a link's failure is reported on the page
             item.error = f"{type(e).__name__}: {e}" if not isinstance(e, ProjectError) else str(e)
             logger.warning("kb linked: %s not searched: %s", ln.project, item.error)

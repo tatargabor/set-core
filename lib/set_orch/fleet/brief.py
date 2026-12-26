@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import glm_read
 from ..project_registry import load_projects
 from . import discovery, instruct, waiting, waveboards
 
@@ -71,10 +72,39 @@ def _clip_answer(text: str) -> str:
     return text if len(text) <= LIMIT else text[: LIMIT - 1] + "…"
 
 
-def _projects() -> List[Dict[str, str]]:
-    return [{"name": p["name"], "root": os.path.realpath(p["path"])}
-            for p in load_projects()
-            if p.get("name") and p.get("path") and not p.get("archived")]
+def _projects_and_denied() -> Tuple[List[Dict[str, str]], bool, set[str], set[str]]:
+    """`(visible_projects, registry_had_entries, denied_names, denied_paths)` (B-351)."""
+    raw = load_projects()
+    denied_names, denied_paths = glm_read.denied_registry_sets(raw)
+    visible = [
+        {"name": p["name"], "root": os.path.realpath(p["path"])}
+        for p in raw
+        if p.get("name") and p.get("path") and not p.get("archived")
+        and not glm_read.is_denied(
+            p["name"], p["path"], denied_names=denied_names, denied_paths=denied_paths
+        )
+    ]
+    return visible, bool(raw), denied_names, denied_paths
+
+
+def _item_denied(item: Dict[str, Any], denied_names: set[str], denied_paths: set[str]) -> bool:
+    """Whether a waiting-queue item belongs to a denied project in this session (B-351)."""
+    if not glm_read.is_glm_session():
+        return False
+    proj = str(item.get("project") or "").strip()
+    if proj and glm_read.is_denied(proj, denied_names=denied_names, denied_paths=denied_paths):
+        return True
+    agent = str(item.get("agent") or "").strip()
+    if agent:
+        prefix = agent.split("#", 1)[0].strip()
+        if prefix and glm_read.is_denied(prefix, denied_names=denied_names, denied_paths=denied_paths):
+            return True
+    room = str(item.get("room") or "").strip()
+    if room.startswith("dm-") and "--" in room:
+        for party in room[3:].split("--"):
+            if party and glm_read.is_denied(party, denied_names=denied_names, denied_paths=denied_paths):
+                return True
+    return False
 
 
 def _boards(project: Dict[str, str], unread: List[str]) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
@@ -181,8 +211,8 @@ def overview() -> str:
     seats = instruct.read_seats(timeout=3.0)
     live, unread = _live()
     rows = []
-    projects = _projects()
-    if not projects:
+    projects, had_registry, _dn, _dp = _projects_and_denied()
+    if not projects and not had_registry:
         unread.append("project registry")
     for project in projects:
         agents = live.get(project["root"], [])
@@ -234,9 +264,9 @@ def match_projects(name: str, names: List[str]) -> List[str]:
 
 
 def project(name: str) -> str:
-    projects = _projects()
+    projects, had_registry, denied_names, denied_paths = _projects_and_denied()
     found = match_projects(name, [p["name"] for p in projects])
-    if not projects:
+    if not projects and not had_registry:
         return "The project registry could not be read."
     if not found:
         return _clip_answer(f"No registered project matches '{_clip(name, 60)}'.")
@@ -253,7 +283,7 @@ def project(name: str) -> str:
         head += (f"; {counts['done']} done, {counts['todo'] + counts['doing']} open, "
                  f"{counts['blocked']} blocked")
     head += "."
-    queued, queue_unread = _queue_for(target)
+    queued, queue_unread = _queue_for(target, denied_names, denied_paths)
     head += _not_read(unread + queue_unread)
     waits = [*_board_waits(target["name"], boards), *queued]
     waves, doing, blocked = [], [], []
@@ -336,18 +366,28 @@ def _project_of(item: Dict[str, Any], aliases: Dict[str, str]) -> Optional[str]:
     return aliases.get(name, name) if name else None
 
 
-def _queue_for(target: Dict[str, str]) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _queue_for(
+    target: Dict[str, str],
+    denied_names: Optional[set[str]] = None,
+    denied_paths: Optional[set[str]] = None,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
     items, unread = _queue()
     aliases = _aliases([target])
-    return [i for i in items if _project_of(i, aliases) == target["name"]], unread
+    dn = denied_names or set()
+    dp = denied_paths or set()
+    return [
+        i for i in items
+        if not _item_denied(i, dn, dp) and _project_of(i, aliases) == target["name"]
+    ], unread
 
 
 def waiting_for_owner() -> str:
     now = time.time()
     items, unread = _queue()
-    projects = _projects()
-    if not projects:
+    projects, had_registry, denied_names, denied_paths = _projects_and_denied()
+    if not projects and not had_registry:
         unread.append("project registry")
+    items = [i for i in items if not _item_denied(i, denied_names, denied_paths)]
     for entry in projects:
         items += _board_waits(entry["name"], _boards(entry, unread))
     aliases = _aliases(projects)

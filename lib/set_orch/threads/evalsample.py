@@ -423,6 +423,7 @@ def _report(w: Any, error: SampleError, directory: Path) -> int:
 
 
 def run(args: Any, w: Any) -> int:
+    from .. import glm_read
     from . import finder as tfinder              # lazy: the finder imports this module
     from . import view as tview
     directory = w.state_dir or th.state_dir()
@@ -434,6 +435,12 @@ def run(args: Any, w: Any) -> int:
     if index is None:
         w.out("✗ the project registry cannot be read")
         return 1
+    denied_names, denied_paths = tview._denied_sets(w)
+    sample = [
+        s for s in sample
+        if not glm_read.is_denied(s.project, denied_names=denied_names,
+                                  denied_paths=denied_paths, get=w.get)
+    ]
     reading = bool(getattr(args, "read", False))
     keys = {f"{pk}/{s.session}" for s in sample
             for pk, (name, _p) in index.items() if name == s.project}

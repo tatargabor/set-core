@@ -6,7 +6,10 @@ checked; a write prompt that bypassed the reader prompt could not create a file,
 
 from __future__ import annotations
 
+import json
 import subprocess
+
+import pytest
 
 from set_orch import glm_read as gr
 
@@ -231,3 +234,260 @@ def test_the_other_stored_forms_of_the_deny_list_keep_working():
 def test_a_deny_list_that_cannot_be_read_denies_everywhere():
     for broken in ('["aiplus-*"', '[1, ', '["a" "b"]'):
         assert gr.denied_by("acme-app", _get_with(broken)) is not None
+
+
+def test_b351_glm_session_hides_denied_projects_in_registry_wide_tools(tmp_path, monkeypatch):
+    """B-351: inside any non-Anthropic session (SET_PROVIDER != anthropic, or GLM base URL /
+    aliases), registry-wide tools (`set-progress`, `set-threads`, `set-kb` linked search) omit
+    projects matching `glm_read.deny` AND strip denied `about_project`/`links` from allowed
+    records; outside non-Anthropic sessions they keep showing them."""
+    from set_kb import config as kb_cfg, lifecycle as kb_lc
+    from set_orch.fleet import progress_feed as pf
+    from set_orch.threads import cli as tcli
+    from set_orch.threads import finder as tfinder
+    from set_orch.threads import ledger as th
+    from set_orch.threads import view as tview
+
+    assert gr.is_glm_session({"SET_PROVIDER": "glm"}) is True
+    assert gr.is_glm_session({"SET_PROVIDER": "agy"}) is True
+    assert gr.is_glm_session({"SET_PROVIDER": "gemini"}) is True
+    assert gr.is_glm_session({"SET_PROVIDER": "custom-glm"}) is True
+    assert gr.is_glm_session({"SET_PROVIDER": "anthropic"}) is False
+    assert gr.is_glm_session({
+        "SET_PROVIDER": "anthropic",
+        "ANTHROPIC_BASE_URL": "https://api.z.ai/api/anthropic",
+    }) is True
+    assert gr.is_glm_session({"ANTHROPIC_BASE_URL": "https://api.z.ai/api/anthropic"}) is True
+    assert gr.is_glm_session({"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}) is False
+    assert gr.is_glm_session({"ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.3"}) is True
+
+    allowed_dir = tmp_path / "public-tool"
+    denied_dir = tmp_path / "aiplus-secret"
+    shared_dir = tmp_path / "shared-tree"
+    allowed_dir.mkdir()
+    denied_dir.mkdir()
+    shared_dir.mkdir()
+    registry = [
+        {"name": "public-tool", "path": str(allowed_dir)},
+        {"name": "aiplus-secret", "path": str(denied_dir)},
+        # Path basename denied even under an innocuous alias name
+        {"name": "alias-name", "path": str(denied_dir)},
+        # Same path registered under both an allowed alias and a denied name
+        {"name": "innocent-dup", "path": str(shared_dir)},
+        {"name": "aiplus-dup", "path": str(shared_dir)},
+    ]
+
+    # Outside non-Anthropic session: all five visible
+    monkeypatch.setenv("SET_PROVIDER", "anthropic")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_DEFAULT_SONNET_MODEL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_DEFAULT_HAIKU_MODEL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_DEFAULT_OPUS_MODEL", raising=False)
+    w_pf = pf.World(get=_get_with('["aiplus-*"]'), projects=lambda: registry)
+    watched_anth, _ = pf.watched_projects(w_pf)
+    assert [p["name"] for p in watched_anth] == [
+        "public-tool", "aiplus-secret", "alias-name", "innocent-dup", "aiplus-dup",
+    ]
+
+    # Inside non-Anthropic session (`agy` and `glm`): denied projects AND same-path aliases dropped
+    monkeypatch.setenv("SET_PROVIDER", "agy")
+    watched_glm, filtered_glm = pf.watched_projects(w_pf)
+    assert [p["name"] for p in watched_glm] == ["public-tool"]
+    assert filtered_glm == 4
+
+    state = tmp_path / "threads-state"
+    state.mkdir()
+    for name, path in (("public-tool", allowed_dir), ("aiplus-secret", denied_dir),
+                       ("innocent-dup", shared_dir)):
+        pkey = th.project_key(path.resolve())
+        extra = {}
+        if name == "public-tool":
+            # Allowed record referencing a denied project AND a basename-denied alias via about_project/links
+            extra = {
+                "about_project": "alias-name",
+                "about_projects": ["aiplus-secret", "alias-name", "innocent-dup", "public-tool"],
+                "links": [
+                    {"project": "aiplus-secret", "kind": "doc", "path": "docs/secret.md", "heading": "Secret"},
+                    {"project": "alias-name", "kind": "doc", "path": "docs/alias.md", "heading": "AliasSecret"},
+                    {"project": "public-tool", "kind": "doc", "path": "docs/ok.md", "heading": "OK"},
+                ],
+                "said_by": "person",
+                "said_at": "2026-12-26T10:00:00Z",
+                "quote": "check this",
+            }
+        (state / f"{pkey}.json").write_text(json.dumps({
+            "version": 1, "project": name, "last_scan": 1700000000.0,
+            "sources": {},
+            "threads": {
+                f"t-{name}": {
+                    "id": f"t-{name}", "project": name, "source": "handoff",
+                    "title": f"work in {name}", "state": "open", "first_seen": 1700000000.0,
+                    **extra,
+                },
+                f"c-{name}": {
+                    "id": f"c-{name}", "project": name, "source": "found",
+                    "title": f"ask in {name}", "state": "candidate", "state_word": "open",
+                    "first_seen": 1700000000.0, **extra,
+                },
+            },
+        }), encoding="utf-8")
+
+    lines = []
+    w_th = tcli.World(get=_get_with('["aiplus-*"]'), projects=lambda: registry,
+                      state_dir=state, now=lambda: 1700000100.0, out=lines.append)
+    idx = tview._registry_index(w_th)
+    assert [n for n, _ in idx.values()] == ["public-tool"]
+
+    # list --json strips denied project records, same-path aliases, AND basename-denied about_project/links
+    args_json = type("Args", (), {"about": None, "candidates": False, "asks": False,
+                                  "project": None, "source": None, "all": True, "json": True})()
+    assert tcli.list_threads(args_json, w_th) == 0
+    listed_raw = "\n".join(lines)
+    listed = json.loads(listed_raw)
+    assert all(r["project"] == "public-tool" for r in listed)
+    assert all(r.get("about_project") is None for r in listed)
+    assert all(lk["project"] == "public-tool" for r in listed for lk in (r.get("links") or []))
+    for forbidden in ("aiplus-secret", "alias-name", "innocent-dup", "docs/alias.md"):
+        assert forbidden not in listed_raw
+
+    # --about on a basename-denied alias returns empty
+    lines.clear()
+    args_about = type("Args", (), {"about": "alias-name", "candidates": False, "asks": False,
+                                   "project": None, "source": None, "all": False, "json": True})()
+    assert tcli.list_threads(args_about, w_th) == 0
+    assert "\n".join(lines).strip() == "[]"
+
+    # --asks strips denied about_project and links
+    lines.clear()
+    args_asks = type("Args", (), {"about": None, "candidates": False, "asks": True,
+                                  "project": None, "source": None, "all": False, "json": True})()
+    assert tcli.list_threads(args_asks, w_th) == 0
+    asks_out = "\n".join(lines)
+    assert "public-tool" in asks_out
+    for forbidden in ("aiplus-secret", "alias-name", "docs/secret.md", "docs/alias.md"):
+        assert forbidden not in asks_out
+
+    # find --dry-run hides denied projects and same-path aliases
+    lines.clear()
+    args_dry = type("Args", (), {"dry_run": True, "project": None, "max_calls": None,
+                                 "only_sessions": None, "run_token": None})()
+    assert tfinder._find_body(w_th, args_dry, tfinder.settings(w_th.get), state,
+                              dry=True, cursor={"version": 1, "sessions": {}}, prompt_header="") == 0
+    dry_out = "\n".join(lines)
+    assert "public-tool" in dry_out
+    for forbidden in ("aiplus-secret", "alias-name", "innocent-dup", "aiplus-dup"):
+        assert forbidden not in dry_out
+
+    # evalsample.run omits denied projects from eval output instead of printing "project-not-registered"
+    from set_orch.threads import evalsample as teval
+    sample_file = teval.sample_path(state)
+    sample_file.parent.mkdir(parents=True, exist_ok=True)
+    sample_file.write_text(json.dumps({
+        "version": 1,
+        "sessions": [
+            {"project": "aiplus-secret", "session": "s-denied", "instructions": []},
+            {"project": "alias-name", "session": "s-alias", "instructions": []},
+            {"project": "public-tool", "session": "s-ok", "instructions": []},
+        ],
+    }), encoding="utf-8")
+    lines.clear()
+    args_eval = type("Args", (), {"read": False, "links": False, "json": True})()
+    assert teval.run(args_eval, w_th) == 0
+    eval_out = "\n".join(lines)
+    assert "public-tool" in eval_out and "aiplus-secret" not in eval_out and "alias-name" not in eval_out
+
+    # set-kb linked_project / search_linked hide denied linked projects
+    reg_file = tmp_path / "projects.json"
+    reg_file.write_text(json.dumps({
+        "projects": {
+            "public-tool": {"path": str(allowed_dir)},
+            "aiplus-secret": {"path": str(denied_dir)},
+            "alias-name": {"path": str(denied_dir)},
+            "innocent-dup": {"path": str(shared_dir)},
+            "aiplus-dup": {"path": str(shared_dir)},
+        }
+    }), encoding="utf-8")
+    monkeypatch.setenv("SET_CORE_REGISTRY", str(reg_file))
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(json.dumps({"glm_read.deny": '["aiplus-*"]'}), encoding="utf-8")
+    monkeypatch.setenv("SET_CONFIG_DIR", str(cfg_dir))
+    proj = kb_lc.Project(
+        root=str(allowed_dir),
+        db_path=str(allowed_dir / ".kb.db"),
+        lock_path=str(allowed_dir / ".kb.lock"),
+        config=kb_cfg.KbConfig(
+            sources=[], channels=[], scopes=[], exclude=[],
+            linked=[
+                kb_cfg.LinkedConfig(project="aiplus-secret"),
+                kb_cfg.LinkedConfig(project="innocent-dup"),
+            ],
+        ),
+    )
+    with pytest.raises(kb_lc.ProjectError, match="glm_read.deny"):
+        kb_lc.linked_project(proj, "aiplus-secret")
+    with pytest.raises(kb_lc.ProjectError, match="glm_read.deny"):
+        kb_lc.linked_project(proj, "innocent-dup")
+    assert kb_lc.search_linked(proj, "anything") == []
+
+    # MCP fleet brief tools (`fleet_overview`, `fleet_project`, `fleet_waiting`) hide denied projects & queue items
+    from set_orch.fleet import brief as fbrief
+    monkeypatch.setattr(fbrief, "load_projects", lambda: registry)
+    monkeypatch.setattr(fbrief, "_live", lambda: ({
+        str(allowed_dir.resolve()): [type("A", (), {"session_id": "s1"})()],
+        str(denied_dir.resolve()): [type("A", (), {"session_id": "s2"})()],
+        str(shared_dir.resolve()): [type("A", (), {"session_id": "s3"})()],
+    }, []))
+    monkeypatch.setattr(fbrief.instruct, "read_seats", lambda timeout=3.0: {})
+    monkeypatch.setattr(fbrief, "_commits", lambda root, n: ["commit msg"])
+    monkeypatch.setattr(fbrief, "_queue", lambda: ([
+        {"source": "agent-questions", "project": "public-tool", "kind": "question", "title": "public Q", "since": 100.0},
+        {"source": "agent-questions", "project": "aiplus-secret", "kind": "question", "title": "secret Q", "since": 100.0},
+        {"source": "bus-owner", "agent": "alias-name#1234", "kind": "request", "title": "alias bus Q", "since": 100.0},
+        {"source": "bus-owner", "agent": "public-tool#1234", "room": "dm-aiplus-secret--public-tool",
+         "kind": "request", "title": "secret dm line", "since": 100.0},
+        {"source": "agent-questions", "project": "innocent-dup", "kind": "question", "title": "dup Q", "since": 100.0},
+    ], []))
+    ov = fbrief.overview()
+    assert "public-tool" in ov
+    for forbidden in ("aiplus-secret", "alias-name", "innocent-dup", "aiplus-dup"):
+        assert forbidden not in ov
+    assert "No registered project matches" in fbrief.project("aiplus-secret")
+    assert "No registered project matches" in fbrief.project("innocent-dup")
+    pub_proj = fbrief.project("public-tool")
+    assert "public Q" in pub_proj and "secret dm line" not in pub_proj
+    wt = fbrief.waiting_for_owner()
+    assert "public Q" in wt
+    for forbidden in ("secret Q", "alias bus Q", "secret dm line", "dup Q",
+                      "aiplus-secret", "alias-name", "innocent-dup"):
+        assert forbidden not in wt
+
+    # MCP server `_kb_project` hides denied and same-path-aliased projects
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+    subprocess.run(["git", "init", "-q", str(allowed_dir)], check=True)
+    stub = types.ModuleType("fastmcp")
+
+    class _FakeMCP:
+        def __init__(self, name=None):
+            self.name = name
+
+        def tool(self, fn=None, **kwargs):
+            return (lambda f: f)(fn) if fn is not None else (lambda f: f)
+
+        def resource(self, *args, **kwargs):
+            return lambda f: f
+
+    stub.FastMCP = _FakeMCP
+    monkeypatch.setitem(sys.modules, "fastmcp", stub)
+    mcp_path = Path(__file__).resolve().parents[2] / "mcp-server" / "set_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("_test_set_mcp_server", mcp_path)
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+    assert mcp_mod._kb_project("aiplus-secret")[0] is None
+    assert mcp_mod._kb_project("innocent-dup")[0] is None
+    assert mcp_mod._kb_project("alias-name")[0] is None
+    kb_name, kb_root, kb_err = mcp_mod._kb_project("public-tool")
+    assert kb_err is None and kb_name == "public-tool" and kb_root == str(allowed_dir)

@@ -41,20 +41,33 @@ _ENTRY_HEAD = re.compile(
     r"(?:\s*→\s*([^\n(]+?))?(?:\s*\(re: [^)]*\))?\s*$")
 
 
-def seats_of_sessions(session_ids: Iterable[str], store_root: Optional[Path] = None) -> List[str]:
+class BusReadError(OSError):
+    """Raised when `strict=True` and the bus store cannot be read reliably."""
+
+
+def seats_of_sessions(session_ids: Iterable[str], store_root: Optional[Path] = None,
+                      *, strict: bool = False) -> List[str]:
     """Every seat name the bus registry holds for one of these session ids."""
     wanted = {s for s in session_ids if s}
     if not wanted:
+        if strict:
+            raise BusReadError("no session ids")
         return []
     root = store_root or resolve_store_root()
     try:
         registry = json.loads((root / "registry.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         logger.warning("bus addressed: registry unreadable (%s)", type(exc).__name__)
+        if strict:
+            raise BusReadError(f"registry unreadable ({type(exc).__name__})") from exc
+        return []
+    agents = registry.get("agents") if isinstance(registry, dict) else None
+    if not isinstance(agents, dict):
+        if strict:
+            raise BusReadError("registry missing agents map")
         return []
     found: List[str] = []
-    agents = registry.get("agents") if isinstance(registry, dict) else None
-    for agent in (agents or {}).values():
+    for agent in agents.values():
         seats = agent.get("seats") if isinstance(agent, dict) else None
         for name, seat in (seats or {}).items():
             if isinstance(seat, dict) and seat.get("session") in wanted and name not in found:
@@ -70,7 +83,7 @@ def _epoch(ts: str) -> Optional[float]:
 
 
 def addressed_since(seats: Iterable[str], addressee: str, since: float,
-                    store_root: Optional[Path] = None) -> Optional[str]:
+                    store_root: Optional[Path] = None, *, strict: bool = False) -> Optional[str]:
     """The timestamp of the first entry one of `seats` addressed to `addressee` at or after
     `since` (epoch seconds), in any room — or None.
 
@@ -78,11 +91,18 @@ def addressed_since(seats: Iterable[str], addressee: str, since: float,
     `(re: …)` does not count, and neither does a broadcast.
     """
     seat_list = [s for s in seats if s]
-    if not seat_list or not addressee:
+    if not addressee:
+        if strict:
+            raise BusReadError("no addressee")
         return None
     channels = (store_root or resolve_store_root()) / "channels"
     if not channels.is_dir():
+        if strict:
+            raise BusReadError("channels directory missing")
         return None
+    if not seat_list:
+        return None
+    unreadable = False
     for seat in seat_list:
         for path in channels.glob(f"*/{seat}.md"):
             try:
@@ -102,6 +122,9 @@ def addressed_since(seats: Iterable[str], addressee: str, since: float,
                                         seat, addressee, match.group(1), path.parent.name)
                             return match.group(1)
             except OSError as exc:
+                unreadable = True
                 logger.warning("bus addressed: %s unreadable (%s)", path.parent.name,
                                type(exc).__name__)
+    if unreadable and strict:
+        raise BusReadError("channel file unreadable")
     return None

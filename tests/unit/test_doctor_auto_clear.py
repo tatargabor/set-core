@@ -284,3 +284,41 @@ def test_another_trees_package_watcher_does_not_count_b253(box, tmp_path):
                   unit_cmd=f"/usr/bin/env set-claude-handoff watch --dir {tmp_path / 'proj-other'}")
     c = run()
     assert "no watcher unit" in c.detail
+
+
+def test_b265_watcher_unit_pointing_at_deleted_script_reports_missing_path_and_package_command(box, tmp_path):
+    """B-265: when a tree removes `.claude/hooks/watch-auto-clear.sh` while its systemd
+    unit still points at that path, set-doctor flags the missing script and names the
+    package-route ExecStart command even before systemd gives up on the unit; preserves
+    earlier init_fix when templates are also missing; supports `%h/...`, quoting spaces,
+    and checks package script existence."""
+    run, pkg, tree, home, _ = box
+    missing = tree / ".claude" / "hooks" / "watch-auto-clear.sh"
+    missing.unlink()
+    # Non-package-route tree also has missing templates -> earlier init_fix is preserved,
+    # while detail names BOTH the missing script and the package-route command.
+    c = run()
+    assert c.status == "warn"
+    assert str(missing) in c.detail
+    assert f"{pkg}/templates/watch-auto-clear.sh" in c.detail
+    assert f"--gate {pkg}/templates/clear-gate.mjs --dir {tree}" in c.detail
+    assert c.fix and "set-project init" in c.fix
+
+    # When only the unit's ExecStart script is missing (e.g. deleted --gate on package route),
+    # fix gives the daemon-reload + restart command directly.
+    package_route(tree, home, tmp_path, unit_cmd=(
+        f"bash {pkg}/templates/watch-auto-clear.sh --gate %h/gone/clear-gate.mjs --dir {tree}"))
+    c2 = run()
+    assert c2.status == "warn"
+    assert f"{home}/gone/clear-gate.mjs" in c2.detail
+    assert c2.fix and "daemon-reload" in c2.fix and str(pkg) in c2.fix
+
+    # Paths with spaces are shell-quoted; missing package scripts return None.
+    spaced_pkg = tmp_path / "my pkg"
+    (spaced_pkg / "templates").mkdir(parents=True)
+    assert ac.package_route_command(str(spaced_pkg), str(tmp_path / "my tree")) is None
+    (spaced_pkg / "templates" / "watch-auto-clear.sh").write_text("#!/bin/sh\n")
+    (spaced_pkg / "templates" / "clear-gate.mjs").write_text("// gate\n")
+    quoted = ac.package_route_command(str(spaced_pkg), str(tmp_path / "my tree"))
+    assert quoted and f"'{spaced_pkg}/templates/watch-auto-clear.sh'" in quoted
+    assert f"'{tmp_path / 'my tree'}'" in quoted

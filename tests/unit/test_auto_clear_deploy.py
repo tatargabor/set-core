@@ -350,3 +350,20 @@ def test_a_called_copy_is_still_upgraded_on_the_package_route_b253(box, tmp_path
     assert hook(tree, "handoff-arm.mjs").read_text() == "// handoff-arm.mjs v2\n"
     assert not hook(tree, "clear-gate.mjs").exists()
     assert any("upgraded .claude/hooks/handoff-arm.mjs" in l for l in out)
+
+
+def test_b265_install_unit_flags_existing_unit_with_missing_script(box):
+    """B-265: on a tree whose systemd unit still points at a removed `.claude/hooks/watch-auto-clear.sh`,
+    `install_unit` flags the missing path and names the package-route ExecStart command without
+    dropping the pinned-flags warning when both apply."""
+    _run, pkg, tree, home, _, _ = box
+    stale = home / ".config" / "systemd" / "user" / "proj-auto-clear.service"
+    missing = tree / ".claude" / "hooks" / "watch-auto-clear.sh"
+    stale.write_text(
+        f"[Service]\nExecStart=/bin/bash {missing} --dir {tree} --compact-threshold 500000 --interval 60\n"
+    )
+    lines = acd.install_unit("proj", tree, home, dict(os.environ), dry_run=False, pkg=pkg)
+    assert len(lines) == 2
+    assert str(missing) in lines[0]
+    assert f"{pkg}/templates/watch-auto-clear.sh --gate {pkg}/templates/clear-gate.mjs --dir {tree}" in lines[0]
+    assert "--compact-threshold 500000" in lines[1]

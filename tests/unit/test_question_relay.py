@@ -8,11 +8,13 @@ bridge use.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -639,5 +641,109 @@ def test_b362_reason_travels_in_delivered_text_and_stays_excluded_from_human_inp
     ]) + "\n", encoding="utf-8")
     turns = [t for t, _ in aa.operator_turns_dated(transcript, before=9999999999.0)]
     assert turns == ["Actually use NAVY", "CORAL"]
+
+
+def test_b287_identical_reask_after_hook_deny_reuses_channel_answer_without_second_handover(tmp_path, monkeypatch):
+    """B-287: replay ONLY when the transcript positively proves a PreToolUse hook denied the
+    previous call; never replay when the transcript is missing/empty/evicted, when the prior
+    call succeeded, when the error was not a PreToolUse hook denial, when header/descriptions
+    differ, or when the cache file cannot be unlinked (0600 perms, single-consumer)."""
+    transcript = tmp_path / "sess.jsonl"
+    handovers = []
+
+    def fake_run(cmd, payload):
+        handovers.append(json.loads(payload))
+        return 0
+
+    def on_sleep(seen, clock):
+        answer(tmp_path, handovers[-1], "Q1", "Option B")
+
+    inp1 = {**hook_input(), "tool_use_id": "tu-deny-1", "transcript_path": str(transcript)}
+    out1, _, _ = run_relay(tmp_path, config(), run=fake_run, on_sleep=on_sleep, inp=inp1)
+    assert len(handovers) == 1
+    assert out1["hookSpecificOutput"]["updatedInput"]["answers"] == {SECRET: "Option B"}
+
+    # Cache file must be written with mode 0600 (private).
+    recent_files = list((tmp_path / "recent").glob("*.json"))
+    assert len(recent_files) == 1
+    assert (recent_files[0].stat().st_mode & 0o777) == 0o600
+
+    # Without a tool_result in the transcript (missing/empty/evicted), MUST NOT replay.
+    inp_no_res = {**hook_input(), "tool_use_id": "tu-nores-1", "transcript_path": str(transcript)}
+    out_no_res, _, _ = run_relay(tmp_path, config(), run=fake_run, on_sleep=on_sleep, inp=inp_no_res)
+    assert len(handovers) == 2, "missing tool_result must trigger a normal second hand-over"
+    assert out_no_res["hookSpecificOutput"]["updatedInput"]["answers"] == {SECRET: "Option B"}
+
+    # Non-hook error (e.g. user refusal) must NOT replay.
+    transcript.write_text(json.dumps({
+        "type": "user",
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu-nores-1", "is_error": True,
+             "content": "The user doesn't want to proceed with this tool use."},
+        ]},
+    }) + "\n", encoding="utf-8")
+    inp_nonhook = {**hook_input(), "tool_use_id": "tu-nonhook-2", "transcript_path": str(transcript)}
+    run_relay(tmp_path, config(), run=fake_run, on_sleep=on_sleep, inp=inp_nonhook)
+    assert len(handovers) == 3, "non-hook error must trigger a normal hand-over"
+
+    # Simulate another PreToolUse hook denying tu-nonhook-2 in the transcript.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu-nonhook-2", "is_error": True,
+                 "content": "PreToolUse:AskUserQuestion hook error: search kb first"},
+            ]},
+        }) + "\n")
+
+    # Different header or option description produces a different key and must NOT replay.
+    other_header = copy.deepcopy(hook_input())
+    other_header["tool_input"]["questions"][0]["header"] = "Different decision"
+    assert qr._reask_key(other_header["tool_input"]) != qr._reask_key(hook_input()["tool_input"])
+    other_desc = copy.deepcopy(hook_input())
+    other_desc["tool_input"]["questions"][0]["options"][0]["description"] = "Different consequence"
+    assert qr._reask_key(other_desc["tool_input"]) != qr._reask_key(hook_input()["tool_input"])
+
+    # Identical re-ask reuses the stored answer without a second hand-over.
+    inp2 = {**hook_input(), "tool_use_id": "tu-reask-3", "transcript_path": str(transcript)}
+    out2, _, _ = run_relay(tmp_path, config(), run=fake_run, on_sleep=on_sleep, inp=inp2)
+    assert len(handovers) == 3, "re-ask after PreToolUse hook deny must not hand over again"
+    assert out2["hookSpecificOutput"]["updatedInput"]["answers"] == {SECRET: "Option B"}
+    # Cache was consumed: a second call cannot replay the same entry again.
+    assert list((tmp_path / "recent").glob("*.json")) == []
+
+    # Failed unlink must NOT replay the answer.
+    qr._save_recent_answer("sess-1", qr._reask_key(hook_input()["tool_input"]), "tu-nonhook-2",
+                           ["Option B"], [None], tmp_path, time.time())
+    orig_unlink = Path.unlink
+
+    def fail_unlink(self, *a, **k):
+        if self.parent.name == "recent":
+            raise PermissionError("cannot unlink")
+        return orig_unlink(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    assert qr._take_recent_answer("sess-1", qr._reask_key(hook_input()["tool_input"]),
+                                   str(transcript), tmp_path, time.time()) is None
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+
+    # Negative control: when the transcript shows the previous call SUCCEEDED (is_error=False),
+    # a later identical question is handed over normally.
+    inp3 = {**hook_input(), "tool_use_id": "tu-ok-4", "transcript_path": str(transcript)}
+    out3, _, _ = run_relay(tmp_path, config(), run=fake_run, on_sleep=on_sleep, inp=inp3)
+    assert len(handovers) == 4
+    assert out3["hookSpecificOutput"]["updatedInput"]["answers"] == {SECRET: "Option B"}
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu-ok-4", "is_error": False,
+                 "content": "answered ok"},
+            ]},
+        }) + "\n")
+    inp4 = {**hook_input(), "tool_use_id": "tu-later-5", "transcript_path": str(transcript)}
+    out4, _, _ = run_relay(tmp_path, config(), run=fake_run, on_sleep=on_sleep, inp=inp4)
+    assert len(handovers) == 5, "a normal follow-up after a succeeded call must still hand over"
+    assert out4["hookSpecificOutput"]["updatedInput"]["answers"] == {SECRET: "Option B"}
 
 

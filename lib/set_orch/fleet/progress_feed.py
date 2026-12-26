@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from .. import local_config
+from .. import glm_read, local_config
 from ..project_registry import load_projects
 from .relay_discord import Discord, DiscordError, Opener, read_token, unit_dir
 
@@ -582,8 +582,14 @@ def watched_projects(w: World) -> Tuple[List[dict], int]:
         logger.warning("progress feed: the project registry cannot be read (%s)",
                        type(exc).__name__)
         raise RegistryUnreadable() from exc
+    denied_names, denied_paths = glm_read.denied_registry_sets(registry, get=w.get)
     for p in registry:
-        if p.get("archived") or skipped(_text(p.get("name")), w.get):
+        name = _text(p.get("name"))
+        path_text = _text(p.get("path"))
+        if (p.get("archived") or skipped(name, w.get)
+                or glm_read.is_denied(name, path_text or None,
+                                      denied_names=denied_names,
+                                      denied_paths=denied_paths, get=w.get)):
             filtered += 1
         else:
             watched.append(p)
