@@ -279,3 +279,44 @@ def test_a_request_held_overnight_is_not_past_the_ceiling_when_its_desk_starts_o
     r.now = NOW + B.ceiling_seconds + 60
     _, out = r.run([desk_row(last_movement_seconds=3.0)])
     assert (out[0]["decision"], out[0]["why"]) == (tk.INTERRUPT, "past-ceiling")
+
+
+def test_b359_six_unclaimed_released_batched_requests_do_not_block_direct_request(tmp_path, monkeypatch):
+    """B-359: in bounded/off mode, released batched requests with no live desk stay unclaimed open;
+    six of them must not fill the asker's open-request bound (5) and block a direct request."""
+    monkeypatch.setattr(tk, "takeover_may_start", lambda: False)
+    r = Round(tmp_path, NOW)
+    ids = []
+    for i in range(6):
+        rec = hold(r.engagements, project=f"proj-{i}", room=f"dm-alpha--proj-{i}", ts=iso(100 + i))
+        r.engagements.flush(f"proj-{i}")
+        ids.append(rec["id"])
+    r.now = NOW + 1
+    released, out = r.run([])
+    assert len(released) == 6 and len(out) == 6
+    assert all(r.engagements.get(eid)["state"] == "open" for eid in ids)
+    assert all(o["decision"] == tk.NONE and o["why"] == "autostart-off" for o in out)
+
+    # Direct request to a live desk (default limit 5) MUST still succeed
+    direct = r.engagements.open(asker="alpha#aaaaaaaa", project="gamma", limit=5)
+    assert direct["state"] == "resolving"
+
+    # Once a desk claims 4 of those released requests (plus the 1 direct = 5), the 6th hits bound
+    for eid in ids[:4]:
+        r.engagements.assign_desk(eid, label="desk-x", seat="proj#1111aaaa", mandate_id="m-1")
+    with pytest.raises(eng_mod.EngagementError) as err:
+        r.engagements.open(asker="alpha#aaaaaaaa", project="delta", limit=5)
+    assert err.value.kind == "bound"
+
+
+def test_b359_unclaimed_room_adopted_requests_also_do_not_block_direct_request(tmp_path):
+    """WARNING review fix: room-adopted requests with no desk yet (source='room', hold_mode=None)
+    also do not fill the asker's open-request bound until a desk claims them."""
+    es = store(tmp_path, NOW)
+    for i in range(6):
+        es.adopt(asker="alpha#aaaaaaaa", project=f"proj-{i}", room=f"dm-alpha--proj-{i}",
+                 ts=iso(200 + i), kind="REQUEST", sent_at=NOW)
+    direct = es.open(asker="alpha#aaaaaaaa", project="gamma", limit=5)
+    assert direct["state"] == "resolving"
+
+

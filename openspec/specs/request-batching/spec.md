@@ -6,7 +6,7 @@ TBD - created by archiving change fleet-ask-batch. Update Purpose after archive.
 ## Requirements
 
 ### Requirement: A batched request is sent now and held
-`set-fleet-ask <project> "<request>" --batch [daily|release]` SHALL send the request on the bus at once, from the sender's seat, addressed to the project by name. It SHALL record an engagement in the state `held`, with the hold mode and the time it will be released. It SHALL NOT resolve or start a desk. A `held` engagement SHALL NOT count against the asker's open bound, and SHALL NOT keep a desk alive.
+`set-fleet-ask <project> "<request>" --batch [daily|release]` SHALL send the request on the bus at once, from the sender's seat, addressed to the project by name. It SHALL record an engagement in the state `held`, with the hold mode and the time it will be released. It SHALL NOT resolve or start a desk. A `held` engagement SHALL NOT count against the asker's open bound, and SHALL NOT keep a desk alive. An unclaimed released batched engagement (or unclaimed room-adopted engagement) in state `open` with no assigned desk SHALL likewise NOT count against the asker's open bound until a desk claims it (B-359).
 
 #### Scenario: A batched update
 - **WHEN** an agent sends a request with `--batch daily`

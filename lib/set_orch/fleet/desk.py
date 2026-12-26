@@ -141,7 +141,7 @@ def desk_goal(project: str) -> str:
     return f"Answer requests that other agents address to {project}"
 
 
-def autostart_mode() -> str:
+def autostart_mode(get=None) -> str:
     """`off`, `on` or `bounded`, from local config, read every call.
 
     Unset is `bounded`, and so is a value that is none of the known words: a typo must not
@@ -149,8 +149,10 @@ def autostart_mode() -> str:
     `off` (B-357, the owner's decision 2026-12-07): a damaged file read as "unset" turned an
     `off` he had written into `bounded` without a word.
     """
-    raw = local_config.get(CONFIG_AUTOSTART)
-    if raw is None and config_damaged():
+    use_default = get is None or get is local_config.get
+    reader = local_config.get if get is None else get
+    raw = reader(CONFIG_AUTOSTART)
+    if raw is None and use_default and config_damaged():
         return AUTOSTART_OFF
     word = "" if raw is None else str(raw).strip().lower()
     if word in _AUTOSTART_OFF:

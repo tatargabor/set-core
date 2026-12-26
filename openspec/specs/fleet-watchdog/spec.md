@@ -120,7 +120,8 @@ mode, the dispatch is offered as an action and not sent. In `notify` mode, the f
 Dispatch limits MUST hold in every mode:
 - at most one open dispatch per fingerprint;
 - a daily dispatch cap (`watchdog.dispatch_daily`, default 3);
-- no re-dispatch of a fingerprint within 24 h after a dispatch that ended without the finding resolving.
+- no re-dispatch of a fingerprint within 24 h after a dispatch that ended without the finding resolving;
+- static refusal holdbacks: `not-on-bus` held for 6 h, `autostart-cap` held for 1 h, and `autostart-off` held while `fleet_desk_autostart` remains `off` (releasing as soon as the mode leaves `off`, B-360).
 The fix agent MUST NOT run on the GLM provider.
 
 #### Scenario: Auto dispatch

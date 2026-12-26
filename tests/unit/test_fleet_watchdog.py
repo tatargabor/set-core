@@ -810,6 +810,10 @@ def test_the_real_asker_s_refusal_text_is_held_too(base, monkeypatch):
     ("not sent — not-on-bus: x is not enrolled on the bus", "not-on-bus"),
     ("held: not-on-bus", "not-on-bus"),
     ("not-on-bus", "not-on-bus"),
+    ("not sent — autostart-cap: 3 desks started in the last hour", "autostart-cap"),
+    ("held: autostart-cap", "autostart-cap"),
+    ("not sent — autostart-off: desk autostart is switched off", "autostart-off"),
+    ("held: autostart-off", "autostart-off"),
     ("not sent — the bus refused the send to x#ab12", None),
     ("send-failed", None),
     ("TimeoutExpired", None),
@@ -817,6 +821,49 @@ def test_the_real_asker_s_refusal_text_is_held_too(base, monkeypatch):
 ])
 def test_static_failure_reads_the_code_inside_the_text(reason, want):
     assert wd_dispatch.static_failure(reason) == want
+
+
+def test_b360_autostart_cap_is_held_for_an_hour_not_retried_every_tick(base):
+    """B-360: an autostart-cap refusal holds for AUTOSTART_CAP_HOLD_S (1 h) instead of re-sending every tick."""
+    s = _store_with(base, f())
+    fp = fingerprint("p", "s1")
+    _real(s, fp)
+    asked = []
+    refuse = lambda *a: asked.append(a) or {"ok": False, "reason": "not sent — autostart-cap: hourly cap reached"}
+    assert wd_dispatch.dispatch_ready(s, now=NOW, get=cfg(), asker=refuse) == 0
+    assert s.findings[fp]["dispatch"]["state"] == "failed"
+    assert wd_dispatch.dispatch_ready(s, now=NOW + 300, get=cfg(), asker=refuse) == 0
+    assert wd_dispatch.dispatch_ready(s, now=NOW + 3500, get=cfg(), asker=refuse) == 0
+    assert len(asked) == 1
+    assert s.findings[fp]["dispatch"]["state"] == "held"
+    assert s.findings[fp]["dispatch"]["reason"] == "held: autostart-cap"
+    # Past 1 hour, retry fires
+    assert wd_dispatch.dispatch_ready(s, now=NOW + 3660, get=cfg(), asker=refuse) == 0
+    assert len(asked) == 2
+
+
+def test_b360_autostart_off_is_held_until_autostart_mode_changes(base):
+    """B-360: an autostart-off refusal stays held across ticks while fleet_desk_autostart is off,
+    and retries immediately once the mode changes."""
+    s = _store_with(base, f())
+    fp = fingerprint("p", "s1")
+    _real(s, fp)
+    asked = []
+    refuse = lambda *a: asked.append(a) or {"ok": False, "reason": "not sent — autostart-off: desk autostart is off"}
+    off_cfg = cfg(**{"fleet_desk_autostart": "off"})
+    assert wd_dispatch.dispatch_ready(s, now=NOW, get=off_cfg, asker=refuse) == 0
+    assert wd_dispatch.dispatch_ready(s, now=NOW + 300, get=off_cfg, asker=refuse) == 0
+    assert wd_dispatch.dispatch_ready(s, now=NOW + 12 * 3600, get=off_cfg, asker=refuse) == 0
+    assert len(asked) == 1
+    assert s.findings[fp]["dispatch"]["state"] == "held"
+    assert s.findings[fp]["dispatch"]["reason"] == "held: autostart-off"
+
+    # Owner switches fleet_desk_autostart back to bounded -> retry happens on the next tick
+    bounded_cfg = cfg(**{"fleet_desk_autostart": "bounded"})
+    succeed = lambda *a: asked.append(a) or {"ok": True, "engagement": "e-123456"}
+    assert wd_dispatch.dispatch_ready(s, now=NOW + 12 * 3600 + 60, get=bounded_cfg, asker=succeed) == 1
+    assert len(asked) == 2
+    assert s.findings[fp]["dispatch"]["state"] == "dispatched"
 
 
 def test_a_transient_dispatch_failure_still_uses_the_cooldown(base):

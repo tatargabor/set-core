@@ -492,14 +492,14 @@ named and stopped; remove the unit then.
 - **fixed when:** the test's main-session event carries a path to a large transcript, and removing `agent and` makes it fail.
 
 ### B-360 — the watchdog's dispatch holds back only `not-on-bus`, so an `autostart-cap` or `autostart-off` refusal is sent again on every tick
-- **state:** open, dormant: the dispatch runs only with `watchdog.remediation` on (`lib/set_orch/fleet_watchdog/dispatch.py:22`), and it is `off` on the owner's machine since 2026-12-07.
+- **state:** closed (2026-12-26). `STATIC_FAILURE_HOLDS` in `lib/set_orch/fleet_watchdog/dispatch.py` now holds `autostart-cap` for `AUTOSTART_CAP_HOLD_S` (1 h) and `autostart-off` while `fleet_desk.autostart_mode(get)` remains `off` (or unchanged from the mode recorded at refusal, up to 6 h), releasing immediately when `fleet_desk_autostart` leaves `off`; `fleet_desk.autostart_mode(get=local_config.get)` accepts an explicit getter. Measured: `test_b360_autostart_cap_is_held_for_an_hour_not_retried_every_tick`, `test_b360_autostart_off_is_held_until_autostart_mode_changes`, and `test_static_failure_reads_the_code_inside_the_text` in `tests/unit/test_fleet_watchdog.py` passed on `itldev1`.
 - **reported:** 2026-12-07 by the same review; the two code spots re-read here.
 - **measured:** by reading: `STATIC_FAILURES = ("not-on-bus",)` (`dispatch.py:33`) is the only reason `holdback` keeps for six hours (`dispatch.py:133-136`); a failed send does not raise the daily counter. Not observed on a running timer.
 - **fail direction:** act, repeatedly: the B-266 loop again, one failed engagement per tick, and the watchdog competes with agents for each freed start of the hour.
 - **fixed when:** both reasons are held back (the cap for about an hour, the off switch until the mode changes), with a test that a second tick after either refusal sends nothing.
 
 ### B-359 — a batched request that no desk takes counts against its asker's five open requests, and the cap refusal recommends `--batch`
-- **state:** open.
+- **state:** closed (2026-12-26). `EngagementStore.open()` in `lib/set_orch/fleet/engagement.py` now uses `_counts_against_bound()`, which excludes unclaimed released batched requests (`hold_mode is not None`) and unclaimed room-adopted requests (`source == "room"`) in state `open` with no `desk_seat`/`desk_label`/`desk_mandate`; once a desk claims a request it counts against the bound as before. Updated `openspec/specs/request-batching/spec.md`. Measured: `test_b359_six_unclaimed_released_batched_requests_do_not_block_direct_request` and `test_b359_unclaimed_room_adopted_requests_also_do_not_block_direct_request` in `tests/unit/test_fleet_ask_batch.py` passed on `itldev1`.
 - **reported:** 2026-12-07 by the same review; re-read here.
 - **measured:** by reading: a held engagement is outside `LIVE_STATES` (`lib/set_orch/fleet/engagement.py:51`), a released one is `open` and inside it; in the bounded and off modes the takeover starts no desk for it (`lib/set_orch/fleet/takeover.py:684-688`), so it stays `open` until that project's desk happens to be live. The asker's bound counts `LIVE_STATES` (`engagement.py:318-326`). Not reproduced end to end.
 - **fail direction:** refuse, far from the cause: after five such requests every `set-fleet-ask` of that agent answers `bound`, also to a project whose desk is live.

@@ -48,7 +48,8 @@ from .mandate import atomic_write_json, file_lock
 logger = logging.getLogger(__name__)
 
 STATES = ("resolving", "open", "answered", "failed", "withdrawn", "held")
-#: States that count against an asker's bound and keep a desk alive.
+#: States that represent an active engagement; unclaimed released/adopted `open`
+#: records are excluded from an asker's open-request bound (see `_counts_against_bound`).
 LIVE_STATES = ("resolving", "open")
 KINDS = ("REQUEST", "QUESTION")
 SOURCES = ("ask", "room")
@@ -241,6 +242,21 @@ _LOAD_CACHE: Dict[str, Tuple[Tuple[int, int, int], Dict[str, Dict[str, Any]]]] =
 _LOAD_CACHE_MAX = 64
 
 
+def _counts_against_bound(record: Dict[str, Any]) -> bool:
+    """True when an engagement counts against its asker's open-request bound (B-359).
+
+    A batched/held request that was released (`hold_mode` is set) or a room-adopted request
+    (`source == "room"`) that has not yet been claimed by any desk keeps no desk busy; counting
+    it would lock out direct requests to live desks after 5 sends in bounded/off mode.
+    """
+    if record["state"] not in LIVE_STATES:
+        return False
+    unclaimed = not (record.get("desk_seat") or record.get("desk_label") or record.get("desk_mandate"))
+    if record["state"] == "open" and unclaimed and (record.get("hold_mode") is not None or record.get("source") == "room"):
+        return False
+    return True
+
+
 class EngagementStore:
     """The machine-local engagement document. Every mutation is one locked read-modify-write."""
 
@@ -361,7 +377,7 @@ class EngagementStore:
             records = self._load()
             if asker:
                 held = [r for r in records.values()
-                        if r["asker"] == asker and r["state"] in LIVE_STATES]
+                        if r["asker"] == asker and _counts_against_bound(r)]
                 if len(held) >= limit:
                     logger.info("fleet engagement: refused — the asker holds %d open (bound %d)",
                                 len(held), limit)

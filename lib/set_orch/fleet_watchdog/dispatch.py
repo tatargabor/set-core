@@ -15,6 +15,7 @@ import subprocess
 from typing import Any, Callable, Dict, List, Optional
 
 from .. import local_config
+from ..fleet import desk as fleet_desk
 from .store import OPEN, Store
 
 logger = logging.getLogger(__name__)
@@ -26,12 +27,18 @@ DEFAULT_MODE = "auto"
 DEFAULT_DAILY = 3
 COOLDOWN_S = 24 * 3600
 
-#: Dispatch-failure reasons the next tick cannot change (B-266): the owner is not on the
-#: bus, and only an enrolment (outside this loop) changes that. Held this long between
-#: retries — long enough that one finding costs one engagement per window, short enough
-#: that an enrolment is noticed the same day.
-STATIC_FAILURES = ("not-on-bus",)
+#: Dispatch-failure reasons the next tick cannot change (B-266, B-360):
+#: - `not-on-bus`: owner is not enrolled; held 6 h so an enrolment is noticed the same day.
+#: - `autostart-cap`: hourly desk-autostart cap reached; held 1 h matching the cap window.
+#: - `autostart-off`: desk autostart is switched off; held until `fleet_desk_autostart` leaves `off`.
 STATIC_FAILURE_HOLD_S = 6 * 3600
+AUTOSTART_CAP_HOLD_S = 3600
+STATIC_FAILURE_HOLDS: Dict[str, Optional[float]] = {
+    "not-on-bus": STATIC_FAILURE_HOLD_S,
+    "autostart-cap": AUTOSTART_CAP_HOLD_S,
+    "autostart-off": None,
+}
+STATIC_FAILURES = tuple(STATIC_FAILURE_HOLDS)
 COUNTER = "dispatches"
 SEAT = "set-watchdog"
 
@@ -114,15 +121,15 @@ def static_failure(reason: str) -> Optional[str]:
     return code if code in STATIC_FAILURES else None
 
 
-def holdback(rec: Dict[str, Any], store: Store, now: float, daily: int) -> Optional[str]:
+def holdback(rec: Dict[str, Any], store: Store, now: float, daily: int,
+             get=local_config.get) -> Optional[str]:
     """Why this finding may not be dispatched now, or None. Holds in every mode.
 
     One open dispatch per fingerprint: a dispatched finding stays dispatched until it resolves.
     A finding that resolved and came back is not re-sent within the cooldown of its last send.
     A dispatch that FAILED for a reason the next tick cannot change is held with that reason
-    (B-266, measured: one `not-on-bus` finding left a NEW failed engagement every ~5 min tick,
-    21 of them) — re-tried only after the static-failure hold, so an owner enrolling in the
-    meantime is noticed, but not by waking a desk every five minutes.
+    (B-266, B-360): `not-on-bus` for 6 h, `autostart-cap` for 1 h, and `autostart-off` until
+    `fleet_desk_autostart` leaves `off` (or changes from the mode recorded at refusal).
     """
     d = rec.get("dispatch") or {}
     if d.get("state") == "dispatched":
@@ -131,8 +138,21 @@ def holdback(rec: Dict[str, Any], store: Store, now: float, daily: int) -> Optio
     # state back as `{"state": "held", "reason": "held: <why>"}`, so both the failed record
     # and the held record it became must keep holding (measured by this change's own test).
     static = static_failure(str(d.get("reason") or ""))
-    if static is not None and now - float(d.get("at") or 0) < STATIC_FAILURE_HOLD_S:
-        return f"held: {static}"
+    if static is not None:
+        if static == "autostart-off":
+            # B-360: held until fleet_desk_autostart leaves `off` (the owner explicitly
+            # switched autostart off; manual dispatch_now stays available on the panel).
+            cur_mode = fleet_desk.autostart_mode(get)
+            if cur_mode == fleet_desk.AUTOSTART_OFF:
+                return "held: autostart-off"
+            recorded_mode = d.get("autostart_mode")
+            if recorded_mode is not None and recorded_mode == cur_mode \
+                    and now - float(d.get("at") or 0) < STATIC_FAILURE_HOLD_S:
+                return "held: autostart-off"
+        else:
+            hold_s = STATIC_FAILURE_HOLDS[static]
+            if hold_s is not None and now - float(d.get("at") or 0) < hold_s:
+                return f"held: {static}"
     last = d.get("last_dispatched_at")
     if last and now - float(last) < COOLDOWN_S:
         return "cooldown"
@@ -162,7 +182,8 @@ def owner_of(rec: Dict[str, Any], projects: Optional[set] = None) -> Optional[st
     return None
 
 
-def send(rec: Dict[str, Any], store: Store, now: float, asker: Asker) -> bool:
+def send(rec: Dict[str, Any], store: Store, now: float, asker: Asker,
+         get=local_config.get) -> bool:
     owner = owner_of(rec)
     if not owner:
         rec["dispatch"] = {**(rec.get("dispatch") or {}), "state": "held", "reason": "no owner"}
@@ -174,9 +195,15 @@ def send(rec: Dict[str, Any], store: Store, now: float, asker: Asker) -> bool:
                            "at": now, "last_dispatched_at": now}
         logger.info("watchdog: dispatched %s to %s (engagement %s)", rec["fp"], owner, result.get("engagement"))
         return True
-    rec["dispatch"] = {**(rec.get("dispatch") or {}), "state": "failed", "owner": owner,
-                       "reason": result.get("reason"), "at": now}
-    logger.warning("watchdog: dispatch of %s to %s failed: %s", rec["fp"], owner, result.get("reason"))
+    reason = result.get("reason")
+    failed = {**(rec.get("dispatch") or {}), "state": "failed", "owner": owner,
+              "reason": reason, "at": now}
+    if static_failure(str(reason or "")) == "autostart-off":
+        failed["autostart_mode"] = fleet_desk.autostart_mode(get)
+    else:
+        failed.pop("autostart_mode", None)
+    rec["dispatch"] = failed
+    logger.warning("watchdog: dispatch of %s to %s failed: %s", rec["fp"], owner, reason)
     return False
 
 
@@ -194,7 +221,7 @@ def dispatch_ready(store: Store, *, now: float, get=local_config.get, asker: Opt
         if (rec.get("triage") or {}).get("verdict") != "real":
             continue
         d = rec.get("dispatch") or {}
-        why = holdback(rec, store, now, daily)
+        why = holdback(rec, store, now, daily, get=get)
         if why == "already dispatched":
             continue
         if why:
@@ -203,7 +230,7 @@ def dispatch_ready(store: Store, *, now: float, get=local_config.get, asker: Opt
         if m == "propose":
             rec["dispatch"] = {**d, "state": "proposed", "owner": owner_of(rec)}
             continue
-        if send(rec, store, now, asker or set_fleet_ask):
+        if send(rec, store, now, asker or set_fleet_ask, get=get):
             sent += 1
     return sent
 
@@ -218,5 +245,5 @@ def dispatch_now(store: Store, fp: str, *, now: float, get=local_config.get,
     d = rec.get("dispatch") or {}
     if d.get("state") == "dispatched":
         return {"ok": False, "reason": "already dispatched"}
-    ok = send(rec, store, now, asker or set_fleet_ask)
+    ok = send(rec, store, now, asker or set_fleet_ask, get=get)
     return {"ok": ok, "dispatch": rec.get("dispatch")}
