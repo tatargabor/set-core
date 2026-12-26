@@ -231,9 +231,8 @@ def report_for_project(
     project_root: str, *, capabilities: Optional[List[Capability]] = None,
 ) -> CapabilityReport:
     """What this project has wired in. Three states, and `unknown` is one of them."""
-    root = Path(project_root)
     caps = capabilities if capabilities is not None else framework_capabilities()
-    if not root.is_dir():
+    if not os.path.isdir(project_root):
         # ONE reason for the whole project rather than the same sentence twelve
         # times — and every capability stays `unknown` rather than falling to
         # `not-connected`, which would invite installing into a tree we cannot see.
@@ -243,13 +242,14 @@ def report_for_project(
                           for c in caps],
             unreadable="the project directory could not be read")
 
+    root = Path(project_root)
     ledger = _ledger_paths(root)
     declaration, versions = _declaration_view(root)
     out: List[CapabilityState] = []
     for cap in caps:
         present = ledgered = 0
         for rel in cap.targets:
-            if (root / rel).exists():
+            if os.path.exists(os.path.join(project_root, rel)):
                 present += 1
                 if ledger is not None and rel in ledger:
                     ledgered += 1

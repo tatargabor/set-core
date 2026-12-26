@@ -47,7 +47,7 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import discovery
 
@@ -540,27 +540,42 @@ def read(
     }
 
 
-def projects(*, path: Optional[str] = None) -> List[Dict[str, Any]]:
+def projects(
+    *,
+    path: Optional[str] = None,
+    live_session_ids: Optional[Collection[str]] = None,
+) -> List[Dict[str, Any]]:
     """Every project with a non-empty record, newest first.
 
     This is what the empty screen needs: after a reboot no project holds an
     agent, so there is nothing in the column to click, and a per-project read
     would need a project name nobody can supply.
+
+    When `live_session_ids` is supplied, each project entry also carries
+    `running` (count of recorded entries whose `session_id` is in that set),
+    computed from the same single file read without re-reading the roster or
+    scanning the transcript index per project (B-387).
     """
     path = path or default_roster_path()
     try:
         document, _ = _load(path)
     except RosterUnreadable:
         return []
+    live_set = set(live_session_ids) if live_session_ids is not None else None
     out: List[Dict[str, Any]] = []
     for project, entries in document.get("projects", {}).items():
         if not entries:
             continue
-        out.append({
+        row: Dict[str, Any] = {
             "project": project,
             "entries": len(entries),
             "last_seen": max(float(e["last_seen"]) for e in entries.values()),
-        })
+        }
+        if live_set is not None:
+            row["running"] = sum(
+                1 for e in entries.values() if e.get("session_id") in live_set
+            )
+        out.append(row)
     out.sort(key=lambda p: p["last_seen"], reverse=True)
     return out
 

@@ -36,6 +36,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -235,6 +236,11 @@ def _normalise(raw: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+_LOAD_CACHE_LOCK = threading.Lock()
+_LOAD_CACHE: Dict[str, Tuple[Tuple[int, int, int], Dict[str, Dict[str, Any]]]] = {}
+_LOAD_CACHE_MAX = 64
+
+
 class EngagementStore:
     """The machine-local engagement document. Every mutation is one locked read-modify-write."""
 
@@ -242,13 +248,15 @@ class EngagementStore:
         self.path = path or default_store_path()
         self._clock = clock
 
-    def _load(self) -> Dict[str, Dict[str, Any]]:
+    def _parse_file(self) -> Dict[str, Dict[str, Any]]:
         import json
 
         try:
             with open(self.path, encoding="utf-8") as handle:
                 raw = json.load(handle)
         except FileNotFoundError:
+            with _LOAD_CACHE_LOCK:
+                _LOAD_CACHE.pop(os.path.abspath(self.path), None)
             return {}
         except (OSError, ValueError) as exc:
             logger.warning("fleet engagement: store unreadable (%s)", type(exc).__name__)
@@ -256,12 +264,42 @@ class EngagementStore:
         records = raw.get("engagements") if isinstance(raw, dict) else None
         if not isinstance(records, dict):
             raise EngagementStoreUnreadable("shape")
-        out = {}
+        out: Dict[str, Dict[str, Any]] = {}
         for key, value in records.items():
             record = _normalise(value)
             if record is not None and record["id"] == key:
                 out[key] = record
         return out
+
+    def _load_cached(self) -> Dict[str, Dict[str, Any]]:
+        """Read-only view of normalized records, reused while (mtime_ns, size, ino) is unchanged."""
+        cache_key = os.path.abspath(self.path)
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            with _LOAD_CACHE_LOCK:
+                _LOAD_CACHE.pop(cache_key, None)
+            return {}
+        except OSError as exc:
+            logger.warning("fleet engagement: store unreadable (%s)", type(exc).__name__)
+            raise EngagementStoreUnreadable(type(exc).__name__) from exc
+
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with _LOAD_CACHE_LOCK:
+            hit = _LOAD_CACHE.get(cache_key)
+            if hit is not None and hit[0] == stamp:
+                return hit[1]
+
+        out = self._parse_file()
+        with _LOAD_CACHE_LOCK:
+            if len(_LOAD_CACHE) >= _LOAD_CACHE_MAX and cache_key not in _LOAD_CACHE:
+                _LOAD_CACHE.clear()
+            _LOAD_CACHE[cache_key] = (stamp, out)
+        return out
+
+    def _load(self) -> Dict[str, Dict[str, Any]]:
+        """Uncached read from disk (used by locked writers so mutations never trust a cache)."""
+        return self._parse_file()
 
     def _save(self, records: Dict[str, Dict[str, Any]]) -> None:
         now = self._clock()
@@ -274,19 +312,22 @@ class EngagementStore:
         if stale:
             logger.info("fleet engagement: pruned %d closed engagement(s) past retention", len(stale))
         atomic_write_json({"version": VERSION, "engagements": records}, self.path)
+        with _LOAD_CACHE_LOCK:
+            _LOAD_CACHE.pop(os.path.abspath(self.path), None)
 
     # -- reading ----------------------------------------------------------------
 
     def all(self) -> Dict[str, Dict[str, Any]]:
-        return self._load()
+        return {k: dict(v) for k, v in self._load_cached().items()}
 
     def get(self, engagement_id: str) -> Optional[Dict[str, Any]]:
-        return self._load().get(engagement_id)
+        rec = self._load_cached().get(engagement_id)
+        return dict(rec) if rec is not None else None
 
     def list(self, *, asker: Optional[str] = None, project: Optional[str] = None,
              state: Optional[str] = None) -> List[Dict[str, Any]]:
         out = [
-            r for r in self._load().values()
+            dict(r) for r in self._load_cached().values()
             if (asker is None or r["asker"] == asker)
             and (project is None or r["project"] == project)
             and (state is None or r["state"] == state)
@@ -295,14 +336,14 @@ class EngagementStore:
 
     def live_for_desk(self, project: str) -> int:
         """How many engagements keep this project's desk alive."""
-        return sum(1 for r in self._load().values()
+        return sum(1 for r in self._load_cached().values()
                    if r["project"] == project and r["state"] in LIVE_STATES)
 
     def live_asked_by(self, seat: Optional[str]) -> int:
         """How many live engagements a seat itself asked — it is waiting on their answers."""
         if not seat:
             return 0
-        return sum(1 for r in self._load().values()
+        return sum(1 for r in self._load_cached().values()
                    if r["asker"] == seat and r["state"] in LIVE_STATES)
 
     # -- writing ----------------------------------------------------------------

@@ -282,3 +282,41 @@ def test_listing_filters_by_asker_project_and_state(store):
     assert [r["id"] for r in store.list(project="gamma")] == [b["id"]]
     assert [r["id"] for r in store.list(state="open")] == [a["id"]]
     assert [r["id"] for r in store.list(asker="delta#dddddddd", state="resolving")] == [c["id"]]
+
+
+def test_b387_engagement_store_caches_load_until_file_changes(store, monkeypatch):
+    """AC (B-387): repeated reads while the store file is unchanged parse JSON
+    once; caller mutations do not poison the cache; writes invalidate it."""
+    import json
+
+    a = _sent(store, project="alpha")
+    parse_calls = 0
+    orig_load = json.load
+
+    def counted_json_load(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(json, "load", counted_json_load)
+
+    assert len(store.list(state="open")) == 1
+    assert store.live_for_desk("alpha") == 1
+    assert store.live_asked_by("alpha#aaaaaaaa") == 1
+    got = store.get(a["id"])
+    assert got is not None
+    got["state"] = "corrupted-by-caller"
+    assert store.get(a["id"])["state"] == "open"
+    assert parse_calls == 1
+
+    # A write through the store invalidates the cache immediately
+    _opened(store, project="alpha")
+    assert store.live_for_desk("alpha") == 2
+    assert parse_calls >= 2
+
+    # An external write (bypassing store._save) must also invalidate via (mtime_ns, size, ino)
+    from pathlib import Path
+    raw = json.loads(Path(store.path).read_text())
+    raw["engagements"][a["id"]]["subject"] = "changed outside store"
+    Path(store.path).write_text(json.dumps(raw))
+    assert store.get(a["id"])["subject"] == "changed outside store"

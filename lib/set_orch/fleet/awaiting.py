@@ -56,7 +56,8 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 from . import procsource
@@ -260,6 +261,49 @@ _DONE_TASK = re.compile(r"^\s*[-*]\s*\[[xX]\]")
 #: plenty — a zero from looking in the wrong place.
 CHANGES_REL = os.path.join("openspec", "changes")
 
+_DECISIONS_CACHE_LOCK = threading.Lock()
+_DECISIONS_CACHE: Dict[Tuple[str, str], Tuple[Tuple[int, int, int], Tuple[str, ...]]] = {}
+_DECISIONS_CACHE_MAX = 4096
+
+
+def _parse_tasks_decisions(change: str, path: str) -> tuple:
+    """Parse one change's tasks.md for open decision markers, cached by (mtime_ns, size, ino)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ()
+    stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+    cache_key = (change, path)
+    with _DECISIONS_CACHE_LOCK:
+        hit = _DECISIONS_CACHE.get(cache_key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return ()
+    found: List[str] = []
+    fenced = False
+    for line in text.splitlines():
+        if _FENCE.match(line):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        if not _AWAITING_MARKER.search(_INLINE_CODE.sub("", line)):
+            continue
+        if _DONE_TASK.match(line):
+            continue
+        m = re.match(r"^\s*-\s*\[[ xX~?]\]\s+(\d+(?:\.\d+)+)\b", line)
+        found.append(f"{change}#{m.group(1)}" if m else change)
+    result = tuple(found)
+    with _DECISIONS_CACHE_LOCK:
+        if len(_DECISIONS_CACHE) >= _DECISIONS_CACHE_MAX and cache_key not in _DECISIONS_CACHE:
+            _DECISIONS_CACHE.clear()
+        _DECISIONS_CACHE[cache_key] = (stamp, result)
+    return result
+
 
 def open_decisions(project_root: str, *, changes_rel: str = CHANGES_REL) -> List[str]:
     """`<change>#<task>` for every task marked as awaiting a human answer.
@@ -272,49 +316,20 @@ def open_decisions(project_root: str, *, changes_rel: str = CHANGES_REL) -> List
     here for the same reason.
     """
     root = os.path.join(project_root, changes_rel)
-    if not os.path.isdir(root):
-        return []
-    found: List[str] = []
     try:
         names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return []
+    except NotADirectoryError:
+        return []
     except OSError as exc:
         logger.warning("fleet awaiting: cannot list changes: %s", exc)
         return []
+    found: List[str] = []
     for change in names:
         if change == "archive":
             continue
-        path = os.path.join(root, change, "tasks.md")
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
-        except OSError:
-            continue
-        fenced = False
-        for line in text.splitlines():
-            # A fenced block is an example, not a record. Toggled rather than
-            # matched, because the opening and closing fences are the same token.
-            if _FENCE.match(line):
-                fenced = not fenced
-                continue
-            if fenced:
-                continue
-            # The marker as DATA, not as prose about the marker — see
-            # `_INLINE_CODE`.
-            if not _AWAITING_MARKER.search(_INLINE_CODE.sub("", line)):
-                continue
-            # A finished task is not waiting for anybody. The box is read, not
-            # assumed: `[x]`, `[ ]` and `[~]` were all treated identically, so a
-            # question answered long ago kept the project on the header's
-            # "waiting for a human" count — work invented rather than reported,
-            # which is the direction that makes a real signal ignored.
-            if _DONE_TASK.match(line):
-                continue
-            # The TASK NUMBER, so the key matches what the connector writes an
-            # answer under. A marker on a line with no number is still an open
-            # decision, so it is kept and named by its change — dropping it would
-            # be the false absence this whole module exists against.
-            m = re.match(r"^\s*-\s*\[[ xX~?]\]\s+(\d+(?:\.\d+)+)\b", line)
-            found.append(f"{change}#{m.group(1)}" if m else change)
+        found.extend(_parse_tasks_decisions(change, os.path.join(root, change, "tasks.md")))
     return found
 
 
@@ -343,5 +358,5 @@ def awaiting_for(project_name: str, *, data_dir: Optional[str] = None,
     """
     out = read_awaiting(state_file_for(project_name, data_dir=data_dir))
     if project_root:
-        out.decision = open_decisions(project_root)
+        return replace(out, decision=open_decisions(project_root))
     return out

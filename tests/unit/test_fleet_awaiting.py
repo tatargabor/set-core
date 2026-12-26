@@ -334,3 +334,32 @@ def test_this_repository_is_not_waiting_on_its_own_documentation(tmp_path):
         import pytest as _pytest
         _pytest.skip("not running from a checkout with openspec/changes")
     assert open_decisions(repo) == []
+
+
+def test_b387_open_decisions_caches_unchanged_tasks_md_and_refreshes_on_edit(tmp_path, monkeypatch):
+    """AC (B-387): unchanged tasks.md files are not re-opened on every poll,
+    and edits to tasks.md invalidate the cache immediately."""
+    import builtins
+    from set_orch.fleet import awaiting
+
+    root = _change(tmp_path, "c", "- [ ] 1.1 Open <!-- awaiting: q1 -->\n")
+    tasks_path = os.path.join(root, "openspec", "changes", "c", "tasks.md")
+    opens = 0
+    real_open = builtins.open
+
+    def counted_open(file, *args, **kwargs):
+        nonlocal opens
+        if str(file) == tasks_path:
+            opens += 1
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counted_open)
+    assert awaiting.open_decisions(root) == ["c#1.1"]
+    assert awaiting.open_decisions(root) == ["c#1.1"]
+    assert opens == 1
+
+    # Rewrite tasks.md with a different size/content -> cache must refresh
+    with real_open(tasks_path, "w", encoding="utf-8") as fh:
+        fh.write("- [x] 1.1 Done <!-- awaiting: q1 -->\n- [ ] 1.2 New <!-- awaiting: q2 -->\n")
+    assert awaiting.open_decisions(root) == ["c#1.2"]
+    assert opens == 2

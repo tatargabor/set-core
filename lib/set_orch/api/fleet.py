@@ -1148,9 +1148,11 @@ def fleet_agents(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
     held_labels = {str(a["label"]) for a in (owned or {}).values() if a.get("label")}
 
     grouped: List[Dict[str, Any]] = []
-    # Resolved ONCE and handed to every checkout question below. The verdict
-    # would otherwise re-run a process scan per location.
-    known = _known_roots()
+    # Built directly from `projects` above instead of calling `_known_roots()`,
+    # which would run a second full `discover_agents` + `session_log_index` +
+    # `discover_projects` pass for every listing poll (B-387). Every `project`
+    # checked below is already in `projects`, so its realpath is in `known`.
+    known = {os.path.realpath(project.root) for project in projects if project.root}
     for project in projects:
         members = [by_pid[pid] for pid in project.agent_pids if pid in by_pid]
         # Every entry here came from a source that named it, so the question is
@@ -2387,13 +2389,10 @@ def fleet_roster_projects() -> Dict[str, Any]:
     nobody can supply.
     """
     live = fleet_live_session_ids()
-    listed = roster.projects()
-    for item in listed:
-        if live is None:
+    listed = roster.projects(live_session_ids=live)
+    if live is None:
+        for item in listed:
             item["running"] = None
-            continue
-        entries = roster.read(item["project"])["entries"]
-        item["running"] = sum(1 for e in entries if e.get("session_id") in live)
     return {"projects": listed, "liveness_known": live is not None}
 
 
