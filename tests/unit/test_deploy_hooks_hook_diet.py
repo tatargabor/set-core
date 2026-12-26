@@ -109,3 +109,76 @@ def test_an_updated_settings_file_is_backed_up_outside_the_tree(tmp_path):
     key = str(tmp_path).replace("/", "-").lstrip("-")
     assert path.parent == state / "set-core" / "settings-backup" / key
     assert re.fullmatch(r"settings\.json\.\d{8}T\d{6}Z", path.name), path.name
+
+
+def test_b336_dry_run_plans_hook_additions_removals_and_up_to_date_without_writing(tmp_path):
+    """B-336: set-deploy-hooks --dry-run and set-project init --dry-run report exact hook
+    additions/removals (or up to date) while leaving .claude/settings.json untouched."""
+    import hashlib
+
+    state = tmp_path / "state"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    env = dict(os.environ, HOME=str(state), XDG_STATE_HOME=str(state), SET_CONFIG_DIR=str(state / "cfg"))
+
+    # 1) No settings.json yet -> dry-run reports "would create" + commands, creates nothing
+    res = subprocess.run([str(DEPLOY), "--dry-run", str(proj)], check=True, capture_output=True, text=True, env=env)
+    assert "would create" in res.stdout
+    assert "set-hook-question-relay" in res.stdout
+    assert not (proj / ".claude").exists()
+
+    # 2) Partial settings.json with a missing framework hook and a retired hook
+    (proj / ".claude").mkdir()
+    settings = proj / ".claude" / "settings.json"
+    settings.write_text(json.dumps({"hooks": {
+        "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "set-hook-stop"}]}],
+    }}))
+    before_sha = hashlib.sha256(settings.read_bytes()).hexdigest()
+
+    res2 = subprocess.run([str(DEPLOY), "--dry-run", str(proj)], check=True, capture_output=True, text=True, env=env)
+    assert "would add" in res2.stdout and "set-hook-waveboard" in res2.stdout
+    assert "would remove" in res2.stdout and "set-hook-stop" in res2.stdout
+    assert hashlib.sha256(settings.read_bytes()).hexdigest() == before_sha
+    assert not (state / "set-core" / "settings-backup").exists()
+
+    # 3) Through `set-project init --dry-run` on a git repo with the same partial settings.json
+    subprocess.run(["git", "-C", str(proj), "init", "-q"], check=True)
+    res_init = subprocess.run([str(REPO / "bin" / "set-project"), "init", "--dry-run"],
+                              cwd=str(proj), capture_output=True, text=True, env=env, timeout=60)
+    assert res_init.returncode == 0, res_init.stderr
+    assert "would add" in res_init.stdout and "set-hook-waveboard" in res_init.stdout
+    assert hashlib.sha256(settings.read_bytes()).hexdigest() == before_sha
+
+    # 4) Custom timeout on an existing framework hook is reported as "would change"
+    settings.write_text(json.dumps({"hooks": {
+        "Stop": [{"matcher": "", "hooks": [
+            {"type": "command", "command": "set-hook-waveboard", "timeout": 99},
+        ]}],
+    }}))
+    res_chg = subprocess.run([str(DEPLOY), "--dry-run", str(proj)], check=True, capture_output=True, text=True, env=env)
+    assert "would change Stop: set-hook-waveboard" in res_chg.stdout
+
+    # 5) Empty (0-byte) settings.json is treated like missing in both dry-run and real deploy
+    settings.write_text("")
+    res_empty = subprocess.run([str(DEPLOY), "--dry-run", str(proj)], check=True, capture_output=True, text=True, env=env)
+    assert "would create" in res_empty.stdout
+    assert settings.read_text() == ""
+
+    # 6) Invalid JSON in settings.json warns and finishes init --dry-run summary (no set -e abort)
+    settings.write_text("{not valid json")
+    res_bad = subprocess.run([str(REPO / "bin" / "set-project"), "init", "--dry-run"],
+                             cwd=str(proj), capture_output=True, text=True, env=env, timeout=60)
+    assert res_bad.returncode == 0, res_bad.stderr
+    combined_bad = res_bad.stdout + res_bad.stderr
+    assert "Failed to plan hooks" in combined_bad
+    assert "with warnings" in combined_bad
+    assert settings.read_text() == "{not valid json"
+
+    # 7) After real deploy (over an empty file too), dry-run reports up to date and leaves checksum unchanged
+    settings.write_text("")
+    _deploy(proj, state=state)
+    canon_sha = hashlib.sha256(settings.read_bytes()).hexdigest()
+    res3 = subprocess.run([str(DEPLOY), "--dry-run", str(proj)], check=True, capture_output=True, text=True, env=env)
+    assert "up to date" in res3.stdout
+    assert hashlib.sha256(settings.read_bytes()).hexdigest() == canon_sha
+

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # set-deploy-hooks - Deploy Claude Code hooks to a target directory
 #
-# Usage: set-deploy-hooks [--quiet] [--no-memory] <target-dir>
+# Usage: set-deploy-hooks [--dry-run] [--quiet] [--no-memory] <target-dir>
 #        set-deploy-hooks --auto-clear [--dry-run] [--quiet] <target-dir>
 #
 # --auto-clear is a SEPARATE step (auto-clear-default-install D2): it merges only the
@@ -88,13 +88,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$TARGET_DIR" ]]; then
-    echo "Usage: set-deploy-hooks [--quiet] [--no-memory] <target-dir>" >&2
+    echo "Usage: set-deploy-hooks [--dry-run] [--quiet] [--no-memory] <target-dir>" >&2
     echo "       set-deploy-hooks --auto-clear [--dry-run] [--quiet] <target-dir>" >&2
-    exit 1
-fi
-
-if $DRY_RUN && ! $AUTO_CLEAR; then
-    echo "Error: --dry-run is only implemented for --auto-clear" >&2
     exit 1
 fi
 
@@ -260,7 +255,8 @@ deploy_json="$hook_json"
 # commands set-core owns; project entries survive every branch, in their order.
 #
 # Args: $1 settings file, $2 desired hooks object, $3 purge_legacy, $4 strip_memory
-_merge_hooks_additively() {
+# Prints the merged JSON document to stdout without modifying $1.
+_merge_hooks_jq() {
     local file="$1" desired="$2" purge="$3" strip="$4"
     # The project-bin form of the one PostToolUse command is used ONLY where the tree really has the
     # program in its own bin/; otherwise the guarded bare form is added, which no-ops safely where the
@@ -354,7 +350,12 @@ _merge_hooks_additively() {
                 | if ($desired | has($e.key)) then . else .value = prune($e.value) end
               )
         )
-    ' "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+    ' "$file"
+}
+
+_merge_hooks_additively() {
+    local file="$1" desired="$2" purge="$3" strip="$4"
+    _merge_hooks_jq "$file" "$desired" "$purge" "$strip" > "$file.tmp" && mv "$file.tmp" "$file"
 }
 
 # Back up settings.json OUTSIDE the project tree, before a merge rewrites it.
@@ -429,7 +430,7 @@ if $AUTO_CLEAR; then
         $want_arm && echo "  auto-clear hooks: would add arm (PostToolUse Write|Edit|MultiEdit|Bash)"
         exit 0
     fi
-    if [[ -f "$settings_file" ]]; then backup_settings; else echo '{}' > "$settings_file"; fi
+    if [[ -f "$settings_file" && -s "$settings_file" ]]; then backup_settings; else echo '{}' > "$settings_file"; fi
     _merge_hooks_additively "$settings_file" "$desired" false false
     if $want_reload; then
         mkdir -p "$TARGET_DIR/.set/handoff"
@@ -450,7 +451,7 @@ _has_hook() {
     ' "$settings_file" &>/dev/null
 }
 
-if [[ -f "$settings_file" ]]; then
+if [[ -f "$settings_file" && -s "$settings_file" ]]; then
     # Detect current hook state
     has_base=false
     has_memory=false
@@ -515,13 +516,57 @@ if [[ -f "$settings_file" ]]; then
                        | select(test("^\"?\\$CLAUDE_PROJECT_DIR/bin/set-hook-(rule-refresh|read-run)\"?$"))] | length' \
                  "$settings_file" 2>/dev/null || echo 0)
     if [[ "$old_post_pb" -gt 0 ]] && ! [[ -f "$TARGET_DIR/bin/set-hook-post-tool" && -x "$TARGET_DIR/bin/set-hook-post-tool" ]]; then
-        _info "  post-tool hook: this tree ran rule-refresh/read-run from its own bin/; it has no executable bin/set-hook-post-tool, so the combined hook is wired by name and runs only where set-hook-post-tool is on PATH. Add the program to the tree's bin/ to keep it self-contained."
+        if $DRY_RUN; then
+            _info "  post-tool hook: this tree ran rule-refresh/read-run from its own bin/; it has no executable bin/set-hook-post-tool, so the combined hook would be wired by name and run only where set-hook-post-tool is on PATH. Add the program to the tree's bin/ to keep it self-contained."
+        else
+            _info "  post-tool hook: this tree ran rule-refresh/read-run from its own bin/; it has no executable bin/set-hook-post-tool, so the combined hook is wired by name and runs only where set-hook-post-tool is on PATH. Add the program to the tree's bin/ to keep it self-contained."
+        fi
     fi
-    [[ "$old_post_matcher" -gt 0 ]] && _info "  post-tool hook: removed $old_post_matcher old rule-refresh/read-run command(s) from a PostToolUse entry with a matcher; the combined set-hook-post-tool runs on every PostToolUse event"
+    if [[ "$old_post_matcher" -gt 0 ]]; then
+        if $DRY_RUN; then
+            _info "  post-tool hook: would remove $old_post_matcher old rule-refresh/read-run command(s) from a PostToolUse entry with a matcher; the combined set-hook-post-tool runs on every PostToolUse event"
+        else
+            _info "  post-tool hook: removed $old_post_matcher old rule-refresh/read-run command(s) from a PostToolUse entry with a matcher; the combined set-hook-post-tool runs on every PostToolUse event"
+        fi
+    fi
 
     # Already canonical? Base hooks present, no memory hook anywhere, no retired hook.
     if $has_base && ! $has_memory && ! $has_old_activity && [[ "$old_post_count" -eq 0 ]]; then
+        $DRY_RUN && echo "  hooks (.claude/settings.json): up to date"
         return 0 2>/dev/null || exit 0
+    fi
+
+    if $DRY_RUN; then
+        merged=$(_merge_hooks_jq "$settings_file" "$(echo "$deploy_json" | jq '.hooks')" true true)
+        jq -rn --slurpfile before "$settings_file" --slurpfile after <(printf '%s' "$merged") '
+            def rows($doc):
+                [ ($doc.hooks // {}) | to_entries[] | .key as $ev | (.value // [])[]
+                  | (.matcher // "") as $m | (.hooks // [])[]
+                  | {ev: $ev, m: $m, cmd: (.command // ""), obj: .} ];
+            def sub_ms($xs; $ys):
+                reduce $ys[] as $y ($xs;
+                    (index($y)) as $i | if $i == null then . else del(.[$i]) end
+                );
+            def pair_changes($ob; $oa):
+                reduce $ob[] as $x ({rem_b: [], rem_a: $oa, changed: []};
+                    . as $st
+                    | ([range(0; $st.rem_a | length)
+                        | select($st.rem_a[.].ev == $x.ev and $st.rem_a[.].m == $x.m and $st.rem_a[.].cmd == $x.cmd)] | first) as $i
+                    | if $i == null
+                      then .rem_b += [$x]
+                      else .changed += [$x] | .rem_a |= del(.[$i])
+                      end
+                );
+            def fmt: if .m == "" then "\(.ev): \(.cmd)" else "\(.ev)[\(.m)]: \(.cmd)" end;
+            (rows($before[0])) as $b | (rows($after[0])) as $a
+            | pair_changes(sub_ms($b; $a); sub_ms($a; $b)) as $d
+            | ($d.rem_a | map("  hooks (.claude/settings.json): would add " + fmt))
+              + ($d.changed | map("  hooks (.claude/settings.json): would change " + fmt))
+              + ($d.rem_b | map("  hooks (.claude/settings.json): would remove " + fmt))
+            | if length == 0 then ["  hooks (.claude/settings.json): up to date"] else . end
+            | .[]
+        '
+        exit 0
     fi
 
     # Backup before modification — outside the tree, see backup_settings
@@ -540,6 +585,16 @@ if [[ -f "$settings_file" ]]; then
         _success "Updated: $settings_file (hooks merged; project hooks preserved)"
     fi
 else
+    if $DRY_RUN; then
+        echo "  hooks (.claude/settings.json): would create:"
+        echo "$deploy_json" | jq -r '
+            .hooks | to_entries[] | .key as $ev | .value[]
+            | (.matcher // "") as $m | .hooks[]
+            | if $m == "" then "  hooks (.claude/settings.json): would add \($ev): \(.command)"
+              else "  hooks (.claude/settings.json): would add \($ev)[\($m)]: \(.command)" end
+        '
+        exit 0
+    fi
     echo "$deploy_json" | jq '.' > "$settings_file"
     _success "Created: $settings_file (hooks)"
 fi

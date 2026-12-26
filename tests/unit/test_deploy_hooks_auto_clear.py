@@ -166,9 +166,10 @@ def test_a_dry_run_writes_nothing(tmp_path, seed):
     assert "would add reload" in out and "would add arm" in out
 
 
-def test_dry_run_is_refused_outside_auto_clear(tmp_path):
+def test_dry_run_outside_auto_clear_plans_without_writing(tmp_path):
+    """B-336: general --dry-run now prints the hook plan without creating .claude/."""
     r = subprocess.run(["bash", str(SCRIPT), "--dry-run", str(tmp_path)], capture_output=True, text=True)
-    assert r.returncode != 0 and not (tmp_path / ".claude").exists()
+    assert r.returncode == 0 and "would create" in r.stdout and not (tmp_path / ".claude").exists()
 
 
 def test_a_merge_backs_up_outside_the_tree(tmp_path):

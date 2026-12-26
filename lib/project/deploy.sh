@@ -160,6 +160,13 @@ _cleanup_deprecated_memory_refs() {
 # Deploy hooks via set-deploy-hooks
 _deploy_hooks() {
     local project_path="$1"
+    if [[ "${DRY_RUN:-false}" == "true" ]]; then
+        if ! "$SCRIPT_DIR/set-deploy-hooks" --dry-run "$project_path"; then
+            warn "  Failed to plan hooks for .claude/settings.json"
+            return 1
+        fi
+        return 0
+    fi
     if "$SCRIPT_DIR/set-deploy-hooks" --quiet "$project_path"; then
         success "  Deployed hooks to .claude/settings.json"
     else

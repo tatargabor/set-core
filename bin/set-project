@@ -211,7 +211,6 @@ deploy_set_tools() {
     if [[ -f "$version_file" ]]; then
         old_version=$(cat "$version_file" 2>/dev/null || true)
     fi
-    mkdir -p "$claude_dir"
     if [[ "$DRY_RUN" == "true" ]]; then
         if [[ -n "$old_version" && "$old_version" != "$current_version" ]]; then
             info "  Would update set-core: $old_version → $current_version"
@@ -219,9 +218,9 @@ deploy_set_tools() {
         elif [[ -z "$old_version" ]]; then
             info "  Would write version: $current_version"
         fi
-        # Report the file-level plan for the provenance-guarded subsystems. These two
-        # write nothing under DRY_RUN, and they are the ones that can clobber
-        # project-owned files — so a dry run must show exactly what they would keep.
+        # Report the hook and file-level plan for every subsystem that modifies the tree
+        # (B-336: hooks belong in the plan so the consumer's settings.json diff is visible first).
+        _deploy_hooks "$project_path" || _warnings=$((_warnings + 1))
         _deploy_commands "$project_path"
         _deploy_skills "$project_path"
         _retire_framework_files "$project_path"
@@ -229,8 +228,9 @@ deploy_set_tools() {
         # The deprecated-memory migration edits files in place; it is provenance-guarded
         # and DRY_RUN-aware, so it belongs in the plan for the same reason.
         _cleanup_deprecated_memory_refs "$project_path"
-        return 0
+        return $(( _warnings > 0 ? 1 : 0 ))
     fi
+    mkdir -p "$claude_dir"
     echo "$current_version" > "$version_file"
     if [[ -n "$old_version" && "$old_version" != "$current_version" ]]; then
         info "  set-core updated: $old_version → $current_version"
@@ -1030,7 +1030,7 @@ cmd_init() {
     local _deploy_warnings=0
     echo ""
     info "Deploying set-core to $git_root..."
-    deploy_set_tools "$git_root" || ((_deploy_warnings++))
+    deploy_set_tools "$git_root" || _deploy_warnings=$((_deploy_warnings + 1))
     [[ "$DRY_RUN" == "true" ]] || _regenerate_roles "$name"
     _deploy_auto_clear "$git_root" "$name"
 
@@ -1093,7 +1093,7 @@ cmd_init() {
     if $in_worktree; then
         echo ""
         info "Deploying set-core to worktree $current_dir..."
-        deploy_set_tools "$current_dir" || ((_deploy_warnings++))
+        deploy_set_tools "$current_dir" || _deploy_warnings=$((_deploy_warnings + 1))
     fi
     echo ""
     if [[ $_deploy_warnings -gt 0 ]]; then
