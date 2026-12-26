@@ -28,9 +28,11 @@ _REAL_DIRECT_RUNS = hr.direct_runs
 
 
 @pytest.fixture(autouse=True)
-def _no_live_direct_runs(monkeypatch):
-    """The room check reads the live process table; a test run on a busy machine must not see it."""
+def _no_live_direct_runs(monkeypatch, tmp_path):
+    """The room check reads the live process table; a test run on a busy machine must not see it.
+    Also isolate XDG_STATE_HOME so copy/slot locks never write into the real ~/.local/state."""
     monkeypatch.setattr(hr, "direct_runs", lambda *a, **k: 0)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "_xdg_state"))
 
 
 def cfg(**over):
@@ -208,7 +210,7 @@ def test_a_remote_exit_code_is_the_result_and_is_ledgered_without_text(tmp_path,
     code, _ = _run(tmp_path, [hr.Decision("host", why="busy", slot=slot, host=host)], remote=lambda *a, **k: 1)
     assert code == 1 and "running on mini" in capsys.readouterr().err
     [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
-    assert entry["where"] == "mini" and entry["exit"] == 1 and set(entry) == {"at", "project", "where", "wait_s", "run_s", "exit"}
+    assert entry["where"] == "mini" and entry["exit"] == 1 and set(entry) == {"at", "project", "tree", "where", "wait_s", "run_s", "exit"}
     assert "npm" not in json.dumps(entry)
     assert hr.held_slots(tmp_path / "hosts" / "mini", 1) == 0
 
@@ -2319,3 +2321,435 @@ def test_b422_prepare_raises_prepare_error_on_command_failure_and_transport_on_2
     with pytest.raises(hr.TransportError) as exc_255:
         hr.prepare(host, "proj", str(tmp_path), rules, run=ok_run)
     assert not isinstance(exc_255.value, hr.PrepareError)
+
+
+# --------------------------------------------------------------------------- B-421 (per-copy lock + ledger tree)
+
+def test_b421_prepare_waits_for_running_test_and_test_waits_for_prepare(tmp_path, monkeypatch):
+    """AC (B-421): a prepare waits until no run uses the copy (LOCK_EX behind LOCK_SH),
+    and a run waits out an active prepare (LOCK_SH behind LOCK_EX)."""
+    import threading
+
+    _registered_as(monkeypatch, "proj")
+    host = hr.Host(name="mini", ssh="mini-ssh", root=str(tmp_path / "offload"), platform="linux")
+    monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
+
+    marks: dict[str, str] = {}
+    marks_lock = threading.Lock()
+    events: list[str] = []
+    run1_inside = threading.Event()
+    release_run1 = threading.Event()
+    prep2_inside = threading.Event()
+    release_prep2 = threading.Event()
+
+    def fake_run(argv, **kw):
+        cmd = argv[-1]
+        with marks_lock:
+            if cmd.startswith("cat "):
+                path = cmd.split()[1].strip("'")
+                val = marks.get(path)
+                return subprocess.CompletedProcess(argv, 0 if val is not None else 1, val or "", "")
+            if cmd.startswith("rm -f "):
+                path = cmd.split()[2].strip("'")
+                marks.pop(path, None)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "printf %s" in cmd:
+                key = cmd.split("printf %s ")[1].split(" >")[0].strip("'")
+                path = cmd.split("> ")[-1].strip("'")
+                marks[path] = key
+                return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def fake_run_grouped(host_, tag, cmd, **kw):
+        if tag.endswith("-prepare"):
+            events.append("prep2_start")
+            prep2_inside.set()
+            assert release_prep2.wait(timeout=10)
+            events.append("prep2_end")
+            return 0
+        if "run1" in cmd:
+            events.append("run1_start")
+            run1_inside.set()
+            assert release_run1.wait(timeout=10)
+            events.append("run1_end")
+            return 0
+        if "run3" in cmd:
+            events.append("run3_start")
+            return 0
+        events.append("run2_start")
+        return 0
+
+    monkeypatch.setattr(hr, "run_grouped", fake_run_grouped)
+
+    # Seed mark for v1 so run1 takes LOCK_SH directly without preparing
+    rules_v1 = hr.ProjectRules(True, ["linux"], "", "npm ci v1", [])
+    key1, mark_path = hr._prepare_key_and_mark(host, "proj", str(tmp_path), rules_v1)
+    marks[mark_path] = key1
+    rules_v2 = hr.ProjectRules(True, ["linux"], "", "npm ci v2", [])
+
+    t1 = threading.Thread(
+        target=hr._run_on_synced,
+        args=(host, "proj", str(tmp_path), ".", ["run1"], rules_v1),
+        kwargs={"run": fake_run, "base": tmp_path},
+    )
+    t1.start()
+    assert run1_inside.wait(timeout=5)
+
+    # Run 2 wants v2 prepare -> must block on LOCK_EX until run1 exits LOCK_SH
+    t2 = threading.Thread(
+        target=hr._run_on_synced,
+        args=(host, "proj", str(tmp_path), ".", ["run2"], rules_v2),
+        kwargs={"run": fake_run, "base": tmp_path},
+    )
+    t2.start()
+    assert not prep2_inside.wait(timeout=0.3), "prepare started while run1 still held the copy!"
+
+    # Let run1 finish -> prep2 acquires LOCK_EX and enters prepare
+    release_run1.set()
+    t1.join(timeout=5)
+    assert prep2_inside.wait(timeout=5)
+
+    # Run 3 arrives while prep2 holds LOCK_EX -> must block on LOCK_SH until prep2 finishes
+    t3 = threading.Thread(
+        target=hr._run_on_synced,
+        args=(host, "proj", str(tmp_path), ".", ["run3"], rules_v2),
+        kwargs={"run": fake_run, "base": tmp_path},
+    )
+    t3.start()
+    time.sleep(0.3)
+    assert "run3_start" not in events, "run3 started while prep2 still held LOCK_EX!"
+
+    release_prep2.set()
+    t2.join(timeout=5)
+    t3.join(timeout=5)
+    assert events.index("run1_end") < events.index("prep2_start")
+    assert events.index("prep2_end") < events.index("run3_start")
+    assert events.index("prep2_end") < events.index("run2_start")
+
+
+def test_b421_two_simultaneous_fresh_runs_prepare_only_once(tmp_path, monkeypatch):
+    """AC (B-421 second case): two runs of one fresh copy starting simultaneously
+    serialize on LOCK_EX and run prepare only once."""
+    import threading
+
+    _registered_as(monkeypatch, "proj")
+    host = hr.Host(name="mini", ssh="mini-ssh", root=str(tmp_path / "offload"), platform="linux")
+    monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
+
+    marks: dict[str, str] = {}
+    marks_lock = threading.Lock()
+    barrier = threading.Barrier(2)
+    prep_count = 0
+    run_count = 0
+    count_lock = threading.Lock()
+
+    def fake_run(argv, **kw):
+        cmd = argv[-1]
+        with marks_lock:
+            if cmd.startswith("cat "):
+                path = cmd.split()[1].strip("'")
+                val = marks.get(path)
+                return subprocess.CompletedProcess(argv, 0 if val is not None else 1, val or "", "")
+            if cmd.startswith("rm -f "):
+                marks.pop(cmd.split()[2].strip("'"), None)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "printf %s" in cmd:
+                key = cmd.split("printf %s ")[1].split(" >")[0].strip("'")
+                marks[cmd.split("> ")[-1].strip("'")] = key
+                return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def fake_run_grouped(host_, tag, cmd, **kw):
+        nonlocal prep_count, run_count
+        if tag.endswith("-prepare"):
+            time.sleep(0.15)
+            with count_lock:
+                prep_count += 1
+            return 0
+        with count_lock:
+            run_count += 1
+        return 0
+
+    monkeypatch.setattr(hr, "run_grouped", fake_run_grouped)
+    rules = hr.ProjectRules(True, ["linux"], "", "npm ci", [])
+    results = []
+
+    def worker(label):
+        barrier.wait(timeout=5)
+        rc = hr._run_on_synced(host, "proj", str(tmp_path), ".", [label], rules,
+                               run=fake_run, base=tmp_path)
+        results.append(rc)
+
+    threads = [threading.Thread(target=worker, args=(f"test-{i}",)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert results == [0, 0]
+    assert prep_count == 1, f"expected 1 prepare for two simultaneous fresh runs, got {prep_count}"
+    assert run_count == 2
+
+
+def test_b421_ledger_records_tree_name_for_worktree(tmp_path, monkeypatch):
+    """AC (B-421): ledger entries record the specific tree name (not only the project)."""
+    main, wt, registry = _repo_with_outside_worktree(tmp_path)
+    orig_tree_name = hr.tree_name
+    monkeypatch.setattr(hr, "project_name", lambda root, reg=None: "the-project")
+    monkeypatch.setattr(hr, "tree_name", lambda proj, root, reg=None: orig_tree_name(proj, root, registry))
+
+    host = hr.Host(name="mini", ssh="x")
+    slot = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    code = hr.run_heavy(
+        ["pytest"], cwd=str(wt), get=cfg(), base=tmp_path,
+        decide_fn=lambda **k: hr.Decision("host", why="prefer remote", slot=slot, host=host),
+        remote=lambda *a, **k: 0,
+    )
+    assert code == 0
+    [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert entry["project"] == "the-project"
+    assert entry["tree"].startswith("the-project--") and entry["tree"] != "the-project"
+
+
+def test_b421_lockfile_edit_while_waiting_for_prepare_lock_resyncs_before_prepare(tmp_path, monkeypatch):
+    """CRITICAL fix from review: if the local lockfile changes while a run waits for LOCK_EX,
+    sync() must run again under LOCK_EX before prepare() so the host copy matches the new key."""
+    import threading
+
+    _registered_as(monkeypatch, "proj")
+    host = hr.Host(name="mini", ssh="mini-ssh", root=str(tmp_path / "offload"), platform="linux")
+    lockfile = tmp_path / "package-lock.json"
+    lockfile.write_text("v1")
+    host_lockfile_content = {"value": ""}
+    marks: dict[str, str] = {}
+    run1_inside = threading.Event()
+    release_run1 = threading.Event()
+    run2_waiting_ex = threading.Event()
+    prepared_with: list[str] = []
+
+    orig_acquire = hr._acquire_copy_lock
+
+    def hooked_acquire(fh, mode, host_, rdir, what):
+        if mode == fcntl.LOCK_EX and "active runs" in what:
+            run2_waiting_ex.set()
+        return orig_acquire(fh, mode, host_, rdir, what)
+
+    def fake_sync(host_, project_, root_, run=None):
+        host_lockfile_content["value"] = (Path(root_) / "package-lock.json").read_text()
+
+    def fake_run(argv, **kw):
+        cmd = argv[-1]
+        if cmd.startswith("cat "):
+            path = cmd.split()[1].strip("'")
+            val = marks.get(path)
+            return subprocess.CompletedProcess(argv, 0 if val is not None else 1, val or "", "")
+        if cmd.startswith("rm -f "):
+            marks.pop(cmd.split()[2].strip("'"), None)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "printf %s" in cmd:
+            key = cmd.split("printf %s ")[1].split(" >")[0].strip("'")
+            marks[cmd.split("> ")[-1].strip("'")] = key
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def fake_run_grouped(host_, tag, cmd, **kw):
+        if tag.endswith("-prepare"):
+            prepared_with.append(host_lockfile_content["value"])
+            return 0
+        if "run1" in cmd:
+            run1_inside.set()
+            assert release_run1.wait(timeout=10)
+        return 0
+
+    monkeypatch.setattr(hr, "_acquire_copy_lock", hooked_acquire)
+    monkeypatch.setattr(hr, "sync", fake_sync)
+    monkeypatch.setattr(hr, "run_grouped", fake_run_grouped)
+
+    rules = hr.ProjectRules(True, ["linux"], "", "npm ci", ["package-lock.json"])
+    key_v1, mark_path = hr._prepare_key_and_mark(host, "proj", str(tmp_path), rules)
+    marks[mark_path] = key_v1
+
+    t1 = threading.Thread(
+        target=hr._run_on_synced,
+        args=(host, "proj", str(tmp_path), ".", ["run1"], rules),
+        kwargs={"run": fake_run, "base": tmp_path},
+    )
+    t1.start()
+    assert run1_inside.wait(timeout=5)
+
+    # Local lockfile changes to v2 -> run2 needs prepare, blocks on LOCK_EX behind run1
+    lockfile.write_text("v2")
+    t2 = threading.Thread(
+        target=hr._run_on_synced,
+        args=(host, "proj", str(tmp_path), ".", ["run2"], rules),
+        kwargs={"run": fake_run, "base": tmp_path},
+    )
+    t2.start()
+    assert run2_waiting_ex.wait(timeout=5)
+    # Lockfile edits AGAIN to v3 while run2 is waiting on LOCK_EX!
+    lockfile.write_text("v3")
+    release_run1.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert prepared_with == ["v3"], f"prepare installed stale host copy: {prepared_with}"
+    key_v3, _ = hr._prepare_key_and_mark(host, "proj", str(tmp_path), rules)
+    assert marks[mark_path] == key_v3
+
+
+def test_b421_lockfile_edit_during_sync_resyncs_so_mark_matches_host_copy(tmp_path, monkeypatch):
+    """CRITICAL fix: if a lockfile is edited mid-sync, _sync_with_lock_hash re-syncs
+    so prepare never writes a v2 mark for v1 files on the host."""
+    _registered_as(monkeypatch, "proj")
+    host = hr.Host(name="mini", ssh="mini-ssh", root=str(tmp_path / "offload"), platform="linux")
+    lockfile = tmp_path / "package-lock.json"
+    lockfile.write_text("v1")
+    host_copy = {"value": ""}
+    marks: dict[str, str] = {}
+    sync_calls = 0
+
+    def fake_sync(host_, project_, root_, run=None):
+        nonlocal sync_calls
+        sync_calls += 1
+        host_copy["value"] = lockfile.read_text()
+        if sync_calls == 2:
+            # First sync under LOCK_EX copied v1, then local lockfile mutated to v2 mid-sync!
+            lockfile.write_text("v2")
+
+    def fake_run(argv, **kw):
+        cmd = argv[-1]
+        if cmd.startswith("cat "):
+            val = marks.get(cmd.split()[1].strip("'"))
+            return subprocess.CompletedProcess(argv, 0 if val is not None else 1, val or "", "")
+        if cmd.startswith("rm -f "):
+            marks.pop(cmd.split()[2].strip("'"), None)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "printf %s" in cmd:
+            key = cmd.split("printf %s ")[1].split(" >")[0].strip("'")
+            marks[cmd.split("> ")[-1].strip("'")] = key
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    prepared_with: list[str] = []
+    monkeypatch.setattr(hr, "sync", fake_sync)
+    monkeypatch.setattr(
+        hr, "run_grouped",
+        lambda host_, tag, cmd, **kw: (prepared_with.append(host_copy["value"]) if tag.endswith("-prepare") else None) or 0,
+    )
+    rules = hr.ProjectRules(True, ["linux"], "", "npm ci", ["package-lock.json"])
+    assert hr._run_on_synced(host, "proj", str(tmp_path), ".", ["pytest"], rules, run=fake_run, base=tmp_path) == 0
+    assert prepared_with == ["v2"]
+    key_v2, mark_path = hr._prepare_key_and_mark(host, "proj", str(tmp_path), rules)
+    assert marks[mark_path] == key_v2
+
+
+def test_b421_second_fresh_run_runs_concurrently_without_waiting_on_first_runs_tests(tmp_path, monkeypatch):
+    """WARNING fix: when two fresh runs start together, the second run re-checks the mark under
+    LOCK_SH after the first finishes preparing and runs concurrently with the first run's tests."""
+    import threading
+
+    _registered_as(monkeypatch, "proj")
+    host = hr.Host(name="mini", ssh="mini-ssh", root=str(tmp_path / "offload"), platform="linux")
+    monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
+
+    marks: dict[str, str] = {}
+    marks_lock = threading.Lock()
+    both_missed = threading.Barrier(2, timeout=5)
+    both_testing = threading.Barrier(2, timeout=5)
+    seen = threading.local()
+    prep_count = 0
+
+    def fake_run(argv, **kw):
+        cmd = argv[-1]
+        first = cmd.startswith("cat ") and not getattr(seen, "done", False)
+        with marks_lock:
+            if cmd.startswith("cat "):
+                val = marks.get(cmd.split()[1].strip("'"))
+                res = subprocess.CompletedProcess(argv, 0 if val is not None else 1, val or "", "")
+            elif cmd.startswith("rm -f "):
+                marks.pop(cmd.split()[2].strip("'"), None)
+                res = subprocess.CompletedProcess(argv, 0, "", "")
+            elif "printf %s" in cmd:
+                key = cmd.split("printf %s ")[1].split(" >")[0].strip("'")
+                marks[cmd.split("> ")[-1].strip("'")] = key
+                res = subprocess.CompletedProcess(argv, 0, "", "")
+            else:
+                res = subprocess.CompletedProcess(argv, 0, "", "")
+        if first:
+            seen.done = True
+            # Force BOTH threads to observe the missing mark under LOCK_SH and enter the slow path
+            both_missed.wait()
+        return res
+
+    def fake_run_grouped(host_, tag, cmd, **kw):
+        nonlocal prep_count
+        if tag.endswith("-prepare"):
+            prep_count += 1
+            time.sleep(0.05)
+            return 0
+        # If run 2 blocked on LOCK_EX behind run 1's test suite, this barrier would deadlock/timeout!
+        both_testing.wait()
+        return 0
+
+    monkeypatch.setattr(hr, "run_grouped", fake_run_grouped)
+    rules = hr.ProjectRules(True, ["linux"], "", "npm ci", [])
+    results = []
+    threads = [
+        threading.Thread(
+            target=lambda i=i: results.append(
+                hr._run_on_synced(host, "proj", str(tmp_path), ".", [f"t{i}"], rules, run=fake_run, base=tmp_path)
+            )
+        )
+        for i in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert results == [0, 0] and prep_count == 1
+
+
+def test_b421_failed_prepare_releases_lock_mark_write_fails_and_retries_fail_closed(tmp_path, monkeypatch):
+    """A failed prepare releases LOCK_EX, a failing mark write raises TransportError, and
+    if the mark never stabilizes after 3 attempts, _run_on_synced fails closed with PrepareError."""
+    _registered_as(monkeypatch, "proj")
+    host = hr.Host(name="mini", ssh="mini-ssh", root=str(tmp_path / "offload"), platform="linux")
+    monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
+    ok_run = lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")
+    rules = hr.ProjectRules(True, ["linux"], "", "npm ci", [])
+
+    # 1. Failing prepare raises PrepareError and releases LOCK_EX
+    monkeypatch.setattr(hr, "run_grouped", lambda *a, **k: 17)
+    with pytest.raises(hr.PrepareError) as exc_info:
+        hr._run_on_synced(host, "proj", str(tmp_path), ".", ["pytest"], rules, run=ok_run, base=tmp_path)
+    assert exc_info.value.exit_code == 17
+    lock_file = hr.copy_lock_path(host, hr.remote_dir(host, "proj", str(tmp_path)), base=tmp_path)
+    with open(lock_file, "r+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh, fcntl.LOCK_UN)
+
+    # 2. Mark-write failure raises TransportError
+    def fail_mark_write(argv, **kw):
+        cmd = argv[-1]
+        if "printf %s" in cmd:
+            return subprocess.CompletedProcess(argv, 1, "", "disk full")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(hr, "run_grouped", lambda *a, **k: 0)
+    with pytest.raises(hr.TransportError, match="could not record the prepare mark"):
+        hr.prepare(host, "proj", str(tmp_path), rules, run=fail_mark_write)
+
+    # 3. Mark keeps disappearing after every prepare -> fails closed with PrepareError after 3 attempts
+    prep_calls = 0
+
+    def succeed_without_mark(host_, tag, cmd, **kw):
+        nonlocal prep_calls
+        if tag.endswith("-prepare"):
+            prep_calls += 1
+            return 0
+        raise AssertionError("must not execute test command when prepare mark does not match")
+
+    monkeypatch.setattr(hr, "run_grouped", succeed_without_mark)
+    with pytest.raises(hr.PrepareError, match="still did not match"):
+        hr._run_on_synced(host, "proj", str(tmp_path), ".", ["pytest"], rules, run=ok_run, base=tmp_path)
+    assert prep_calls == 3

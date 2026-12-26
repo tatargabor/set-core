@@ -1086,22 +1086,76 @@ def ensure_image(host: Host, project: str, root: str, rules: ProjectRules, run=s
     return tag
 
 
-def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subprocess.run,
-            popen=subprocess.Popen, image: Optional[str] = None) -> bool:
-    """Run the project's prepare on the host when the lockfiles changed. True when it ran."""
-    if not rules.prepare:
-        return False
+def _prepare_key_and_mark(host: Host, project: str, root: str, rules: ProjectRules,
+                          image: Optional[str] = None,
+                          lock_digest: Optional[str] = None) -> Tuple[str, str]:
     rdir = remote_dir(host, project, root)
+    digest = lock_hash(root, rules.prepare_key) if lock_digest is None else lock_digest
     # The prepare command is part of the key: a changed prepare must run even on an unchanged lockfile.
     # The image is part of it too: a rebuilt image (another Python, other libraries) must re-prepare.
-    key = hashlib.sha256((lock_hash(root, rules.prepare_key) + "\0" + rules.prepare + "\0" + (image or "")
+    key = hashlib.sha256((digest + "\0" + rules.prepare + "\0" + (image or "")
                           ).encode()).hexdigest()[:16]
     # Per synced copy, not per project: each copy has its own node_modules/.venv. Measured
     # 2026-12-05: a project's worktree copies were never prepared because the main copy's mark matched.
     mark = f"{host.root.rstrip('/')}/{PREPARE_MARKS}/{os.path.basename(rdir)}"
+    return key, mark
+
+
+def _sync_with_lock_hash(host: Host, project: str, root: str, rules: ProjectRules,
+                         run=subprocess.run) -> str:
+    """Sync the tree and return a lockfile hash verified unchanged across the sync (B-421).
+
+    Hashing after sync or image build alone can pair a new local lockfile hash with older
+    synced files on the host, writing a mark that skips prepare on future runs.
+    """
+    for _ in range(3):
+        before = lock_hash(root, rules.prepare_key)
+        sync(host, project, root, run=run)
+        after = lock_hash(root, rules.prepare_key)
+        if after == before:
+            return after
+        logger.info("heavy runs: lockfiles changed during sync of %s to %s; re-syncing", project, host.name)
+    raise TransportError(f"lockfiles for {project} kept changing while syncing to {host.name}")
+
+
+def _read_prepare_mark(host: Host, mark: str, run=subprocess.run) -> Optional[str]:
     seen = run(_ssh(host, f"cat {shlex.quote(mark)} 2>/dev/null"),
                capture_output=True, text=True, timeout=30)
-    if seen.returncode == 0 and seen.stdout.strip() == key:
+    if seen.returncode == 0:
+        return seen.stdout.strip()
+    return None
+
+
+def copy_lock_path(host: Host, rdir: str, base: Optional[Path] = None) -> Path:
+    """Local reader-writer lock file for one synced host copy (B-421).
+
+    Runs hold LOCK_SH while syncing and executing; prepare holds LOCK_EX so no
+    prepare rebuilds node_modules/.venv under an active run and two fresh runs
+    never run prepare concurrently. Never unlinked so flock always targets the
+    same inode.
+    """
+    return (base or state_dir()) / "copy-locks" / f"{host.name}--{os.path.basename(rdir)}.lock"
+
+
+def prepare_gate_lock_path(host: Host, rdir: str, base: Optional[Path] = None) -> Path:
+    """Preparer serialization lock for one synced host copy (B-421).
+
+    Always acquired BEFORE `copy_lock_path` (strict hierarchy: gate -> copy) so a
+    second fresh run re-checks the mark under LOCK_SH after the first preparer
+    finishes instead of queuing on LOCK_EX behind the first run's test suite.
+    """
+    return (base or state_dir()) / "copy-locks" / f"{host.name}--{os.path.basename(rdir)}.prep.lock"
+
+
+def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subprocess.run,
+            popen=subprocess.Popen, image: Optional[str] = None,
+            lock_digest: Optional[str] = None) -> bool:
+    """Run the project's prepare on the host when the lockfiles changed. True when it ran."""
+    if not rules.prepare:
+        return False
+    rdir = remote_dir(host, project, root)
+    key, mark = _prepare_key_and_mark(host, project, root, rules, image, lock_digest=lock_digest)
+    if _read_prepare_mark(host, mark, run) == key:
         return False
     print(f"set-run-heavy: preparing {project} on {host.name} (lockfiles changed)", file=sys.stderr)
     # The mark goes BEFORE the install: `npm ci` empties node_modules first, so a prepare that dies
@@ -1122,8 +1176,12 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
         raise TransportError(f"prepare on {host.name} lost connection (exit 255)")
     if code != 0:
         raise PrepareError(f"prepare on {host.name} failed (exit {code})", exit_code=code)
-    run(_ssh(host, f"mkdir -p {shlex.quote(os.path.dirname(mark))} && printf %s {shlex.quote(key)} > {shlex.quote(mark)}"),
-        capture_output=True, text=True, timeout=30)
+    wrote = run(
+        _ssh(host, f"mkdir -p {shlex.quote(os.path.dirname(mark))} && printf %s {shlex.quote(key)} > {shlex.quote(mark)}"),
+        capture_output=True, text=True, timeout=30,
+    )
+    if wrote.returncode != 0:
+        raise TransportError(f"could not record the prepare mark on {host.name} (exit {wrote.returncode})")
     return True
 
 
@@ -1524,29 +1582,99 @@ def _run_on_copy(host: Host, project: str, root: str, rel: str, argv: Sequence[s
         return _run_on_synced(host, project, root, rel, argv, rules, run=run, popen=popen, limit=limit)
 
 
+def _acquire_copy_lock(fh, mode: int, host: Host, rdir: str, what: str) -> None:
+    """Acquire a copy flock, printing/logging once if we have to wait on another run (B-421)."""
+    try:
+        fcntl.flock(fh, mode | fcntl.LOCK_NB)
+        return
+    except BlockingIOError:
+        pass
+    copy = os.path.basename(rdir)
+    print(f"set-run-heavy: waiting for {what} on {host.name}:{copy}", file=sys.stderr)
+    logger.info("heavy runs: waiting for %s on %s:%s", what, host.name, copy)
+    fcntl.flock(fh, mode)
+
+
 def _run_on_synced(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
-                   run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
-    sync(host, project, root, run=run)
-    try:
-        image = ensure_image(host, project, root, rules, run=run, popen=popen) if host.executor == "docker" else None
-        prepare(host, project, root, rules, run=run, popen=popen, image=image)
-    except KeyboardInterrupt:
-        return EXIT_INTERRUPTED
-    tag = run_tag(project)
-    cmd = executor_command(host, rules, remote_dir(host, project, root), rel, shell_text(argv), name=tag, image=image)
-    try:
-        return run_grouped(host, tag, cmd, run=run, popen=popen, limit=limit)
-    except RunLimit:
-        return EXIT_TIMEOUT
-    except KeyboardInterrupt:
-        return EXIT_INTERRUPTED
+                   run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None,
+                   base: Optional[Path] = None) -> int:
+    rdir = remote_dir(host, project, root)
+    lock_file = copy_lock_path(host, rdir, base=base)
+    gate_file = prepare_gate_lock_path(host, rdir, base=base)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600), "r+") as lfh, \
+         os.fdopen(os.open(gate_file, os.O_RDWR | os.O_CREAT, 0o600), "r+") as gfh:
+        image: Optional[str] = None
+        lock_digest: Optional[str] = None
+        try:
+            # Fast path: hold copy LOCK_SH, sync, and run straight away if no prepare is needed.
+            _acquire_copy_lock(lfh, fcntl.LOCK_SH, host, rdir, "an active prepare")
+            if rules.prepare:
+                lock_digest = _sync_with_lock_hash(host, project, root, rules, run=run)
+            else:
+                sync(host, project, root, run=run)
+            image = (ensure_image(host, project, root, rules, run=run, popen=popen)
+                     if host.executor == "docker" else None)
+            ready = not rules.prepare
+            if not ready:
+                key, mark = _prepare_key_and_mark(host, project, root, rules, image, lock_digest=lock_digest)
+                ready = _read_prepare_mark(host, mark, run) == key
+
+            # Slow path: mark missing or stale. Release copy LOCK_SH BEFORE taking the preparer gate
+            # (strict order: gate -> copy) so a peer preparer that already wrote the mark hands us
+            # LOCK_SH immediately instead of making us wait on its whole test suite for LOCK_EX (B-421).
+            attempts = 0
+            while not ready:
+                fcntl.flock(lfh, fcntl.LOCK_UN)
+                _acquire_copy_lock(gfh, fcntl.LOCK_EX, host, rdir, "a peer prepare")
+                try:
+                    # Re-check under LOCK_SH first: if a peer just prepared the same key, keep LOCK_SH
+                    # and drop the gate so both runs execute their tests concurrently.
+                    _acquire_copy_lock(lfh, fcntl.LOCK_SH, host, rdir, "an active prepare")
+                    key, mark = _prepare_key_and_mark(host, project, root, rules, image, lock_digest=lock_digest)
+                    if _read_prepare_mark(host, mark, run) == key:
+                        ready = True
+                        break
+                    if attempts >= 3:
+                        raise PrepareError(
+                            f"prepare mark on {host.name} still did not match after {attempts} attempt(s)",
+                            exit_code=1,
+                        )
+                    # Still needs prepare: drop LOCK_SH, acquire copy LOCK_EX (waiting for active runs),
+                    # re-sync stably and recompute image under LOCK_EX, then run prepare with that exact digest.
+                    fcntl.flock(lfh, fcntl.LOCK_UN)
+                    _acquire_copy_lock(lfh, fcntl.LOCK_EX, host, rdir, "active runs to finish before prepare")
+                    try:
+                        lock_digest = _sync_with_lock_hash(host, project, root, rules, run=run)
+                        image = (ensure_image(host, project, root, rules, run=run, popen=popen)
+                                 if host.executor == "docker" else None)
+                        prepare(host, project, root, rules, run=run, popen=popen,
+                                image=image, lock_digest=lock_digest)
+                    finally:
+                        fcntl.flock(lfh, fcntl.LOCK_UN)
+                    attempts += 1
+                    # Re-take copy LOCK_SH BEFORE dropping the preparer gate so the next queued preparer
+                    # sees our LOCK_SH and checks the fresh mark immediately without blocking behind us.
+                    _acquire_copy_lock(lfh, fcntl.LOCK_SH, host, rdir, "an active prepare")
+                    key, mark = _prepare_key_and_mark(host, project, root, rules, image, lock_digest=lock_digest)
+                    ready = _read_prepare_mark(host, mark, run) == key
+                finally:
+                    fcntl.flock(gfh, fcntl.LOCK_UN)
+
+            tag = run_tag(project)
+            cmd = executor_command(host, rules, rdir, rel, shell_text(argv), name=tag, image=image)
+            return run_grouped(host, tag, cmd, run=run, popen=popen, limit=limit)
+        except RunLimit:
+            return EXIT_TIMEOUT
+        except KeyboardInterrupt:
+            return EXIT_INTERRUPTED
 
 
 # --------------------------------------------------------------------------- ledger
 
 def record(entry: Dict[str, Any], base: Optional[Path] = None) -> None:
     base = base or state_dir()
-    allowed = {"at", "project", "where", "why", "wait_s", "run_s", "exit"}
+    allowed = {"at", "project", "tree", "where", "why", "wait_s", "run_s", "exit"}
     try:
         base.mkdir(parents=True, exist_ok=True)
         with open(base / "ledger.jsonl", "a", encoding="utf-8") as fh:
@@ -1585,6 +1713,7 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
     base = base or state_dir()
     root = repo_root(cwd)
     project = project_name(root or cwd)
+    tree = tree_name(project, root) if root else project
     because = " ".join(because.split())[:120]
     ignored = ""  # the ledger's note when --local was given and is not honoured
     if local_only and root is not None and prefers_remote(get) and _a_host_could_take(project, get, root):
@@ -1645,7 +1774,7 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
                     project, last_prepare_host, last_prepare_err.exit_code,
                 )
                 record(
-                    {"at": clock(), "project": project, "where": last_prepare_host,
+                    {"at": clock(), "project": project, "tree": tree, "where": last_prepare_host,
                      "why": str(last_prepare_err), "wait_s": round(clock() - start, 1),
                      "run_s": 0.0, "exit": last_prepare_err.exit_code},
                     base,
@@ -1662,7 +1791,7 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
             why = f"{d.why}: {because}" if local_only and because else d.why
             if ignored:
                 why = f"{ignored}; {why}"
-            record({"at": began, "project": project, "where": "local", "why": why,
+            record({"at": began, "project": project, "tree": tree, "where": "local", "why": why,
                     "wait_s": round(began - start, 1), "run_s": round(clock() - began, 1), "exit": code}, base)
             return code
         if d.where == "host":
@@ -1690,7 +1819,7 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
             finally:
                 if d.slot is not None:
                     d.slot.release()
-            record({"at": began, "project": project, "where": d.host.name, "wait_s": round(began - start, 1),
+            record({"at": began, "project": project, "tree": tree, "where": d.host.name, "wait_s": round(began - start, 1),
                     "run_s": round(clock() - began, 1), "exit": code, **({"why": ignored} if ignored else {})}, base)
             return code
         if no_wait:
