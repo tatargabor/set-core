@@ -69,7 +69,7 @@ consumer's name, path, or content.
 ## Open
 
 ### B-433 — `set-hook-agy-session` discards `sac hook stop` block decisions for unread bus mail
-- **state:** open
+- **state:** closed (2026-12-26). `agy_ecosystem.run_sac_stop()` invokes `sac hook stop` with `SET_AGENT_TRIAGE=off` (avoiding sequential multi-room letterbox waits that could outlast `agy`'s 10 s Stop hook timeout after `shouldNudge` spends the nudge), passes the closing `PLANNER_RESPONSE` text as `last_assistant_message`, and translates `{"decision": "block", "reason": ...}` into `agy`'s Stop contract `{"decision": "continue", "reason": ...}`. `bin/set-hook-agy-session` keeps the session record `busy` during the check, skips it on `continuationActive`, non-normal `terminationReason`, and one-shot `-p` PIDs, and suppresses `_maybe_launch_agy_relay` when continuing. Measured: `tests/unit/test_agy_harness.py` (42 passed on `itldev1`).
 - **reported:** 2026-12-26 by `set-verdict code-reviewer` during the B-430 Part 2 review.
 - **measured:** by reading `lib/set_orch/fleet/agy_ecosystem.py:625-629` and `bin/set-hook-agy-session:376`: `sac hook stop` (`stop.mjs`) returns `{"decision":"block","reason":...}` and marks its one-time mail nudge as spent, while `run_sac_hook()` reads only `hookSpecificOutput.additionalContext` and the `Stop` branch ignores the return value.
 - **fail direction:** silent: unread bus mail on an `agy` session consumes its one-time stop nudge without announcing it to the model.

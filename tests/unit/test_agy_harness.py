@@ -1661,7 +1661,12 @@ def test_b430_run_sac_hook_exports_session_id_and_owner_pid(tmp_path: Path, monk
         eco, "run_sac_hook",
         lambda hook, **kw: seen_calls.append((hook, kw.get("session_id"), kw.get("owner_pid"))) or None,
     )
+    monkeypatch.setattr(
+        eco, "run_sac_stop",
+        lambda **kw: seen_calls.append(("stop", kw.get("session_id"), kw.get("owner_pid"))) or None,
+    )
     mod = _load_script("set_hook_agy_session_b430_pid", "bin/set-hook-agy-session")
+    monkeypatch.setattr(mod, "_maybe_launch_agy_relay", lambda *a, **kw: None)
     for event in ("SessionStart", "PostToolUse", "Stop"):
         mod.handle({"hookEventName": event, "conversationId": "conv-4242", "cwd": str(proj)}, proc_root=str(proc))
     assert seen_calls == [
@@ -1669,3 +1674,255 @@ def test_b430_run_sac_hook_exports_session_id_and_owner_pid(tmp_path: Path, monk
         ("heartbeat", "conv-4242", 4242),
         ("stop", "conv-4242", 4242),
     ]
+
+
+def test_b433_run_sac_stop_translates_block_to_agy_continue(tmp_path: Path, monkeypatch):
+    """B-433: `run_sac_stop` translates `sac hook stop`'s `decision: block` into `agy`'s
+    `Stop` hook contract (`decision: continue` + `reason`), passes `last_assistant_message`,
+    forces `SET_AGENT_TRIAGE=off` even when inherited, and returns `None` on timeout."""
+    from set_orch.fleet import agy_ecosystem as eco
+
+    proj = tmp_path / "demo-proj"
+    (proj / ".claude").mkdir(parents=True)
+    (proj / ".claude" / "settings.json").write_text(json.dumps({
+        "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "sac hook session-start"}]}]}
+    }))
+    fake_sac = tmp_path / "sac"
+    fake_sac.write_text("#!/bin/sh\nexit 0\n")
+    fake_sac.chmod(0o755)
+    monkeypatch.setattr(eco.shutil, "which", lambda name: str(fake_sac) if name == "sac" else None)
+    monkeypatch.setenv("SET_AGENT_TRIAGE", "on")
+
+    captured: list[dict] = []
+    responses = iter([
+        json.dumps({"decision": "block", "reason": "[set-agent-comm] 1 unread REQUEST in dm-a--b"}),
+        json.dumps({"decision": "block"}),
+        "{}",
+        "TIMEOUT",
+    ])
+
+    def fake_run(cmd, **kw):
+        captured.append({"cmd": cmd, "env": dict(kw["env"]), "input": json.loads(kw["input"])})
+        nxt = next(responses)
+        if nxt == "TIMEOUT":
+            raise eco.subprocess.TimeoutExpired(cmd, kw.get("timeout", 8.5))
+        return eco.subprocess.CompletedProcess(cmd, 0, nxt, "")
+
+    monkeypatch.setattr(eco.subprocess, "run", fake_run)
+
+    res1 = eco.run_sac_stop(
+        session_id="conv-stop-1",
+        cwd=str(proj),
+        owner_pid=7001,
+        last_assistant_message="Finished the step.",
+        claude_dir=tmp_path / "empty-claude",
+    )
+    assert res1 == {
+        "decision": "continue",
+        "reason": "[set-agent-comm] 1 unread REQUEST in dm-a--b",
+    }
+    assert captured[0]["cmd"][-2:] == ["hook", "stop"]
+    assert captured[0]["input"]["last_assistant_message"] == "Finished the step."
+    assert captured[0]["env"]["SET_AGENT_OWNER_PID"] == "7001"
+    assert captured[0]["env"]["SET_AGENT_TRIAGE"] == "off"
+
+    # Block without reason omits empty reason key
+    res2 = eco.run_sac_stop(
+        session_id="conv-stop-1",
+        cwd=str(proj),
+        owner_pid=7001,
+        claude_dir=tmp_path / "empty-claude",
+    )
+    assert res2 == {"decision": "continue"}
+    assert "last_assistant_message" not in captured[1]["input"]
+
+    # Non-block returns None
+    res3 = eco.run_sac_stop(
+        session_id="conv-stop-1",
+        cwd=str(proj),
+        owner_pid=7001,
+        claude_dir=tmp_path / "empty-claude",
+    )
+    assert res3 is None
+
+    # Subprocess timeout returns None (fails open without raising)
+    res4 = eco.run_sac_stop(
+        session_id="conv-stop-1",
+        cwd=str(proj),
+        owner_pid=7001,
+        claude_dir=tmp_path / "empty-claude",
+    )
+    assert res4 is None
+
+
+def test_b433_set_hook_agy_session_stop_forwards_continue_and_guards_loops(tmp_path: Path, monkeypatch):
+    """B-433: `set-hook-agy-session` keeps the record busy while `run_sac_stop` runs,
+    forwards a continue decision without launching the relay, flips to idle when allowed or
+    on error, extracts closing `PLANNER_RESPONSE` across boundaries and tail truncation, and
+    skips `run_sac_stop` on continuation/error/max-invocations/canceled/oneshot stops."""
+    from set_orch.fleet import agy_ecosystem as eco
+
+    proj = tmp_path / "demo-proj"
+    proj.mkdir()
+    xdg = tmp_path / "xdg"
+    proc = tmp_path / "proc"
+    (proc / "8100").mkdir(parents=True)
+    (proc / "8100" / "comm").write_text("agy\n")
+    (proc / "8100" / "cmdline").write_bytes(b"agy\x00--dangerously-skip-permissions\x00")
+    (proc / "8101").mkdir(parents=True)
+    (proc / "8101" / "comm").write_text("agy\n")
+    (proc / "8101" / "cmdline").write_bytes(b"agy\x00-p\x00one-shot\x00")
+
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("\n".join([
+        json.dumps({"type": "PLANNER_RESPONSE", "content": "Old turn NEED INPUT: stale"}),
+        json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Next step"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "content": "Tool call turn", "tool_calls": [{"name": "read_file"}]}),
+        json.dumps({"type": "PLANNER_RESPONSE", "content": "All checked.\nALL DONE: ready."}),
+    ]) + "\n")
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    monkeypatch.setenv("SET_AGY_HOOK_PID", "8100")
+    monkeypatch.delenv("SET_AUTO_ANSWER_WORKER", raising=False)
+    monkeypatch.delenv("SET_WAIT_DETECT_CLASSIFIER", raising=False)
+
+    mod = _load_script("set_hook_agy_session_b433", "bin/set-hook-agy-session")
+    relay_calls: list[dict] = []
+    monkeypatch.setattr(mod, "_maybe_launch_agy_relay", lambda payload, **kw: relay_calls.append(dict(payload)))
+
+    stop_calls: list[dict] = []
+    statuses_during_check: list[str] = []
+    rec_path = xdg / "set-core" / "agy-sessions" / "8100.json"
+    next_decision: list[object] = [
+        {"decision": "continue", "reason": "[set-agent-comm] unread REQUEST"},
+        None,
+        RuntimeError("boom"),
+        None,
+    ]
+
+    def fake_run_sac_stop(**kw):
+        stop_calls.append(dict(kw))
+        statuses_during_check.append(json.loads(rec_path.read_text())["status"])
+        action = next_decision.pop(0)
+        if isinstance(action, Exception):
+            raise action
+        return action
+
+    monkeypatch.setattr(eco, "run_sac_stop", fake_run_sac_stop)
+
+    # 1. Blocking stop: record stays busy DURING and AFTER check, returns continue+reason, no relay
+    out = mod.handle(
+        {
+            "hookEventName": "Stop",
+            "conversationId": "conv-8100",
+            "cwd": str(proj),
+            "transcriptPath": str(transcript),
+            "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False,
+        },
+        proc_root=str(proc),
+    )
+    assert out == {"decision": "continue", "reason": "[set-agent-comm] unread REQUEST"}
+    assert relay_calls == []
+    assert len(stop_calls) == 1
+    assert statuses_during_check[-1] == "busy"
+    assert stop_calls[0]["last_assistant_message"] == "All checked.\nALL DONE: ready."
+    assert json.loads(rec_path.read_text())["status"] == "busy"
+
+    # 2. Non-blocking stop: busy during check, flips to idle after, launches relay
+    out2 = mod.handle(
+        {
+            "hookEventName": "Stop",
+            "conversationId": "conv-8100",
+            "cwd": str(proj),
+            "transcriptPath": str(transcript),
+            "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False,
+        },
+        proc_root=str(proc),
+    )
+    assert out2 == {}
+    assert statuses_during_check[-1] == "busy"
+    assert len(relay_calls) == 1
+    assert json.loads(rec_path.read_text())["status"] == "idle"
+
+    # 3. Exception from run_sac_stop: returns {}, flips to idle, still launches relay
+    out3 = mod.handle(
+        {
+            "hookEventName": "Stop",
+            "conversationId": "conv-8100",
+            "cwd": str(proj),
+            "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False,
+        },
+        proc_root=str(proc),
+    )
+    assert out3 == {}
+    assert len(relay_calls) == 2
+    assert json.loads(rec_path.read_text())["status"] == "idle"
+
+    # 4. Empty terminationReason runs run_sac_stop
+    out4 = mod.handle(
+        {
+            "hookEventName": "Stop",
+            "conversationId": "conv-8100",
+            "cwd": str(proj),
+            "terminationReason": "",
+            "continuationActive": False,
+        },
+        proc_root=str(proc),
+    )
+    assert out4 == {}
+    assert len(stop_calls) == 4
+
+    # 5. Guards: continuationActive, USER_CANCELED, ERROR, MAX_INVOCATIONS, and oneshot -p skip
+    before = len(stop_calls)
+    for extra in (
+        {"terminationReason": "NO_TOOL_CALL", "continuationActive": True},
+        {"terminationReason": "USER_CANCELED", "continuationActive": False},
+        {"terminationReason": "ERROR", "continuationActive": False},
+        {"terminationReason": "MAX_INVOCATIONS", "continuationActive": False},
+    ):
+        assert mod.handle(
+            {"hookEventName": "Stop", "conversationId": "conv-8100", "cwd": str(proj), **extra},
+            proc_root=str(proc),
+        ) == {}
+    monkeypatch.setenv("SET_AGY_HOOK_PID", "8101")
+    assert mod.handle(
+        {
+            "hookEventName": "Stop",
+            "conversationId": "conv-8101",
+            "cwd": str(proj),
+            "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False,
+        },
+        proc_root=str(proc),
+    ) == {}
+    assert len(stop_calls) == before
+
+    # 6. Transcript boundary checks: SYSTEM_MESSAGE (separating old turn vs trailing), GENERIC,
+    #    and 256 KB tail truncation with a partial leading line.
+    sys_tr = tmp_path / "sys_transcript.jsonl"
+    sys_tr.write_text("\n".join([
+        json.dumps({"type": "PLANNER_RESPONSE", "content": "Old ALL DONE: must not leak"}),
+        json.dumps({"type": "SYSTEM_MESSAGE", "content": "Background task finished"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "content": "New turn reply"}),
+        json.dumps({"type": "SYSTEM_MESSAGE", "content": "Trailing metadata"}),
+    ]) + "\n")
+    assert mod._last_agy_assistant_message(str(sys_tr)) == "New turn reply"
+
+    gen_tr = tmp_path / "gen_transcript.jsonl"
+    gen_tr.write_text("\n".join([
+        json.dumps({"type": "PLANNER_RESPONSE", "content": "Before tool"}),
+        json.dumps({"type": "GENERIC", "content": "tool result"}),
+        json.dumps({"type": "PLANNER_RESPONSE", "content": "After tool"}),
+    ]) + "\n")
+    assert mod._last_agy_assistant_message(str(gen_tr)) == "After tool"
+
+    big_tr = tmp_path / "big_transcript.jsonl"
+    pad = json.dumps({"type": "PLANNER_RESPONSE", "content": "x" * 2000}) + "\n"
+    big_tr.write_text(pad * 160 + json.dumps({"type": "PLANNER_RESPONSE", "content": "Final tail reply"}) + "\n")
+    assert big_tr.stat().st_size > 256 * 1024
+    last_big = mod._last_agy_assistant_message(str(big_tr))
+    assert last_big is not None and last_big.endswith("Final tail reply")
+    assert len(last_big) < 256 * 1024

@@ -566,17 +566,19 @@ def sac_bus_env(root: Optional[Path], *, claude_dir: Optional[Path] = None) -> O
     return found if wired else None
 
 
-def run_sac_hook(
+def _invoke_sac_hook(
     hook_name: str,
     *,
     session_id: Optional[str],
     cwd: Optional[str],
     owner_pid: Optional[int] = None,
+    extra_payload: Optional[Dict[str, Any]] = None,
+    extra_env: Optional[Dict[str, str]] = None,
     root: Optional[Path] = None,
     claude_dir: Optional[Path] = None,
     timeout: float = 8.0,
-) -> Optional[str]:
-    """Invoke `sac hook <hook_name>` if the project uses `sac`; return additionalContext if any.
+) -> Optional[Dict[str, Any]]:
+    """Invoke `sac hook <hook_name>` if the project uses `sac`; return parsed JSON dict if any.
 
     Sets `CLAUDE_CODE_SESSION_ID` (required by `sac hook heartbeat`, which reads the session
     from env rather than stdin) and `SET_AGENT_OWNER_PID` when `owner_pid` is known (required
@@ -598,11 +600,16 @@ def run_sac_hook(
         if k not in ("SET_AGENT_NAME", "SET_AGENT_ROOM", "CLAUDE_CODE_MESSAGING_SOCKET")
     }
     env.update(bus_env)
+    if extra_env:
+        env.update(extra_env)
     env["CLAUDE_CODE_SESSION_ID"] = session_id
     env["SET_AGENT_OWNER_PID"] = str(owner_pid) if (owner_pid is not None and owner_pid > 0) else "0"
     if proj_root is not None:
         env["CLAUDE_PROJECT_DIR"] = str(proj_root)
-    payload = json.dumps({"session_id": session_id, "cwd": cwd})
+    body: Dict[str, Any] = {"session_id": session_id, "cwd": cwd}
+    if extra_payload:
+        body.update(extra_payload)
+    payload = json.dumps(body)
     try:
         proc = subprocess.run(
             [sac_bin, "hook", hook_name],
@@ -624,12 +631,79 @@ def run_sac_hook(
     try:
         data = json.loads(proc.stdout)
     except ValueError:
+        logger.warning("agy ecosystem: `sac hook %s` emitted invalid JSON", hook_name)
         return None
+    return data if isinstance(data, dict) else None
+
+
+def run_sac_hook(
+    hook_name: str,
+    *,
+    session_id: Optional[str],
+    cwd: Optional[str],
+    owner_pid: Optional[int] = None,
+    root: Optional[Path] = None,
+    claude_dir: Optional[Path] = None,
+    timeout: float = 8.0,
+) -> Optional[str]:
+    """Invoke `sac hook <hook_name>` if the project uses `sac`; return additionalContext if any."""
+    data = _invoke_sac_hook(
+        hook_name,
+        session_id=session_id,
+        cwd=cwd,
+        owner_pid=owner_pid,
+        root=root,
+        claude_dir=claude_dir,
+        timeout=timeout,
+    )
     if isinstance(data, dict):
         specific = data.get("hookSpecificOutput")
         if isinstance(specific, dict) and isinstance(specific.get("additionalContext"), str):
             return specific["additionalContext"].strip() or None
     return None
+
+
+def run_sac_stop(
+    *,
+    session_id: Optional[str],
+    cwd: Optional[str],
+    owner_pid: Optional[int] = None,
+    last_assistant_message: Optional[str] = None,
+    root: Optional[Path] = None,
+    claude_dir: Optional[Path] = None,
+    timeout: float = 8.5,
+) -> Optional[Dict[str, str]]:
+    """Invoke `sac hook stop` and translate a block decision to `agy`'s `Stop` contract (B-433).
+
+    `sac hook stop` emits `{"decision": "block", "reason": "..."}` (Claude Code shape).
+    `agy`'s strict protojson `Stop` hook honours `{"decision": "continue", "reason": "..."}`
+    to keep the agent in the loop and inject `reason` as a system message.
+    """
+    extra_payload: Dict[str, Any] = {}
+    if isinstance(last_assistant_message, str) and last_assistant_message:
+        extra_payload["last_assistant_message"] = last_assistant_message
+    # Disable letterbox model weighing on this synchronous Stop path: stop.mjs weighs rooms
+    # sequentially AFTER marking each room's nudge spent, so two slow rooms can exceed our
+    # subprocess timeout and agy's 10 s hook timeout, silently losing the spent nudges (B-433).
+    extra_env = {"SET_AGENT_TRIAGE": "off"}
+    data = _invoke_sac_hook(
+        "stop",
+        session_id=session_id,
+        cwd=cwd,
+        owner_pid=owner_pid,
+        extra_payload=extra_payload or None,
+        extra_env=extra_env,
+        root=root,
+        claude_dir=claude_dir,
+        timeout=timeout,
+    )
+    if not isinstance(data, dict) or data.get("decision") != "block":
+        return None
+    result: Dict[str, str] = {"decision": "continue"}
+    reason = data.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        result["reason"] = reason.strip()
+    return result
 
 
 def should_send_heartbeat(record_dir: Path, pid: int, now: Optional[float] = None) -> bool:

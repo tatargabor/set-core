@@ -7,8 +7,9 @@ Wired in `~/.gemini/config/hooks.json` for `SessionStart`, `PreInvocation`,
 execution, while `"allow"` would bypass permission prompts; measured live
 2026-12-09).
 
-Does two things, and must NEVER fail or block an `agy` turn (always exits 0 and
-prints strict protojson on stdout):
+Does two things, and must NEVER crash an `agy` turn (always exits 0 and prints
+strict protojson on stdout; on `Stop`, it may return `{"decision": "continue",
+"reason": ...}` when `sac hook stop` reports unread bus mail — B-433):
 
 1. Writes an atomic per-PID session record under
    `~/.local/share/set-core/agy-sessions/<pid>.json` (honouring `XDG_DATA_HOME`)
@@ -216,6 +217,60 @@ def _compact_transcript(path: Optional[str]) -> Optional[str]:
     return path
 
 
+def _last_agy_assistant_message(
+    transcript_path: Optional[str],
+    *,
+    max_bytes: int = 256 * 1024,
+) -> Optional[str]:
+    """Extract this turn's closing `PLANNER_RESPONSE` text for `sac hook stop` (B-433)."""
+    resolved = _compact_transcript(transcript_path)
+    if not resolved:
+        return None
+    try:
+        size = os.path.getsize(resolved)
+        if size <= 0:
+            return None
+        with open(resolved, "rb") as fh:
+            offset = max(0, size - max_bytes)
+            if offset:
+                fh.seek(offset)
+            raw = fh.read(max_bytes)
+    except OSError:
+        return None
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    if offset > 0 and lines:
+        lines = lines[1:]
+    texts: list[str] = []
+    seen_response = False
+    for line in reversed(lines):
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        etype = entry.get("type")
+        if etype == "USER_INPUT" or etype == "GENERIC":
+            break
+        if etype == "SYSTEM_MESSAGE":
+            if seen_response:
+                break
+            continue
+        if etype == "PLANNER_RESPONSE":
+            seen_response = True
+            if entry.get("tool_calls"):
+                break
+            content = entry.get("content")
+            if isinstance(content, str) and content.strip():
+                texts.append(content)
+    if not texts:
+        return None
+    return "\n".join(reversed(texts))
+
+
 def _maybe_supersede_continuation(session_id: Optional[str]) -> None:
     if not session_id:
         return
@@ -269,6 +324,21 @@ def _maybe_launch_agy_relay(
         pass
 
 
+def _should_check_sac_stop(
+    payload: Dict[str, Any],
+    *,
+    cwd: Optional[str],
+    pid: Optional[int],
+    proc_root: str,
+) -> bool:
+    return (
+        bool(cwd)
+        and str(payload.get("terminationReason") or "") in ("", "NO_TOOL_CALL")
+        and not bool(payload.get("continuationActive"))
+        and not (pid is not None and _is_oneshot_pid(pid, proc_root))
+    )
+
+
 def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, Any]:
     if os.environ.get("SET_AUTO_ANSWER_WORKER") or os.environ.get("SET_WAIT_DETECT_CLASSIFIER"):
         return {"decision": "allow"} if str(payload.get("hookEventName") or "") == "PreToolUse" else {}
@@ -280,6 +350,8 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
     existing_record = _read_existing_record(record_dir, pid) if pid is not None else None
     session_id = str(payload.get("conversationId") or "")
     clear_predecessor: Optional[str] = None
+    record: Optional[Dict[str, Any]] = None
+    should_check_sac_stop = False
 
     if pid is not None:
         status, waiting_for = _derive_status(payload)
@@ -288,6 +360,14 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
                 cwd = os.readlink(f"{proc_root}/{pid}/cwd")
             except OSError:
                 cwd = None
+        if event == "Stop":
+            should_check_sac_stop = _should_check_sac_stop(
+                payload, cwd=cwd, pid=pid, proc_root=proc_root,
+            )
+            if should_check_sac_stop:
+                # Keep the record busy until sac stop finishes so no idle-session injector
+                # races into this turn while we check unread bus mail (B-433).
+                status = "busy"
         if event == "SessionStart" and session_id:
             try:
                 from set_orch.fleet import agy_ecosystem as eco
@@ -306,7 +386,7 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
             if not cwd or not existing_record.get("cwd") or Path(existing_record["cwd"]) == Path(cwd):
                 started_at = int(existing_record["startedAt"])
 
-        record: Dict[str, Any] = {
+        record = {
             "pid": pid,
             "sessionId": session_id or None,
             "transcriptPath": payload.get("transcriptPath") or None,
@@ -370,16 +450,32 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
             except Exception:
                 pass
     elif event == "Stop":
-        if cwd:
+        stop_decision: Optional[Dict[str, str]] = None
+        should_check_sac = (
+            should_check_sac_stop
+            if pid is not None
+            else _should_check_sac_stop(payload, cwd=cwd, pid=None, proc_root=proc_root)
+        )
+        if should_check_sac:
             try:
                 from set_orch.fleet import agy_ecosystem as eco
-                eco.run_sac_hook(
-                    "stop",
+                stop_decision = eco.run_sac_stop(
                     session_id=payload.get("conversationId"),
                     cwd=cwd,
                     owner_pid=pid,
+                    last_assistant_message=_last_agy_assistant_message(payload.get("transcriptPath")),
                 )
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 — bus stop check must not crash the hook
+                print(f"set-hook-agy-session: sac stop failed ({type(exc).__name__})", file=sys.stderr)
+        if stop_decision:
+            return stop_decision
+        if pid is not None and should_check_sac_stop and record is not None:
+            record["status"] = "idle"
+            record["statusUpdatedAt"] = int(time.time() * 1000)
+            record["updatedAt"] = record["statusUpdatedAt"]
+            try:
+                _write_record(record_dir, pid, record)
+            except OSError:
                 pass
         _maybe_launch_agy_relay(payload, pid=pid, cwd=cwd, proc_root=proc_root)
 
