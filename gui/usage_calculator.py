@@ -152,26 +152,35 @@ class UsageCalculator:
                     for jsonl_file in session_dir.rglob("*.jsonl"):
                         yield jsonl_file
 
-    def parse_usage_line(self, line: str) -> Tuple[Optional[UsageData], Optional[datetime], Optional[str]]:
-        """
-        Parse a single JSONL line for usage data.
+    @staticmethod
+    def _extract_request_key(data: dict) -> Optional[str]:
+        rid = data.get("requestId")
+        if rid:
+            return str(rid)
+        mid = (data.get("message") or {}).get("id")
+        return f"msg:{mid}" if mid else None
 
-        Returns:
-            Tuple of (UsageData, timestamp, model) or (None, None, None) if parsing fails
-        """
+    def _parse_line_with_key(self, line: str) -> Tuple[Optional[UsageData], Optional[datetime], Optional[str], Optional[str]]:
+        """Parse a single JSONL line once for usage, timestamp, model, and request key."""
+        if '"usage"' not in line:
+            return None, None, None, None
         try:
             data = json.loads(line)
+            if not isinstance(data, dict):
+                return None, None, None, None
 
             # Extract usage from message.usage
-            message = data.get("message", {})
-            usage = message.get("usage", {})
-            if not usage:
-                return None, None, None
+            message = data.get("message")
+            if not isinstance(message, dict):
+                return None, None, None, None
+            usage = message.get("usage")
+            if not isinstance(usage, dict) or not usage:
+                return None, None, None, None
 
             # Extract timestamp
             ts_str = data.get("timestamp")
             if not ts_str:
-                return None, None, None
+                return None, None, None, None
 
             # Parse ISO format timestamp
             timestamp = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
@@ -197,10 +206,20 @@ class UsageCalculator:
                 cache_read_tokens=cache_read,
                 cache_creation_tokens=cache_create,
                 per_model=per_model,
-            ), timestamp, model
+            ), timestamp, model, self._extract_request_key(data)
 
-        except (json.JSONDecodeError, ValueError, KeyError):
-            return None, None, None
+        except (json.JSONDecodeError, ValueError, KeyError, AttributeError, TypeError):
+            return None, None, None, None
+
+    def parse_usage_line(self, line: str) -> Tuple[Optional[UsageData], Optional[datetime], Optional[str]]:
+        """
+        Parse a single JSONL line for usage data.
+
+        Returns:
+            Tuple of (UsageData, timestamp, model) or (None, None, None) if parsing fails
+        """
+        usage, timestamp, model, _req_key = self._parse_line_with_key(line)
+        return usage, timestamp, model
 
     def calculate_usage(
         self,
@@ -220,6 +239,19 @@ class UsageCalculator:
         if since is None and window_hours is not None:
             since = datetime.now(timezone.utc) - timedelta(hours=window_hours)
 
+        # B-395: skip JSONL files whose mtime precedes the requested window (append-only
+        # transcripts cannot carry newer timestamps than their last write). Use a conservative
+        # margin for clock/timezone skew so naive callers (local or UTC) never lose entries.
+        since_mtime_floor: Optional[float] = None
+        if since is not None:
+            if since.tzinfo is not None:
+                since_mtime_floor = since.timestamp() - 60.0
+            else:
+                since_mtime_floor = min(
+                    since.timestamp(),
+                    since.replace(tzinfo=timezone.utc).timestamp(),
+                ) - 3600.0
+
         # One API request is written as one transcript line PER CONTENT BLOCK (thinking, text,
         # each tool_use), and every one of those lines carries the request's full `usage`.
         # Summing lines counted a request two to three times (B-255: 19.6 B cache read for a
@@ -229,14 +261,20 @@ class UsageCalculator:
         lines_with_usage = 0
 
         for jsonl_file in self.iter_jsonl_files():
+            if since_mtime_floor is not None:
+                try:
+                    if jsonl_file.stat().st_mtime < since_mtime_floor:
+                        continue
+                except OSError as exc:
+                    logger.warning("usage: cannot stat %s: %s", jsonl_file, exc)
+                    continue
             try:
-                with open(jsonl_file, encoding="utf-8") as f:
+                with open(jsonl_file, encoding="utf-8", errors="replace") as f:
                     for n, line in enumerate(f):
-                        line = line.strip()
-                        if not line:
+                        if '"usage"' not in line:
                             continue
 
-                        usage, timestamp, _model = self.parse_usage_line(line)
+                        usage, timestamp, _model, req_key = self._parse_line_with_key(line)
                         if usage is None or timestamp is None:
                             continue
 
@@ -252,15 +290,27 @@ class UsageCalculator:
                                 continue
 
                         lines_with_usage += 1
-                        per_request[self.request_key(line) or f"{jsonl_file}:{n}"] = usage
+                        per_request[req_key or f"{jsonl_file}:{n}"] = usage
 
             except (IOError, OSError) as exc:
                 logger.warning("usage: cannot read %s: %s", jsonl_file, exc)
                 continue
 
         total = UsageData()
+        per_model: Dict[str, Dict[str, int]] = {}
         for usage in per_request.values():
-            total = total + usage
+            total.input_tokens += usage.input_tokens
+            total.output_tokens += usage.output_tokens
+            total.cache_read_tokens += usage.cache_read_tokens
+            total.cache_creation_tokens += usage.cache_creation_tokens
+            for model, counts in usage.per_model.items():
+                bucket = per_model.get(model)
+                if bucket is None:
+                    per_model[model] = dict(counts)
+                else:
+                    for k, v in counts.items():
+                        bucket[k] = bucket.get(k, 0) + v
+        total.per_model = per_model
         logger.debug("usage: %d lines with usage, %d unique requests", lines_with_usage, len(per_request))
         return total
 
@@ -274,11 +324,9 @@ class UsageCalculator:
             data = json.loads(line)
         except (json.JSONDecodeError, ValueError):
             return None
-        rid = data.get("requestId")
-        if rid:
-            return str(rid)
-        mid = (data.get("message") or {}).get("id")
-        return f"msg:{mid}" if mid else None
+        if not isinstance(data, dict):
+            return None
+        return UsageCalculator._extract_request_key(data)
 
     def calculate_5h_usage(self) -> UsageData:
         """Calculate usage in the last 5 hours"""

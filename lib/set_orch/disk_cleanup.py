@@ -24,8 +24,10 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -38,6 +40,9 @@ logger = logging.getLogger(__name__)
 SCHEMA = "set-disk/1"
 MANIFEST = "set/disk-cleanup.yaml"
 TIERS = ("auto", "ask", "look")
+LIST_TIMEOUT_S = 15
+APPLY_LIST_TIMEOUT_S = 120
+CITED_WORKERS = 8
 GROUP_KEYS = {"id", "title", "tier", "paths", "list", "older_than_days", "keep_newest", "exclude", "cited", "rebuild"}
 # caches shared by every project: a repository's own manifest may not claim them
 SHARED_CACHE = re.compile(r"^(uv|pnpm|pip|ms-playwright|google-chrome.*|disk-cleanup.*|claude.*|whisper|huggingface|torch|mozilla)$")
@@ -295,16 +300,89 @@ def pinned(path: str, literal: Iterable, patterns: Iterable) -> bool:
 
 def fresh(path: str, days: float) -> bool:
     """Written within `days` — the entry itself or any file inside; True when that cannot be told."""
+    cutoff = time.time() - days * 86400
     try:
-        if time.time() - os.lstat(path).st_mtime < days * 86400:
-            return True
+        root_st = os.lstat(path)
     except OSError:
         return True
-    if not os.path.isdir(path):
+    if root_st.st_mtime >= cutoff:
+        return True
+    if not stat.S_ISDIR(root_st.st_mode):
         return False
-    rc, out = run(["find", path, "-xdev", "-mmin", f"-{int(days * 1440)}", "!", "-type", "d", "-print", "-quit"],
-                  timeout=300)
-    return rc != 0 or bool(out.strip())
+    root_dev = root_st.st_dev
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    est = entry.stat(follow_symlinks=False)
+                    if est.st_mtime >= cutoff:
+                        return True
+                    if stat.S_ISDIR(est.st_mode) and est.st_dev == root_dev:
+                        stack.append(entry.path)
+        except OSError:
+            return True
+    return False
+
+
+def _holds_git_checkout(path: str) -> bool:
+    """True if `path` contains any `.git` entry (pruning `node_modules`, staying on one device) or is unreadable."""
+    try:
+        root_dev = os.lstat(path).st_dev
+    except OSError:
+        return True
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if entry.name == ".git":
+                        return True
+                    est = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(est.st_mode):
+                        if entry.name == "node_modules" or est.st_dev != root_dev:
+                            continue
+                        stack.append(entry.path)
+        except OSError:
+            return True
+    return False
+
+
+def _tracked_in_repo(repo: str, tracked_cache: dict) -> Optional[tuple]:
+    """(tracked_files, tracked_dir_prefixes) for `repo`, or None if git ls-files failed.
+
+    Reads raw bytes and decodes via `os.fsdecode` so non-UTF-8 paths and embedded `\\r` match
+    `os.path.relpath` / `glob` surrogate-escaped strings instead of failing open with U+FFFD.
+    """
+    if repo in tracked_cache:
+        return tracked_cache[repo]
+    try:
+        r = subprocess.run(["git", "-C", repo, "ls-files", "-z"], capture_output=True, timeout=60,
+                           env={**os.environ, "LC_ALL": "C"})
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("git ls-files failed for %s: %s", repo, type(exc).__name__)
+        tracked_cache[repo] = None
+        return None
+    if r.returncode != 0:
+        logger.warning("git ls-files exited %s for %s", r.returncode, repo)
+        tracked_cache[repo] = None
+        return None
+    files: set = set()
+    dirs: set = set()
+    for raw in r.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = os.fsdecode(raw)
+        files.add(rel)
+        d = os.path.dirname(rel)
+        while d and d not in dirs:
+            dirs.add(d)
+            d = os.path.dirname(d)
+    res = (files, dirs)
+    tracked_cache[repo] = res
+    return res
 
 
 def mount_points() -> Optional[list]:
@@ -325,7 +403,8 @@ def nested_checkout(path: str, repo: str) -> bool:
     return False
 
 
-def structural_problem(path: str, repo: str, repos: dict, mounts: Optional[list]) -> Optional[str]:
+def structural_problem(path: str, repo: str, repos: dict, mounts: Optional[list],
+                       tracked_cache: Optional[dict] = None) -> Optional[str]:
     """Why a candidate may never be deleted, whatever its age."""
     if os.path.islink(path) or os.path.realpath(path) != path or os.path.ismount(path):
         return "not a plain path"
@@ -341,43 +420,87 @@ def structural_problem(path: str, repo: str, repos: dict, mounts: Optional[list]
         if other != repo and (inside(other, path) or (inside(path, other) and not inside(repo, other))):
             return "belongs to another project"
     if os.path.isdir(path):
-        rc, out = run(["find", path, "-xdev", "-name", "node_modules", "-prune", "-o", "-name", ".git",
-                       "-print", "-quit"], timeout=300)
-        if rc != 0 or out.strip():
+        if _holds_git_checkout(path):
             return "holds a git checkout"
     if inside(path, repo):
-        rc, out = run(["git", "-C", repo, "ls-files", "--", os.path.relpath(path, repo)])
-        if rc != 0 or out.strip():
-            return "holds tracked files"
+        rel = os.path.relpath(path, repo)
+        if tracked_cache is not None:
+            tracked = _tracked_in_repo(repo, tracked_cache)
+            if tracked is None or rel in tracked[0] or rel in tracked[1]:
+                return "holds tracked files"
+        else:
+            rc, out = run(["git", "-C", repo, "ls-files", "--", rel])
+            if rc != 0 or out.strip():
+                return "holds tracked files"
     return None
+
+
+def _cited_in_repo(repo: str, names: set, patterns: str, candidates: set) -> Optional[set]:
+    found: set = set()
+    if os.path.exists(f"{repo}/.git"):
+        spec = ["."] + [f":(exclude,literal){os.path.relpath(d, repo)}" for d in sorted(candidates) if inside(d, repo) and d != repo]
+        rc, out = run(["git", "-C", repo, "grep", "-I", "--untracked", "-ohF", "-f", "-", "--", *spec],
+                      timeout=180, inp=patterns)
+        if rc not in (0, 1):
+            return None
+        found |= set(out.split("\n")) & names
+    notes = f"{repo}/.set/handoff"
+    if os.path.isdir(notes):
+        rc, out = run(["grep", "-rIohF", "-f", "-", notes], timeout=60, inp=patterns)
+        if rc not in (0, 1):
+            return None
+        found |= set(out.split("\n")) & names
+    return found
 
 
 def cited(names: set, repos: dict, candidates: set) -> Optional[set]:
     """The names some file of some registered repository mentions; None when a search failed."""
     if not names:
         return set()
-    found: set = set()
+    unique_repos = sorted(set(repos.values()))
+    if not unique_repos:
+        return set()
     patterns = "\n".join(sorted(names)) + "\n"
-    for repo in sorted(set(repos.values())):
-        if os.path.exists(f"{repo}/.git"):
-            spec = ["."] + [f":(exclude,literal){os.path.relpath(d, repo)}" for d in sorted(candidates) if inside(d, repo) and d != repo]
-            rc, out = run(["git", "-C", repo, "grep", "-I", "--untracked", "-ohF", "-f", "-", "--", *spec],
-                          timeout=180, inp=patterns)
-            if rc not in (0, 1):
-                return None
-            found |= set(out.split("\n")) & names
-        notes = f"{repo}/.set/handoff"
-        if os.path.isdir(notes):
-            rc, out = run(["grep", "-rIohF", "-f", "-", notes], timeout=60, inp=patterns)
-            if rc not in (0, 1):
-                return None
-            found |= set(out.split("\n")) & names
+    found: set = set()
+    workers = min(CITED_WORKERS, len(unique_repos))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda r: _cited_in_repo(r, names, patterns, candidates), unique_repos))
+    for part in results:
+        if part is None:
+            return None
+        found |= part
     return found
 
 
 # ---------------------------------------------------------------- selection
 
-def matches(group: dict, repo: str, excluding: bool = True) -> tuple:
+def _run_list_command(cmd: list, repo: str, list_cache: Optional[dict],
+                      timeout: int = LIST_TIMEOUT_S) -> tuple:
+    key = (repo, tuple(cmd))
+    if list_cache is not None and key in list_cache:
+        return list_cache[key]
+    rc, out = run(cmd, cwd=repo, timeout=timeout)
+    if rc == 124:
+        res = ([], f"`list` command timed out after {timeout}s (not measured)")
+    elif rc != 0:
+        res = ([], f"`list` command failed (exit {rc})")
+    else:
+        found: list = []
+        err: Optional[str] = None
+        for line in filter(None, (x.strip() for x in out.splitlines())):
+            if not os.path.isabs(line) or path_problem(glob.escape(line), repo, False):
+                err = "`list` printed a path that is not allowed"
+                break
+            if os.path.lexists(line):
+                found.append(line)
+        res = ([], err) if err else (found, None)
+    if list_cache is not None:
+        list_cache[key] = res
+    return res
+
+
+def matches(group: dict, repo: str, excluding: bool = True, list_cache: Optional[dict] = None,
+            list_timeout: int = LIST_TIMEOUT_S) -> tuple:
     """(candidate paths, error). `list` output is one absolute path per line."""
     found: set = set()
     for pattern in group.get("paths") or []:
@@ -387,21 +510,19 @@ def matches(group: dict, repo: str, excluding: bool = True) -> tuple:
         elif os.path.lexists(unescape(full)):
             found.add(unescape(full))
     if group.get("list"):
-        rc, out = run(group["list"], cwd=repo, timeout=120)
-        if rc != 0:
-            return [], f"`list` command failed (exit {rc})"
-        for line in filter(None, (x.strip() for x in out.splitlines())):
-            if not os.path.isabs(line) or path_problem(glob.escape(line), repo, False):
-                return [], "`list` printed a path that is not allowed"
-            if os.path.lexists(line):
-                found.add(line)
+        listed, err = _run_list_command(group["list"], repo, list_cache, timeout=list_timeout)
+        if err:
+            return [], err
+        found |= set(listed)
     excl = (group.get("exclude") or []) if excluding else []
     return sorted(p for p in found if not any(fnmatch.fnmatchcase(os.path.basename(p), e) for e in excl)), None
 
 
-def select(group: dict, repo: str, repos: dict, live: Live, keep: list) -> tuple:
+def select(group: dict, repo: str, repos: dict, live: Live, keep: list,
+           list_cache: Optional[dict] = None, tracked_cache: Optional[dict] = None,
+           list_timeout: int = LIST_TIMEOUT_S) -> tuple:
     """(eligible paths, {reason kept: count}, error)."""
-    found, error = matches(group, repo)
+    found, error = matches(group, repo, list_cache=list_cache, list_timeout=list_timeout)
     if error:
         return [], {}, error
     kept: dict = {}
@@ -423,6 +544,7 @@ def select(group: dict, repo: str, repos: dict, live: Live, keep: list) -> tuple
     if group["tier"] == "look":
         return found, kept, None
     literal, mounts, out = pins(), mount_points(), []
+    local_tracked: dict = {} if tracked_cache is None else tracked_cache
     for p in found:
         if pinned(p, literal, keep):
             stays("pinned")
@@ -430,7 +552,7 @@ def select(group: dict, repo: str, repos: dict, live: Live, keep: list) -> tuple
             stays("in use")
         elif fresh(p, group["older_than_days"]):
             stays("recent")
-        elif why := structural_problem(p, repo, repos, mounts):
+        elif why := structural_problem(p, repo, repos, mounts, tracked_cache=local_tracked):
             stays(why)
         else:
             out.append(p)
@@ -468,19 +590,39 @@ def registry_error() -> Optional[str]:
     return "the project registry cannot be read, so the repositories' pins are unknown"
 
 
-def contracts(repos: dict) -> dict:
+def contracts(repos: dict, list_cache: Optional[dict] = None,
+              list_timeout: int = LIST_TIMEOUT_S) -> dict:
     """Every registered project's pins and claims: they bind all projects and the machine's own rules.
     `error`: something could not be read, so nothing may be deleted."""
     res = {"keep": [], "declared": [], "error": registry_error()}
-    for name, repo in sorted(repos.items()):
-        spec = load(name, repo)
+    cache = {} if list_cache is None else list_cache
+    loaded = [(name, repo, load(name, repo)) for name, repo in sorted(repos.items())]
+    # Run distinct `list:` commands concurrently so slow/timed-out commands do not stack serially.
+    list_jobs = []
+    seen_keys = set()
+    for _name, repo, spec in loaded:
+        for g in spec["groups"]:
+            cmd = g.get("list")
+            if cmd:
+                key = (repo, tuple(cmd))
+                if key not in cache and key not in seen_keys:
+                    seen_keys.add(key)
+                    list_jobs.append((cmd, repo))
+    if len(list_jobs) > 1:
+        with ThreadPoolExecutor(max_workers=min(CITED_WORKERS, len(list_jobs))) as pool:
+            futs = [((repo, tuple(cmd)), pool.submit(_run_list_command, cmd, repo, None, list_timeout))
+                    for cmd, repo in list_jobs]
+            for key, fut in futs:
+                cache[key] = fut.result()
+    for name, repo, spec in loaded:
         res["keep"] += spec["keep"]
         res["declared"] += spec["claimed"]
         if spec["unreadable"]:
             res["error"] = f"{name}: a manifest cannot be read, so its pins are unknown"
         for g in spec["groups"]:
             if g.get("list"):
-                found, error = matches(g, repo, excluding=False)  # excluded from deletion is still claimed
+                found, error = matches(g, repo, excluding=False, list_cache=cache,
+                                       list_timeout=list_timeout)  # excluded from deletion is still claimed
                 if error:
                     res["error"] = f"{name}: {g['id']}: {error}"
                 res["declared"] += [glob.escape(p) for p in found]
@@ -490,7 +632,9 @@ def contracts(repos: dict) -> dict:
 
 def scan(project: Optional[str] = None) -> dict:
     repos = registry()
-    shared = contracts(repos)
+    list_cache: dict = {}
+    tracked_cache: dict = {}
+    shared = contracts(repos, list_cache=list_cache)
     live = Live()
     groups, problems, seen = [], [], set()
     for name, repo in sorted(repos.items()):
@@ -500,7 +644,8 @@ def scan(project: Optional[str] = None) -> dict:
         spec = load(name, repo)
         problems += [f"{name}: {m}" for m in spec["problems"]]
         for g in spec["groups"]:
-            paths, kept, error = select(g, repo, repos, live, shared["keep"])
+            paths, kept, error = select(g, repo, repos, live, shared["keep"],
+                                        list_cache=list_cache, tracked_cache=tracked_cache)
             if error:
                 problems.append(f"{name}: {g['id']}: {error}")
                 continue
@@ -538,12 +683,14 @@ def apply(project: str, group_id: str, wanted: list, dry_run: bool = False) -> d
     if not group or group["tier"] == "look":
         res["error"] = "no such cleanable group"
         return res
-    shared = contracts(repos)
+    list_cache: dict = {}
+    shared = contracts(repos, list_cache=list_cache, list_timeout=APPLY_LIST_TIMEOUT_S)
     live = Live()
     res["error"] = shared["error"] or live.blind
     if res["error"]:
         return res
-    now, _, res["error"] = select(group, repo, repos, live, shared["keep"])
+    now, _, res["error"] = select(group, repo, repos, live, shared["keep"],
+                                  list_cache=list_cache, list_timeout=APPLY_LIST_TIMEOUT_S)
     if res["error"]:
         return res
     for p in wanted:

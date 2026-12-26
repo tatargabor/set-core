@@ -289,3 +289,80 @@ def test_a_bracket_in_a_folder_name_is_not_a_pathspec_glob(env):
     (repo / "out" / "run1").mkdir()
     (repo / "out" / "run1" / "notes.md").write_text("see zzz-cited\n")
     assert wanted not in selected()
+
+
+def test_b396_list_command_runs_once_per_scan_and_timeout_reports_not_measured(env, monkeypatch):
+    """B-396: scan() caches `list:` commands across contracts() and select(), and a timed-out
+    list command fails fast with a 'not measured' problem while still reporting other groups."""
+    _, repo, other, conf = env
+    old_app = make_run(repo / "runs", "old-app")
+    old_other = make_run(other / "runs", "old-other")
+    calls = []
+    real_run = dc.run
+
+    def spy_run(cmd, timeout=60, cwd=None, inp=None):
+        if cmd == ["echo", old_app]:
+            calls.append(cmd)
+        elif cmd == ["slow-list"]:
+            return 124, ""
+        return real_run(cmd, timeout=timeout, cwd=cwd, inp=inp)
+
+    monkeypatch.setattr(dc, "run", spy_run)
+    manifest(conf / "disk" / "app.yaml", paths=None, list=["echo", old_app])
+    manifest(conf / "disk" / "other.yaml", paths=None, list=["slow-list"])
+
+    data = dc.scan()
+    assert len(calls) == 1, f"expected list command to run once per scan, got {len(calls)}"
+    assert any("timed out" in p and "not measured" in p for p in data["problems"])
+    assert any(g["project"] == "app" and g["paths"] == [old_app] for g in data["groups"])
+    assert not any(g["project"] == "other" for g in data["groups"])
+    assert data["error"] and "timed out" in data["error"]
+    assert os.path.exists(old_other)
+
+
+def test_b396_fresh_and_git_checkout_fail_closed_on_unreadable_dir(env):
+    """B-396: in-process scandir guards fail closed when a subdirectory is unreadable,
+    and fresh() treats a recently modified nested directory as recent."""
+    _, repo, _, _ = env
+    d = make_run(repo / "runs", "locked")
+    sub = os.path.join(d, "secret")
+    os.mkdir(sub)
+    age(d)
+    # Recent mtime on a nested empty directory counts as fresh.
+    os.utime(sub, (time.time(), time.time()))
+    assert dc.fresh(d, 7) is True
+    age(d)
+    os.chmod(sub, 0)
+    try:
+        assert dc.fresh(d, 7) is True
+        assert dc._holds_git_checkout(d) is True
+    finally:
+        os.chmod(sub, 0o700)
+
+
+def test_b396_tracked_cache_keeps_non_utf8_tracked_files_and_apply_uses_longer_list_timeout(env, monkeypatch):
+    """B-396: raw-byte `git ls-files -z` with os.fsdecode protects non-UTF-8 tracked paths in scan(),
+    and apply() passes APPLY_LIST_TIMEOUT_S (> LIST_TIMEOUT_S) to list commands."""
+    _, repo, _, conf = env
+    manifest(repo / dc.MANIFEST)
+    bad = os.fsdecode(os.path.join(os.fsencode(repo / "runs"), b"bad-\xff"))
+    os.makedirs(bad)
+    with open(os.path.join(bad, "log"), "w") as f:
+        f.write("x")
+    git(repo, "add", "runs")
+    age(bad)
+    assert selected() == []
+
+    d = make_run(repo / "runs", "ascii-run")
+    seen_timeouts = []
+    real_run = dc.run
+
+    def spy_run(cmd, timeout=60, cwd=None, inp=None):
+        if cmd == ["echo", d]:
+            seen_timeouts.append(timeout)
+        return real_run(cmd, timeout=timeout, cwd=cwd, inp=inp)
+
+    monkeypatch.setattr(dc, "run", spy_run)
+    manifest(conf / "disk" / "app.yaml", paths=None, list=["echo", d])
+    dc.apply("app", "runs", [d], dry_run=True)
+    assert seen_timeouts and all(t == dc.APPLY_LIST_TIMEOUT_S for t in seen_timeouts)

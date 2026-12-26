@@ -118,9 +118,11 @@ consumer's name, path, or content.
 - **fixed when:** a test with two interleaved before/after pairs leaves both files owned.
 
 ### B-426 — auto-clear watchers cannot write their no-dedupe memory and repeat every pass
-Seen 2026-12-25 while looking for B-425: `journalctl` shows about 110 "No such file or directory" lines per 10
-minutes from `watch-auto-clear.sh` of several projects since 08:54 (their `/tmp/set-handoff-no-dedupe-<pid>` folder is
-gone while they run). Cause not measured. Fixed when the journal stays free of these lines for an hour with watchers up.
+- **state:** open (root cause measured 2026-12-26; routed to `set-claude-handoff` as engagement `e-570294108519`).
+- **reported:** 2026-12-25 while looking for B-425.
+- **measured:** `journalctl` shows about 110 "No such file or directory" lines per 10 minutes from `watch-auto-clear.sh` of several projects since 08:54 (their `/tmp/set-handoff-no-dedupe-<pid>` folder is gone while they run). Measured 2026-12-26 in the deployed `watch-auto-clear.sh` (from `set-claude-handoff`): `NO_DEDUPE_DIR` is created once at startup (line 265) and never recreated inside `no_log_due()` (line 308) when `/tmp/set-handoff-no-dedupe-<pid>` is pruned while the watcher runs.
+- **fail direction:** noisy journal spam (~110 lines / 10 min) and lost per-pass verdict deduplication until restart.
+- **fixed when:** `set-claude-handoff` recreates or relocates `NO_DEDUPE_DIR`, redeploys to projects, and the journal stays free of these lines for an hour with watchers up.
 
 ### B-425 — /tmp/claude-<uid>/s, every session's scratchpad, is removed while sessions run
 Reported 2026-12-25 by itline-ai-plus, twice that day (00:43, about 15:37); only `s` goes. Measured from transcripts:
@@ -267,14 +269,14 @@ named and stopped; remove the unit then.
 - **fixed when:** a turn injected by the watcher, and the start prompt however late, are not human input, while a line a person typed still is; each held by a test over a recorded entry shape.
 
 ### B-396 — `set-disk scan --json` does not finish within minutes
-- **state:** open
+- **state:** closed (2026-12-26). `lib/set_orch/disk_cleanup.py` now runs distinct `list:` commands concurrently in `contracts()` with a 15 s cap in `scan()` (`LIST_TIMEOUT_S = 15`, reporting `timed out after 15s (not measured)` in `problems` and `error`) while keeping `APPLY_LIST_TIMEOUT_S = 120` in `apply()`, caches `list:` results per `(repo, cmd)` across `contracts()` and `select()`, replaces per-directory `find` subprocesses in `fresh()` (checking nested directory mtime too) and `.git` detection with fail-closed `os.scandir` walks, caches raw-byte `git ls-files -z` (`os.fsdecode`) per repo in `select()`, and runs `cited()` across registered repos in parallel (`ThreadPoolExecutor`). Measured live on this machine (77 repos): `set-disk scan --json` completed in 33.2 s (was >6 min), returning 3 groups and reporting the 2 timed-out `list` groups as not measured; `tests/unit/test_disk_cleanup.py` passed on `itldev1`.
 - **reported:** 2026-12-23 by another project's session, over the bus (over 6 minutes at 01:50).
 - **measured:** `timeout -s INT 60 set-disk scan --json` → no output; interrupted inside a group's `list` command (`lib/set_orch/disk_cleanup.py`, `run`, 120 s limit per command). Which group is slow is not measured.
 - **fail direction:** the cleanup gives nothing exactly when the disk is nearly full.
 - **fixed when:** the scan prints its result on this machine within the skill's stated minute, a slow group reported as not measured.
 
 ### B-395 — `set-usage` gives nothing within minutes
-- **state:** open
+- **state:** closed (2026-12-26). `gui/usage_calculator.py` now skips JSONL files whose `st_mtime` precedes the requested `since` window (with conservative skew margin for aware and naive datetimes), prefilters lines without `"usage"` before parsing JSON, parses each matching line once (`_parse_line_with_key`), and aggregates `per_model` in place instead of O(N*M) dict copies. Measured live on this machine's 28 GB `~/.claude/projects` store: `set-usage --format json` (5 h default) completed in 4.45 s (was >110 s timeout / exit 124) and `--week` in 27.96 s; `tests/unit/test_usage_calculator_dedupe.py` passed on `itldev1`.
 - **reported:** 2026-12-23 by another project's session, over the bus.
 - **measured:** `timeout 110 set-usage` → exit 124, no figure. Interrupted at 45 s it was still parsing transcripts line by line (`gui/usage_calculator.py`, `calculate_usage`); `~/.claude/projects` holds 28 GB. `GET /api/usage/accounts` answered in time.
 - **fail direction:** loud (no answer), and a caller with a short bound reads no budget.
