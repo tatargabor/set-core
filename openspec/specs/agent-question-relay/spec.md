@@ -47,12 +47,13 @@ directory where this relay expects the answer). The hook SHALL then wait until a
 and SHALL answer the tool call by returning `permissionDecision: "allow"` with the original
 input plus `answers`, mapping each question's text to its answer text.
 
-An answer file MAY carry `forras` (where the answer came from, e.g. `discord`) and `hogyan`
-(how it was decided, e.g. `reply`). When a question's answer file carries a non-empty
-`forras`, the delivered `answers` value for that question SHALL mark it — the answer text
-with a short provenance suffix — so a session can tell an answer that arrived through the
-relay channel from one typed at the terminal. Files without the fields are delivered exactly
-as before.
+An answer file MAY carry `forras` (where the answer came from, e.g. `discord`), `by` (an
+automated writer, e.g. `auto-answer`), and `hogyan` (how it was decided, e.g. `reply`). When
+a question's answer file carries a non-empty `forras` (or `by` when `forras` is absent), the
+delivered `answers` value for that question SHALL mark it — the answer text with a short
+provenance suffix (`[via <source>]`) — so a session and the fleet state reader can tell an
+answer that arrived through a channel or the auto-answer decider from one typed at the
+terminal. Operator files without those fields are delivered verbatim.
 
 #### Scenario: Answered on the channel
 
@@ -70,6 +71,12 @@ as before.
 - **WHEN** an answer file carries `{"valasz": "Yes", "forras": "discord", "hogyan": "reply"}`
   and another question's file carries only `{"valasz": "No"}`
 - **THEN** the delivered answers carry the provenance suffix on "Yes" and none on "No"
+
+#### Scenario: An auto-answer decider reply carries its writer mark
+
+- **WHEN** an answer file carries `{"valasz": "TEAL", "by": "auto-answer"}`
+- **THEN** the delivered answer carries `[via auto-answer]` so the session and fleet state
+  reader distinguish it from an operator answer
 
 ### Requirement: Every failure releases the question to the terminal
 

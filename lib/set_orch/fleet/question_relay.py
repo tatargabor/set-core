@@ -1138,21 +1138,29 @@ def collect_answers(answer_dir: Path, cid: str, count: int) -> List[Optional[str
     return out
 
 
+#: Provenance suffix appended to `AskUserQuestion` answers written by the auto-answer
+#: decider (`by: "auto-answer"`), shared with `state.py` and `auto_answer.py` (B-418).
+AUTO_ANSWER_SUFFIX = "[via auto-answer]"
+
+
 def collect_sources(answer_dir: Path, cid: str, count: int) -> List[Optional[str]]:
-    """Each question's `forras` (where the answer came from), None where it says nothing.
+    """Each question's provenance (`forras`, or `by` such as `"auto-answer"`), else None.
 
     Optional: an outbound that knows where its answers come from writes `forras` beside
-    `valasz`; one that does not writes `valasz` alone and every entry here is None, so the
-    delivered answers stay byte-for-byte what they were.
+    `valasz`, and automated writers write `by` (B-246, B-418); an operator answer that
+    writes `valasz` alone yields None, so it is delivered verbatim.
     """
     out: List[Optional[str]] = []
     for i in range(1, count + 1):
         source: Optional[str] = None
         try:
             data = json.loads(answer_file(answer_dir, cid, f"Q{i}").read_text(encoding="utf-8"))
-            value = data.get("forras") if isinstance(data, dict) else None
-            if isinstance(value, str) and value.strip():
-                source = value.strip()
+            if isinstance(data, dict):
+                value = data.get("forras")
+                if not (isinstance(value, str) and value.strip()):
+                    value = data.get("by")
+                if isinstance(value, str) and value.strip():
+                    source = value.strip()
         except (OSError, ValueError):
             pass
         out.append(source)
@@ -1240,9 +1248,10 @@ def answer_output(tool_input: Dict[str, Any], texts: List[str],
                   sources: Optional[List[Optional[str]]] = None) -> Dict[str, Any]:
     """The hook result that answers the tool call: allow, with `answers` added to the input.
 
-    A question whose answer file carried a `forras` gets a short provenance suffix, so the
-    session's transcript can tell an answer that arrived through the relay channel from one
-    typed at the terminal (B-243). Without a source the answer is delivered verbatim.
+    A question whose answer file carried a `forras` (e.g. `discord`) or `by` (e.g.
+    `auto-answer`) gets a short `[via <source>]` provenance suffix, so the session's
+    transcript can tell channel and decider answers from ones typed at the terminal
+    (B-243, B-418). Without a source the answer is delivered verbatim.
     """
     answers = {}
     for i, (q, t) in enumerate(zip(questions_of(tool_input), texts)):

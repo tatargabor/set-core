@@ -301,13 +301,21 @@ def hand_over(q: OpenQuestion, w: World, carrier_pid: Optional[int] = None) -> O
 # carrying it to the answer (task 1.3)
 # --------------------------------------------------------------------------- #
 
-def answer_line(tool_input: Dict[str, Any], answers: List[str]) -> str:
+def answer_line(
+    tool_input: Dict[str, Any],
+    answers: List[str],
+    sources: Optional[List[Optional[str]]] = None,
+) -> str:
     """The one line typed into the terminal: each question by its header, and its answer."""
     parts = []
     for i, (q, a) in enumerate(zip(qr.questions_of(tool_input), answers), start=1):
         head = " ".join(str(q.get("header") or "").split()) or " ".join(str(q.get("question") or "").split())
         head = head if len(head) <= HEADER_CHARS else head[:HEADER_CHARS - 1] + "…"
-        parts.append(f"Q{i} “{head}”: {' '.join(a.split())}")
+        src = sources[i - 1] if sources and i - 1 < len(sources) else None
+        text = " ".join(a.split())
+        if src:
+            text = f"{text} [via {src}]"
+        parts.append(f"Q{i} “{head}”: {text}")
     many = len(parts) > 1
     return ("[fleet] Your question" + ("s were" if many else " was") + " answered on the relay channel "
             "(it was still open in this terminal when the relay came on). " + " | ".join(parts)
@@ -373,6 +381,7 @@ def carry(record: Dict[str, Any], *, get: Getter = local_config.get, base: Optio
                 if reason:
                     logger.info("relay backfill [%s]: answer arrived but %s; nothing typed", sid, reason)
                     return reason
+                sources = qr.collect_sources(answer_dir, cid, count)
                 for i in range(1, count + 1):
                     qr.answer_file(answer_dir, cid, f"Q{i}").unlink(missing_ok=True)
                 qr.clear_own(record, base)
@@ -380,7 +389,7 @@ def carry(record: Dict[str, Any], *, get: Getter = local_config.get, base: Optio
                 if ti is None:
                     found = [c for c in open_calls(read(transcript)) if c["tool_use_id"] == tool_use_id]
                     ti = found[0]["input"] if found else {"questions": [{}] * count}
-                type_line(label, answer_line(ti, [t for t in texts if t is not None]))
+                type_line(label, answer_line(ti, [t for t in texts if t is not None], sources))
                 logger.info("relay backfill [%s]: answered on the channel; typed into %s", sid, label or "?")
                 outcome = "typed"
                 return outcome

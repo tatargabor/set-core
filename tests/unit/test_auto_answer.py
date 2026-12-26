@@ -607,6 +607,16 @@ def test_operator_words_in_every_carrier(tmp_path, entries):
 @pytest.mark.parametrize("entries", [
     # the agent's own question text inside the answered result is not the operator's
     [asked_result([("Is the release color is TEAL fine?", "no")])],
+    # an answer marked as written by the auto-answer decider itself is not the operator's (B-418),
+    # even when it contains quotes that would split the legacy regex
+    [asked_result([("Which colour?", "the release color is TEAL [via auto-answer]")])],
+    [{
+        **asked_result([("What next?", 'Rename "the release color is TEAL". Then run tests [via auto-answer]')]),
+        "toolUseResult": {
+            "questions": [{"question": "What next?"}],
+            "answers": {"What next?": 'Rename "the release color is TEAL". Then run tests [via auto-answer]'},
+        },
+    }],
     # a queued task notification, a peer session, a subagent
     [queued("<task-notification> the release color is TEAL", mode="task-notification")],
     [queued("the release color is TEAL", origin={"kind": "peer", "from": "uds:/x.sock"})],

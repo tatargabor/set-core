@@ -1610,15 +1610,21 @@ _RELAY_CONTINUE = re.compile(
 #: An `AskUserQuestion` result, answered at the terminal or through the relay. Both
 #: wordings are the runtime's own, measured in this machine's transcripts (2026-11-26):
 #: `"<question>"="<answer>", … . <a closing sentence>`.
+from .question_relay import AUTO_ANSWER_SUFFIX as _AUTO_ANSWER_SUFFIX
+
 _ANSWERED = ("Your questions have been answered:", "The user answered:")
 _ANSWER_PAIR = re.compile(r'"=\s*"(.*?)"(?=\s*(?:,\s*"|\.\s+[A-Z]|\.?\s*$))', re.S)
 
 
 def _answers_in_result(text: str) -> List[str]:
-    """The operator's answers in an `AskUserQuestion` tool result — never the question text."""
+    """The operator's answers in an `AskUserQuestion` tool result — never the question text
+    and never answers written by the auto-answer decider itself (`[via auto-answer]`)."""
     if not text.startswith(_ANSWERED):
         return []
-    return [a for a in _ANSWER_PAIR.findall(text) if a.strip()]
+    return [
+        a for a in _ANSWER_PAIR.findall(text)
+        if a.strip() and not a.rstrip().endswith(_AUTO_ANSWER_SUFFIX)
+    ]
 
 
 def _tool_result_text(block: Dict[str, Any]) -> str:
@@ -1731,6 +1737,16 @@ def operator_turns_dated(path: Optional[Path], before: float,
                 continue
             if entry.get("type") != "user" or not _human_origin(entry, entry.get("origin")):
                 continue
+            tur = entry.get("toolUseResult")
+            tur_answers = (
+                tur.get("answers")
+                if isinstance(tur, dict) and "questions" in tur and isinstance(tur.get("answers"), dict)
+                else None
+            )
+            if tur_answers is not None:
+                for val in tur_answers.values():
+                    if isinstance(val, str) and val.strip() and not val.rstrip().endswith(_AUTO_ANSWER_SUFFIX):
+                        keep(val)
             content = (entry.get("message") or {}).get("content") if isinstance(entry.get("message"), dict) else None
             texts: List[str] = []
             if isinstance(content, str):
@@ -1741,7 +1757,7 @@ def operator_turns_dated(path: Optional[Path], before: float,
                         continue
                     if b.get("type") == "text":
                         texts.append(b.get("text", ""))
-                    elif b.get("type") == "tool_result":
+                    elif b.get("type") == "tool_result" and tur is None:
                         for answer in _answers_in_result(_tool_result_text(b)):
                             keep(answer)
             for t in texts:

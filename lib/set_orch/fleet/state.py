@@ -675,6 +675,20 @@ INJECTED_PREFIXES = (
     "Autopilot continue after an automatic /clear",
     "IDLE WAIT RELOADED",
     "This session is being continued from a previous conversation",
+    "The auto-answer chose this next step on the owner's behalf",
+)
+
+from .question_relay import AUTO_ANSWER_SUFFIX as _AUTO_ANSWER_SUFFIX
+
+#: Formats of `AskUserQuestion` results and pulled-in `[fleet]` relay answers (B-418).
+_ASK_ANSWERED_PREFIXES = ("Your questions have been answered:", "The user answered:")
+_ASK_ANSWER_PAIR = re.compile(r'"=\s*"(.*?)"(?=\s*(?:,\s*"|\.\s+[A-Z]|\.?\s*$))', re.S)
+_BACKFILL_ANSWER_PREFIXES = (
+    "[fleet] Your question was answered on the relay channel ",
+    "[fleet] Your questions were answered on the relay channel ",
+)
+_BACKFILL_ANSWER_PART = re.compile(
+    r"Q\d+\s+“.*?”:\s*(.*?)(?=\s+\|\s+Q\d+\s+“|\s+—\s+continue with\s+)"
 )
 
 #: Commands the watcher types itself. A person types them too, and nothing in the entry
@@ -684,6 +698,15 @@ _WATCHER_COMMAND_RE = re.compile(r"<command-name>/(clear|compact|handoff)</comma
 _COMMAND_ARGS_RE = re.compile(r"<command-args>\s*[^\s<]")
 #: A long typed text is recorded inside this wrapper.
 _PASTED_RE = re.compile(r"^<pasted_content[^>]*>\s*(.*?)\s*(?:</pasted_content[^>]*>\s*(.*))?$", re.DOTALL)
+
+
+def _is_human_backfill_answer(text: str) -> bool:
+    """True when a pulled-in `[fleet] Your question(s) … answered` line carries at least
+    one answer not written by the auto-answer decider (B-418)."""
+    if not text.startswith(_BACKFILL_ANSWER_PREFIXES):
+        return False
+    vals = [m.strip() for m in _BACKFILL_ANSWER_PART.findall(text) if m.strip()]
+    return bool(vals) and any(not v.endswith(_AUTO_ANSWER_SUFFIX) for v in vals)
 
 
 def _is_injected(text: str) -> bool:
@@ -697,15 +720,62 @@ def _is_injected(text: str) -> bool:
         if (pasted.group(2) or "").strip():
             return False  # somebody wrote below the paste
         text = pasted.group(1)
+    if _is_human_backfill_answer(text):
+        return False
     return text.startswith(INJECTED_PREFIXES)
+
+
+def _human_question_answer_epoch(entry: Dict[str, Any], blocks: Optional[List[Any]]) -> Optional[float]:
+    """Epoch of an `AskUserQuestion` answer given by a person, or None (B-418).
+
+    Distinguishes a person's answer (at the terminal, dashboard, or Discord) from one written
+    by the auto-answer decider (marked `[via auto-answer]`). An ordinary tool result such as
+    `Bash` or `Read` carries a non-question `toolUseResult` and is always rejected here so
+    quoted text inside a file read or command output can never count as a person.
+    """
+    if isinstance(blocks, list) and any(
+        isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error")
+        for b in blocks
+    ):
+        return None
+    tur = entry.get("toolUseResult")
+    if tur is not None:
+        if not (isinstance(tur, dict) and "questions" in tur and isinstance(tur.get("answers"), dict)):
+            return None
+        vals = [v.strip() for v in tur["answers"].values() if isinstance(v, str) and v.strip()]
+        if vals and any(not v.endswith(_AUTO_ANSWER_SUFFIX) for v in vals):
+            return _epoch(entry.get("timestamp"))
+        return None
+    if not isinstance(blocks, list):
+        return None
+    for b in blocks:
+        if not isinstance(b, dict) or b.get("type") != "tool_result" or b.get("is_error"):
+            continue
+        raw = b.get("content")
+        if isinstance(raw, list):
+            text = " ".join(
+                part.get("text", "") for part in raw
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        elif isinstance(raw, str):
+            text = raw
+        else:
+            continue
+        if not text.startswith(_ASK_ANSWERED_PREFIXES):
+            continue
+        vals = [a.strip() for a in _ASK_ANSWER_PAIR.findall(text) if a.strip()]
+        if vals and any(not v.endswith(_AUTO_ANSWER_SUFFIX) for v in vals):
+            return _epoch(entry.get("timestamp"))
+    return None
 
 
 def _human_entry_epoch(line: str) -> Optional[float]:
     """The epoch of one transcript line if it is a HUMAN entry, else None.
 
-    A "human entry" is a `user` entry carrying TEXT. A tool result is also a
-    `user` entry and is not a person — reading those as human input would make
-    every busy agent look freshly attended, which is the reassuring direction.
+    A "human entry" is a `user` entry carrying typed TEXT or a person's answer to an
+    `AskUserQuestion` call (B-418). Other tool results and auto-answer decider replies
+    (`[via auto-answer]`) are not a person — reading those as human input would make every
+    busy or auto-answered agent look freshly attended, which is the reassuring direction.
     A `<command-name>` wrapper is a slash command the person typed, so it counts — except
     the ones the auto-clear watcher types, and the texts the framework types: `_is_injected`.
 
@@ -730,9 +800,6 @@ def _human_entry_epoch(line: str) -> Optional[float]:
         return _epoch(entry.get("created_at"))
     if entry.get("type") != "user" or entry.get("isSidechain"):
         return None
-    # A tool result wears the user's clothes. It is the agent's own traffic.
-    if entry.get("toolUseResult") is not None:
-        return None
     # So do the harness's own turns. Measured 2026-11-23 on a live transcript: a
     # stop-hook feedback (`isMeta: true`) and a background task's notification
     # (`origin.kind: "task-notification"`) both passed as a PERSON, so every time an
@@ -752,12 +819,18 @@ def _human_entry_epoch(line: str) -> Optional[float]:
     blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
     if not isinstance(blocks, list):
         return None
+    # A tool result wears the user's clothes. It is the agent's own traffic — EXCEPT an
+    # `AskUserQuestion` answer given by a person (B-418).
+    if entry.get("toolUseResult") is not None:
+        return _human_question_answer_epoch(entry, blocks)
     texts = [b["text"] for b in blocks
              if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
              and b["text"].strip()]
-    if not texts or _is_injected("\n".join(texts)):
-        return None
-    return _epoch(entry.get("timestamp"))
+    if texts:
+        if _is_injected("\n".join(texts)):
+            return None
+        return _epoch(entry.get("timestamp"))
+    return _human_question_answer_epoch(entry, blocks)
 
 
 def _newest_human_epoch(lines: List[str]) -> Optional[float]:

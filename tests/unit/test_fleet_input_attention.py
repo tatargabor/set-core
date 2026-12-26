@@ -382,3 +382,87 @@ def test_only_working_is_not_a_wait():
     assert set(S.ATTENTION_WAITING_CLASSES) == {
         S.ATTENTION_INPUT, S.ATTENTION_PROMPT, S.ATTENTION_BACKGROUND,
     }
+
+
+def _ask_result(ts: str, answers: dict, *, with_tur: bool = True, old_wording: bool = False, is_error: bool = False):
+    body = ", ".join(f'"{q}"="{a}"' for q, a in answers.items())
+    prefix = "The user answered:" if old_wording else "Your questions have been answered:"
+    block = {"type": "tool_result", "tool_use_id": "toolu_q", "content": f"{prefix} {body}. Continue."}
+    if is_error:
+        block["is_error"] = True
+    entry = {"type": "user", "timestamp": ts, "message": {"role": "user", "content": [block]}}
+    if with_tur:
+        entry["toolUseResult"] = {
+            "questions": [{"question": q} for q in answers],
+            "answers": answers,
+            "annotations": {},
+        }
+    return entry
+
+
+def test_b418_person_question_answer_sets_human_input_age(tmp_path):
+    """B-418: a person's answer to `AskUserQuestion` (terminal, Discord, or legacy wording)
+    counts as human input, setting `last_human_input_age`."""
+    now = _epoch("2026-08-28T11:00:00.000Z")
+    from set_orch.fleet import relay_backfill as rb
+    ti_single = {"questions": [{"header": "Ship", "question": "Ship?"}]}
+    ti_multi = {"questions": [{"header": "Q1", "question": "Q1?"}, {"header": "Q2", "question": "Q2?"}]}
+    for idx, entry in enumerate((
+        _ask_result("2026-08-28T10:50:00.000Z", {"Ship?": "Yes"}),
+        _ask_result("2026-08-28T10:50:00.000Z", {"Ship?": "Yes [via discord]"}),
+        _ask_result("2026-08-28T10:50:00.000Z", {"Ship?": "Yes"}, with_tur=False, old_wording=True),
+        _ask_result("2026-08-28T10:50:00.000Z", {"Q1?": "A [via auto-answer]", "Q2?": "B"}),
+        _human("2026-08-28T10:50:00.000Z", rb.answer_line(ti_single, ["Yes"], ["discord"])),
+        _human("2026-08-28T10:50:00.000Z", rb.answer_line(ti_multi, ["A", "B"], ["auto-answer", None])),
+    )):
+        case_dir = tmp_path / f"person-{idx}"
+        case_dir.mkdir()
+        log = _log(case_dir, [_agent_says("2026-08-28T10:40:00.000Z"), entry])
+        st = read_state(log, now=now, record=_record("idle", age_seconds=1))
+        assert st.last_human_input_age == pytest.approx(600, abs=2)
+
+
+def test_b418_auto_answer_and_non_question_results_do_not_count_as_person(tmp_path):
+    """B-418: an auto-answer decider reply (`[via auto-answer]`), a decider continuation,
+    an errored tool result, or an ordinary Bash/Read output quoting answer text must NEVER
+    count as a person writing into the session."""
+    now = _epoch("2026-08-28T11:00:00.000Z")
+    quoted_read = {
+        "type": "user",
+        "timestamp": "2026-08-28T10:55:00.000Z",
+        "toolUseResult": {"type": "text", "file": {"filePath": "test.py"}},
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "content": 'Your questions have been answered: "Q?"="Yes".'}],
+        },
+    }
+    decider_cont = _human(
+        "2026-08-28T10:55:00.000Z",
+        "The auto-answer chose this next step on the owner's behalf, from his standing rules. Continue with this instruction: run tests",
+    )
+    from set_orch.fleet import relay_backfill as rb
+    ti_single = {"questions": [{"header": "Ship", "question": "Ship?"}]}
+    ti_multi = {"questions": [{"header": "Q1", "question": "Q1?"}, {"header": "Q2", "question": "Q2?"}]}
+    for idx, entry in enumerate((
+        _ask_result("2026-08-28T10:55:00.000Z", {"Ship?": "TEAL [via auto-answer]"}),
+        _ask_result("2026-08-28T10:55:00.000Z", {"Q1?": "A [via auto-answer]", "Q2?": "B [via auto-answer]"}),
+        _ask_result("2026-08-28T10:55:00.000Z", {"Ship?": "TEAL [via auto-answer]"}, with_tur=False),
+        _ask_result("2026-08-28T10:55:00.000Z", {"Ship?": "Yes"}, is_error=True),
+        _human("2026-08-28T10:55:00.000Z", rb.answer_line(ti_single, ["TEAL"], ["auto-answer"])),
+        _human("2026-08-28T10:55:00.000Z", rb.answer_line(ti_multi, ["A", "B"], ["auto-answer", "auto-answer"])),
+        quoted_read,
+        decider_cont,
+    )):
+        # With no earlier human turn: stays None
+        none_dir = tmp_path / f"none-{idx}"
+        none_dir.mkdir()
+        log_none = _log(none_dir, [_agent_says("2026-08-28T10:40:00.000Z"), entry])
+        st_none = read_state(log_none, now=now, record=_record("idle", age_seconds=1))
+        assert st_none.last_human_input_age is None
+
+        # With an earlier human turn at 10:00: keeps 3600s, never reset to 300s
+        prev_dir = tmp_path / f"prev-{idx}"
+        prev_dir.mkdir()
+        log_prev = _log(prev_dir, [_human("2026-08-28T10:00:00.000Z"), entry])
+        st_prev = read_state(log_prev, now=now, record=_record("idle", age_seconds=1))
+        assert st_prev.last_human_input_age == pytest.approx(3600, abs=2)

@@ -471,3 +471,37 @@ def test_the_real_hook_parks_while_off(tmp_path):
                           input=json.dumps(hook_input()), text=True, capture_output=True, env=env, timeout=60)
     assert proc.returncode == 0 and proc.stdout == ""
     assert len(qr.list_parked(tmp_path / "state")) == 1
+
+
+def test_b418_collect_sources_marks_auto_answer_by_field_and_preserves_operator_answers(tmp_path):
+    """B-418: `collect_sources` surfaces `by: auto-answer` so `answer_output` marks decider
+    answers with `[via auto-answer]`, while `forras` takes precedence and operator answers stay verbatim."""
+    ans_dir = tmp_path / "answers"
+    ans_dir.mkdir()
+    cid = "cid-b418"
+    qr._write_json(qr.answer_file(ans_dir, cid, "Q1"), {"valasz": "TEAL", "by": "auto-answer"})
+    qr._write_json(qr.answer_file(ans_dir, cid, "Q2"), {"valasz": "Yes", "forras": "discord"})
+    qr._write_json(qr.answer_file(ans_dir, cid, "Q3"), {"valasz": "Manual"})
+
+    sources = qr.collect_sources(ans_dir, cid, 3)
+    assert sources == ["auto-answer", "discord", None]
+
+    tool_input = {
+        "questions": [
+            {"question": "Colour?", "options": []},
+            {"question": "Ship?", "options": []},
+            {"question": "Note?", "options": []},
+        ]
+    }
+    out = qr.answer_output(tool_input, ["TEAL", "Yes", "Manual"], sources)
+    delivered = out["hookSpecificOutput"]["updatedInput"]["answers"]
+    assert delivered["Colour?"] == "TEAL [via auto-answer]"
+    assert delivered["Ship?"] == "Yes [via discord]"
+    assert delivered["Note?"] == "Manual"
+
+    # Pulled-in backfill path carries the same provenance marks (B-418)
+    from set_orch.fleet import relay_backfill as rb
+    line = rb.answer_line(tool_input, ["TEAL", "Yes", "Manual"], sources)
+    assert "TEAL [via auto-answer]" in line
+    assert "Yes [via discord]" in line
+    assert "Manual [via" not in line
