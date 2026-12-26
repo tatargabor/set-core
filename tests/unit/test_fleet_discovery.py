@@ -288,7 +288,7 @@ def test_a_recorded_origin_outranks_ancestry_and_says_which_it_is(monkeypatch):
 
     class _A:
         pid, name, project_name, project_root, cwd = 7, "n", "p", "/r", "/r"
-        branch = session_id = record = None
+        branch = session_id = session_log = record = None
         binding_confirmed = True
         sources = ["process"]
         sources_missing = ["session-record", "registry"]

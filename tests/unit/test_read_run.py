@@ -579,8 +579,11 @@ def test_the_subagent_bound_can_be_switched_off(world, monkeypatch, value):
     assert [world.fire("Edit", agent="a1") for _ in range(3)] == [None] * 3
 
 
-def test_the_main_session_never_gets_the_hand_back_notice(world):
+def test_the_main_session_never_gets_the_hand_back_notice(world, monkeypatch):
+    """B-361: even if agent_transcript() resolved to a large transcript on a main-session event,
+    the `if agent and out is None:` guard must still keep main sessions from getting the subagent notice."""
     world.set_context(400_000)
+    monkeypatch.setattr(rr, "agent_transcript", lambda ev: str(world.transcript))
     assert [world.fire("Edit") for _ in range(8)] == [None] * 8
 
 

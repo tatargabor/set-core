@@ -186,26 +186,25 @@ def test_no_template_or_manifest_deploys_a_provider_configuration():
     assert hits == [], f"deployable trees mention the credential file: {hits}"
 
 
-def test_exactly_one_module_writes_and_it_is_the_migration_one():
+def test_only_migration_and_upstream_refresh_write():
     """Reading a configuration must not be a write path in disguise.
 
-    Migration is a separate, explicitly invoked act (`set-providers migrate`).
-    A resolver that writes has a side effect nothing in a trace would show, and
-    it fires in whichever process happens to read first.
+    Migration (`migrate.py`) and explicit upstream catalogue refresh (`upstream.py`,
+    added by B-191) are the only two modules permitted to write the machine's
+    provider file (B-337). A resolver that writes has a side effect nothing in a
+    trace would show, and it fires in whichever process happens to read first.
 
-    Stated as "exactly one", not "none": naming the single permitted writer is
-    what makes this survive the module that legitimately writes. A test that only
-    forbade writes would have been deleted the day migration landed, and with it
-    the guarantee about every other module.
+    Naming the exact permitted writers keeps this guard active so any third writer
+    added to the package fails the test immediately.
     """
     pkg = pathlib.Path(__file__).resolve().parents[2] / "lib" / "set_orch" / "providers"
-    writes = {"write_text(", "open(", "mkdir(", "chmod(", "os.write("}
+    writes = {"write_text(", "write_bytes(", "open(", "mkdir(", "chmod(", "os.write(", "os.replace(", ".rename("}
     writers = {
         f.name for f in sorted(pkg.glob("*.py"))
         if any(w in f.read_text() for w in writes)
     }
-    assert writers == {"migrate.py"}, (
-        f"expected only migrate.py to write; found {sorted(writers)}"
+    assert writers == {"migrate.py", "upstream.py"}, (
+        f"expected only migrate.py and upstream.py to write; found {sorted(writers)}"
     )
 
 

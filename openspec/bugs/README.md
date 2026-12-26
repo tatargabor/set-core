@@ -462,7 +462,7 @@ named and stopped; remove the unit then.
 - **fixed when:** the test is named (bisect the file list under a timeout), it starts no real `systemctl`, and the glob finishes as one process on this machine and on the host.
 
 ### B-364 — five fleet unit tests fail on the committed code
-- **state:** open. Not caused by the listing cache: the failure set is identical with `lib/set_orch/api/fleet.py` and `tests/unit/conftest.py` at `HEAD` and with the change (5 failed, 160 passed in the three files, both ways; `diff` of the `FAILED` lines is empty).
+- **state:** closed (2026-12-26). The three `test_fleet_owner_provider.py` tests already passed at HEAD; updated the two remaining stale fixtures/expectations: `tests/unit/test_fleet_api.py::test_a_rename_carries_the_record_and_the_layout` now expects the `"agent_order": 0` key added to rename carry counts, and `tests/unit/test_fleet_discovery.py::test_a_recorded_origin_outranks_ancestry_and_says_which_it_is` adds `session_log = None` on its `_A` stand-in. Measured: `test_fleet_api.py`, `test_fleet_discovery.py`, and `test_fleet_owner_provider.py` passed on `itldev1`.
 - **reported:** 2026-12-07 by this session, while testing B-363.
 - **measured:** `tests/unit/test_fleet_api.py::test_a_rename_carries_the_record_and_the_layout` (the rename answer carries an `agent_order` key the test does not expect); `tests/unit/test_fleet_discovery.py::test_a_recorded_origin_outranks_ancestry_and_says_which_it_is`; `tests/unit/test_fleet_owner_provider.py`: `test_a_recovery_resumes_on_the_provider_the_session_was_started_on` (asserts `resume_argv[-4:] == ["--setting", "x", "--model", "glm-4.6"]`), `test_a_start_naming_a_provider_resolves_it_on_the_owner_s_side`, `test_a_start_naming_nothing_does_not_resolve_at_all`. Run on the heavy-run host.
 - **fail direction:** red tests that hide the next real failure in those files.
@@ -485,7 +485,7 @@ named and stopped; remove the unit then.
 - **fixed when:** an answer the decider wrote carries that fact in the text the session receives (who answered, and the reason), with a test on the delivered text; and a question whose text says the decision is the owner's own (a contract, a rule) is forwarded, not answered. Until then a session that needs the owner's own word puts `[no-auto]` into the question.
 
 ### B-361 — "the main session never gets the hand-back notice" passes without the guard it names
-- **state:** open.
+- **state:** closed (2026-12-26). `test_the_main_session_never_gets_the_hand_back_notice` in `tests/unit/test_read_run.py` now points `rr.agent_transcript` at `world.transcript` (400k tokens), exercising the `if agent and out is None:` guard at `lib/set_orch/read_run.py:733` (verified by code reading + Sonnet review that removing `agent and` fires the notice on the first `Edit`). Measured: `tests/unit/test_read_run.py` passed on `itldev1`.
 - **reported:** 2026-12-07 by a `sonnet` review of `eee143f8` (`set-verdict code-reviewer`), read back here before entering.
 - **measured:** by reading, not by a mutation run: `lib/set_orch/read_run.py:733` calls the bound only `if agent and out is None`, but with `agent and` removed `agent_transcript()` still returns `None` for the event `tests/unit/test_read_run.py:582` fires, so the test stays green. The same review found no behaviour defect in the subagent bound.
 - **fail direction:** none today; a later change that makes a main-session event resolve to a transcript would pass this test and tell main sessions to hand back.
@@ -668,7 +668,7 @@ named and stopped; remove the unit then.
 - **fixed when:** in a registry with a project that never shared a room with the asker, `set-fleet-ask <project> "<text>" --batch` returns a held engagement id, and a direct request to its live seat is delivered; a test holds both.
 
 ### B-337 — `test_exactly_one_module_writes_and_it_is_the_migration_one` is red at HEAD: the provider package has had a second writer since the id-table refresh landed
-- **state:** open.
+- **state:** closed (2026-12-26). Renamed to `test_only_migration_and_upstream_refresh_write` in `tests/unit/test_providers_config.py`, expanded the write token set with `write_bytes(`, `os.replace(`, `.rename(`, and updated the exact permitted writer set to `{"migrate.py", "upstream.py"}`. Measured: `tests/unit/test_providers_config.py` passed on `itldev1`.
 - **reported:** 2026-12-06 by this session, running the provider tests for an unrelated one-line change.
 - **measured:** `set-run-heavy -- .venv/bin/python -m pytest tests/unit/test_providers_config.py -k exactly_one_module` → `AssertionError: expected only migrate.py to write; found ['migrate.py', 'upstream.py']`. `lib/set_orch/providers/upstream.py` came with `91555c7d` (B-191) and writes the machine's provider file by design.
 - **fail direction:** an always-red guard — the test exists so that no further module starts writing a file that holds a credential, and while it is red a third writer would change nothing in its result (same class as B-150).

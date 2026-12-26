@@ -1205,7 +1205,7 @@ def test_a_rename_carries_the_record_and_the_layout(monkeypatch, tmp_path):
 
     assert owner.asked == [("old", "new")]
     assert answer["renamed_from"] == "old" and answer["agent"]["label"] == "new"
-    assert answer["carried"] == {"record": 1, "docked": 1, "splits": 1}
+    assert answer["carried"] == {"record": 1, "docked": 1, "splits": 1, "agent_order": 0}
 
     stored = json.loads(roster_path.read_text())
     assert stored["projects"]["proj"]["sid-1"]["label"] == "new"
