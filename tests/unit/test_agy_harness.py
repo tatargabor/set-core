@@ -1589,3 +1589,83 @@ def test_b388_set_hook_agy_session_prunes_dead_pid_records_on_session_start(tmp_
     assert not (rec_dir / ".arm-warn-9003.txt").exists()
     assert not (rec_dir / "9004.json").exists()
     assert not (rec_dir / ".hb-9004").exists()
+
+
+def test_b430_run_sac_hook_exports_session_id_and_owner_pid(tmp_path: Path, monkeypatch):
+    """B-430 (live finding 2026-12-26): `sac hook heartbeat` reads CLAUDE_CODE_SESSION_ID
+    from env (not stdin) and `store.ownerPid()` only recognises `claude` ancestors unless
+    SET_AGENT_OWNER_PID is exported; `set-hook-agy-session` must pass both."""
+    from set_orch.fleet import agy_ecosystem as eco
+
+    proj = tmp_path / "demo-proj"
+    (proj / ".claude").mkdir(parents=True)
+    (proj / ".claude" / "settings.json").write_text(json.dumps({
+        "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "sac hook session-start"}]}]}
+    }))
+
+    captured: list[dict] = []
+    fake_sac = tmp_path / "sac"
+    fake_sac.write_text("#!/bin/sh\nexit 0\n")
+    fake_sac.chmod(0o755)
+    monkeypatch.setattr(eco.shutil, "which", lambda name: str(fake_sac) if name == "sac" else None)
+
+    def fake_run(cmd, **kw):
+        captured.append({"cmd": cmd, "env": dict(kw["env"]), "input": kw["input"]})
+        return eco.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(eco.subprocess, "run", fake_run)
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "inherited-parent-session")
+    monkeypatch.setenv("SET_AGENT_OWNER_PID", "999999")
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "/tmp/parent-claude.sock")
+
+    eco.run_sac_hook(
+        "heartbeat",
+        session_id="93da9179-2c08-45b4-8814-f9f9eee7b4d9",
+        cwd=str(proj),
+        owner_pid=3654593,
+        claude_dir=tmp_path / "empty-claude",
+    )
+    assert len(captured) == 1
+    assert captured[0]["cmd"][-2:] == ["hook", "heartbeat"]
+    assert captured[0]["env"]["CLAUDE_CODE_SESSION_ID"] == "93da9179-2c08-45b4-8814-f9f9eee7b4d9"
+    assert captured[0]["env"]["SET_AGENT_OWNER_PID"] == "3654593"
+    assert "CLAUDE_CODE_MESSAGING_SOCKET" not in captured[0]["env"]
+    assert captured[0]["env"]["CLAUDE_PROJECT_DIR"] == str(proj)
+
+    # owner_pid=None must force SET_AGENT_OWNER_PID="0" (not inherit parent PID or walk up to claude)
+    eco.run_sac_hook(
+        "session-start",
+        session_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        cwd=str(proj),
+        owner_pid=None,
+        claude_dir=tmp_path / "empty-claude",
+    )
+    assert captured[1]["env"]["SET_AGENT_OWNER_PID"] == "0"
+    assert "CLAUDE_CODE_MESSAGING_SOCKET" not in captured[1]["env"]
+
+    # Verify set-hook-agy-session passes owner_pid=pid on SessionStart, PostToolUse, and Stop
+    xdg = tmp_path / "xdg"
+    proc = tmp_path / "proc"
+    (proc / "4242").mkdir(parents=True)
+    (proc / "4242" / "comm").write_text("agy\n")
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "empty-claude"))
+    monkeypatch.setenv("SET_AGY_HOOK_PID", "4242")
+    monkeypatch.delenv("SET_FLEET_MANDATE", raising=False)
+    monkeypatch.delenv("SET_AUTO_ANSWER_WORKER", raising=False)
+    monkeypatch.delenv("SET_WAIT_DETECT_CLASSIFIER", raising=False)
+
+    seen_calls: list[tuple] = []
+    monkeypatch.setattr(
+        eco, "run_sac_hook",
+        lambda hook, **kw: seen_calls.append((hook, kw.get("session_id"), kw.get("owner_pid"))) or None,
+    )
+    mod = _load_script("set_hook_agy_session_b430_pid", "bin/set-hook-agy-session")
+    for event in ("SessionStart", "PostToolUse", "Stop"):
+        mod.handle({"hookEventName": event, "conversationId": "conv-4242", "cwd": str(proj)}, proc_root=str(proc))
+    assert seen_calls == [
+        ("session-start", "conv-4242", 4242),
+        ("heartbeat", "conv-4242", 4242),
+        ("stop", "conv-4242", 4242),
+    ]

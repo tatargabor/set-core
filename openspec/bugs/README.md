@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-433 — `set-hook-agy-session` discards `sac hook stop` block decisions for unread bus mail
+- **state:** open
+- **reported:** 2026-12-26 by `set-verdict code-reviewer` during the B-430 Part 2 review.
+- **measured:** by reading `lib/set_orch/fleet/agy_ecosystem.py:625-629` and `bin/set-hook-agy-session:376`: `sac hook stop` (`stop.mjs`) returns `{"decision":"block","reason":...}` and marks its one-time mail nudge as spent, while `run_sac_hook()` reads only `hookSpecificOutput.additionalContext` and the `Stop` branch ignores the return value.
+- **fail direction:** silent: unread bus mail on an `agy` session consumes its one-time stop nudge without announcing it to the model.
+- **fixed when:** `set-hook-agy-session` forwards a `sac hook stop` block decision in the form `agy`'s `Stop` hook honours, held by a unit test.
+
 ### B-432 — milestone completion email silently skips because `notifications.send_email` does not exist
 - **state:** open
 - **reported:** 2026-12-26 by `set-verdict code-reviewer` during the B-431 review.
@@ -83,7 +90,7 @@ consumer's name, path, or content.
 - **fixed when:** notification transports pass headers/URLs on stdin (`-H @-` / `-K -` or `urllib`) and log only `type(exc).__name__`, held by unit tests.
 
 ### B-430 — a request that starts a Neon desk is never delivered: the desk has no bus seat in time
-- **state:** fixed 2026-12-25 (root cause in `agy_ecosystem.py`; end-to-end Neon desk start still to be observed live on the next cold start). `sac_bus_env()` only read `SET_AGENT_NAME=`/`SET_AGENT_ROOM=` from `<project>/.claude/settings*.json`, returning `None` for every project whose `sac` hooks come from a portable line (no env vars) or an installed Claude plugin (`installed_plugins.json`), so `run_sac_hook` never ran `sac hook session-start`, `heartbeat`, or `stop` in those projects. Now `sac_bus_env()` detects both portable and plugin-wired hooks (including worktrees, failing closed on broken settings and stripping inherited `SET_AGENT_NAME`/`SET_AGENT_ROOM`), `run_sac_hook` checks `bus_env is None`, and `_live_rows()` drops the 10 s seat cache before desk resolution. Held by `test_b430_sac_bus_env_detects_portable_and_plugin_wired_hooks` and `test_b430_run_sac_hook_invokes_sac_when_plugin_wired` in `tests/unit/test_agy_harness.py`.
+- **state:** open (two root causes fixed in code; awaiting live cold Neon desk `set-fleet-ask` acceptance check): (1) `sac_bus_env()` only read `SET_AGENT_NAME=`/`SET_AGENT_ROOM=` from `.claude/settings*.json`, returning `None` for portable `sac hook` lines and plugin-wired hooks (`d334171a`); (2) measured live on 2026-12-26 on a running Neon desk whose `PostToolUse` heartbeat left `seat: null`: `run_sac_hook()` did not export `CLAUDE_CODE_SESSION_ID` (which `sac hook heartbeat` reads from env, not stdin) or `SET_AGENT_OWNER_PID` (required by `set-agent-comm`'s `ownerPid()`, which otherwise walks only for `claude` ancestors and records the exiting hook PID, marking the seat `gone`). Now `run_sac_hook()` exports `CLAUDE_CODE_SESSION_ID` and `SET_AGENT_OWNER_PID` (`"0"` when `owner_pid` is `None`), strips inherited `CLAUDE_CODE_MESSAGING_SOCKET`, and `set-hook-agy-session` passes `owner_pid=pid` on `SessionStart`, `PostToolUse` heartbeat, and `Stop`. Held by `test_b430_run_sac_hook_exports_session_id_and_owner_pid` in `tests/unit/test_agy_harness.py`, isolated-store `sac hook heartbeat` probe (`liveness: "live"`), and live `set-core#b8cece8c` `PostToolUse` heartbeat (`liveness: "live"`, `instructable: true`).
 - **reported:** 2026-12-25 by this session, handing a project over to a new desk.
 - **measured:** `set-fleet-ask <project> …` started the desk on `agy` and then said `not sent — desk-not-ready: the desk did not obtain a bus seat within 60 seconds`. The desk ran and was working; `/api/fleet/agents` still gave its row `seat: null` about four minutes later. Of five other Neon coordinators, three had a seat at that moment and two (one 50 minutes old) had none. Why some never get one was not looked for. B-393 is the same refusal for a cleared desk.
 - **fail direction:** loud for the caller, but the started desk works without the request it was started for; and an unattended caller (a timer) loses the request. Coordinators default to Neon now, so this is the ordinary case.

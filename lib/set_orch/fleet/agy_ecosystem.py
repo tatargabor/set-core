@@ -571,11 +571,18 @@ def run_sac_hook(
     *,
     session_id: Optional[str],
     cwd: Optional[str],
+    owner_pid: Optional[int] = None,
     root: Optional[Path] = None,
     claude_dir: Optional[Path] = None,
     timeout: float = 8.0,
 ) -> Optional[str]:
-    """Invoke `sac hook <hook_name>` if the project uses `sac`; return additionalContext if any."""
+    """Invoke `sac hook <hook_name>` if the project uses `sac`; return additionalContext if any.
+
+    Sets `CLAUDE_CODE_SESSION_ID` (required by `sac hook heartbeat`, which reads the session
+    from env rather than stdin) and `SET_AGENT_OWNER_PID` when `owner_pid` is known (required
+    by `set-agent-comm`'s `ownerPid()`, which only recognises `claude` ancestors otherwise and
+    would record the exiting hook PID, marking the seat `gone` immediately — B-430).
+    """
     if not session_id or not cwd:
         return None
     proj_root = root or project_root_of(cwd)
@@ -584,9 +591,15 @@ def run_sac_hook(
         return None
     sac_bin = shutil.which("sac") or str(Path.home() / ".local" / "bin" / "sac")
     if not os.access(sac_bin, os.X_OK):
+        logger.warning("agy ecosystem: `sac` binary not found or not executable; skipping `sac hook %s`", hook_name)
         return None
-    env = {k: v for k, v in os.environ.items() if k not in ("SET_AGENT_NAME", "SET_AGENT_ROOM")}
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("SET_AGENT_NAME", "SET_AGENT_ROOM", "CLAUDE_CODE_MESSAGING_SOCKET")
+    }
     env.update(bus_env)
+    env["CLAUDE_CODE_SESSION_ID"] = session_id
+    env["SET_AGENT_OWNER_PID"] = str(owner_pid) if (owner_pid is not None and owner_pid > 0) else "0"
     if proj_root is not None:
         env["CLAUDE_PROJECT_DIR"] = str(proj_root)
     payload = json.dumps({"session_id": session_id, "cwd": cwd})

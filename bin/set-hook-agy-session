@@ -352,7 +352,12 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
             try:
                 from set_orch.fleet import agy_ecosystem as eco
                 if eco.should_send_heartbeat(record_dir, pid):
-                    eco.run_sac_hook("heartbeat", session_id=payload.get("conversationId"), cwd=cwd)
+                    eco.run_sac_hook(
+                        "heartbeat",
+                        session_id=payload.get("conversationId"),
+                        cwd=cwd,
+                        owner_pid=pid,
+                    )
             except Exception:
                 pass
         if cwd:
@@ -368,7 +373,12 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
         if cwd:
             try:
                 from set_orch.fleet import agy_ecosystem as eco
-                eco.run_sac_hook("stop", session_id=payload.get("conversationId"), cwd=cwd)
+                eco.run_sac_hook(
+                    "stop",
+                    session_id=payload.get("conversationId"),
+                    cwd=cwd,
+                    owner_pid=pid,
+                )
             except Exception:
                 pass
         _maybe_launch_agy_relay(payload, pid=pid, cwd=cwd, proc_root=proc_root)
@@ -389,10 +399,23 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
             from set_orch.fleet import agy_ecosystem as eco
             for msg in eco.collect_claude_messages(cwd):
                 steps.append({"systemMessage": {"systemMessage": msg}})
-            sac_ctx = eco.run_sac_hook("session-start", session_id=payload.get("conversationId"), cwd=cwd)
+        except Exception as exc:  # noqa: BLE001 — rule bridge must not block bus registration
+            print(f"set-hook-agy-session: claude messages failed ({type(exc).__name__})", file=sys.stderr)
+        try:
+            from set_orch.fleet import agy_ecosystem as eco
+            sac_ctx = eco.run_sac_hook(
+                "session-start",
+                session_id=payload.get("conversationId"),
+                cwd=cwd,
+                owner_pid=pid,
+            )
             if sac_ctx:
                 steps.append({"systemMessage": {"systemMessage": sac_ctx}})
-            if clear_predecessor:
+        except Exception as exc:  # noqa: BLE001 — bus check-in must never block session start
+            print(f"set-hook-agy-session: sac session-start failed ({type(exc).__name__})", file=sys.stderr)
+        if clear_predecessor:
+            try:
+                from set_orch.fleet import agy_ecosystem as eco
                 reinject = eco.run_handoff_reinject(
                     session_id=session_id,
                     prev_session_id=clear_predecessor,
@@ -400,8 +423,8 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
                 )
                 if reinject:
                     steps.append({"systemMessage": {"systemMessage": reinject}})
-        except Exception:
-            pass
+            except Exception as exc:  # noqa: BLE001
+                print(f"set-hook-agy-session: handoff reinject failed ({type(exc).__name__})", file=sys.stderr)
         context = _mandate_context(session_id=session_id)
         if context:
             steps.append({"systemMessage": {"systemMessage": context}})
