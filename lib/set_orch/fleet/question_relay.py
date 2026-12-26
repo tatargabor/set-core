@@ -1897,8 +1897,10 @@ def hand_over_one(hook_input: Dict[str, Any], kind: str, question: str, options:
     # The id may be reused (the same blocking point handed over again): a stale ended
     # record under it must not close the post this hand-over is creating (C1).
     forget_ended(cid, base)
-    _write_json(waiting_path(session_id, base), record)
+    # Log before writing the waiting record so no I/O sits between record creation and
+    # the caller's `try: ... finally:` cleanup block (B-286).
     logger.info("question relay %s [%s]: handed over as %s; waiting", kind, sid, cid)
+    _write_json(waiting_path(session_id, base), record)
     return record
 
 

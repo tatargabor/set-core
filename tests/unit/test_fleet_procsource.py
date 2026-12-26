@@ -498,3 +498,23 @@ def test_darwin_argv_equals_the_real_argument_vector_when_it_has_no_spaces(monke
         FakeRun({"pid=,args=": (0, "4242 " + " ".join(real) + "\n", "")}),
     )
     assert _darwin.argv(4242) == real
+
+
+def test_live_pids_accepts_multiple_comms_in_one_pass(monkeypatch, tmp_path):
+    """Discovery looks for both `claude` and `agy`; passing a collection reads
+    the process table once instead of forking `ps -A` once per binary."""
+    table = (
+        "  101     1 /usr/local/bin/claude\n"
+        "  202     1 agy\n"
+        "  303     1 zsh\n"
+    )
+    runner = FakeRun({"-A": (0, table, "")})
+    monkeypatch.setattr(_darwin.subprocess, "run", runner)
+    assert _darwin.live_pids(("claude", "agy")) == [101, 202]
+    assert len(runner.calls) == 1
+
+    for pid, comm in ((101, "claude\n"), (202, "agy\n"), (303, "zsh\n")):
+        d = tmp_path / str(pid)
+        d.mkdir()
+        (d / "comm").write_text(comm)
+    assert _linux.live_pids(("claude", "agy"), root=str(tmp_path)) == [101, 202]

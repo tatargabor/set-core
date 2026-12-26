@@ -99,14 +99,28 @@ def test_title_query_miss_is_listed(tmp_path):
     project = make_project(tmp_path, config={"findability": {"globs": ["notes/**"]}})
     write(Path(project.root) / "notes" / "a.md", "# Completely unique zephyrquartz topic\n" + BODY)
     write(Path(project.root) / "notes" / "b.md", "no heading at all, only body text" + BODY)
+    write(Path(project.root) / "notes" / "sub" / "c.md", "# Nested amberflux topic\n" + BODY)
     from set_kb.findability import run_findability
 
     report = run_findability(project)
-    assert report.ok, "both are indexed — level 1 passes"
+    assert report.ok, "all three are indexed — level 1 passes"
     by_path = {r.candidate.path: r for r in report.results}
     assert by_path["notes/b.md"].note, "the heading-less note says why level 2 skipped it"
+    assert by_path["notes/sub/c.md"].indexed and by_path["notes/sub/c.md"].rank is not None
     a = by_path["notes/a.md"]
     assert a.query and a.rank is not None, "a title like nothing else in the corpus must rank first"
+
+
+def test_findability_dir_slash_and_bare_doublestar_globs(tmp_path):
+    """Trailing slash (`notes/`, `notes/**/`) and bare `**` must match files on Python <= 3.12 too."""
+    for pattern in ("notes/", "notes/**/", "**"):
+        sub = tmp_path / pattern.replace("/", "_").replace("*", "star")
+        project = make_project(sub, config={"findability": {"globs": [pattern]}})
+        write(Path(project.root) / "notes" / "a.md", "# Unique topic\n" + BODY)
+        write(Path(project.root) / "notes" / "sub" / "b.md", "# Nested topic\n" + BODY)
+        paths = {c.path for c in discover(project.root, project.config)}
+        assert "notes/a.md" in paths, f"{pattern!r} missed notes/a.md"
+        assert "notes/sub/b.md" in paths, f"{pattern!r} missed notes/sub/b.md"
 
 
 def test_agent_session_dump_is_excluded_by_design_not_a_miss(tmp_path):

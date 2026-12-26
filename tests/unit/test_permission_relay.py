@@ -463,6 +463,8 @@ def test_the_real_hook_allows_with_a_rule_as_a_subprocess(tmp_path):
     proc.stdin.write(json.dumps({**perm_input(), "transcript_path": str(tmp_path / "none.jsonl"),
                                  **suggest(NPM)}))
     proc.stdin.close()
+    # Python <= 3.12's Popen.communicate() flushes proc.stdin if still set, raising ValueError.
+    proc.stdin = None
     record = qr.waiting_path(SID, state)
     for _ in range(200):
         if record.exists():

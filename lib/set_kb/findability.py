@@ -193,8 +193,18 @@ def discover(project_root: str, cfg: KbConfig) -> list:
             if mate is not None:
                 found[rel] = Candidate(path=rel, kind="recording", recording=f"{mate}.jsonl")
     for pattern in cfg.findability_globs:
+        # Match glob_to_re dir-style semantics (`dir/` -> `dir/**`), and on
+        # Python <= 3.12 expand a trailing `**` to `**/*` because Path.glob("dir/**")
+        # yields only directories there (whereas Python 3.13+ yields files too).
+        eff_pattern = pattern
+        if eff_pattern.endswith("/"):
+            stripped = eff_pattern.rstrip("/")
+            if stripped:
+                eff_pattern = stripped if stripped == "**" or stripped.endswith("/**") else f"{stripped}/**"
+        if eff_pattern == "**" or eff_pattern.endswith("/**"):
+            eff_pattern = eff_pattern + "/*"
         try:
-            matches = Path(project_root).glob(pattern)
+            matches = list(Path(project_root).glob(eff_pattern))
         except ValueError as e:  # a malformed glob is a loud config problem
             raise ValueError(f"findability glob {pattern!r}: {e}") from e
         for abs in matches:

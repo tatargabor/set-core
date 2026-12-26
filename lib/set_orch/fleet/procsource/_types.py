@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Collection, Dict, List, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +88,8 @@ class TableRead:
     rows: Dict[int, ProcRow] = field(default_factory=dict)
     failed: bool = False
 
-    def pids_with_comm(self, name: str) -> List[int]:
-        """Pids whose executable identity is `name` — identity, not substring.
+    def pids_with_comm(self, name: Union[str, Collection[str]]) -> List[int]:
+        """Pids whose executable identity is `name` (or one of `name`) — identity, not substring.
 
         The basename is compared, for equality. Matching a command line instead
         finds every shell whose path happens to contain the word; measured at
@@ -102,9 +102,10 @@ class TableRead:
         truncation nor pathing is visible for a six-character name, which is why
         this is written down rather than discovered later by a longer one.
         """
+        targets = {name} if isinstance(name, str) else set(name)
         return sorted(
             pid for pid, row in self.rows.items()
-            if row.comm is not None and _basename(row.comm) == name
+            if row.comm is not None and _basename(row.comm) in targets
         )
 
 

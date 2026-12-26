@@ -40,7 +40,7 @@ import logging
 import os
 import shutil
 import subprocess
-from typing import Dict, List, Optional, Sequence
+from typing import Collection, Dict, List, Optional, Sequence, Union
 
 from ._types import ProcRow, TableRead, _basename
 
@@ -213,8 +213,8 @@ def read_table() -> TableRead:
 # the six facts
 # --------------------------------------------------------------------------- #
 
-def live_pids(name: str) -> Optional[List[int]]:
-    """Pids whose executable identity is `name`, or None if `ps` failed.
+def live_pids(name: Union[str, Collection[str]]) -> Optional[List[int]]:
+    """Pids whose executable identity is `name` (or one of `name`), or None if `ps` failed.
 
     Identity, not substring. `ps -o comm=` prints a full executable path for
     many processes on this platform and a bare name for others, so the basename

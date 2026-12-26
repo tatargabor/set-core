@@ -197,14 +197,7 @@ def _live_agent_pids(proc_root: str = "/proc") -> List[int]:
     see its docstring for the caller that must not be told "nothing" by a reader
     that could not look.
     """
-    found: List[int] = []
-    seen = set()
-    for comm in AGENT_COMMS:
-        for pid in procsource.live_pids(comm, root=proc_root) or []:
-            if pid not in seen:
-                seen.add(pid)
-                found.append(pid)
-    return found
+    return list(procsource.live_pids(AGENT_COMMS, root=proc_root) or [])
 
 
 def _classify_kind(pid: int, proc_root: str = "/proc") -> str:
@@ -737,18 +730,16 @@ def live_session_ids(
     §6.1). So the failure is surfaced rather than flattened, and the caller
     treats undeterminable liveness as live.
     """
-    live_pids = set()
-    for comm in AGENT_COMMS:
-        pids = procsource.live_pids(comm, root=proc_root)
-        if pids is None:
-            # The one place in this module that must NOT flatten to empty. Before the
-            # process source existed this function carried its own platform branch,
-            # because `/proc` does not exist on macOS and the walk below could only
-            # ever return None there — "liveness undeterminable", permanently, which
-            # the caller reads as "the session is live". Safe for a resume and
-            # useless for everything else.
-            return None
-        live_pids.update(pids)
+    pids = procsource.live_pids(AGENT_COMMS, root=proc_root)
+    if pids is None:
+        # The one place in this module that must NOT flatten to empty. Before the
+        # process source existed this function carried its own platform branch,
+        # because `/proc` does not exist on macOS and the walk below could only
+        # ever return None there — "liveness undeterminable", permanently, which
+        # the caller reads as "the session is live". Safe for a resume and
+        # useless for everything else.
+        return None
+    live_pids = set(pids)
 
     try:
         records = _load_session_records(record_dir)

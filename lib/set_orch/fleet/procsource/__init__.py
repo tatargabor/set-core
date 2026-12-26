@@ -41,7 +41,7 @@ from __future__ import annotations
 import logging
 import sys
 from types import ModuleType
-from typing import Dict, List, Optional, Sequence
+from typing import Collection, Dict, List, Optional, Sequence, Union
 
 from . import _darwin, _linux
 from ._types import (
@@ -107,9 +107,9 @@ def _call(op: str, *args, root: Optional[str] = None, using: Optional[str] = Non
 # --------------------------------------------------------------------------- #
 
 def live_pids(
-    name: str, root: Optional[str] = None, using: Optional[str] = None,
+    name: Union[str, Collection[str]], root: Optional[str] = None, using: Optional[str] = None,
 ) -> Optional[List[int]]:
-    """Every live pid whose executable identity is `name`.
+    """Every live pid whose executable identity is `name` (or one of `name`).
 
     `None` means the process table could not be read, and it is a different
     value from `[]` on purpose — see `_types` for the caller that acts on the

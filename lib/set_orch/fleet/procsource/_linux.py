@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Dict, List, Optional, Sequence
+from typing import Collection, Dict, List, Optional, Sequence, Union
 
 from ._types import DEFAULT_PROC_ROOT, ProcRow, TableRead, _basename
 
@@ -57,8 +57,8 @@ def _pid_entries(root: str) -> Optional[List[int]]:
 # the six facts
 # --------------------------------------------------------------------------- #
 
-def live_pids(name: str, root: str = DEFAULT_PROC_ROOT) -> Optional[List[int]]:
-    """Pids whose executable identity is `name`, or None if `/proc` is unreadable.
+def live_pids(name: Union[str, Collection[str]], root: str = DEFAULT_PROC_ROOT) -> Optional[List[int]]:
+    """Pids whose executable identity is `name` (or one of `name`), or None if `/proc` is unreadable.
 
     Only `comm` is read per pid — deliberately not `cmdline` or `stat`, which
     would turn a cheap walk into three file reads for every process on the
@@ -67,10 +67,11 @@ def live_pids(name: str, root: str = DEFAULT_PROC_ROOT) -> Optional[List[int]]:
     pids = _pid_entries(root)
     if pids is None:
         return None
+    targets = {name} if isinstance(name, str) else set(name)
     found: List[int] = []
     for pid in pids:
         got = comm(pid, root)
-        if got is not None and _basename(got) == name:
+        if got is not None and _basename(got) in targets:
             found.append(pid)
     return found
 
