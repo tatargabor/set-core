@@ -728,6 +728,68 @@ def test_away_an_answerable_question_is_answered_as_before(tmp_path):
     assert 60 <= r.t - r.start < 63
 
 
+def test_b362_worker_writes_reason_into_answer_file_and_delivered_text(tmp_path):
+    """B-362: when auto-answer writes an answer, the file carries `by: auto-answer` and `reason`,
+    and the relay delivers both to the asking session."""
+    ans = answer(choice="TEAL", tier="decided")
+    ans.note = "operator chose teal earlier"
+    d = aa.Decision({"Q1": ans}, {}, "fork")
+    r = Relay(tmp_path, d)
+    assert r.work() == {"Q1": "written"}
+    data = json.loads(qr.answer_file(tmp_path / "answers", CID, "Q1").read_text())
+    assert data["by"] == aw.AUTO_WRITER
+    assert "decided" in data["reason"] and "rationale: operator chose teal earlier" in data["reason"]
+    # WARNING 6: home path and username slug are scrubbed from reason
+    home = str(Path.home())
+    ans2 = answer(choice="TEAL", tier="decided")
+    ans2.note = f"see {home}/docs/notes.md and {home.replace('/', '-')}-proj"
+    scrubbed = aw._answer_reason(ans2, str(tmp_path))
+    assert home not in scrubbed and home.replace("/", "-") not in scrubbed
+    sources = qr.collect_sources(tmp_path / "answers", CID, 1)
+    delivered = qr.answer_output({"questions": [{"question": "Colour?", "options": []}]},
+                                 [data["valasz"]], sources)["hookSpecificOutput"]["updatedInput"]["answers"]["Colour?"]
+    assert "[via auto-answer — " in delivered and "operator chose teal earlier" in delivered
+
+
+@pytest.mark.parametrize("qtext", [
+    "This is a change of contract (the owner's call): keep cap slot or release on desk end?",
+    "This is the owner\u2019s call: which default?",
+    "Should we change the contract for bounded desk autostart?",
+    "Should we change the rules for this?",
+    "Approve these rule changes?",
+    "Approve these contract changes?",
+    "Are we changing the contract here?",
+    "Proceed with updating the policy?",
+    "Should we change the API contract?",
+    "Should we loosen the leak gate rule for private dictations?",
+    "Your call: keep or drop?",
+    "The owner should decide whether to allow this.",
+    "Ez tulajdonosi döntés: módosítsuk a szabályt?",
+    "Változtassunk a szabályon?",
+])
+def test_b362_owner_decision_or_contract_rule_change_is_forwarded_not_written(tmp_path, qtext):
+    """B-362: a question stating the decision is the owner's own (or a contract/rule change)
+    must be excluded and forwarded even when the model picks a non-consent multiple-choice option."""
+    d = aa.Decision({"Q1": answer(choice="Option A — release slot", tier="decided")}, {}, "fork")
+    payload = json.dumps(envelope(tmp_path, text=qtext, options=("Option A — release slot", "Option B — keep")))
+    r = Relay(tmp_path, d, events={900: lambda rl: qr.waiting_path(SID, rl.base).unlink()})
+    assert r.work(payload=payload) == {"Q1": "excluded"}
+    assert r.answer_text() is None
+    assert r.records()[0]["reason"] == "owner decision required"
+
+
+@pytest.mark.parametrize("qtext", [
+    "Write a summary for the owner?",
+    "Should we follow the existing rule?",
+])
+def test_b362_harmless_owner_or_rule_mentions_are_not_excluded(qtext):
+    """WARNING 8: harmless phrases mentioning 'for the owner' or 'existing rule' stay allowed."""
+    q = aa.Question(key="Q1", text=qtext, options=["Yes", "No"])
+    assert aa.exclusion(aa.KIND_ASK, q, "Yes", False) is None
+
+
+
+
 def test_away_a_finished_turn_is_woken_toward_its_goal(tmp_path):
     refs = [aa.Reference("file", "Do the in-project step, then report it.", path="~/.claude/CLAUDE.md",
                          decision=True, checked=True, delegation=True)]

@@ -141,6 +141,7 @@ def _framework_item(raw: Dict[str, Any], relay: Dict[str, Dict[str, Any]]) -> Di
         "why": None,
         "since": raw.get("since"),
         "sessionId": sid,
+        "callId": str(waiting.get("id") or "") or None if waiting else None,
         "agent": raw.get("agent"),
         "room": raw.get("room"),
         "options": [],
@@ -339,6 +340,7 @@ class ActBody(BaseModel):
     reasons: Optional[List[str]] = None
     laterSeconds: Optional[float] = None
     sessionId: Optional[str] = None
+    callId: Optional[str] = None
     project: Optional[str] = None
 
 
@@ -504,9 +506,9 @@ def post_act(body: ActBody) -> Dict[str, Any]:
         return _result(True, sent=False, state=state,
                        outcome="Removed from the card — the source itself is unchanged")
     if body.action == "answer":
-        if not body.sessionId or not (body.text or "").strip():
-            raise HTTPException(400, "answering an agent needs its session and text")
-        failure = qr.deliver_answer(body.sessionId, body.text or "")
+        if not body.sessionId or not body.callId or not (body.text or "").strip():
+            raise HTTPException(400, "answering an agent needs its session, call id and text")
+        failure = qr.deliver_answer(body.sessionId, body.text or "", call_id=body.callId)
         act = (oq.ActResult(True, outcome="Handed to the waiting agent")
                if failure is None else oq.ActResult(False, reason=failure, error_class="relay"))
         return _finish(body, act, now, closes=True)

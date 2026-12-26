@@ -242,7 +242,7 @@ def teach(call_id: str, answer: str, explanation: str, *, question: str, cwd: st
         res.answer_reason = "the agent asked several questions at once; answer them in its terminal"
         return res
     else:
-        why = qr.deliver_answer(str(waiting.get("session_id") or ""), answer, base)
+        why = qr.deliver_answer(str(waiting.get("session_id") or ""), answer, base, call_id=call_id)
         res.answered, res.answer_reason = why is None, why or ""
 
     root = main_checkout(cwd)

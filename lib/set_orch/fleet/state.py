@@ -678,18 +678,14 @@ INJECTED_PREFIXES = (
     "The auto-answer chose this next step on the owner's behalf",
 )
 
-from .question_relay import AUTO_ANSWER_SUFFIX as _AUTO_ANSWER_SUFFIX
+from .question_relay import (
+    extract_human_backfill_answers as _extract_human_backfill_answers,
+    is_auto_answer_text as _is_auto_answer_text,
+)
 
-#: Formats of `AskUserQuestion` results and pulled-in `[fleet]` relay answers (B-418).
+#: Formats of `AskUserQuestion` results (B-418).
 _ASK_ANSWERED_PREFIXES = ("Your questions have been answered:", "The user answered:")
 _ASK_ANSWER_PAIR = re.compile(r'"=\s*"(.*?)"(?=\s*(?:,\s*"|\.\s+[A-Z]|\.?\s*$))', re.S)
-_BACKFILL_ANSWER_PREFIXES = (
-    "[fleet] Your question was answered on the relay channel ",
-    "[fleet] Your questions were answered on the relay channel ",
-)
-_BACKFILL_ANSWER_PART = re.compile(
-    r"Q\d+\s+“.*?”:\s*(.*?)(?=\s+\|\s+Q\d+\s+“|\s+—\s+continue with\s+)"
-)
 
 #: Commands the watcher types itself. A person types them too, and nothing in the entry
 #: tells the two apart, so they are not evidence of a person. `/handoff` counts as the
@@ -702,11 +698,9 @@ _PASTED_RE = re.compile(r"^<pasted_content[^>]*>\s*(.*?)\s*(?:</pasted_content[^
 
 def _is_human_backfill_answer(text: str) -> bool:
     """True when a pulled-in `[fleet] Your question(s) … answered` line carries at least
-    one answer not written by the auto-answer decider (B-418)."""
-    if not text.startswith(_BACKFILL_ANSWER_PREFIXES):
-        return False
-    vals = [m.strip() for m in _BACKFILL_ANSWER_PART.findall(text) if m.strip()]
-    return bool(vals) and any(not v.endswith(_AUTO_ANSWER_SUFFIX) for v in vals)
+    one answer not written by the auto-answer decider (B-418, B-362)."""
+    human = _extract_human_backfill_answers(text)
+    return bool(human)
 
 
 def _is_injected(text: str) -> bool:
@@ -743,7 +737,7 @@ def _human_question_answer_epoch(entry: Dict[str, Any], blocks: Optional[List[An
         if not (isinstance(tur, dict) and "questions" in tur and isinstance(tur.get("answers"), dict)):
             return None
         vals = [v.strip() for v in tur["answers"].values() if isinstance(v, str) and v.strip()]
-        if vals and any(not v.endswith(_AUTO_ANSWER_SUFFIX) for v in vals):
+        if vals and any(not _is_auto_answer_text(v) for v in vals):
             return _epoch(entry.get("timestamp"))
         return None
     if not isinstance(blocks, list):
@@ -764,7 +758,7 @@ def _human_question_answer_epoch(entry: Dict[str, Any], blocks: Optional[List[An
         if not text.startswith(_ASK_ANSWERED_PREFIXES):
             continue
         vals = [a.strip() for a in _ASK_ANSWER_PAIR.findall(text) if a.strip()]
-        if vals and any(not v.endswith(_AUTO_ANSWER_SUFFIX) for v in vals):
+        if vals and any(not _is_auto_answer_text(v) for v in vals):
             return _epoch(entry.get("timestamp"))
     return None
 

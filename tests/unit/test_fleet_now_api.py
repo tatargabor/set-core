@@ -323,8 +323,11 @@ def test_a_relayed_question_is_answered_through_the_relays_answer_store(env):
                         "since": 1, "title": "q", "session_id": "sess1", "kind": "relayed"}]
     first = env.get()["item"]
     assert first["acceptsText"] is True and "text" in first["actions"]
+    assert first["callId"] == "relay-sess1-abcd"
+    assert env.act(id="agent:sess1", source="agent-questions", action="answer",
+                   sessionId="sess1", text=SECRET_ANSWER).status_code == 400
     resp = env.act(id="agent:sess1", source="agent-questions", action="answer",
-                   sessionId="sess1", text=SECRET_ANSWER).json()
+                   sessionId="sess1", callId=first["callId"], text=SECRET_ANSWER).json()
     assert resp["delivered"] is True
     answer = json.loads((env.root / "relay" / "answers" / "relay-sess1-abcd__Q1.json").read_text())
     assert answer == {"valasz": SECRET_ANSWER}
@@ -332,7 +335,7 @@ def test_a_relayed_question_is_answered_through_the_relays_answer_store(env):
 
 def test_a_relay_answer_with_nothing_waiting_is_not_delivered(env):
     resp = env.act(id="agent:x", source="agent-questions", action="answer",
-                   sessionId="x", text="hi").json()
+                   sessionId="x", callId="relay-x-0000", text="hi").json()
     assert resp["delivered"] is False and "no relayed question" in resp["reason"]
 
 

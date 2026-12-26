@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -256,7 +257,7 @@ def send_proposal(call_id: str, base: Optional[Path] = None) -> Optional[str]:
     record = qr.waiting_record(session_id, base)
     if not record or record.get("id") != call_id:
         return "the question is no longer waiting on the relay"
-    why = qr.deliver_answer(session_id, choice, base)
+    why = qr.deliver_answer(session_id, choice, base, call_id=call_id)
     if why is None:
         logger.info("auto answer [%s]: the operator sent the proposal from the fleet", qr._safe_id(call_id)[-12:])
     return why
@@ -473,16 +474,48 @@ class World:
 AUTO_WRITER = "auto-answer"
 
 
-def _write_answer(answer_dir: Path, cid: str, key: str, text: str) -> bool:
+def _scrub_home_paths(text: str) -> str:
+    """Remove local home directory paths and their Claude project-slug form from provenance text."""
+    home = str(Path.home()).rstrip("/")
+    if not home:
+        return text
+    out = text.replace(home, "~")
+    slug_prefix = re.sub(r"[^A-Za-z0-9-]", "-", home)
+    if slug_prefix:
+        out = out.replace(slug_prefix, "~")
+    return out
+
+
+def _answer_reason(answer: aa.Answer, cwd: str) -> str:
+    """Short provenance reason written into the answer file so the asking session sees why
+    the decider chose it and never mistakes it for the owner's own decision (B-362).
+
+    Puts tier and source first so truncation never hides the source, labels the model's
+    note as rationale (not an instruction), and scrubs home paths and username slugs."""
+    tier = f"{answer.tier} {answer.confidence:.2f}" if answer.tier == aa.TIER_LIKELY else answer.tier
+    src = source_line(answer, cwd)
+    note = " ".join((answer.note or "").split())
+    parts = [tier]
+    if src:
+        parts.append(src)
+    if note:
+        parts.append(f"rationale: {note}")
+    return _scrub_home_paths("; ".join(parts))
+
+
+def _write_answer(answer_dir: Path, cid: str, key: str, text: str, *, reason: str = "") -> bool:
     """Create the answer file only if none exists: a link, never a rename over it (D7)."""
     target = qr.answer_file(answer_dir, cid, key)
     answer_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(answer_dir), prefix=".auto-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            # B-246: the writer is named, so the instruction the session gets does not
-            # claim the owner said it.
-            json.dump({"valasz": text, "by": AUTO_WRITER}, handle, ensure_ascii=False)
+            # B-246 / B-362: the writer and reason are named, so the asking session sees
+            # who answered and why instead of treating it as the owner's own word.
+            payload: Dict[str, Any] = {"valasz": text, "by": AUTO_WRITER}
+            if reason:
+                payload["reason"] = reason
+            json.dump(payload, handle, ensure_ascii=False)
         os.link(tmp, target)
         return True
     except FileExistsError:
@@ -708,8 +741,9 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
                     outcome[key] = OUT_RELEASED
             else:
                 for key in allowed:
-                    choice = decision.answers[key].choice
-                    if _write_answer(answer_dir, cid, key, choice):
+                    ans = decision.answers[key]
+                    choice = ans.choice
+                    if _write_answer(answer_dir, cid, key, choice, reason=_answer_reason(ans, cwd)):
                         written[key], outcome[key] = choice, OUT_WRITTEN
                     else:
                         human.setdefault(key, _read_one(qr.answer_file(answer_dir, cid, key)) or "")

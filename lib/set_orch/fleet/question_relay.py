@@ -1139,16 +1139,62 @@ def collect_answers(answer_dir: Path, cid: str, count: int) -> List[Optional[str
 
 
 #: Provenance suffix appended to `AskUserQuestion` answers written by the auto-answer
-#: decider (`by: "auto-answer"`), shared with `state.py` and `auto_answer.py` (B-418).
+#: decider (`by: "auto-answer"`), shared with `state.py` and `auto_answer.py` (B-418, B-362).
 AUTO_ANSWER_SUFFIX = "[via auto-answer]"
+_AUTO_ANSWER_TAG_RE = re.compile(r"\[via auto-answer(?: — [^\]]+)?\]\Z")
+_BACKFILL_ANSWER_PREFIXES = (
+    "[fleet] Your question was answered on the relay channel ",
+    "[fleet] Your questions were answered on the relay channel ",
+)
+_BACKFILL_ANSWER_PART = re.compile(
+    r"Q\d+\s+“.*?”:\s*(.*?)(?=\s+\|\s+Q\d+\s+“|\s+—\s+continue with (?:this answer|these answers)\.\s*\Z)"
+)
+_PASTED_RE = re.compile(r"^<pasted_content[^>]*>\s*(.*?)\s*(?:</pasted_content[^>]*>\s*(.*))?$", re.DOTALL)
+_REASON_MAX_CHARS = 200
+
+
+def is_auto_answer_text(text: str) -> bool:
+    """True when a delivered answer carries the auto-answer provenance tag (with or without reason)."""
+    return bool(isinstance(text, str) and _AUTO_ANSWER_TAG_RE.search(text.rstrip()))
+
+
+def extract_human_backfill_answers(text: str) -> Optional[List[str]]:
+    """If `text` is a pulled-in `[fleet] Your question(s) ... answered` line (possibly wrapped
+    in `<pasted_content>`), return ONLY the answers not tagged as auto-answer plus any text
+    the person typed below the paste (may be empty); return None for any other text (B-362)."""
+    if not isinstance(text, str):
+        return None
+    inner = text.strip()
+    below = ""
+    pasted = _PASTED_RE.match(inner)
+    if pasted is not None:
+        inner = pasted.group(1).strip()
+        below = (pasted.group(2) or "").strip()
+    if not inner.startswith(_BACKFILL_ANSWER_PREFIXES):
+        return None
+    vals = [m.strip() for m in _BACKFILL_ANSWER_PART.findall(inner) if m.strip()]
+    out = [v for v in vals if not is_auto_answer_text(v)]
+    if below:
+        out.append(below)
+    return out
+
+
+def _clean_reason(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = " ".join(raw.replace("]", ")").replace("[", "(").replace('"', "'").split())
+    if len(cleaned) > _REASON_MAX_CHARS:
+        cleaned = cleaned[:_REASON_MAX_CHARS - 1].rstrip() + "…"
+    return cleaned
 
 
 def collect_sources(answer_dir: Path, cid: str, count: int) -> List[Optional[str]]:
-    """Each question's provenance (`forras`, or `by` such as `"auto-answer"`), else None.
+    """Each question's provenance (`forras`, or `by` such as `"auto-answer"` with optional
+    `reason`), else None.
 
     Optional: an outbound that knows where its answers come from writes `forras` beside
-    `valasz`, and automated writers write `by` (B-246, B-418); an operator answer that
-    writes `valasz` alone yields None, so it is delivered verbatim.
+    `valasz`, and automated writers write `by` (and `reason` for B-362); an operator answer
+    that writes `valasz` alone yields None, so it is delivered verbatim.
     """
     out: List[Optional[str]] = []
     for i in range(1, count + 1):
@@ -1157,10 +1203,16 @@ def collect_sources(answer_dir: Path, cid: str, count: int) -> List[Optional[str
             data = json.loads(answer_file(answer_dir, cid, f"Q{i}").read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 value = data.get("forras")
+                from_by = False
                 if not (isinstance(value, str) and value.strip()):
                     value = data.get("by")
+                    from_by = True
                 if isinstance(value, str) and value.strip():
                     source = value.strip()
+                    if from_by and source == "auto-answer":
+                        why = _clean_reason(data.get("reason"))
+                        if why:
+                            source = f"{source} — {why}"
         except (OSError, ValueError):
             pass
         out.append(source)
@@ -1230,18 +1282,24 @@ def deliver_answers(session_id: str, texts: List[str], base: Optional[Path] = No
     return None
 
 
-def deliver_answer(session_id: str, text: str, base: Optional[Path] = None) -> Optional[str]:
+def deliver_answer(session_id: str, text: str, base: Optional[Path] = None,
+                   call_id: Optional[str] = None) -> Optional[str]:
     """Answer a waiting single-question call (`deliver_answers` with one text).
 
     A call with more than one question is refused — one text cannot answer several
-    questions honestly.
+    questions honestly. When `call_id` is passed (B-346), delivery is refused if the
+    session has already moved on to a different prompt.
     """
     record = waiting_record(session_id, base)
-    if record is not None and int(record.get("questions") or 0) != 1 and not record.get("release_requested"):
+    if record is None:
+        return "no relayed question is waiting for that agent"
+    if call_id is not None and str(record.get("id") or "") != call_id:
+        return "the agent has moved on to another question"
+    if int(record.get("questions") or 0) != 1 and not record.get("release_requested"):
         return "the agent asked several questions at once; answer them in its terminal"
     if not (text or "").strip():
-        return "nothing to deliver" if record is not None else "no relayed question is waiting for that agent"
-    return deliver_answers(session_id, [text], base)
+        return "nothing to deliver"
+    return deliver_answers(session_id, [text], base, call_id=call_id)
 
 
 def answer_output(tool_input: Dict[str, Any], texts: List[str],

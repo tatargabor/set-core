@@ -505,3 +505,139 @@ def test_b418_collect_sources_marks_auto_answer_by_field_and_preserves_operator_
     assert "TEAL [via auto-answer]" in line
     assert "Yes [via discord]" in line
     assert "Manual [via" not in line
+
+
+def test_b346_deliver_answer_refuses_mismatched_call_id_across_all_three_callers(tmp_path, monkeypatch):
+    """B-346: replacing the waiting record between a caller's read and write must write nothing
+    for the new call — verified directly and across relay_teach, auto_answer_worker, and api/now."""
+    from set_orch.fleet import auto_answer_worker as aw
+    from set_orch.fleet import relay_teach as rt
+    from set_orch.api import now as now_api
+
+    sid = "sess-b346"
+    cid_a = "relay-sessb346-aaaaaaaa"
+    cid_b = "relay-sessb346-bbbbbbbb"
+    ans_dir = tmp_path / "answers"
+
+    # Initial waiting record for call A, replaced by call B before delivery
+    waiting_a = {"id": cid_a, "session_id": sid, "questions": 1, "kind": "question"}
+    waiting_b = {"id": cid_b, "session_id": sid, "questions": 1, "kind": "question"}
+    qr._write_json(qr.waiting_path(sid, tmp_path), waiting_b)
+
+    # 1) Direct deliver_answer with stale call_id A
+    why = qr.deliver_answer(sid, "Use option A", tmp_path, call_id=cid_a)
+    assert why == "the agent has moved on to another question"
+    assert not qr.answer_file(ans_dir, cid_b, "Q1").exists()
+
+    # 2) relay_teach.teach passes call_id A while waiting record is now B
+    res = rt.teach(cid_a, "Use option A", "because", question="Q?", cwd=str(tmp_path),
+                   waiting=waiting_a, base=tmp_path)
+    assert res.answered is False
+    assert "moved on" in res.answer_reason
+    assert not qr.answer_file(ans_dir, cid_b, "Q1").exists()
+
+    # 3) auto_answer_worker.send_proposal races between its read and deliver_answer
+    aw._private_write(aw.pending_path(tmp_path, cid_a), {
+        "id": cid_a, "session_id": sid, "state": "proposed",
+        "questions": [{"key": "Q1", "choice": "Use option A"}],
+    })
+    reads = iter([waiting_a, waiting_b, waiting_b])
+    monkeypatch.setattr(qr, "waiting_record", lambda s, b=None: next(reads))
+    why_prop = aw.send_proposal(cid_a, base=tmp_path)
+    assert why_prop == "the agent has moved on to another question"
+    assert not qr.answer_file(ans_dir, cid_b, "Q1").exists()
+
+    # 4) api/now.py passes body.callId to qr.deliver_answer
+    seen_calls = []
+    monkeypatch.setattr(now_api.qr, "deliver_answer",
+                        lambda s, t, base=None, call_id=None: seen_calls.append((s, t, call_id)) or "the agent has moved on to another question")
+    item = now_api._framework_item({"id": "fw-1", "session_id": sid, "source": "agent"}, {sid: waiting_a})
+    assert item["callId"] == cid_a
+    body = now_api.ActBody(id="fw-1", source="agent", action="answer", sessionId=sid, callId=cid_a, text="Yes")
+    monkeypatch.setattr(now_api.oq, "find_publisher", lambda *a, **k: type("P", (), {"state": "missing", "accepts_actions": False, "reason": None})())
+    monkeypatch.setattr(now_api, "_registered", lambda: {})
+    monkeypatch.setattr(now_api, "_finish", lambda b, act, n, closes=False, **k: {"delivered": act.delivered, "reason": act.reason})
+    out = now_api.post_act(body)
+    assert out["delivered"] is False
+    assert seen_calls == [(sid, "Yes", cid_a)]
+
+
+def test_b362_reason_travels_in_delivered_text_and_stays_excluded_from_human_input(tmp_path):
+    """B-362: an auto-answer file with `by: auto-answer` and `reason` delivers both who answered
+    and why to the session, while state._human_entry_epoch and auto_answer still exclude it."""
+    from set_orch.fleet import auto_answer as aa
+    from set_orch.fleet import relay_backfill as rb
+    from set_orch.fleet import state as st
+
+    ans_dir = tmp_path / "answers"
+    ans_dir.mkdir()
+    cid = "cid-b362"
+    qr._write_json(qr.answer_file(ans_dir, cid, "Q1"), {
+        "valasz": "TEAL",
+        "by": "auto-answer",
+        "reason": "decided; matched quote [notes.md]",
+    })
+    sources = qr.collect_sources(ans_dir, cid, 1)
+    assert sources == ["auto-answer — decided; matched quote (notes.md)"]
+
+    tool_input = {"questions": [{"question": "Colour?", "options": []}]}
+    delivered = qr.answer_output(tool_input, ["TEAL"], sources)["hookSpecificOutput"]["updatedInput"]["answers"]["Colour?"]
+    assert delivered == "TEAL [via auto-answer — decided; matched quote (notes.md)]"
+    assert qr.is_auto_answer_text(delivered) is True
+    assert qr.is_auto_answer_text("TEAL [via discord]") is False
+    assert qr.is_auto_answer_text("TEAL") is False
+
+    # Backfill line carries the same provenance + reason
+    line = rb.answer_line(tool_input, ["TEAL"], sources)
+    assert delivered in line
+    assert st._is_human_backfill_answer(line) is False
+
+    # State human-input detector and auto_answer operator-turn extractor both ignore it
+    tur_entry = json.dumps({
+        "type": "user",
+        "timestamp": "2026-12-26T10:00:00.000Z",
+        "toolUseResult": {"questions": [{"question": "Colour?"}], "answers": {"Colour?": delivered}},
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": f'The user answered: "Colour?"="{delivered}"'}]},
+    })
+    assert st._human_entry_epoch(tur_entry) is None
+    assert aa._answers_in_result(f'The user answered: "Colour?"="{delivered}".') == []
+
+    # WARNING 3: ASCII quotes inside reason must not break legacy tool_result parsing (no toolUseResult)
+    qr._write_json(qr.answer_file(ans_dir, "cid-quote", "Q1"), {
+        "valasz": "TEAL",
+        "by": "auto-answer",
+        "reason": 'decided; rationale: he said "yes". Tests pass',
+    })
+    q_sources = qr.collect_sources(ans_dir, "cid-quote", 1)
+    q_delivered = qr.answer_output(tool_input, ["TEAL"], q_sources)["hookSpecificOutput"]["updatedInput"]["answers"]["Colour?"]
+    assert '"' not in q_delivered
+    legacy_entry = json.dumps({
+        "type": "user",
+        "timestamp": "2026-12-26T10:01:00.000Z",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-2", "content": f'The user answered: "Colour?"="{q_delivered}".'}]},
+    })
+    assert st._human_entry_epoch(legacy_entry) is None
+    assert aa._answers_in_result(f'The user answered: "Colour?"="{q_delivered}".') == []
+
+    # CRITICAL 1: pulled-in [fleet] auto-answer backfill line (plain or <pasted_content>-wrapped,
+    # and even containing '— continue with' inside the rationale) must never count as an operator turn
+    tricky_line = rb.answer_line(
+        tool_input,
+        ["TEAL"],
+        ["auto-answer — decided; rationale: rebase — continue with the tests"],
+    )
+    assert st._is_human_backfill_answer(tricky_line) is False
+    wrapped_auto = f"<pasted_content>{tricky_line}</pasted_content>"
+    wrapped_with_below = f"<pasted_content>{tricky_line}</pasted_content>\nActually use NAVY"
+    human_line = rb.answer_line(tool_input, ["CORAL"], [None])
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("\n".join([
+        json.dumps({"type": "user", "timestamp": "2026-12-26T10:02:00.000Z", "message": {"role": "user", "content": line}}),
+        json.dumps({"type": "user", "timestamp": "2026-12-26T10:02:10.000Z", "message": {"role": "user", "content": wrapped_auto}}),
+        json.dumps({"type": "user", "timestamp": "2026-12-26T10:02:20.000Z", "message": {"role": "user", "content": wrapped_with_below}}),
+        json.dumps({"type": "user", "timestamp": "2026-12-26T10:03:00.000Z", "message": {"role": "user", "content": human_line}}),
+    ]) + "\n", encoding="utf-8")
+    turns = [t for t, _ in aa.operator_turns_dated(transcript, before=9999999999.0)]
+    assert turns == ["Actually use NAVY", "CORAL"]
+
+

@@ -30,6 +30,7 @@ export interface NowItem {
   delegable: boolean
   link?: string
   sessionId?: string | null
+  callId?: string | null
   kind?: string | null
   since?: number | string | null
   relay?: boolean
@@ -112,6 +113,7 @@ export interface ActBody {
   reasons?: string[]
   laterSeconds?: number
   sessionId?: string | null
+  callId?: string | null
   project?: string | null
 }
 

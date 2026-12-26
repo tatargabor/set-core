@@ -48,12 +48,16 @@ and SHALL answer the tool call by returning `permissionDecision: "allow"` with t
 input plus `answers`, mapping each question's text to its answer text.
 
 An answer file MAY carry `forras` (where the answer came from, e.g. `discord`), `by` (an
-automated writer, e.g. `auto-answer`), and `hogyan` (how it was decided, e.g. `reply`). When
+automated writer, e.g. `auto-answer`), `reason` (for an automated writer, why it chose the
+answer, B-362), and `hogyan` (how it was decided, e.g. `reply`). When
 a question's answer file carries a non-empty `forras` (or `by` when `forras` is absent), the
 delivered `answers` value for that question SHALL mark it — the answer text with a short
-provenance suffix (`[via <source>]`) — so a session and the fleet state reader can tell an
+provenance suffix (`[via <source>]`, or `[via auto-answer — <reason>]` when `by` is
+`auto-answer` and `reason` is present) — so a session and the fleet state reader can tell an
 answer that arrived through a channel or the auto-answer decider from one typed at the
-terminal. Operator files without those fields are delivered verbatim.
+terminal. Operator files without those fields are delivered verbatim. Delivery helpers
+(`deliver_answer` and `deliver_answers`) SHALL accept `call_id` and refuse to write when the
+session's current waiting record has moved on to a different call (B-346).
 
 #### Scenario: Answered on the channel
 

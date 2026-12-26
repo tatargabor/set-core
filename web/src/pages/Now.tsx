@@ -194,7 +194,9 @@ export default function Now() {
 
   const item = data?.item ?? null
   const itemId = item?.id
+  const itemCallId = item?.callId ?? null
   useEffect(() => { setMultiSel([]) }, [itemId])
+  useEffect(() => { setText('') }, [itemId, itemCallId])
   // English until a payload says otherwise; either payload carries the same setting.
   const locale: Locale = asLocale(data?.locale ?? goals?.locale ?? calls?.locale)
   const t = useMemo(() => makeT(locale), [locale])
@@ -206,6 +208,7 @@ export default function Now() {
       id: body.id ?? target?.id ?? '',
       source: body.source ?? target?.source ?? 'owner-queue',
       sessionId: target?.sessionId ?? null,
+      callId: target?.callId ?? null,
       project: target?.project ?? null,
       ...body,
     } as ActBody

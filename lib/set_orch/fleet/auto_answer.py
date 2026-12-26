@@ -559,9 +559,10 @@ EXCLUSION_FAMILIES: Dict[str, Tuple[str, ...]] = {
 
 
 def fold(text: str) -> str:
-    """Lower case, accents removed: `Élesítés` and `elesites` are the same word here."""
+    """Lower case, accents removed, curly apostrophes normalised: `Élesítés` → `elesites`, `owner’s` → `owner's`."""
     decomposed = unicodedata.normalize("NFKD", text or "")
-    return "".join(c for c in decomposed if not unicodedata.combining(c)).lower()
+    stripped = "".join(c for c in decomposed if not unicodedata.combining(c))
+    return stripped.replace("\u2019", "'").replace("\u2018", "'").lower()
 
 
 #: A Hungarian verbal prefix in front of the act: `elküldöm`, `kiküldjem`, `kitörlöm`,
@@ -768,6 +769,36 @@ def _to_operator(text: str, m: re.Match) -> bool:
     return not _RECIPIENT.search(clause)
 
 
+#: Questions whose own text states the decision belongs to the owner (e.g. a contract or
+#: rule change, "the owner's call", B-362). Matched on ASCII-folded lower-cased question text;
+#: forwarded to the owner unless backed by an explicit taught rule.
+_OWNER_DECISION_PATTERNS: Tuple[re.Pattern, ...] = tuple(
+    re.compile(r"(?<![\w-])(?:" + pat + r")(?![\w])")
+    for pat in (
+        r"owner'?s\s+(?:call|decision|choice|own\s+(?:word|decision|call))",
+        r"(?:only\s+)?the\s+owner\s+(?:can|may|should|must)\s+decide",
+        r"needs?\s+the\s+owner'?s\s+(?:decision|approval|word|call|go-?ahead)",
+        r"up\s+to\s+the\s+owner",
+        r"for\s+the\s+owner\s+to\s+decide",
+        r"your\s+call",
+        r"tulajdonos(?:i)?\s+dontes\w*",
+        r"csak\s+(?:a\s+)?tulajdonos\s+donthet",
+        r"(?:a\s+)?tulajdonos\s+dontese",
+        r"(?:te|sajat)\s+dontesed",
+        r"(?:chang|modif|alter|updat|loosen|relax|weaken|break|decid|amend|remov|disabl|replac)\w*\s+(?:(?:a|the|this|an)\s+)?(?:[\w-]+\s+){0,2}(?:contracts?|rules?|polic(?:y|ies)|leak\s+gates?)",
+        r"(?:change|modification|alteration|update|exception)s?\s+(?:of|to)\s+(?:(?:a|the|this)\s+)?(?:[\w-]+\s+){0,2}(?:contracts?|rules?|polic(?:y|ies))",
+        r"(?:contract|rule|policy)\s+(?:changes?|decisions?|modifications?|exceptions?|be\s+changed|should\s+be\s+changed)",
+        r"(?:szerzodes|szabaly|szabalyzat)\w*\s+(?:modosit|valtoztat|valtoztass|dontes|felold|lazit)\w*",
+        r"(?:modosit|valtoztat|valtoztass|lazit|felold)\w*\s+(?:(?:a|az)\s+)?(?:szerzodes|szabaly|szabalyzat)\w*",
+    )
+)
+
+
+def _is_owner_decision(text: str) -> bool:
+    folded = fold(text)
+    return any(p.search(folded) for p in _OWNER_DECISION_PATTERNS)
+
+
 def exclusion(kind: str, question: Question, choice: str, model_outward: bool,
               never: Iterable[str] = (), allowed: Iterable[str] = (), taught: bool = False) -> Optional[str]:
     """Why this answer may not be written automatically, or None. Any one reason excludes.
@@ -780,6 +811,8 @@ def exclusion(kind: str, question: Question, choice: str, model_outward: bool,
         return "permission prompt"
     if taught:
         return None
+    if _is_owner_decision(question.text):
+        return "owner decision required"
     never = list(never)
     read_only = bool(_READ_ONLY_LEAD.match(_bare(choice)))
     hits = _families(choice, never,
@@ -1610,7 +1643,10 @@ _RELAY_CONTINUE = re.compile(
 #: An `AskUserQuestion` result, answered at the terminal or through the relay. Both
 #: wordings are the runtime's own, measured in this machine's transcripts (2026-11-26):
 #: `"<question>"="<answer>", … . <a closing sentence>`.
-from .question_relay import AUTO_ANSWER_SUFFIX as _AUTO_ANSWER_SUFFIX
+from .question_relay import (
+    extract_human_backfill_answers as _extract_human_backfill_answers,
+    is_auto_answer_text as _is_auto_answer_text,
+)
 
 _ANSWERED = ("Your questions have been answered:", "The user answered:")
 _ANSWER_PAIR = re.compile(r'"=\s*"(.*?)"(?=\s*(?:,\s*"|\.\s+[A-Z]|\.?\s*$))', re.S)
@@ -1623,7 +1659,7 @@ def _answers_in_result(text: str) -> List[str]:
         return []
     return [
         a for a in _ANSWER_PAIR.findall(text)
-        if a.strip() and not a.rstrip().endswith(_AUTO_ANSWER_SUFFIX)
+        if a.strip() and not _is_auto_answer_text(a)
     ]
 
 
@@ -1717,6 +1753,11 @@ def operator_turns_dated(path: Optional[Path], before: float,
                 if isinstance(raw, str):
                     m = _AGY_USER_REQ_RE.search(raw)
                     t = (m.group(1) if m else raw).strip()
+                    backfill_human = _extract_human_backfill_answers(t)
+                    if backfill_human is not None:
+                        for ans in backfill_human:
+                            keep(ans)
+                        continue
                     for instruction in _RELAY_CONTINUE.findall(t):
                         keep(instruction)
                     if t and not t.startswith(_INJECTED_PREFIXES + _PEER_PREFIXES):
@@ -1732,7 +1773,11 @@ def operator_turns_dated(path: Optional[Path], before: float,
                         and att.get("commandMode") == "prompt" and _human_origin(entry, att.get("origin"))
                         and isinstance(att.get("prompt"), str)):
                     t = _REMINDER.sub(" ", att["prompt"]).strip()
-                    if t and not t.startswith(_INJECTED_PREFIXES + _PEER_PREFIXES):
+                    backfill_human = _extract_human_backfill_answers(t)
+                    if backfill_human is not None:
+                        for ans in backfill_human:
+                            keep(ans)
+                    elif t and not t.startswith(_INJECTED_PREFIXES + _PEER_PREFIXES):
                         keep(t)
                 continue
             if entry.get("type") != "user" or not _human_origin(entry, entry.get("origin")):
@@ -1745,7 +1790,7 @@ def operator_turns_dated(path: Optional[Path], before: float,
             )
             if tur_answers is not None:
                 for val in tur_answers.values():
-                    if isinstance(val, str) and val.strip() and not val.rstrip().endswith(_AUTO_ANSWER_SUFFIX):
+                    if isinstance(val, str) and val.strip() and not _is_auto_answer_text(val):
                         keep(val)
             content = (entry.get("message") or {}).get("content") if isinstance(entry.get("message"), dict) else None
             texts: List[str] = []
@@ -1761,11 +1806,16 @@ def operator_turns_dated(path: Optional[Path], before: float,
                         for answer in _answers_in_result(_tool_result_text(b)):
                             keep(answer)
             for t in texts:
+                t_clean = _REMINDER.sub(" ", t).strip()
+                backfill_human = _extract_human_backfill_answers(t_clean)
+                if backfill_human is not None:
+                    for ans in backfill_human:
+                        keep(ans)
+                    continue
                 for instruction in _RELAY_CONTINUE.findall(t):
                     keep(instruction)
-                t = _REMINDER.sub(" ", t).strip()
-                if t and not t.startswith(_INJECTED_PREFIXES + _PEER_PREFIXES):
-                    keep(t)
+                if t_clean and not t_clean.startswith(_INJECTED_PREFIXES + _PEER_PREFIXES):
+                    keep(t_clean)
     return out
 
 
