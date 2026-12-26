@@ -153,9 +153,13 @@ file; or the error word the host's own pass reported (a host whose user has no t
 directory reports `transcript-directory-not-found`). When the host list itself cannot be read
 (the key holds something that is not a JSON list, an entry names a heavy-run host while
 `heavy_runs.hosts` holds something that is not a JSON list, or the machine's config file exists
-and cannot be read as a whole), no host SHALL be scanned in that
+and cannot be read as a whole — except when `SETCORE_USAGE_HISTORY_HOSTS` supplies the host list
+from the environment and no named entry falls back to the damaged file for `heavy_runs.hosts`,
+B-343), no host SHALL be scanned in that
 round and every known host SHALL carry the error `config-unreadable`, with its counts and their
-time unchanged, until a round reads the list again. A host SHALL NOT drop out of the sources
+time unchanged, until a round reads the list again. A host whose registration raises in a round
+SHALL be evicted from all per-host collector maps so stale state, counts and alias digests are not
+retained (B-342). A host SHALL NOT drop out of the sources
 because a list could not be read. A scan that failed SHALL leave
 the counts of the last successful scan in place, with that scan's time. A successful scan SHALL
 replace the host's counts as a whole and clear the error. A host in the `scanning` state SHALL
@@ -192,6 +196,10 @@ have no counts.
 #### Scenario: The machine's config file is damaged
 - **WHEN** a host was scanned successfully and the machine's config file then holds invalid JSON
 - **THEN** the host is still a source with its counts, its error is `config-unreadable`, and `sources_error` is `config-unreadable`
+
+#### Scenario: An environment host list with a damaged config file
+- **WHEN** `SETCORE_USAGE_HISTORY_HOSTS` supplies a valid object list (or named references resolved via `SETCORE_HEAVY_RUNS_HOSTS`) while `config.json` holds invalid JSON
+- **THEN** the configured host is scanned with `sources_error` unset; a named reference that needs `heavy_runs.hosts` from the damaged file still fails closed with `config-unreadable`
 
 #### Scenario: An alias that cannot be encoded
 - **WHEN** the list holds an entry whose ssh alias is a lone surrogate, and a valid entry after it

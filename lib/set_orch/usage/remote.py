@@ -180,6 +180,11 @@ def configured_hosts(get: Callable = local_config.get,
                         heavy_list = heavy_runs.hosts(
                             lambda key, default=None, **kwargs: raw_heavy)
                     else:
+                        if (get is local_config.get
+                                and os.environ.get(local_config.env_key(heavy_runs.K + "hosts")) is None
+                                and local_config.machine_file_state() == "unreadable"):
+                            raise ConfigUnreadable(
+                                "the machine's config file cannot be read as a whole")
                         heavy_list = []
                 else:
                     heavy_list = heavy_hosts()
@@ -705,6 +710,18 @@ class RemoteUsageHistory:
             for name in self._order:
                 self._last_error[name] = "config-unreadable"
 
+    def _drop_host_locked(self, name: str) -> None:
+        """Remove every per-host entry for `name`; caller holds `self._lock` (B-342)."""
+        if name in self._order:
+            self._order.remove(name)
+        self._state.pop(name, None)
+        self._scanned_at.pop(name, None)
+        self._last_error.pop(name, None)
+        self._buckets.pop(name, None)
+        self._models.pop(name, None)
+        self._counts.pop(name, None)
+        self._ssh.pop(name, None)
+
     def scan_round(self) -> None:
         """Scan every configured host once, one after the other.
 
@@ -717,11 +734,14 @@ class RemoteUsageHistory:
         runs in the server's own thread, and one bad round (or one bad host)
         must not cost the others their scans.
         """
-        if self._config_state is not None \
+        env_hosts_set = (
+            os.environ.get(local_config.env_key("usage_history.hosts")) is not None
+        )
+        if not env_hosts_set and self._config_state is not None \
                 and self._config_state() == "unreadable":
-            # W-C: the machine's config FILE cannot be read as a whole —
+            # W-C / B-343: the machine's config FILE cannot be read as a whole —
             # `get` reads that as "unset", which would make every host look
-            # unconfigured. Treated exactly like an unreadable host list.
+            # unconfigured unless `SETCORE_USAGE_HISTORY_HOSTS` supplies the list.
             self._unreadable_round(
                 "the machine's config file cannot be read as a whole")
             return
@@ -750,13 +770,7 @@ class RemoteUsageHistory:
         with self._lock:
             for gone in [name for name in self._order if name not in names]:
                 self._order.remove(gone)
-                del self._state[gone]
-                del self._scanned_at[gone]
-                del self._last_error[gone]
-                self._buckets.pop(gone, None)
-                self._models.pop(gone, None)
-                self._counts.pop(gone, None)
-                self._ssh.pop(gone, None)
+                self._drop_host_locked(gone)
             # The list's OWN order, not the order hosts were first seen in:
             # after a reorder, or a remove and a re-add, `sources` and the
             # `all` sum follow the configured list of the LATEST round.
@@ -791,6 +805,8 @@ class RemoteUsageHistory:
                 except Exception as exc:
                     logger.warning("usage remote: registering %s failed (%s)",
                                    host.name, type(exc).__name__)
+                    if host.name not in fresh:
+                        self._drop_host_locked(host.name)
                     continue
                 if host.name not in fresh:
                     fresh.append(host.name)

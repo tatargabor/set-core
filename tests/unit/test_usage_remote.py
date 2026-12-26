@@ -2393,3 +2393,81 @@ def test_every_answer_names_its_source_and_the_sources_local_first(tmp_path):
         assert all(s["kind"] == "host" for s in answer["sources"][1:])
         for entry in answer["sources"]:
             assert set(entry) == {"name", "kind", "state", "scanned_at", "last_error"}
+
+
+def test_b342_host_whose_registration_raises_is_evicted_from_all_maps(monkeypatch):
+    """B-342: if a previously scanned host raises during registration in a later round,
+    its state, buckets, counts, models, and alias digest must all be removed."""
+    from set_orch.usage import remote as remote_mod
+
+    report = _report_bytes({BUCKET: {"sonnet": [1] * 6}})
+    remote = RemoteUsageHistory(
+        hosts=lambda: [RemoteHost("buildbox", "bb"), RemoteHost("laptop", "lap")],
+        scan=_scan_returning([report, report, report]),
+    )
+    remote.scan_round()
+    assert "buildbox" in remote._state and "buildbox" in remote._buckets and "buildbox" in remote._ssh
+
+    real_digest = remote_mod._alias_digest
+
+    def flaky_digest(alias: str) -> str:
+        if alias == "bb":
+            raise RuntimeError("boom")
+        return real_digest(alias)
+
+    monkeypatch.setattr(remote_mod, "_alias_digest", flaky_digest)
+    remote.scan_round()
+
+    assert "buildbox" not in remote._order
+    assert "buildbox" not in remote._state
+    assert "buildbox" not in remote._scanned_at
+    assert "buildbox" not in remote._last_error
+    assert "buildbox" not in remote._buckets
+    assert "buildbox" not in remote._models
+    assert "buildbox" not in remote._counts
+    assert "buildbox" not in remote._ssh
+    assert "laptop" in remote._order
+
+    # A subsequent healthy round re-adds buildbox fresh without stale old counts
+    monkeypatch.setattr(remote_mod, "_alias_digest", real_digest)
+    remote._scan = _scan_returning([None, report])  # buildbox unreachable -> must stay scanning with no old counts
+    remote.scan_round()
+    parts = _host_parts(remote, "buildbox")
+    assert parts["state"] == "scanning" and parts["buckets"] == {}
+
+
+def test_b343_env_host_list_scans_even_when_machine_config_file_is_damaged(tmp_path, monkeypatch):
+    """B-343: when SETCORE_USAGE_HISTORY_HOSTS supplies a valid list, a damaged config.json
+    must not block scanning or report config-unreadable (while a string reference needing
+    heavy_runs.hosts from that damaged config.json still fails closed)."""
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text("{not valid json", encoding="utf-8")
+    monkeypatch.setenv("SET_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("SETCORE_USAGE_HISTORY_HOSTS", json.dumps([{"name": "buildbox", "ssh": "bb"}]))
+
+    report = _report_bytes({BUCKET: {"sonnet": [2] * 6}})
+    scan = _scan_returning([report, report])
+    remote = RemoteUsageHistory(scan=scan)
+    remote.scan_round()
+
+    assert scan.calls == ["buildbox"]
+    sources, err, parts, _ = remote.sources_snapshot("buildbox")
+    assert err is None
+    assert [s["name"] for s in sources] == ["buildbox"]
+    assert parts is not None and parts["state"] == "ready" and parts["last_error"] is None
+
+    # A string reference that requires heavy_runs.hosts from the damaged file still fails closed
+    monkeypatch.setenv("SETCORE_USAGE_HISTORY_HOSTS", json.dumps(["buildbox"]))
+    monkeypatch.delenv("SETCORE_HEAVY_RUNS_HOSTS", raising=False)
+    remote.scan_round()
+    assert remote.sources_snapshot(parts=False)[1] == "config-unreadable"
+    assert scan.calls == ["buildbox"]
+    assert _host_parts(remote, "buildbox")["buckets"] == parts["buckets"]
+
+    # When SETCORE_HEAVY_RUNS_HOSTS also supplies the reference, it scans cleanly
+    monkeypatch.setenv("SETCORE_HEAVY_RUNS_HOSTS", json.dumps([{"name": "buildbox", "ssh": "bb"}]))
+    remote.scan_round()
+    assert remote.sources_snapshot(parts=False)[1] is None
+    assert scan.calls == ["buildbox", "buildbox"]
+
