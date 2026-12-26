@@ -44,7 +44,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from . import discovery, scopes
+from . import close_record, discovery, scopes
 from .scopes import Scope, ScopeError
 
 logger = logging.getLogger(__name__)
@@ -587,6 +587,9 @@ class AgentOwner:
                 logger.info(
                     "fleet owner: reaped %s (pid %s, %s)",
                     agent.label, collected, _describe_exit(status),
+                )
+                close_record.record_reaped_exit(
+                    unit=agent.unit, label=agent.label, pid=collected, status=status,
                 )
                 return True
             if time.monotonic() >= deadline:

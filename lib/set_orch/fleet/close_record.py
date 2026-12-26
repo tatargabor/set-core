@@ -30,11 +30,13 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -75,7 +77,8 @@ VERSION = 1
 
 __all__ = [
     "CLOSE_REASONS", "CUT_REASONS", "build", "for_mandate", "failed_record", "measure_cause", "flagged", "CloseStore",
-    "default_store_path", "value", "unmeasured",
+    "default_store_path", "default_reaped_exits_path", "record_reaped_exit", "read_reaped_exit",
+    "describe_wait_status", "value", "unmeasured",
 ]
 
 
@@ -240,12 +243,121 @@ def _mono_to_wall(usec: str, *, now: float, mono_now: float) -> Optional[float]:
     return now - (mono_now - n / 1e6)
 
 
+REAPED_EXIT_MAX_ENTRIES = 500
+
+
+def default_reaped_exits_path() -> str:
+    """Machine-local record of child exits observed by the agent owner (B-347)."""
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return os.path.join(base, "set-core", "fleet-reaped-exits.json")
+
+
+def describe_wait_status(status: int) -> Dict[str, Any]:
+    """Structured waitpid status for the closing record (B-347)."""
+    if os.WIFEXITED(status):
+        code = os.WEXITSTATUS(status)
+        return {
+            "kind": "exited",
+            "code": code,
+            "description": "exited cleanly" if code == 0 else f"exited with code {code}",
+        }
+    if os.WIFSIGNALED(status):
+        sig = os.WTERMSIG(status)
+        try:
+            sig_name = signal.Signals(sig).name
+        except ValueError:
+            sig_name = f"signal {sig}"
+        return {
+            "kind": "signaled",
+            "signal": sig,
+            "signal_name": sig_name,
+            "description": f"killed by {sig_name}",
+        }
+    return {"kind": "status", "raw": status, "description": f"status {status}"}
+
+
+def record_reaped_exit(*, unit: str, label: str, pid: int, status: int,
+                       at: Optional[float] = None, path: Optional[str] = None) -> None:
+    """Persist what the owner observed when it reaped an agent child (B-347). Never raises."""
+    if not unit:
+        return
+    target = Path(path or default_reaped_exits_path())
+    now = time.time() if at is None else float(at)
+    entry = {"unit": unit, "label": label, "pid": pid, "at": now, **describe_wait_status(status)}
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = target.parent / f".{target.name}.lock"
+        with open(lock_path, "a+") as lock_fd:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            try:
+                data: Dict[str, Any] = {}
+                if target.exists():
+                    try:
+                        raw_text = target.read_text(encoding="utf-8")
+                        raw = json.loads(raw_text)
+                        if isinstance(raw, dict) and isinstance(raw.get("units"), dict):
+                            data = raw["units"]
+                        else:
+                            raise ValueError("unexpected reaped exits shape")
+                    except OSError as exc:
+                        logger.warning(
+                            "fleet close record: cannot read reaped exits store %s (%s); leaving untouched",
+                            target, type(exc).__name__,
+                        )
+                        return
+                    except ValueError as exc:
+                        backup = target.with_name(f"{target.name}.corrupt.{int(now)}")
+                        try:
+                            shutil.move(str(target), str(backup))
+                        except OSError as move_exc:
+                            logger.warning(
+                                "fleet close record: corrupt reaped exits store %s (%s) could not be moved aside (%s); leaving untouched",
+                                target, type(exc).__name__, type(move_exc).__name__,
+                            )
+                            return
+                        logger.warning(
+                            "fleet close record: corrupt reaped exits store %s (%s); moved aside to %s",
+                            target, type(exc).__name__, backup.name,
+                        )
+                        data = {}
+                cutoff = now - RETENTION_SECONDS
+                pruned = {
+                    k: v for k, v in data.items()
+                    if isinstance(v, dict) and isinstance(v.get("at"), (int, float)) and v["at"] >= cutoff
+                }
+                pruned[unit] = entry
+                if len(pruned) > REAPED_EXIT_MAX_ENTRIES:
+                    keep = sorted(pruned.items(), key=lambda kv: kv[1].get("at", 0.0))[-REAPED_EXIT_MAX_ENTRIES:]
+                    pruned = dict(keep)
+                atomic_write_json({"version": VERSION, "units": pruned}, str(target))
+            finally:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        logger.warning("fleet close record: could not record reaped exit for %s (%s)",
+                       unit, type(exc).__name__)
+
+
+def read_reaped_exit(unit: str, *, path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Read the last owner-reaped exit recorded for `unit`, or None."""
+    if not unit:
+        return None
+    target = Path(path or default_reaped_exits_path())
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    units = raw.get("units") if isinstance(raw, dict) else None
+    entry = units.get(unit) if isinstance(units, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
 def measure_cause(*, unit: Optional[str], agent_started_at: Optional[float], ended_at: float,
                   alive_at: Optional[float] = None,
                   show: Callable[[str, Iterable[str]], Optional[Dict[str, str]]] = _systemctl_show,
                   clock: Callable[[], float] = time.time,
                   mono: Callable[[], float] = time.monotonic,
                   kills: Callable[[], Optional[Mapping[str, Any]]] = lambda: memory_kills.recent(fresh=True),
+                  reaped: Callable[[str], Optional[Mapping[str, Any]]] = read_reaped_exit,
                   ) -> Dict[str, Any]:
     """Why an agent whose mandate is `ended` is gone, measured from the journal and two units.
 
@@ -259,6 +371,9 @@ def measure_cause(*, unit: Optional[str], agent_started_at: Optional[float], end
     `scope-exited`: the agent's scope is still loaded and no longer active. Its systemd
     `Result` is carried as it is, because "stopped from outside" and "exited on its own"
     cannot be told apart from the unit alone, and naming one of them would be a guess.
+    `owner-reaped`: the agent owner collected the child via `waitpid` and recorded its exit
+    code or signal after the agent started (B-347: transient scopes unload immediately on
+    self-exit, so the owner's observation is what remains).
     Anything else is `unmeasured`: the cause is never left blank and never guessed.
     """
     kill = memory_kills.cause_of_end((kills() or {}).get(unit) or [], started_at=agent_started_at,
@@ -281,6 +396,27 @@ def measure_cause(*, unit: Optional[str], agent_started_at: Optional[float], end
         if scope and scope.get("LoadState") == "loaded" and scope.get("ActiveState") in (
                 "inactive", "failed"):
             return value({"cause": "scope-exited", "result": scope.get("Result") or None})
+        obs = reaped(unit)
+        if isinstance(obs, Mapping):
+            reaped_at = obs.get("at")
+            if (isinstance(reaped_at, (int, float))
+                    and not isinstance(reaped_at, bool)
+                    and (agent_started_at is None or reaped_at >= agent_started_at)
+                    and (alive_at is None or reaped_at >= alive_at - 60.0)
+                    and reaped_at <= ended_at + 60.0):
+                payload: Dict[str, Any] = {
+                    "cause": "owner-reaped",
+                    "kind": obs.get("kind"),
+                    "description": obs.get("description"),
+                    "reaped_at": reaped_at,
+                }
+                if "code" in obs:
+                    payload["code"] = obs["code"]
+                if "signal" in obs:
+                    payload["signal"] = obs["signal"]
+                if "signal_name" in obs:
+                    payload["signal_name"] = obs["signal_name"]
+                return value(payload)
     return unmeasured("cause-unmeasured")
 
 

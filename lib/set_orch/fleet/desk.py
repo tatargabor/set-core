@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -228,17 +229,53 @@ def quiet_seconds() -> float:
 # -- the two measurements resolution needs from outside ------------------------------
 
 
-def enrolled_on_bus(project: str, *, runner: Callable[..., Any] = subprocess.run) -> Optional[bool]:
+_BUS_SESSION_START_RE = re.compile(
+    r"\bsac\b.*\bhook\s+session-start\b|set-agent-comm/.*/hooks/session-start\.mjs"
+)
+
+
+def _tree_has_session_start_hook(root: str) -> bool:
+    """Whether `root`'s Claude settings wire `sac hook session-start` (B-368 fallback)."""
+    for name in ("settings.json", "settings.local.json"):
+        path = os.path.join(root, ".claude", name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        hooks_map = data.get("hooks") if isinstance(data, dict) else None
+        entries = hooks_map.get("SessionStart") if isinstance(hooks_map, dict) else None
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            hooks = entry.get("hooks") if isinstance(entry, dict) else None
+            if not isinstance(hooks, list):
+                continue
+            for hook in hooks:
+                cmd = hook.get("command") if isinstance(hook, dict) else None
+                if isinstance(cmd, str) and _BUS_SESSION_START_RE.search(cmd):
+                    return True
+    return False
+
+
+def enrolled_on_bus(project: str, *, runner: Optional[Callable[..., Any]] = None,
+                    root: Optional[str] = None) -> Optional[bool]:
     """Whether the project has the bus's session-start hook wired. None when unmeasured.
 
     Read from the bus's own doctor (`hooks.session-start`), not from the project's settings:
     reading the file ourselves would duplicate the bus's resolution and miss a hook wired
     through a plugin. The `verdict` field is not used — it also warns for reasons that do not
     prevent a seat (measurements.md M6).
+
+    B-368: if the doctor's row for `project` points to a path that no longer exists (e.g. a
+    deleted scratch copy) and `root` is the project's existing registered tree, fall back to
+    checking `root`'s Claude settings for `sac hook session-start` so a wired project is not
+    falsely refused as `not-on-bus`.
     """
+    run = subprocess.run if runner is None else runner
     try:
-        done = runner([SAC, "doctor", "--json", "--project", project],
-                      capture_output=True, text=True, timeout=20)
+        done = run([SAC, "doctor", "--json", "--project", project],
+                   capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("fleet desk: the bus doctor could not be run (%s)", type(exc).__name__)
         return None
@@ -254,7 +291,18 @@ def enrolled_on_bus(project: str, *, runner: Callable[..., Any] = subprocess.run
     for row in rows:
         if isinstance(row, dict) and row.get("project") == project:
             hooks = row.get("hooks")
-            return bool(isinstance(hooks, dict) and hooks.get("session-start"))
+            if isinstance(hooks, dict) and hooks.get("session-start"):
+                return True
+            row_path = row.get("path")
+            if (isinstance(row_path, str) and row_path and not os.path.isdir(row_path)
+                    and root and os.path.isdir(root) and _tree_has_session_start_hook(root)):
+                logger.info(
+                    "fleet desk: bus doctor row for %s points to missing path %s, "
+                    "but registered tree %s has the session-start hook",
+                    project, row_path, root,
+                )
+                return True
+            return False
     # The doctor answered and does not know the project: it has no hooks there.
     return False
 
@@ -450,7 +498,11 @@ class DeskResolver:
             self._refuse_past_cap(project)  # early and cheap; decided again under the lock below
         if not self._start_location_ok(root):
             raise DeskRefused("start-location", f"{project}'s root is not a place an agent may be started")
-        enrolled = self._enrolled(project)
+        enrolled = (
+            self._enrolled(project, root=root)
+            if self._enrolled is enrolled_on_bus
+            else self._enrolled(project)
+        )
         if enrolled is None:
             raise DeskRefused("unmeasured", "whether the project is on the bus could not be measured")
         if not enrolled:

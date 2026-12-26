@@ -46,8 +46,11 @@ When a mandate is ended `ended` because its agent is gone, the closing record SH
 The cause is `owner-restart` when the agent owner service started after the agent did, and within
 the grace window before the end. It is `scope-exited`, carrying the unit's systemd `Result` as it
 is, when the agent's scope unit is still loaded and no longer active: the unit alone cannot tell a
-stop from outside from an exit of its own, so neither is named. When none of these can be measured,
-the cause is `unmeasured`. The cause SHALL never be left blank or guessed.
+stop from outside from an exit of its own, so neither is named. It is `owner-reaped`, carrying the
+exit code or signal and description the agent owner collected via `waitpid`, when the transient scope
+has already unloaded and the owner recorded a reap for that unit after the agent started (and after
+it was last seen alive). When none of these can be measured, the cause is `unmeasured`. The cause
+SHALL never be left blank or guessed.
 
 It is `memory-kill`, naming the killer and the time, when the system's journal says that the agent's
 own unit was killed because memory ran out, after the agent started and after it was last seen alive.
@@ -62,6 +65,10 @@ show such a close with that reason and mark the closes control.
 #### Scenario: A kill the agent survived
 - **WHEN** the kernel killed one process of the agent's scope, and the agent was seen alive after that
 - **THEN** that kill is not named as the cause
+
+#### Scenario: The owner reaped a clean self-exit after the transient scope unloaded
+- **WHEN** the agent exited cleanly (`status=0`), the agent owner reaped it and recorded the exit, and systemd unloaded its transient scope before the mandate ended
+- **THEN** the closing record's `cause` is `owner-reaped` with `code: 0` and description `exited cleanly` rather than `cause-unmeasured`
 
 #### Scenario: The owner was restarted
 - **WHEN** the owner service started at T, and three mandates whose agents started before T are ended within the grace window after T

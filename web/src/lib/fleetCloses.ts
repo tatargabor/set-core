@@ -11,7 +11,16 @@ export type Field<T> = { value: T } | { unmeasured: string } | null
 export interface Requests { held: number; answered: number; waiting: string[]; answers: string[] }
 export interface Report { done_line?: string; answers?: string[] }
 export interface OpenWork { change: string; unticked: number; ticked: number }
-export interface Cause { cause: string; by?: string; result?: string | null; owner_started_at?: number }
+export interface Cause {
+  cause: string
+  by?: string
+  result?: string | null
+  owner_started_at?: number
+  description?: string | null
+  code?: number
+  signal?: number
+  signal_name?: string
+}
 
 export interface CloseRow {
   id: string
@@ -123,6 +132,7 @@ export function reasonText(row: Pick<CloseRow, 'reason' | 'cause'>): string {
       ? 'ended when the system killed a process of it, memory ran out' : 'killed by the system, memory ran out'
     if (c.cause === 'owner-restart') return `${base} · the agent owner restarted`
     if (c.cause === 'scope-exited') return `${base} · its scope exited${c.result ? ` (${c.result})` : ''}`
+    if (c.cause === 'owner-reaped') return `${base} · ${c.description || 'reaped by agent owner'}`
     return `${base} · ${c.cause}`
   }
   return row.reason === 'ended' ? `${base} · cause unmeasured` : base

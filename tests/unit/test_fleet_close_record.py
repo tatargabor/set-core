@@ -137,6 +137,80 @@ def test_a_loaded_inactive_scope_carries_its_result_and_names_no_guess():
     assert cause == {"value": {"cause": "scope-exited", "result": "signal"}}
 
 
+def test_b347_owner_reaped_exit_is_recorded_and_surfaced_when_scope_is_unloaded(tmp_path):
+    """B-347: when the owner reaps a self-exited or signaled agent and systemd unloads its
+    transient scope, measure_cause returns the owner's observed exit instead of cause-unmeasured."""
+    import signal
+
+    store = str(tmp_path / "reaped.json")
+    # Clean exit (code 0)
+    CR.record_reaped_exit(unit="set-agent-a.scope", label="a", pid=1234, status=0, at=9998.0, path=store)
+    cause = CR.measure_cause(
+        unit="set-agent-a.scope", agent_started_at=5000.0, ended_at=10000.0, alive_at=9995.0,
+        show=_show(scope={"LoadState": "not-found", "ActiveState": "inactive", "Result": ""}),
+        clock=lambda: 10000.0, mono=lambda: 500.0, kills=lambda: {},
+        reaped=lambda u: CR.read_reaped_exit(u, path=store),
+    )
+    assert cause == {"value": {
+        "cause": "owner-reaped", "kind": "exited", "code": 0,
+        "description": "exited cleanly", "reaped_at": 9998.0,
+    }}
+
+    # Non-zero exit code (status = code << 8 on POSIX)
+    CR.record_reaped_exit(unit="set-agent-b.scope", label="b", pid=1235, status=(2 << 8), at=9998.0, path=store)
+    cause_err = CR.measure_cause(
+        unit="set-agent-b.scope", agent_started_at=5000.0, ended_at=10000.0,
+        show=_show(), clock=lambda: 10000.0, mono=lambda: 500.0, kills=lambda: {},
+        reaped=lambda u: CR.read_reaped_exit(u, path=store),
+    )
+    assert cause_err["value"]["cause"] == "owner-reaped"
+    assert cause_err["value"]["code"] == 2
+    assert cause_err["value"]["description"] == "exited with code 2"
+
+    # Signal kill (status = SIGTERM on POSIX)
+    CR.record_reaped_exit(unit="set-agent-c.scope", label="c", pid=1236,
+                          status=int(signal.SIGTERM), at=9998.0, path=store)
+    cause_sig = CR.measure_cause(
+        unit="set-agent-c.scope", agent_started_at=5000.0, ended_at=10000.0,
+        show=_show(), clock=lambda: 10000.0, mono=lambda: 500.0, kills=lambda: {},
+        reaped=lambda u: CR.read_reaped_exit(u, path=store),
+    )
+    assert cause_sig["value"]["kind"] == "signaled"
+    assert cause_sig["value"]["signal"] == int(signal.SIGTERM)
+    assert cause_sig["value"]["signal_name"] == "SIGTERM"
+
+    # A stale reap from BEFORE this agent started is ignored (falls back to cause-unmeasured).
+    stale = CR.measure_cause(
+        unit="set-agent-a.scope", agent_started_at=9999.0, ended_at=10010.0,
+        show=_show(), clock=lambda: 10010.0, mono=lambda: 510.0, kills=lambda: {},
+        reaped=lambda u: CR.read_reaped_exit(u, path=store),
+    )
+    assert stale == {"unmeasured": "cause-unmeasured"}
+
+    # A corrupt reaped-exits store (invalid JSON or invalid UTF-8 bytes) is moved aside, not wiped.
+    corrupt_path = tmp_path / "corrupt-reaped.json"
+    corrupt_path.write_text("{not valid json", encoding="utf-8")
+    CR.record_reaped_exit(unit="set-agent-d.scope", label="d", pid=1237, status=0, at=10000.0, path=str(corrupt_path))
+    assert list(tmp_path.glob("corrupt-reaped.json.corrupt.*"))
+    assert CR.read_reaped_exit("set-agent-d.scope", path=str(corrupt_path))["code"] == 0
+
+    bad_utf8 = tmp_path / "bad-utf8-reaped.json"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    CR.record_reaped_exit(unit="set-agent-e.scope", label="e", pid=1238, status=0, at=10001.0, path=str(bad_utf8))
+    assert list(tmp_path.glob("bad-utf8-reaped.json.corrupt.*"))
+    assert CR.read_reaped_exit("set-agent-e.scope", path=str(bad_utf8))["code"] == 0
+
+    # An unreadable store (OSError) is left untouched rather than overwritten.
+    unreadable = tmp_path / "unreadable-reaped.json"
+    unreadable.write_text('{"version": 1, "units": {"keep.scope": {"at": 10000.0}}}', encoding="utf-8")
+    os.chmod(unreadable, 0)
+    try:
+        CR.record_reaped_exit(unit="set-agent-f.scope", label="f", pid=1239, status=0, at=10002.0, path=str(unreadable))
+    finally:
+        os.chmod(unreadable, 0o600)
+    assert "keep.scope" in unreadable.read_text(encoding="utf-8")
+
+
 def test_a_memory_kill_of_its_own_unit_outranks_what_is_inferred():
     from set_orch.fleet.memory_kills import OOMD, Kill
     cause = CR.measure_cause(unit="u.scope", agent_started_at=5000.0, ended_at=9994.0,

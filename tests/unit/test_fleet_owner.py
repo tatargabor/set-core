@@ -78,6 +78,23 @@ def test_b365_patching_scopes_module_does_not_shadow_backend_delegation(monkeypa
     assert scopes_mod.get("x") == "from-backend"
 
 
+def test_b347_reap_persists_observed_exit_status_to_reaped_store(monkeypatch, tmp_path):
+    """B-347: AgentOwner._reap() records the waitpid status into fleet-reaped-exits.json."""
+    from set_orch.fleet import close_record
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(owner_mod.os, "waitpid", lambda pid, opts: (pid, 0))
+    owner = AgentOwner()
+    agent = owner_mod.OwnedAgent(
+        label="b347-demo", unit="set-agent-b347-demo.scope", pid=4242,
+        cwd="/tmp", master_fd=-1, child_pid=4242,
+    )
+    assert owner._reap(agent) is True
+    obs = close_record.read_reaped_exit("set-agent-b347-demo.scope")
+    assert obs is not None
+    assert obs["kind"] == "exited" and obs["code"] == 0 and obs["description"] == "exited cleanly"
+
+
 # --------------------------------------------------------------------------- #
 # scopes
 # --------------------------------------------------------------------------- #

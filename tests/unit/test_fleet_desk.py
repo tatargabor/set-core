@@ -481,6 +481,61 @@ def test_enrolment_is_read_from_the_bus_doctor_s_hooks():
     assert desk_mod.enrolled_on_bus("beta", runner=_doctor(other)) is False  # a neighbour's hooks are not ours
 
 
+def test_b368_stale_bus_doctor_path_falls_back_to_registered_tree_session_start_hook(tmp_path, monkeypatch, world):
+    """B-368: when sac doctor's row for a project points to a missing path (e.g. deleted scratch
+    copy) with empty hooks, enrolled_on_bus checks the project's registered tree before refusing,
+    matching the verbatim portable `sac install` hook and wired end-to-end through DeskResolver."""
+    portable_cmd = (
+        'S="$(command -v sac || echo "$HOME/.local/bin/sac")"; '
+        'if [ -x "$S" ]; then SET_AGENT_NAME=beta SET_AGENT_ROOM=set "$S" hook session-start; '
+        'else echo missing; fi'
+    )
+    real_tree = tmp_path / "beta"
+    (real_tree / ".claude").mkdir(parents=True)
+    (real_tree / ".claude" / "settings.json").write_text(json.dumps({
+        "hooks": {"SessionStart": [{"matcher": "", "hooks": [
+            {"type": "command", "command": portable_cmd},
+        ]}]},
+    }))
+    stale_row = {"projects": [{
+        "project": "beta",
+        "path": str(tmp_path / "deleted-scratch-copy"),
+        "hooks": {"session-start": []},
+        "verdict": "off",
+    }]}
+    assert desk_mod.enrolled_on_bus("beta", runner=_doctor(stale_row), root=str(real_tree)) is True
+
+    # Malformed `"hooks"` (non-dict) must not crash.
+    bad_tree = tmp_path / "beta-bad"
+    (bad_tree / ".claude").mkdir(parents=True)
+    (bad_tree / ".claude" / "settings.json").write_text(json.dumps({"hooks": ["not-a-dict"]}))
+    assert desk_mod.enrolled_on_bus("beta", runner=_doctor(stale_row), root=str(bad_tree)) is False
+
+    # If the registered tree itself has no session-start hook, still False.
+    bare_tree = tmp_path / "beta-bare"
+    (bare_tree / ".claude").mkdir(parents=True)
+    (bare_tree / ".claude" / "settings.json").write_text(json.dumps({"hooks": {}}))
+    assert desk_mod.enrolled_on_bus("beta", runner=_doctor(stale_row), root=str(bare_tree)) is False
+
+    # If the doctor's path DOES exist (not stale), trust the doctor's empty hook list.
+    live_bare = tmp_path / "live-bare"
+    live_bare.mkdir()
+    live_row = {"projects": [{
+        "project": "beta",
+        "path": str(live_bare),
+        "hooks": {"session-start": []},
+        "verdict": "off",
+    }]}
+    assert desk_mod.enrolled_on_bus("beta", runner=_doctor(live_row), root=str(real_tree)) is False
+
+    # End-to-end through DeskResolver using the real enrolled_on_bus (proving root=root is passed).
+    monkeypatch.setattr(desk_mod.subprocess, "run", _doctor(stale_row))
+    world.projects = [{"name": "beta", "root": str(real_tree), "archived": False}]
+    resolver = world.resolver(enrolled=desk_mod.enrolled_on_bus)
+    desk = resolver.resolve("beta", requested_by="alpha")
+    assert desk.project == "beta" and desk.started is True
+
+
 def test_enrolment_is_unmeasured_when_the_doctor_cannot_answer():
     def missing(argv, **kw):
         raise FileNotFoundError("sac")

@@ -51,6 +51,10 @@ describe('fleetCloses', () => {
       .toBe('ended — its agent is gone · cause unmeasured')
     expect(reasonText({ reason: 'ended', cause: { value: { cause: 'scope-exited', result: 'signal' } } }))
       .toContain('its scope exited (signal)')
+    expect(reasonText({ reason: 'ended', cause: { value: { cause: 'owner-reaped', description: 'exited cleanly', code: 0 } } }))
+      .toBe('ended — its agent is gone · exited cleanly')
+    expect(reasonText({ reason: 'ended', cause: { value: { cause: 'owner-reaped', description: 'killed by SIGTERM', signal_name: 'SIGTERM' } } }))
+      .toBe('ended — its agent is gone · killed by SIGTERM')
   })
 
   it('writes requests, report, open work and flags in words', () => {
