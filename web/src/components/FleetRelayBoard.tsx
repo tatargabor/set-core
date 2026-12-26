@@ -73,13 +73,17 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
   onRelease: (sessionId: string) => void
   onAnswered: () => void
 }) {
-  const [details, setDetails] = useState<Record<string, RelayDetail | string>>({})
+  const [details, setDetails] = useState<Record<string, RelayDetail>>({})
+  const [detailErrors, setDetailErrors] = useState<Record<string, string>>({})
   const [picks, setPicks] = useState<PerQ<string[]>>({})
   const [notes, setNotes] = useState<PerQ<string>>({})
   const [teach, setTeach] = useState<PerQ<boolean>>({})
   const [when, setWhen] = useState<PerQ<string>>({})
   const [sent, setSent] = useState<Record<string, Sent>>({})
-  const [sending, setSending] = useState<string | null>(null)
+  const [sending, setSending] = useState<Record<string, boolean>>({})
+  const sendingRef = useRef<Record<string, boolean>>({})
+  const readSeq = useRef<Record<string, number>>({})
+  const appliedSeq = useRef<Record<string, number>>({})
   /**
    * relay-permission-remember: each permission row's rule input. It follows the row's detail
    * until the operator types in it; from then on it is theirs, and a re-read leaves it alone.
@@ -95,22 +99,37 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
 
   const readAll = useCallback(() => {
     for (const id of idsKey ? idsKey.split(' ') : []) {
+      const seq = (readSeq.current[id] ?? 0) + 1
+      readSeq.current[id] = seq
       fetch(`/api/fleet/question-relay/${encodeURIComponent(id)}/detail`)
         .then(async r => {
           const d = await r.json().catch(() => null)
           if (!r.ok) throw new Error(d?.detail ?? `HTTP ${r.status}`)
           const parsed = parseDetail(d)
           if (!parsed) throw new Error('unexpected answer shape')
-          if (live.current) setDetails(m => ({ ...m, [id]: parsed }))
+          if (!live.current || seq <= (appliedSeq.current[id] ?? 0)) return
+          appliedSeq.current[id] = seq
+          setDetails(m => ({ ...m, [id]: parsed }))
+          setDetailErrors(m => {
+            if (!(id in m)) return m
+            const { [id]: _gone, ...rest } = m
+            return rest
+          })
           // The input shows the kept rules of the LATEST detail until the operator types: what
           // is on screen is then what a read-only row sends. Typed text (an emptied input too)
           // is never overwritten by a re-read.
-          if (live.current && !ruleTouched.current[id]) {
+          if (!ruleTouched.current[id]) {
             const shown = ruleText(keptRules(parsed))
             setRuleTexts(m => (m[id] === shown ? m : { ...m, [id]: shown }))
           }
         })
-        .catch(e => { if (live.current) setDetails(m => ({ ...m, [id]: String(e?.message ?? e) })) })
+        .catch(e => {
+          if (!live.current || seq <= (appliedSeq.current[id] ?? 0)) return
+          appliedSeq.current[id] = seq
+          // B-345: keep the last good RelayDetail mounted so buttons and focused inputs survive
+          // a transient re-read failure; surface the error on the row alongside it.
+          setDetailErrors(m => ({ ...m, [id]: String(e?.message ?? e) }))
+        })
     }
   }, [idsKey])
 
@@ -130,10 +149,13 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
    * Claude Code stores them; the row's refusal reason gets its own sentence.
    */
   const send = (id: string, answers: string[], d: RelayDetail, remember?: RememberRule[]) => {
+    // B-344: per-row in-flight lock so sending on row B neither re-enables row A nor clears B early.
+    if (sendingRef.current[id]) return
+    sendingRef.current[id] = true
     const taught = d.teach.allowed
       ? answers.map((_, i) => i).filter(i => teach[id]?.[i]).map(i => ({ index: i, explanation: (when[id]?.[i] ?? '').trim() }))
       : []
-    setSending(id)
+    setSending(m => ({ ...m, [id]: true }))
     fetch(`/api/fleet/question-relay/${encodeURIComponent(id)}/answer`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(remember ? { answers, teach: taught, remember: { rules: remember } } : { answers, teach: taught }),
@@ -151,11 +173,21 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
           + (remember ? ` with ${remember.length} rule${remember.length === 1 ? '' : 's'} to remember` : '')]
         const t = taughtLine(res?.teach as TaughtResult | null, taught.length)
         if (t) lines.push(t.text)
-        setSent(m => ({ ...m, [id]: { ok: t ? t.ok : true, lines } }))
+        if (live.current) setSent(m => ({ ...m, [id]: { ok: t ? t.ok : true, lines } }))
         onAnswered()
       })
-      .catch(e => setSent(m => ({ ...m, [id]: { ok: false, lines: [`Not sent: ${String(e?.message ?? e)}`] } })))
-      .finally(() => setSending(null))
+      .catch(e => {
+        if (live.current) setSent(m => ({ ...m, [id]: { ok: false, lines: [`Not sent: ${String(e?.message ?? e)}`] } }))
+      })
+      .finally(() => {
+        delete sendingRef.current[id]
+        if (!live.current) return
+        setSending(m => {
+          if (!m[id]) return m
+          const { [id]: _gone, ...rest } = m
+          return rest
+        })
+      })
   }
 
   if (waiting.length === 0) return <p className="mt-2 text-sm text-fg-muted">No question is waiting on the channel.</p>
@@ -177,8 +209,9 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
         {waiting.map(w => {
           const n = agentName(w.session_id, w.project ? `${w.project} · ${w.session_id.slice(0, 8)}` : null, w.project)
           const id = w.id ?? ''
-          const raw = id ? details[id] : undefined
-          const d = typeof raw === 'object' ? raw : null
+          const d = id ? details[id] ?? null : null
+          const detailError = id ? detailErrors[id] ?? null : null
+          const isSending = !!id && !!sending[id]
           const qs = d?.decider?.questions ?? []
           const done = id ? sent[id] : undefined
           const canAnswer = !!d && answerable(d) && !done?.ok && !!id
@@ -187,7 +220,7 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
            * click each. relay-permission-remember adds, under the buttons, the rule input and
            * the Allow + remember control; both only where Allow / Deny show (not handed back).
            */
-          const permBlock = !!d && !!id && permissionButtons(d) && !done?.ok ? (() => {
+          const permBlock = !!d && !!id && !w.release_requested && permissionButtons(d) && !done?.ok ? (() => {
             const kept = keptRules(d)
             const readOnly = rulesReadOnly(kept)
             const text = ruleTexts[id] ?? ''
@@ -195,7 +228,7 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
               <div data-fleet-relay-permission={id}>
                 <div className="flex flex-wrap gap-1.5">
                   {PERMISSION_ANSWERS.map(a => (
-                    <button key={a} type="button" disabled={sending === id} onClick={() => send(id, [a], d)}
+                    <button key={a} type="button" disabled={isSending} onClick={() => send(id, [a], d)}
                             className={`rounded border px-3 py-0.5 font-semibold disabled:opacity-40 ${a === 'Allow'
                               ? 'border-emerald-400/70 text-emerald-200 hover:bg-emerald-400/15'
                               : 'border-red-400/70 text-red-300 hover:bg-red-400/15'}`}
@@ -226,7 +259,7 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
                               : undefined}
                             className="min-w-40 flex-1 resize-y rounded border border-surface-line bg-surface-panel px-2 py-1 leading-snug text-fg-strong placeholder:text-fg-ghost"
                             data-fleet-relay-remember-input={id} />
-                  <button type="button" disabled={sending === id || rememberDisabled(text)} onClick={() => {
+                  <button type="button" disabled={isSending || rememberDisabled(text)} onClick={() => {
                              if (readOnly) {
                                // Sent as it came — and only when it is what the input shows.
                                if (ruleText(kept) !== text) {
@@ -267,7 +300,14 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
           const tone = TONE[status.tone]
           const composed = qs.map((qq, i) =>
             composeMulti(picks[id]?.[i], boardChoices(qq).map(c => c.value), notes[id]?.[i]))
-          const canSend = sending !== id && readyToSend(composed, qs.length)
+          const canSend = !isSending && readyToSend(composed, qs.length)
+          const rereadError = d && detailError ? (
+            <span className="truncate text-amber-400" role="status"
+                  title={`Re-read failed (showing last read): ${detailError}`}
+                  data-fleet-relay-reread-error={id}>
+              · Re-read failed: {detailError}
+            </span>
+          ) : null
           const agentCell = (
             <td rowSpan={Math.max(1, qs.length)} className={`border-l-4 ${tone.edge} py-2 pl-2 pr-2 align-top`}
                 data-fleet-relay-board-agent={w.session_id}>
@@ -280,15 +320,16 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
               <div className="text-xs text-fg-muted">
                 {kindLabel(w.kind === 'question' ? 'ask' : w.kind ?? 'ask')} · {age(w.seconds)}
               </div>
-              <div className="mt-1 text-xs">
+              <div className="mt-1 flex items-center gap-1.5 text-xs">
                 {w.release_requested
-                  ? <span className="text-fg-muted">releasing…</span>
+                  ? <span className="shrink-0 text-fg-muted">releasing…</span>
                   : (
                     <button type="button" disabled={busy} onClick={() => onRelease(w.session_id)}
-                            className="underline decoration-dotted text-fg-muted hover:text-fg-strong"
+                            className="shrink-0 underline decoration-dotted text-fg-muted hover:text-fg-strong"
                             title="Takes the question OFF the channel: it then waits at the agent's terminal. It answers nothing."
                             data-fleet-relay-release={w.session_id}>to terminal ↩</button>
                   )}
+                {rereadError}
               </div>
             </td>
           )
@@ -298,8 +339,8 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
               <tr key={w.session_id} className={`border-b border-surface-line/60 ${tone.row}`} data-fleet-relay-row={w.session_id}>
                 {agentCell}
                 <td colSpan={3} className="py-2 text-fg-muted">
-                  {permBlock ? <>{permBlock}{doneLines}</> : done ? doneLines : typeof raw === 'string'
-                    ? <span className="text-red-400">Detail unreadable: {raw}</span>
+                  {permBlock ? <>{permBlock}{doneLines}</> : done ? doneLines : !d && detailError
+                    ? <span className="text-red-400">Detail unreadable: {detailError}</span>
                     : !id
                       ? 'This call has no relay id; read it on the channel or in the terminal.'
                       : !d
@@ -345,7 +386,7 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
                           {choices.map(c => {
                             const sel = selected.includes(c.value)
                             return (
-                            <button key={c.value} type="button" disabled={sending === id}
+                            <button key={c.value} type="button" disabled={isSending}
                                     onClick={() => toggleChoice(c.value)} aria-pressed={sel}
                                     className={`rounded border px-2 py-0.5 text-left ${
                                       sel ? 'border-amber-400 bg-amber-400/15 text-amber-200'

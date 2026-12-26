@@ -393,3 +393,163 @@ describe('FleetRelayBoard permission remember (relay-permission-remember)', () =
     expect(view.getByRole('button', { name: 'Allow' })).toBeTruthy()
   })
 })
+
+describe('FleetRelayBoard concurrent sends and re-read resilience (B-344, B-345)', () => {
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  const permWaiting = (id: string, sessionId: string): WaitingQuestion => ({
+    id, session_id: sessionId, project: 'proj', questions: 0, target: 'command',
+    seconds: 12, release_requested: false, kind: 'permission', auto_on: true,
+  })
+  const permDetail = (id: string, sessionId: string) => ({
+    id, session_id: sessionId, project: 'proj', root: null, kind: 'permission', questions: 0,
+    seconds: 12, release_requested: false, waits_for: 'answer', decider: null,
+    teach: { allowed: false, reason: 'a permission prompt', prefill: '' },
+    remember_rules: [{ toolName: 'Bash', ruleContent: 'npm test' }],
+  })
+
+  it('B-344: sending row B never re-enables row A mid-flight, and A finishing never clears B', async () => {
+    const idA = 'relay-row-aaaa'
+    const idB = 'relay-row-bbbb'
+    const pending: Record<string, (r: Response) => void> = {}
+    const answerPosts: string[] = []
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const s = String(url)
+      if (s.endsWith('/detail')) {
+        const body = s.includes(idA) ? permDetail(idA, 'sess-a') : permDetail(idB, 'sess-b')
+        return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }))
+      }
+      const key = s.includes(idA) ? idA : idB
+      answerPosts.push(key)
+      return new Promise<Response>(resolve => { pending[key] = resolve })
+    }))
+
+    const view = render(
+      <FleetRelayBoard waiting={[permWaiting(idA, 'sess-a'), permWaiting(idB, 'sess-b')]}
+                       busy={false} decideBound={120} onRelease={() => {}} onAnswered={() => {}} />,
+    )
+    await waitFor(() => expect(view.getAllByRole('button', { name: 'Allow' }).length).toBe(2))
+    const rowA = view.container.querySelector(`[data-fleet-relay-permission="${idA}"]`) as HTMLElement
+    const rowB = view.container.querySelector(`[data-fleet-relay-permission="${idB}"]`) as HTMLElement
+    const allowA = rowA.querySelector('[data-fleet-relay-permission-answer="Allow"]') as HTMLButtonElement
+    const denyA = rowA.querySelector('[data-fleet-relay-permission-answer="Deny"]') as HTMLButtonElement
+    const remA = rowA.querySelector(`[data-fleet-relay-remember="${idA}"]`) as HTMLButtonElement
+    const allowB = rowB.querySelector('[data-fleet-relay-permission-answer="Allow"]') as HTMLButtonElement
+    const denyB = rowB.querySelector('[data-fleet-relay-permission-answer="Deny"]') as HTMLButtonElement
+
+    // Start row A in flight -> A disabled, B still enabled.
+    fireEvent.click(allowA)
+    expect(allowA.disabled).toBe(true)
+    expect(denyA.disabled).toBe(true)
+    expect(remA.disabled).toBe(true)
+    expect(allowB.disabled).toBe(false)
+
+    // Start row B in flight -> BOTH rows stay disabled.
+    fireEvent.click(allowB)
+    expect(allowA.disabled).toBe(true)
+    expect(denyA.disabled).toBe(true)
+    expect(remA.disabled).toBe(true)
+    expect(allowB.disabled).toBe(true)
+    expect(denyB.disabled).toBe(true)
+
+    // Resolve row A -> row B MUST remain disabled while B is still in flight.
+    await act(async () => {
+      pending[idA](new Response(JSON.stringify({ answered: true, count: 1, teach: null }), { status: 200 }))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(view.getByText('Sent: «Allow»')).toBeTruthy())
+    expect(allowB.disabled).toBe(true)
+    expect(denyB.disabled).toBe(true)
+    expect(answerPosts).toEqual([idA, idB])
+
+    // Resolve row B cleanly.
+    await act(async () => {
+      pending[idB](new Response(JSON.stringify({ answered: true, count: 1, teach: null }), { status: 200 }))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(view.getAllByText('Sent: «Allow»').length).toBe(2))
+  })
+
+  it('B-345: a failed second detail read keeps buttons and focused input mounted and shows the error on the row', async () => {
+    const idA = 'relay-row-aaaa'
+    const idB = 'relay-row-bbbb'
+    let readsA = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const s = String(url)
+      if (s.includes(idA) && s.endsWith('/detail')) {
+        readsA += 1
+        if (readsA === 1) return new Response(JSON.stringify(permDetail(idA, 'sess-a')), { status: 200 })
+        if (readsA === 2) return new Response(JSON.stringify({ detail: 'backend timeout' }), { status: 503 })
+        return new Response(JSON.stringify(permDetail(idA, 'sess-a')), { status: 200 })
+      }
+      return new Response(JSON.stringify(permDetail(idB, 'sess-b')), { status: 200 })
+    }))
+
+    const rowA = permWaiting(idA, 'sess-a')
+    const view = render(<FleetRelayBoard waiting={[rowA]} busy={false} decideBound={120}
+                                         onRelease={() => {}} onAnswered={() => {}} />)
+    await waitFor(() => expect(view.getByRole('button', { name: 'Allow' })).toBeTruthy())
+
+    const input = view.getByLabelText('Permission rule to remember') as HTMLTextAreaElement
+    input.focus()
+    fireEvent.change(input, { target: { value: 'Bash(pytest:*)' } })
+    expect(document.activeElement).toBe(input)
+
+    // Adding a second row triggers readAll() -> second read of idA fails with 503.
+    view.rerender(<FleetRelayBoard waiting={[rowA, permWaiting(idB, 'sess-b')]}
+                                   busy={false} decideBound={120} onRelease={() => {}} onAnswered={() => {}} />)
+    await waitFor(() => expect(readsA).toBeGreaterThanOrEqual(2))
+    await waitFor(() => expect(view.container.querySelector(`[data-fleet-relay-reread-error="${idA}"]`)).toBeTruthy())
+
+    // Controls and the focused input are still mounted with the typed text intact.
+    const perm = view.container.querySelector(`[data-fleet-relay-permission="${idA}"]`) as HTMLElement
+    expect(perm.querySelector('[data-fleet-relay-permission-answer="Allow"]')).toBeTruthy()
+    expect(perm.querySelector('[data-fleet-relay-permission-answer="Deny"]')).toBeTruthy()
+    expect(document.activeElement).toBe(input)
+    expect(input.value).toBe('Bash(pytest:*)')
+    expect(view.container.querySelector(`[data-fleet-relay-reread-error="${idA}"]`)?.textContent).toContain('backend timeout')
+
+    // A later good re-read clears the error notice.
+    view.rerender(<FleetRelayBoard waiting={[rowA]} busy={false} decideBound={120}
+                                   onRelease={() => {}} onAnswered={() => {}} />)
+    await waitFor(() => expect(readsA).toBeGreaterThanOrEqual(3))
+    await waitFor(() => expect(view.container.querySelector(`[data-fleet-relay-reread-error="${idA}"]`)).toBeNull())
+  })
+
+  it('B-345: an initial detail read failure still renders Detail unreadable, and an out-of-order older failure is ignored', async () => {
+    const idA = 'relay-row-aaaa'
+    const idB = 'relay-row-bbbb'
+    const resolvers: Array<(r: Response) => void> = []
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const s = String(url)
+      if (s.includes(idA) && s.endsWith('/detail')) {
+        return new Promise<Response>(resolve => { resolvers.push(resolve) })
+      }
+      return Promise.resolve(new Response(JSON.stringify({ detail: 'first read boom' }), { status: 500 }))
+    }))
+
+    const rowA = permWaiting(idA, 'sess-a')
+    const rowB = permWaiting(idB, 'sess-b')
+    const view = render(<FleetRelayBoard waiting={[rowA]} busy={false} decideBound={120}
+                                         onRelease={() => {}} onAnswered={() => {}} />)
+    await waitFor(() => expect(resolvers.length).toBe(1))
+
+    // Trigger a second read of idA (plus first failing read of idB) before idA's first read finishes.
+    view.rerender(<FleetRelayBoard waiting={[rowA, rowB]} busy={false} decideBound={120}
+                                   onRelease={() => {}} onAnswered={() => {}} />)
+    await waitFor(() => expect(resolvers.length).toBe(2))
+    await waitFor(() => expect(view.getByText(/Detail unreadable: first read boom/)).toBeTruthy())
+
+    // Newer read (#2) resolves good first, then older read (#1) fails — older failure must be ignored.
+    await act(async () => {
+      resolvers[1](new Response(JSON.stringify(permDetail(idA, 'sess-a')), { status: 200 }))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(view.container.querySelector(`[data-fleet-relay-permission="${idA}"]`)).toBeTruthy())
+    await act(async () => {
+      resolvers[0](new Response(JSON.stringify({ detail: 'stale error' }), { status: 503 }))
+      await Promise.resolve()
+    })
+    expect(view.container.querySelector(`[data-fleet-relay-reread-error="${idA}"]`)).toBeNull()
+  })
+})
