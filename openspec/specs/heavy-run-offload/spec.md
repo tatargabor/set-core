@@ -243,7 +243,8 @@ An unreadable process table (listing fails, or judging it raises) SHALL count as
 - **THEN** it takes a local slot, and the ledger `why` says the process table was unreadable and ran locally after waiting that long in total
 
 ### Requirement: Every run leaves a shape-only ledger entry
-Each run SHALL append one line to a machine-local ledger: time, project, where it ran (`local`
+Each run SHALL append one line to a machine-local ledger: time, project, tree (the synced copy /
+worktree name, B-421), where it ran (`local`
 or the host name), how long it waited, how long it ran, the exit code, and for a run that stayed
 on this machine `why`: the short reason it did not leave. `why` MAY carry the caller's stated
 `--because` reason, cut to 120 characters with newlines removed, and nothing else free-form. The
@@ -267,11 +268,15 @@ runner is interrupted — Ctrl-C, SIGTERM or SIGHUP — it SHALL stop the run an
 reach the command's whole process tree, not only its shell: a local run is started in its own
 process group and the group is sent TERM, then KILL if any member of the group — not only its
 leader — is left after a grace period. A remote run SHALL record
-its process group in a file beside the synced trees (`<root>/.set-heavy-runs/<run>`), removed when
-the command ends; a command whose group cannot be recorded SHALL NOT start (exit 125). A stop SHALL
-send TERM, then KILL if the group is not empty after the grace period, over a second ssh
-connection; the run and the stop SHALL run in `bash` whatever the host's login shell. A stop that
-cannot reach the host SHALL say so on stderr and name the record. The prepare command SHALL run the
+its process group in a file beside the synced trees (`<root>/.set-heavy-runs/<run>`), export
+`SET_HEAVY_RUN_TAG=<run>` to its command, clean up any remaining processes in its group or
+carrying `SET_HEAVY_RUN_TAG=<run>` (on hosts with `/proc`) when the command exits (B-420), and
+remove the record; a command whose group cannot be recorded SHALL NOT start (exit 125). A stop
+SHALL verify that a recorded process group still belongs to `<run>` before signalling it, send
+TERM then KILL after the grace period to both the verified group and any `/proc` tag matches over
+a second ssh connection; the run and the stop SHALL run in `bash` whatever the host's login shell.
+A stop that cannot reach the host SHALL say so on stderr, name the record, and record a local
+pending stop so the next run reaching that host retries it (B-412). The prepare command SHALL run the
 same way, with its own limit; a prepare stopped at it is a transport failure. A docker run SHALL be started with `--init` and a name, and
 a stop SHALL also `docker kill` it. When ssh itself fails (exit 255) the runner SHALL send the stop,
 because the command may still run on the host.
@@ -287,6 +292,14 @@ because the command may still run on the host.
 #### Scenario: a local run's workers
 - **WHEN** a local run that started worker processes passes its limit
 - **THEN** the workers are stopped too, not only the shell that started them
+
+#### Scenario: a finished remote run leaves a detached child behind (B-420)
+- **WHEN** a remote run on a Linux host spawns a `setsid`-detached child and exits
+- **THEN** the post-exit cleanup terminates the detached child via `SET_HEAVY_RUN_TAG`, preserves the command's exit code, and removes the run record
+
+#### Scenario: a stop while the host is unreachable is retried on the next run (B-412)
+- **WHEN** `stop_remote` fails because the host is unreachable
+- **THEN** a pending stop is recorded locally and the next run reaching that host sweeps it, killing the verified group and tagged descendants without signalling any unrelated reused PGID
 
 #### Scenario: no limit
 - **WHEN** `heavy_runs.max_run_s` is 0

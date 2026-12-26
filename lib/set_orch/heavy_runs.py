@@ -26,6 +26,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import shlex
 import signal
 import subprocess
@@ -628,6 +629,10 @@ def _host_decision(rules: "ProjectRules", why: str, get: Getter, probe: Callable
                 reasons.full.append(host.name)
             continue
         load = probe(host)
+        if load is not None:
+            # B-412: sweep pending stops as soon as the host answers, even if its load is
+            # currently over max_load_per_core (a runaway worker may be what pushed load up).
+            sweep_pending_stops(host, base=base)
         if load is None or load > host.max_load_per_core:
             slot.release()
             reasons.append(f"{host.name}: " + ("unreachable" if load is None else f"load per core {load:.2f}"))
@@ -1185,38 +1190,193 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
     return True
 
 
+_VALID_TAG = re.compile(r"^set-heavy-[A-Za-z0-9_.-]+$")
+
+
 def run_tag(project: str) -> str:
     """A name for one remote run, valid as a file name and as a docker container name."""
     safe = re.sub(r"[^A-Za-z0-9_.-]", "-", project).strip("-.") or "run"
-    return f"set-heavy-{safe}-{os.getpid()}-{int(time.time())}"
+    return f"set-heavy-{safe}-{os.getpid()}-{int(time.time())}-{secrets.token_hex(3)}"
 
 
-def grouped_command(host: Host, tag: str, cmd: str) -> str:
-    """`cmd` behind a record of its process group, removed when it ends — in bash, whatever the
-    login shell is.
+def _remote_cleanup_snippet(tag: str, grace_s: float, *, kill_group_directly: bool) -> str:
+    """Bash snippet (compatible with Linux bash and macOS bash 3.2) that terminates leftover
+    members of pgid `$g` and detached Linux descendants carrying `SET_HEAVY_RUN_TAG=<tag>` (B-420).
+
+    `_scan_alive` writes into the global `$alive` in the current shell (never called inside
+    `$(...)`) and filters out the already-exited `$(ps ...)`/`$(grep ...)` processes via
+    `kill -0`, so a normal run with no leftover children finishes immediately without waiting
+    out the grace window. When `kill_group_directly` is True (`stop_remote`, including delayed
+    B-412 sweeps), `$g` is signalled ONLY after verifying at least one live member of `$g` still
+    belongs to `tag` (in its `ps` args or `/proc/<pid>/environ`), preventing a stale mark from
+    killing an unrelated reused process group.
+    """
+    qmatch = shlex.quote(f"SET_HEAVY_RUN_TAG={tag}")
+    grace_secs = max(1, int(math.ceil(grace_s))) if grace_s > 0 else 0
+    ticks = max(1, int(grace_s * 10)) if grace_s > 0 else 0
+
+    verify_group = ""
+    if kill_group_directly:
+        # Confirm `$g` still belongs to this run tag before sending any signal to `-$g`.
+        verify_group = (
+            'if [ -n "$g" ]; then '
+            '_g_ok=0; '
+            '_ps_args=$(ps -eww -o pid=,pgid=,args= 2>/dev/null); '
+            'while read -r _p _pg _rest; do '
+            '[ "$_pg" = "$g" ] || continue; '
+            f'case "$_rest" in *{qmatch}*) _g_ok=1; break ;; esac; '
+            'if [ -d /proc ] && LC_ALL=C grep -qzxF '
+            f'{qmatch} "/proc/$_p/environ" 2>/dev/null; then _g_ok=1; break; fi; '
+            'done <<< "$_ps_args"; '
+            '[ "$_g_ok" = "1" ] || g=""; '
+            'fi; '
+        )
+
+    scan_fn = (
+        '_scan_alive() { '
+        'alive=""; local _p _pg _f _out; '
+        'if [ -n "$g" ]; then '
+        '_out=$(ps -e -o pid=,pgid= 2>/dev/null); '
+        'while read -r _p _pg; do '
+        '[ "$_pg" = "$g" ] && [ "$_p" != "$$" ] && [ "$_p" != "$PPID" ] '
+        '&& kill -0 "$_p" 2>/dev/null && alive="$alive $_p"; '
+        'done <<< "$_out"; fi; '
+        'if [ -d /proc ]; then '
+        f'_out=$(LC_ALL=C grep -alzxF {qmatch} /proc/[0-9]*/environ 2>/dev/null); '
+        'while IFS= read -r _f; do '
+        '[ -n "$_f" ] || continue; '
+        '_p=${_f#/proc/}; _p=${_p%/environ}; '
+        '[ "$_p" != "$$" ] && [ "$_p" != "$PPID" ] && kill -0 "$_p" 2>/dev/null && '
+        'case " $alive " in *" $_p "*) ;; *) alive="$alive $_p" ;; esac; '
+        'done <<< "$_out"; fi; '
+        '}'
+    )
+
+    if kill_group_directly:
+        wait_loop = (
+            f'_end=$((SECONDS + {grace_secs + 1})); '
+            f'for ((i = 0; i < {ticks}; i++)); do '
+            '_scan_alive; '
+            '( [ -z "$g" ] || ! kill -0 -- -"$g" 2>/dev/null ) && [ -z "$alive" ] && break; '
+            '[ "$SECONDS" -ge "$_end" ] && break; '
+            'sleep 0.1; done; '
+        ) if ticks > 0 else ""
+        return (
+            f'{verify_group}{scan_fn}; '
+            '_scan_alive; '
+            '[ -n "$g" ] && kill -TERM -- -"$g" 2>/dev/null; '
+            '[ -n "$alive" ] && kill -TERM $alive 2>/dev/null; '
+            f'{wait_loop}'
+            '[ -n "$g" ] && kill -KILL -- -"$g" 2>/dev/null; '
+            '_scan_alive; [ -n "$alive" ] && kill -KILL $alive 2>/dev/null'
+        )
+
+    wait_loop = (
+        f'_end=$((SECONDS + {grace_secs + 1})); '
+        f'for ((i = 0; i < {ticks}; i++)); do '
+        '_scan_alive; [ -z "$alive" ] && break; '
+        '[ "$SECONDS" -ge "$_end" ] && break; '
+        'sleep 0.1; done; '
+    ) if ticks > 0 else ""
+    return (
+        f'{scan_fn}; '
+        '_scan_alive; '
+        'if [ -n "$alive" ]; then '
+        'kill -TERM $alive 2>/dev/null; '
+        f'{wait_loop}'
+        '[ -n "$alive" ] && kill -KILL $alive 2>/dev/null; '
+        'fi'
+    )
+
+
+def grouped_command(host: Host, tag: str, cmd: str, *, cleanup_grace: float = 1.0) -> str:
+    """`cmd` behind a record of its process group, with post-exit cleanup of leftover and
+    detached children (B-420), in bash whatever the login shell is.
 
     sshd starts the command as the leader of a new session, so its pgid is the whole remote tree
-    (measured 2026-12-05 on macOS: zsh execs the `bash -lc`, every worker shares the pgid). A run
-    whose group cannot be recorded does not start: it could never be stopped."""
+    (measured 2026-12-05 on macOS: zsh execs the `bash -lc`, every worker shares the pgid).
+    Exporting `SET_HEAVY_RUN_TAG` lets both post-exit cleanup and `stop_remote` also catch
+    children that detached via `setsid()` / `setpgid()` into a new session (on hosts with `/proc`).
+    A run whose group cannot be recorded does not start: it could never be stopped."""
     groups = _home_path(f"{host.root.rstrip('/')}/{RUN_GROUPS}")
     mark = f'"{groups}/{tag}"'
-    script = (f'mkdir -p "{groups}" && ps -o pgid= -p $$ | tr -d " " > {mark} '
-              f'|| {{ echo "set-run-heavy: cannot record the run\'s process group on this host" >&2; exit 125; }}; '
-              f"{cmd}; rc=$?; rm -f {mark}; exit $rc")
+    cleanup = _remote_cleanup_snippet(tag, cleanup_grace, kill_group_directly=False)
+    script = (
+        f'mkdir -p "{groups}" && g=$(ps -o pgid= -p $$ | tr -d " ") && [ -n "$g" ] && printf %s "$g" > {mark} '
+        f'|| {{ echo "set-run-heavy: cannot record the run\'s process group on this host" >&2; exit 125; }}; '
+        f'export SET_HEAVY_RUN_TAG={shlex.quote(tag)}; '
+        f'( {cmd} ); rc=$?; '
+        f'unset SET_HEAVY_RUN_TAG; '
+        f'{cleanup}; '
+        f'rm -f {mark}; exit $rc'
+    )
     return "bash -c " + shlex.quote(script)
 
 
-def stop_remote(host: Host, tag: str, run=subprocess.run, grace: Optional[float] = None) -> bool:
-    """TERM the recorded process group on the host; KILL it if any member is left after `grace`.
-    True when the host confirmed the stop."""
+def _pending_stops_dir(base: Optional[Path] = None) -> Path:
+    return (base or state_dir()) / "pending-stops"
+
+
+def _record_pending_stop(host: Host, tag: str, base: Optional[Path] = None) -> None:
+    """Remember a stop that could not reach `host` so the next run there retries it (B-412)."""
+    if not _VALID_TAG.fullmatch(tag):
+        return
+    d = _pending_stops_dir(base)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        rec = d / f"{host.name}--{tag}"
+        with os.fdopen(os.open(rec, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"host": host.name, "tag": tag}))
+    except OSError as exc:
+        logger.warning("heavy runs: could not record pending stop for %s on %s (%s)",
+                       tag, host.name, type(exc).__name__)
+
+
+def sweep_pending_stops(host: Host, run=subprocess.run, base: Optional[Path] = None) -> None:
+    """Retry any stops that previously could not reach `host` (B-412 / B-420).
+
+    Stops at the first failed attempt so an unreachable host does not stall behind many retries.
+    """
+    d = _pending_stops_dir(base)
+    if not d.is_dir():
+        return
+    for rec in sorted(d.glob(f"{host.name}--*")):
+        try:
+            entry = json.loads(rec.read_text(encoding="utf-8") or "null")
+            tag = str(entry.get("tag") or "") if isinstance(entry, dict) else ""
+        except (OSError, ValueError) as exc:
+            logger.warning("heavy runs: pending stop record %s unreadable (%s)", rec.name, type(exc).__name__)
+            continue
+        if not _VALID_TAG.fullmatch(tag):
+            logger.warning("heavy runs: ignoring invalid pending stop record %s", rec.name)
+            try:
+                rec.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("heavy runs: could not remove invalid pending stop %s (%s)",
+                               rec.name, type(exc).__name__)
+            continue
+        if not stop_remote(host, tag, run=run, base=base, record_pending=False):
+            break
+        try:
+            rec.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("heavy runs: could not remove completed pending stop %s (%s)",
+                           rec.name, type(exc).__name__)
+
+
+def stop_remote(host: Host, tag: str, run=subprocess.run, grace: Optional[float] = None,
+                *, base: Optional[Path] = None, record_pending: bool = True) -> bool:
+    """TERM the verified process group and any detached children carrying `tag` on the host;
+    KILL any survivors after `grace`. True when the host confirmed the stop. On failure, records
+    a pending stop so the next run reaching `host` retries it (B-412 / B-420)."""
+    if not _VALID_TAG.fullmatch(tag):
+        logger.warning("heavy runs: refusing stop_remote with invalid tag")
+        return False
     grace = STOP_GRACE_S if grace is None else grace
     mark = f'"{_home_path(host.root.rstrip("/") + "/" + RUN_GROUPS)}/{tag}"'
     dock = f"docker kill {shlex.quote(tag)} >/dev/null 2>&1; " if host.executor == "docker" else ""
-    ticks = max(1, int(grace * 10))
-    script = (f"{dock}g=$(cat {mark} 2>/dev/null); "
-              f'if [ -n "$g" ]; then kill -TERM -- -"$g" 2>/dev/null; '
-              f'for ((i = 0; i < {ticks}; i++)); do kill -0 -- -"$g" 2>/dev/null || break; sleep 0.1; done; '
-              f'kill -KILL -- -"$g" 2>/dev/null; fi; rm -f {mark}; exit 0')
+    cleanup = _remote_cleanup_snippet(tag, grace, kill_group_directly=True)
+    script = f"{dock}g=$(cat {mark} 2>/dev/null); {cleanup}; rm -f {mark}; exit 0"
     # In bash, whatever the login shell: measured 2026-12-05, a group kill is spelled differently
     # by dash (no `--`), macOS sh (no `-s TERM -<pgid>`), and bash/zsh — only bash is on every host.
     try:
@@ -1225,6 +1385,8 @@ def stop_remote(host: Host, tag: str, run=subprocess.run, grace: Optional[float]
     except (OSError, subprocess.TimeoutExpired) as exc:
         failed = type(exc).__name__
     if failed:  # the script itself always exits 0: a failure is ssh's, the host was not reached
+        if record_pending:
+            _record_pending_stop(host, tag, base=base)
         print(f"set-run-heavy: could not stop the run on {host.name} ({failed}); its process group "
               f"is recorded in {host.root.rstrip('/')}/{RUN_GROUPS}/{tag} there", file=sys.stderr)
         logger.warning("heavy runs: stop of %s on %s failed (%s)", tag, host.name, failed)
@@ -1569,6 +1731,7 @@ def make_room(host: Host, keep: str, run=subprocess.run, base: Optional[Path] = 
 
 def _run_remote_inner(host: Host, project: str, root: str, rel: str, argv: Sequence[str], rules: ProjectRules,
                       run=subprocess.run, popen=subprocess.Popen, limit: Optional[float] = None) -> int:
+    sweep_pending_stops(host, run=run)  # B-412: kill any runaway run whose earlier stop missed this host
     sweep_copies(host, run=run)
     sweep_gone_copies(host, run=run)  # before the space check: it is what frees the space
     make_room(host, remote_dir(host, project, root), run=run)

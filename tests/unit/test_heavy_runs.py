@@ -2753,3 +2753,182 @@ def test_b421_failed_prepare_releases_lock_mark_write_fails_and_retries_fail_clo
     with pytest.raises(hr.PrepareError, match="still did not match"):
         hr._run_on_synced(host, "proj", str(tmp_path), ".", ["pytest"], rules, run=ok_run, base=tmp_path)
     assert prep_calls == 3
+
+
+# --------------------------------------------------------------------------- B-420 & B-412 (detached children + pending stops)
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="Linux /proc environ tagging")
+def test_b420_detached_child_left_behind_by_finished_run_is_killed(tmp_path, monkeypatch):
+    """AC (B-420): a finished run that spawned a setsid-detached child (even one ignoring
+    SIGTERM) ends with that child killed, preserves its exit code, and clears RUN_GROUPS."""
+    _registered_as(monkeypatch, "proj")
+    host, popen, run = _fake_host(tmp_path)
+    monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
+    (tmp_path / "offload" / "proj").mkdir(parents=True)
+    pidf = tmp_path / "detached.pid"
+    # Spawn a detached (new session + pgid) stubborn child ignoring SIGTERM, record its pid, then exit 7.
+    cmd = (
+        f"setsid bash -c 'trap \"\" TERM; echo $$ > {pidf}; exec sleep 60' </dev/null >/dev/null 2>&1 & "
+        f"for i in $(seq 1 50); do [ -s {pidf} ] && break; sleep 0.02; done; exit 7"
+    )
+    rules = hr.ProjectRules(True, ["linux"], "", "", [])
+    code = hr.run_remote(host, "proj", str(tmp_path), ".", [cmd], rules, run=run, popen=popen, limit=30)
+    assert code == 7
+    child_pid = _read_pid(pidf)
+    assert _wait_gone(child_pid), f"detached child {child_pid} survived after run finished"
+    assert list((tmp_path / "offload" / hr.RUN_GROUPS).iterdir()) == []
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="Linux /proc environ tagging")
+def test_b420_detached_child_is_killed_when_run_is_stopped_at_limit(tmp_path, monkeypatch):
+    """AC (B-420): a run stopped on timeout kills BOTH its process group AND any setsid-detached
+    child carrying SET_HEAVY_RUN_TAG."""
+    _registered_as(monkeypatch, "proj")
+    host, popen, run = _fake_host(tmp_path)
+    monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
+    monkeypatch.setattr(hr, "STOP_GRACE_S", 1)
+    (tmp_path / "offload" / "proj").mkdir(parents=True)
+    pidf = tmp_path / "detached_timeout.pid"
+    cmd = (
+        f"setsid bash -c 'trap \"\" TERM; echo $$ > {pidf}; exec sleep 60' </dev/null >/dev/null 2>&1 & "
+        f"for i in $(seq 1 50); do [ -s {pidf} ] && break; sleep 0.02; done; sleep 60"
+    )
+    rules = hr.ProjectRules(True, ["linux"], "", "", [])
+    code = hr.run_remote(host, "proj", str(tmp_path), ".", [cmd], rules, run=run, popen=popen, limit=2)
+    assert code == hr.EXIT_TIMEOUT
+    child_pid = _read_pid(pidf)
+    assert _wait_gone(child_pid), f"detached child {child_pid} survived timeout stop"
+    assert list((tmp_path / "offload" / hr.RUN_GROUPS).iterdir()) == []
+
+
+def test_b420_clean_exit_does_not_wait_out_cleanup_grace(tmp_path):
+    """WARNING fix: `_scan_alive` runs in the current shell and filters out exited `ps`/`grep`
+    subprocesses via `kill -0`, so a clean exit returns immediately rather than waiting out grace."""
+    host, popen, _ = _fake_host(tmp_path)
+    tag = hr.run_tag("proj")
+    t0 = time.monotonic()
+    proc = popen(hr._ssh(host, hr.grouped_command(host, tag, "exit 0", cleanup_grace=10.0)))
+    assert proc.wait(timeout=10) == 0
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0, f"clean exit waited {elapsed:.2f}s (subshell self-detection?)"
+
+
+def test_b412_unreachable_stop_is_recorded_and_swept_by_next_run(tmp_path, monkeypatch):
+    """AC (B-412 / B-420): when stop_remote cannot reach the host, it records a pending stop;
+    the next run reaching that host sweeps it and kills BOTH the non-detached group worker AND
+    (on Linux with /proc) any setsid-detached child before teardown."""
+    _registered_as(monkeypatch, "proj")
+    host, popen, run = _fake_host(tmp_path)
+    monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
+    monkeypatch.setattr(hr, "STOP_GRACE_S", 1)
+    (tmp_path / "offload" / "proj").mkdir(parents=True)
+    group_pidf = tmp_path / "group_worker.pid"
+    detached_pidf = tmp_path / "detached_worker.pid"
+    tag = hr.run_tag("proj")
+    detached_part = (
+        f"setsid bash -c 'trap \"\" TERM; echo $$ > {detached_pidf}; exec sleep 60' </dev/null >/dev/null 2>&1 & "
+        f"for i in $(seq 1 50); do [ -s {detached_pidf} ] && break; sleep 0.02; done; "
+        if os.path.isdir("/proc") else ""
+    )
+    # Start the in-group worker with SET_HEAVY_RUN_TAG unset so ONLY the verified group signal
+    # `-$g` can reach it (proving verify_group + group kill, independent of /proc tag scanning).
+    cmd = (
+        f"{detached_part}"
+        f"{{ env -u SET_HEAVY_RUN_TAG bash -c 'trap \"\" TERM; echo $$ > {group_pidf}; exec sleep 60' & }}; wait"
+    )
+    proc = popen(hr._ssh(host, hr.grouped_command(host, tag, cmd)))
+    try:
+        group_pid = _read_pid(group_pidf)
+        detached_pid = _read_pid(detached_pidf) if os.path.isdir("/proc") else None
+        # First stop attempt fails because host is unreachable (SSH 255)
+        fail_run = lambda *a, **k: subprocess.CompletedProcess(a, 255, "", "")
+        assert hr.stop_remote(host, tag, run=fail_run, grace=0) is False
+        pending = list(hr._pending_stops_dir().glob(f"{host.name}--*"))
+        assert len(pending) == 1
+        os.kill(group_pid, 0)
+        if detached_pid is not None:
+            os.kill(detached_pid, 0)
+
+        # Next run reaches the host -> sweep_pending_stops kills the recorded group AND detached child
+        rules = hr.ProjectRules(True, ["linux"], "", "", [])
+        assert hr.run_remote(host, "proj", str(tmp_path), ".", ["exit 0"], rules,
+                             run=run, popen=popen, limit=30) == 0
+        assert _wait_gone(group_pid), f"in-group worker {group_pid} survived pending-stop sweep"
+        if detached_pid is not None:
+            assert _wait_gone(detached_pid), f"detached worker {detached_pid} survived pending-stop sweep"
+        assert proc.wait(timeout=5) is not None
+        assert list(hr._pending_stops_dir().glob(f"{host.name}--*")) == []
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_b412_stale_pgid_mark_does_not_kill_unrelated_process_group(tmp_path):
+    """CRITICAL fix: a delayed pending stop whose old mark points at a reused PGID belonging
+    to an unrelated process group must NOT signal that unrelated group."""
+    host, _, run = _fake_host(tmp_path)
+    unrelated = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    try:
+        unrelated_pgid = unrelated.pid
+        tag = hr.run_tag("proj")
+        groups_dir = tmp_path / "offload" / hr.RUN_GROUPS
+        groups_dir.mkdir(parents=True)
+        (groups_dir / tag).write_text(str(unrelated_pgid))
+
+        hr._record_pending_stop(host, tag, base=tmp_path)
+        hr.sweep_pending_stops(host, run=run, base=tmp_path)
+        # Unrelated process MUST still be alive!
+        os.kill(unrelated.pid, 0)
+        assert unrelated.poll() is None
+        assert not (groups_dir / tag).exists()
+        assert list(hr._pending_stops_dir(tmp_path).glob(f"{host.name}--*")) == []
+    finally:
+        unrelated.kill()
+        unrelated.wait()
+
+
+def test_b412_high_load_host_still_sweeps_pending_stops_during_decision(tmp_path, monkeypatch):
+    """WARNING fix: if a leftover runaway run pushes a host above max_load_per_core,
+    `_host_decision` still sweeps pending stops as soon as the host answers the probe."""
+    swept = []
+    monkeypatch.setattr(hr, "sweep_pending_stops", lambda host, base=None, **k: swept.append((host.name, base)))
+    d = decide(
+        tmp_path,
+        cfg(prefer="remote", hosts=[HOST], offload="true", platforms="darwin"),
+        probe=lambda h: 9.5,  # way above max_load_per_core -> host rejected for load
+    )
+    assert d.where == "wait"
+    assert swept == [("mini", tmp_path)]
+
+
+def test_b420_corrupt_pending_stop_tag_is_rejected_and_removed(tmp_path):
+    """A corrupted pending-stop record with shell metacharacters or missing prefix must never run."""
+    host = hr.Host(name="mini", ssh="x")
+    d = hr._pending_stops_dir(tmp_path)
+    d.mkdir(parents=True)
+    bad1 = d / "mini--bad1"
+    bad2 = d / "mini--bad2"
+    bad1.write_text(json.dumps({"host": "mini", "tag": "bad; touch /tmp/pwn"}))
+    bad2.write_text(json.dumps({"host": "mini", "tag": ".."}))
+    called = []
+    hr.sweep_pending_stops(host, run=lambda *a, **k: called.append(a), base=tmp_path)
+    assert called == []
+    assert not bad1.exists() and not bad2.exists()
+
+
+def test_b412_sweep_stops_at_first_unreachable_failure(tmp_path):
+    """SUGGESTION fix: if the host is still unreachable, sweep_pending_stops stops after the
+    first failure instead of burning SSH timeouts on every queued record."""
+    host = hr.Host(name="mini", ssh="x")
+    hr._record_pending_stop(host, "set-heavy-proj-1-1", base=tmp_path)
+    hr._record_pending_stop(host, "set-heavy-proj-2-2", base=tmp_path)
+    attempts = []
+
+    def fail_run(argv, **kw):
+        attempts.append(argv)
+        return subprocess.CompletedProcess(argv, 255, "", "")
+
+    hr.sweep_pending_stops(host, run=fail_run, base=tmp_path)
+    assert len(attempts) == 1
+    assert len(list(hr._pending_stops_dir(tmp_path).glob(f"{host.name}--*"))) == 2

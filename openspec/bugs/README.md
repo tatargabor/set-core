@@ -151,7 +151,7 @@ and the hook's matcher; no walk by either has been seen. Fixed when a probe of e
 - **fixed when:** a prepare waits until no run uses the copy and a run waits out a prepare, held by a test; and the ledger names the tree.
 
 ### B-420 — what a heavy run leaves running on a host stays there after the run
-- **state:** open.
+- **state:** closed 2026-12-26: `grouped_command` in `lib/set_orch/heavy_runs.py` now exports `SET_HEAVY_RUN_TAG=<tag>`, runs the command in a subshell `( cmd )`, and runs post-exit cleanup (`_scan_alive` in the current shell filtering exited `ps`/`grep` via `kill -0`, `SECONDS`-bounded grace loop) terminating leftover members of `$g` and (on hosts with `/proc`, i.e., Linux; macOS keeps pgid cleanup) `setsid`-detached descendants carrying `SET_HEAVY_RUN_TAG=<tag>` before removing the mark and exiting with `$rc`. `stop_remote` verifies `$g` still belongs to `<tag>` before signalling it, kills both `$g` and `/proc` tag matches, and records unreachable stops for `sweep_pending_stops` (B-412). Held by 8 new tests in `tests/unit/test_heavy_runs.py` (215 passed on `itldev1`) and reviewed `GO` via `set-verdict code-reviewer`.
 - **reported:** 2026-12-24 by a consumer project's session, over the bus, as 1787 leftover login sessions on the Linux host.
 - **measured:** 1814 sessions in state `closing`, of which 14 still have a scope with processes; the others are only logind's records. The 14 hold node processes started by test runs (a preview server, a capture command) up to 48 hours old, under runner copies. The host had 25 GB of memory available, so nothing was failing for it.
 - **fail direction:** quiet: memory and ports of the host are used up slowly by runs that reported their result long ago.
@@ -6029,6 +6029,7 @@ and the hook's matcher; no walk by either has been seen. Fixed when a probe of e
 - **fixed when:** a test starts two runs of one tree and prepare runs once, the second waiting for it.
 
 ### B-412 — a run stopped while its host does not answer keeps its workers there
+- **state:** closed 2026-12-26: `stop_remote` in `lib/set_orch/heavy_runs.py` now records unreachable stops under `state_dir()/pending-stops/<host>--<tag>`, and both `_host_decision` (after a reachable probe, even when load exceeds `max_load_per_core`) and `_run_remote_inner` call `sweep_pending_stops` (stopping at the first failure, validating `set-heavy-*` tags, and verifying a recorded PGID still belongs to `<tag>` before signalling it). Held by `test_b412_unreachable_stop_is_recorded_and_swept_by_next_run`, `test_b412_stale_pgid_mark_does_not_kill_unrelated_process_group`, `test_b412_high_load_host_still_sweeps_pending_stops_during_decision`, and `test_b412_sweep_stops_at_first_unreachable_failure` in `tests/unit/test_heavy_runs.py` (reviewed `GO` via `set-verdict code-reviewer`).
 - **reported:** 2026-12-24 by a consumer project's session, over the bus: 8 test workers of a stopped local run held a rented host's memory until a session stopped them by hand.
 - **measured:** read in the code, not reproduced: `stop_remote` in `lib/set_orch/heavy_runs.py` makes one ssh attempt; on failure it prints that the process group is recorded in the run-groups file on the host and returns False, and no caller of it retries.
 - **fail direction:** fail-open: the run reads as ended while it still uses the host.
