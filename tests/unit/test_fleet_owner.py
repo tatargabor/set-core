@@ -48,6 +48,36 @@ from set_orch.fleet.owner import AgentOwner, OwnerError, recover, FOREIGN, START
 from set_orch.fleet.scopes import Scope, ScopeError
 
 
+def test_b365_patching_scopes_module_does_not_shadow_backend_delegation(monkeypatch):
+    """B-365: patching or deleting a delegated name on the `scopes` package (via monkeypatch,
+    unittest.mock.patch.object, or monkeypatch.delattr) forwards to `_backend` and restores it
+    cleanly without leaving a shadowing attribute in `scopes.__dict__`."""
+    from unittest import mock
+
+    orig_get = scopes_backend.get
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(scopes_mod, "get", lambda u: "from-pkg")
+        assert scopes_mod.get("x") == "from-pkg"
+        assert scopes_backend.get("x") == "from-pkg"
+    assert "get" not in scopes_mod.__dict__
+    assert scopes_backend.get is orig_get
+
+    with mock.patch.object(scopes_mod, "get", lambda u: "from-mock"):
+        assert scopes_mod.get("x") == "from-mock"
+        assert scopes_backend.get("x") == "from-mock"
+    assert "get" not in scopes_mod.__dict__
+    assert scopes_backend.get is orig_get
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delattr(scopes_mod, "get")
+        assert not hasattr(scopes_backend, "get")
+    assert "get" not in scopes_mod.__dict__
+    assert scopes_backend.get is orig_get
+
+    monkeypatch.setattr(scopes_backend, "get", lambda u: "from-backend")
+    assert scopes_mod.get("x") == "from-backend"
+
+
 # --------------------------------------------------------------------------- #
 # scopes
 # --------------------------------------------------------------------------- #

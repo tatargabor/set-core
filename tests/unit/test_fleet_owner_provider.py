@@ -595,8 +595,8 @@ def test_recover_hands_the_environment_to_the_start_it_performs(monkeypatch):
     "a filter downstream of a source undoes it" shape, one function along.
     """
     monkeypatch.setattr(owner_mod, "_refuse_if_the_session_is_running", lambda s: None)
-    monkeypatch.setattr(owner_mod.scopes, "get", lambda u: None)
-    monkeypatch.setattr(owner_mod.scopes, "is_gone", lambda u: True)
+    monkeypatch.setattr(scopes_backend, "get", lambda u: None)
+    monkeypatch.setattr(scopes_backend, "is_gone", lambda u: True)
     seen = {}
 
     class _Owner:

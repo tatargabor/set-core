@@ -18,6 +18,7 @@ import it without importing the dispatcher that imports the backend.
 from __future__ import annotations
 
 import sys
+import types
 
 from ._types import (
     SCOPE_PREFIX,
@@ -38,35 +39,55 @@ else:
 #: rather than leaving a reader to infer it from the platform.
 BACKEND = _backend.__name__.rsplit(".", 1)[-1].lstrip("_")
 
-def __getattr__(name: str):
-    """Delegate every operation to the selected backend, at ACCESS time.
 
-    Not `get = _backend.get` at import. Binding the names here would freeze them
-    to the function objects the backend had when this module was first imported,
-    and the delegation would then be one-way: a caller that replaced
-    `_systemd.get` — a test with a fake systemctl, a diagnostic swapping in a
-    recorder — would change what the backend's own internals see and NOT what
-    reaches this module, so the two halves of one call chain would disagree
-    about which implementation was running. Measured while splitting the module:
-    twelve tests in `test_fleet_owner.py` failed exactly that way.
+class _ScopesModule(types.ModuleType):
+    """Delegate attribute access AND mutation to `_backend` (B-365).
 
-    Resolving on access keeps one implementation visible from both sides, and it
-    keeps the private helpers reachable for the tests that drive them — those
-    belong to the backend, and a test that patches `_systemd._show` should not
-    have to know whether this package re-exported it.
+    With plain PEP 562 `__getattr__`, `monkeypatch.setattr(scopes, "get", fake)`
+    reads `_backend.get` via `__getattr__` and on teardown writes `"get"` into
+    `scopes.__dict__`, permanently shadowing `__getattr__` for every later caller
+    that patches `_backend.get` directly (which caused `test_fleet_owner.py` to
+    hit the real `systemctl` and hang when run after `test_fleet_owner_provider.py`).
+    Forwarding `__setattr__`/`__delattr__` to `_backend` for non-own backend names
+    keeps one implementation visible from both sides and leaves `__dict__` clean.
     """
-    try:
-        return getattr(_backend, name)
-    except AttributeError:
-        raise AttributeError(
-            f"the {BACKEND} backend has no {name!r}. If this is an operation the "
-            "fleet needs on every platform, it belongs in the backend contract "
-            "rather than on one implementation."
-        ) from None
+
+    def __getattr__(self, name: str):
+        backend = self.__dict__["_backend"]
+        try:
+            return getattr(backend, name)
+        except AttributeError:
+            backend_name = self.__dict__.get("BACKEND", "?")
+            raise AttributeError(
+                f"the {backend_name} backend has no {name!r}. If this is an operation the "
+                "fleet needs on every platform, it belongs in the backend contract "
+                "rather than on one implementation."
+            ) from None
+
+    def __setattr__(self, name: str, value) -> None:
+        if name not in self.__dict__ and not name.startswith("__"):
+            backend = self.__dict__.get("_backend")
+            deleted = self.__dict__.get("_deleted", set())
+            if backend is not None and (hasattr(backend, name) or (backend, name) in deleted):
+                setattr(backend, name, value)
+                deleted.discard((backend, name))
+                return
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name not in self.__dict__ and not name.startswith("__"):
+            backend = self.__dict__.get("_backend")
+            if backend is not None and hasattr(backend, name):
+                delattr(backend, name)
+                self.__dict__.setdefault("_deleted", set()).add((backend, name))
+                return
+        super().__delattr__(name)
+
+    def __dir__(self):
+        return sorted(set(self.__dict__) | set(dir(self.__dict__["_backend"])))
 
 
-def __dir__():
-    return sorted(set(globals()) | set(dir(_backend)))
+sys.modules[__name__].__class__ = _ScopesModule
 
 
 __all__ = [
