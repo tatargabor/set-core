@@ -72,6 +72,55 @@ def test_tokenizer_and_match_builder():
     assert to_match("alpha BETA") == '"alpha" OR "beta"'
     assert to_match("the of and") != "", "fallback arm: function-word-only queries keep the raw tokens"
     assert fold("díjbekérő") == "dijbekero"
+    assert to_match("X-2025-0683") == '"x 2025 0683"'
+    assert to_match("Hol találom RV-2025-0683?") == '"rv 2025 0683" OR "hol" OR "találom"'
+    assert to_match("INV/2025/0042") == '"inv 2025 0042"'
+    assert to_match("SZ-2025/0042") == '"sz 2025 0042"'
+    # Hungarian suffixes on codes/years are trimmed off the phrase back into ordinary tokens.
+    assert to_match("X-2025-0683-as") == '"x 2025 0683"'
+    assert to_match("X-2025-0683-os") == '"x 2025 0683" OR "os"'
+    assert to_match("2025-ös") == '"2025" OR "ös"'
+    # Two codes joined by `/` split into separate phrases rather than merging into one.
+    assert to_match("B-179/B-172") == '"b 179" OR "b 172"'
+    assert to_match("INV/2025/01/INV/2025/02") == '"inv 2025 01" OR "inv 2025 02"'
+    # Prose hyphenated words without digits keep normal tokenization.
+    assert to_match("follow-up") == '"follow" OR "up"'
+
+
+def test_b172_hyphenated_document_number_ranks_exact_document_first(tmp_path):
+    """B-172: a query naming `X-2025-0683` ranks the document holding `X-2025-0683` #1 ahead of
+    documents holding `Y-2025-0683` or `X-2025-0673`, both standalone and inside a sentence."""
+    root = tmp_path / "office"
+    root.mkdir()
+    filler = "szállítólevél rendelés bizonylat dokumentum " * 8
+    (root / "target.md").write_text(
+        f"# Szállítólevél\n\n{filler} rendelés száma: X-2025-0683 megjegyzés.\n", encoding="utf-8"
+    )
+    (root / "same-suffix.md").write_text(
+        f"# Y-2025-0683\n\nY-2025-0683 Y-2025-0683 {filler} Y-2025-0683.\n", encoding="utf-8"
+    )
+    (root / "same-prefix.md").write_text(
+        f"# X-2025-0673\n\nX-2025-0673 X-2025-0673 {filler} X-2025-0673.\n", encoding="utf-8"
+    )
+    db_path = tmp_path / "office.db"
+    run_index_atomic(
+        RunIndexAtomicOpts(
+            db_path=str(db_path),
+            sources=[AtomicIndexSource(id="office", dir=str(root))],
+            index_opts=IndexOptions(),
+        )
+    )
+    store = SqliteFtsStore(str(db_path))
+    store.init()
+    try:
+        opts = SearchOpts(lane_quota=0)
+        hits_exact = search(store, "X-2025-0683", opts)
+        assert hits_exact and hits_exact[0].path == "target.md", [h.path for h in hits_exact]
+
+        hits_sentence = search(store, "Hol találom ennek a rendelésnek a szállítólevelét: X-2025-0683?", opts)
+        assert hits_sentence and hits_sentence[0].path == "target.md", [h.path for h in hits_sentence]
+    finally:
+        store.close()
 
 
 def test_multi_section_file_takes_one_slot_reporting_the_rest(mini):

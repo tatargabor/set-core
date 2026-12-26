@@ -31,6 +31,11 @@ from set_kb.types import KbHit, SearchOpts, SearchPage
 logger = logging.getLogger(__name__)
 
 TOKEN_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
+# B-172: compound document/reference identifiers joined by `-` or `/` that carry at least one
+# digit (e.g. `RV-2025-0683`, `X-2025-0683`, `INV/2025/0042`, `B-172`) become exact FTS5
+# adjacent-token phrases (`"rv 2025 0683"`, `"x 2025 0683"`), preserving 1-char prefixes and
+# preventing loose shared segments (`2025`, `0683`) from outranking the exact identifier.
+COMPOUND_CODE_RE = re.compile(r"[^\W_]+(?:[-/][^\W_]+)+", re.UNICODE)
 
 MIN_FEEDBACK_DOCS = 5  # minimum first-pass candidates before PRF mining is meaningful
 STEM_MIN = 4
@@ -65,14 +70,84 @@ def fold(t: str) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFD", t) if not unicodedata.combining(ch))
 
 
+def _code_subspans(span: str) -> list[str]:
+    """Split slash-separated compound codes (e.g. `B-179/B-172` or `INV/2025/01/INV/2025/02`)
+    into individual code spans while keeping `INV/2025/0042` and `SZ-2025/0042` intact."""
+    if "/" not in span:
+        return [span]
+    slash_parts = [p for p in span.split("/") if p]
+    if "-" in span:
+        if len(slash_parts) >= 2 and all("-" in p and any(ch.isdigit() for ch in p) for p in slash_parts):
+            return slash_parts
+        return [span]
+    # Pure `/`-joined: start a new code when a letter-only segment follows a digit-bearing segment.
+    pieces = [p for p in span.split("/") if p]
+    groups: list[list[str]] = []
+    cur: list[str] = []
+    seen_digit = False
+    for p in pieces:
+        has_digit = any(ch.isdigit() for ch in p)
+        if seen_digit and not has_digit and cur:
+            groups.append(cur)
+            cur = [p]
+            seen_digit = False
+        else:
+            cur.append(p)
+            if has_digit:
+                seen_digit = True
+    if cur:
+        groups.append(cur)
+    return ["/".join(g) for g in groups]
+
+
+def _extract_compound_codes(q: str) -> tuple[list[str], str]:
+    """Extract digit-bearing `-`/`/`-joined identifiers as FTS5 phrases and return `(phrases, remainder)`.
+
+    Trailing non-digit segments (such as Hungarian suffixes `-as`, `-ös` in `X-2025-0683-as` or
+    `2025-ös`, and word tails like `3-step`) are trimmed back to the remainder so inflected codes
+    still match bare codes in the corpus. Note: digit-ending pairs like `top-10` or `2025-06-12`
+    are intentionally kept as adjacent phrases (higher precision, minor recall trade-off).
+    """
+    phrases: list[str] = []
+    out: list[str] = []
+    pos = 0
+    for m in COMPOUND_CODE_RE.finditer(q):
+        span = m.group(0)
+        if not any(ch.isdigit() for ch in span):
+            continue
+        sub_phrases: list[str] = []
+        leftover: list[str] = []
+        for sub in _code_subspans(span):
+            segs = [s for s in re.split(r"[-/]+", sub.lower()) if s]
+            # Trim trailing non-digit segments (e.g. Hungarian `-as`, `-ös` suffixes).
+            tail: list[str] = []
+            while segs and not any(ch.isdigit() for ch in segs[-1]):
+                tail.append(segs.pop())
+            tail.reverse()
+            if len(segs) >= 2 and any(any(ch.isdigit() for ch in s) for s in segs):
+                sub_phrases.append('"' + " ".join(segs) + '"')
+                leftover.extend(tail)
+            else:
+                leftover.extend(segs)
+                leftover.extend(tail)
+        if sub_phrases:
+            phrases.extend(sub_phrases)
+            out.append(q[pos:m.start()])
+            out.append(" " + " ".join(leftover) + " " if leftover else " ")
+            pos = m.end()
+    out.append(q[pos:])
+    return phrases, "".join(out)
+
+
 def to_match(q: str, lang: Optional[LanguagePack] = None, stemming: bool = False) -> str:
-    terms = tokenize(q, lang)
-    # Fallback arm: fires when the query is nothing BUT function words. It has
-    # to use the same Unicode class — with an ASCII regex this arm was the
-    # second silent zero-hit path, and it fires exactly on the accented case.
-    kept = terms if terms else raw_tokens(q)
+    phrases, remainder = _extract_compound_codes(q)
+    terms = tokenize(remainder, lang)
+    # Fallback arm: fires when the query is nothing BUT function words (and no compound codes).
+    # It has to use the same Unicode class — with an ASCII regex this arm was the second silent
+    # zero-hit path, and it fires exactly on the accented case.
+    kept = terms if (terms or phrases) else raw_tokens(remainder)
     stem = lang.stem if (stemming and lang is not None) else None
-    parts: list = []
+    parts: list = list(phrases)
     for t in kept:
         # A widened term REPLACES the term as written — its prefix already
         # covers it. Measured: keeping both counted the widened term twice in

@@ -79,8 +79,44 @@ PUBLISH_RX = re.compile(
 # ordinary, non-malicious command; it must be gated exactly like plain
 # `git commit` is.
 
-HEREDOC_START = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+HEREDOC_START = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_-]*)\1")
+HERESTRING_START = re.compile(r"(?<!<)<<<(?!<)")
 CD_RX = re.compile(r"""(?:^|[;&|\n])\s*cd\s+("[^"]+"|'[^']+'|[^;&|\s]+)""")
+
+
+def _split_heredocs(cmd):
+    """Parse `cmd` into non-body command lines with their attached heredoc entries.
+
+    Returns a list of `(stripped_line, [(marker_start, body_text), ...])` tuples, preserving
+    character positions on each stripped line by blanking each `<<TAG` marker with spaces.
+    """
+    records = []
+    pending = []  # list of [tag, body_lines, record_index, marker_start]
+    for line in cmd.split("\n"):
+        if pending:
+            if line.strip() == pending[0][0]:
+                _tag, body_lines, rec_idx, start = pending.pop(0)
+                records[rec_idx][1].append((start, "\n".join(body_lines)))
+            else:
+                pending[0][1].append(line)
+            continue
+        markers = list(HEREDOC_START.finditer(line))
+        rec_idx = len(records)
+        stripped_line = line
+        if markers:
+            for m in markers:
+                pending.append([m.group(2), [], rec_idx, m.start()])
+            for m in reversed(markers):
+                stripped_line = (
+                    stripped_line[: m.start()]
+                    + " " * (m.end() - m.start())
+                    + stripped_line[m.end():]
+                )
+        records.append((stripped_line, []))
+    # Unclosed heredocs still contribute whatever lines were collected (fail safe).
+    for _tag, body_lines, rec_idx, start in pending:
+        records[rec_idx][1].append((start, "\n".join(body_lines)))
+    return records
 
 
 def strip_heredocs(cmd):
@@ -100,19 +136,7 @@ def strip_heredocs(cmd):
     # read in order, one body each, as the shell reads them. Each marker is
     # replaced by a space of the same length so the offsets the caller takes
     # from this string (`target_repo`'s `verb_at`) still point into the line.
-    out, pending = [], []
-    for line in cmd.split("\n"):
-        if pending:
-            if line.strip() == pending[0]:
-                pending.pop(0)
-            continue
-        markers = list(HEREDOC_START.finditer(line))
-        if markers:
-            pending = [m.group(2) for m in markers]
-            for m in reversed(markers):
-                line = line[: m.start()] + " " * (m.end() - m.start()) + line[m.end():]
-        out.append(line)
-    return "\n".join(out)
+    return "\n".join(stripped_line for stripped_line, _bodies in _split_heredocs(cmd))
 
 
 # Message extraction is deliberately BEST-EFFORT, and the whole command string
@@ -127,12 +151,143 @@ MESSAGE_ARG_RX = re.compile(
     r"""("((?:[^"\\]|\\.)*)"|'([^']*)'|[^\s]+)"""
 )
 FILE_ARG_RX = re.compile(
-    r"""(?:^|\s)(?:-F|--file)(?:=|\s+)("([^"]+)"|'([^']+)'|[^\s]+)"""
+    r"""(?:^|\s)(?:-[A-Za-z]*F(?:=|\s*)|--file(?:=|\s+))("([^"]+)"|'([^']+)'|[^\s;&|]+)"""
 )
+_LIST_SEP_RX = re.compile(r"&&|\|\||;")
+_COMMIT_SEG_RX = re.compile(r"""\bgit\s+(?:-[^\s]+\s+|--[^\s]+\s+|-c\s+\S+\s+|-C\s+\S+\s+)*commit(?:\s|$|[;&|)`'"])""")
 
 
-def extract_commit_message(cmd, cwd):
-    """Collect -m/--message texts and -F/--file contents as one message body.
+def _blank_quotes(text):
+    """Replace characters inside single/double quotes with spaces (preserving length)."""
+    out = list(text)
+    i, n = 0, len(text)
+    in_sq = in_dq = False
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            out[i] = " "
+            if ch == "'":
+                in_sq = False
+            i += 1
+        elif in_dq:
+            out[i] = " "
+            if ch == "\\" and i + 1 < n:
+                out[i + 1] = " "
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+        else:
+            if ch == "'":
+                in_sq = True
+                out[i] = " "
+            elif ch == '"':
+                in_dq = True
+                out[i] = " "
+            elif ch == "\\" and i + 1 < n:
+                out[i] = " "
+                out[i + 1] = " "
+                i += 2
+                continue
+            i += 1
+    return "".join(out), (in_sq or in_dq)
+
+
+def _pipeline_span(line, pos):
+    """Return `(start, end)` of the shell list element (between unquoted `;`, `&&`, `||`) containing `pos`."""
+    blanked, _ = _blank_quotes(line)
+    start = 0
+    end = len(line)
+    for sep in _LIST_SEP_RX.finditer(blanked):
+        if sep.end() <= pos:
+            start = sep.end()
+        elif sep.start() >= pos:
+            end = sep.start()
+            break
+    return start, end
+
+
+def _parse_herestring(text, start_pos):
+    """Parse one shell word after `<<<` starting at `start_pos` in `text` (may span lines).
+
+    Returns `(value, warning_or_None)`. Warns on unterminated quote, unexpanded `$VAR`/`$(...)`/
+    backticks, `$'...'`, bare-word escapes, or adjacent concatenated segments.
+    """
+    n = len(text)
+    if start_pos >= n:
+        return None, "commit message via -F - has an empty here-string, so the commit message was not scanned"
+    ch = text[start_pos]
+    if ch == "'":
+        end = text.find("'", start_pos + 1)
+        if end == -1:
+            return None, "commit message via -F - has an unterminated single-quoted here-string, so the commit message was not scanned"
+        val = text[start_pos + 1:end]
+        nxt = end + 1
+        warn = (
+            "commit message via -F - here-string continues past closing quote, so the full commit message was not scanned"
+            if nxt < n and text[nxt] not in " \t\n;|&)" else None
+        )
+        return val, warn
+    if ch == '"':
+        buf = []
+        i = start_pos + 1
+        has_var = False
+        while i < n:
+            c = text[i]
+            if c == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                buf.append(nxt if nxt in ('"', "\\", "$", "`") else "\\" + nxt)
+                i += 2
+                continue
+            if c == '"':
+                val = "".join(buf)
+                nxt = i + 1
+                if nxt < n and text[nxt] not in " \t\n;|&)":
+                    warn = "commit message via -F - here-string continues past closing quote, so the full commit message was not scanned"
+                elif has_var:
+                    warn = "commit message via -F - here-string contains variable/command expansion, so the expanded message was not scanned"
+                else:
+                    warn = None
+                return val, warn
+            if c == "`" or (c == "$" and i + 1 < n and text[i + 1] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_({@*#?$!"):
+                has_var = True
+            buf.append(c)
+            i += 1
+        return None, "commit message via -F - has an unterminated double-quoted here-string, so the commit message was not scanned"
+    # Bare word: ends at whitespace or shell operator
+    i = start_pos
+    while i < n and text[i] not in " \t\n;|&)":
+        i += 1
+    word = text[start_pos:i]
+    if not word:
+        return None, "commit message via -F - has no readable here-string, so the commit message was not scanned"
+    if ('"' in word or "'" in word or "\\" in word or "`" in word
+            or re.search(r"\$[A-Za-z0-9_({@*#?$!]", word)):
+        return word, "commit message via -F - here-string contains shell syntax/expansion, so the full commit message was not scanned"
+    return word, None
+
+
+def _join_continuations(records):
+    """Merge consecutive `(stripped_line, bodies)` records joined by a trailing backslash."""
+    merged = []
+    i = 0
+    while i < len(records):
+        line, bodies = records[i][0], list(records[i][1])
+        while line.endswith("\\") and not line.endswith("\\\\") and i + 1 < len(records):
+            prefix = line[:-1] + " "
+            i += 1
+            nxt_line, nxt_bodies = records[i]
+            offset = len(prefix)
+            bodies.extend((off + offset, b) for off, b in nxt_bodies)
+            line = prefix + nxt_line
+        merged.append((line, bodies))
+        i += 1
+    return merged
+
+
+def extract_commit_message(cmd, cwd, *, warnings=None):
+    """Collect -m/--message texts and -F/--file contents (including `-F -` heredocs/here-strings) as one message body.
 
     Returns a single string (paragraphs joined the way git joins multiple -m),
     or "" when nothing usable was found — an empty result means the message
@@ -147,16 +302,52 @@ def extract_commit_message(cmd, cwd):
             parts.append(val[1:-1])
         elif val not in ("-m", "--message"):
             parts.append(val)
-    for m in FILE_ARG_RX.finditer(cmd):
-        val = m.group(1).strip("\"'")
-        if val.startswith("~"):
-            val = os.path.expanduser(val)
-        path = val if os.path.isabs(val) else os.path.join(cwd, val)
-        try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                parts.append(fh.read())
-        except OSError:
-            pass
+    records = _join_continuations(_split_heredocs(cmd))
+    stripped_lines = [s for s, _b in records]
+    for rec_idx, (stripped_line, bodies) in enumerate(records):
+        for m in FILE_ARG_RX.finditer(stripped_line):
+            seg_start, seg_end = _pipeline_span(stripped_line, m.start())
+            seg_text = stripped_line[seg_start:seg_end]
+            if not _COMMIT_SEG_RX.search(seg_text):
+                continue
+            val = m.group(1).strip("\"'")
+            if val == "-":
+                # B-179: `-F -` reads the commit message from stdin. Check heredocs and
+                # here-strings inside the same pipeline (`git commit -F - <<'MSG'`,
+                # `cat <<'MSG' | git commit -F -`, or `git commit -F - <<< "..."`);
+                # warn when stdin cannot be read here.
+                seg_bodies = [(off, body) for off, body in bodies if seg_start <= off < seg_end]
+                if seg_bodies:
+                    after = [body for off, body in seg_bodies if off >= m.end()]
+                    parts.append(after[0] if after else seg_bodies[-1][1])
+                else:
+                    blanked_seg, _ = _blank_quotes(seg_text)
+                    hs_m = HERESTRING_START.search(blanked_seg)
+                    if hs_m:
+                        # Join from this stripped line onward so multi-line quoted here-strings
+                        # (`<<< "subject\nbody"`) are read completely rather than cut at newline.
+                        tail = "\n".join(stripped_lines[rec_idx:])
+                        pos = seg_start + hs_m.end()
+                        while pos < len(tail) and tail[pos] in " \t":
+                            pos += 1
+                        hs_val, hs_warn = _parse_herestring(tail, pos)
+                        if hs_warn and warnings is not None:
+                            warnings.append(hs_warn)
+                        if hs_val:
+                            parts.append(hs_val)
+                    elif warnings is not None:
+                        warnings.append(
+                            "commit message via -F - has no readable heredoc, so the commit message was not scanned"
+                        )
+                continue
+            if val.startswith("~"):
+                val = os.path.expanduser(val)
+            path = val if os.path.isabs(val) else os.path.join(cwd, val)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    parts.append(fh.read())
+            except OSError:
+                pass
     return "\n\n".join(p for p in parts if p)
 
 
@@ -383,7 +574,10 @@ def main():
         proc = subprocess.run(["set-leakscan", "--staged"], cwd=target,
                               capture_output=True, text=True)
         msg_proc = None
-        message = extract_commit_message(cmd, target)
+        msg_warnings = []
+        message = extract_commit_message(cmd, target, warnings=msg_warnings)
+        for warn_text in msg_warnings:
+            print(f"set-hook-leakscan: warning: {warn_text}", file=sys.stderr)
         if message:
             with tempfile.NamedTemporaryFile(
                     "w", suffix=".commit-msg", delete=False,

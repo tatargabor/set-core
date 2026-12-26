@@ -231,6 +231,83 @@ class TestTheHookIsNotTriggeredByTextThatMerelyMentionsPushing:
         r = _hook(dirty, cmd, home)
         assert r.returncode == 0, r.stderr
 
+    def test_b179_commit_dash_F_dash_heredoc_is_scanned_and_missing_heredoc_warns(self, two_repos):
+        """B-179: `git commit -F - <<'MSG'` scans the heredoc body (exit 2 on leak, exit 0 when
+        clean), and `-F -` with no readable heredoc warns on stderr that the message was not scanned."""
+        _dirty, clean, home = two_repos
+        # 1) Leaking consumer name inside -F - <<'MSG' -> BLOCKED (exit 2)
+        leaky_cmd = f"git commit -F - <<'MSG'\nfeat: update {CONSUMER} connector\nMSG"
+        r_leak = _hook(clean, leaky_cmd, home)
+        assert r_leak.returncode == 2, f"-F - heredoc leak was not blocked: {r_leak.stderr}"
+
+        # 2) Piped heredoc `cat <<'MSG' | git commit -F -` -> BLOCKED (exit 2)
+        piped_cmd = f"cat <<'MSG' | git commit -F -\nfeat: update {CONSUMER} connector\nMSG"
+        r_pipe = _hook(clean, piped_cmd, home)
+        assert r_pipe.returncode == 2, f"piped heredoc leak was not blocked: {r_pipe.stderr}"
+
+        # 3) Clean body inside -F - <<'MSG' -> ALLOWED (exit 0), no unscanned warning
+        clean_cmd = "git commit -F - <<'MSG'\nfix: tighten parser edge case\nMSG"
+        r_clean = _hook(clean, clean_cmd, home)
+        assert r_clean.returncode == 0, r_clean.stderr
+        assert "not scanned" not in r_clean.stderr
+
+        # 4) -F - with no readable heredoc -> exit 0 with explicit stderr warning
+        r_no_hd = _hook(clean, "git commit -F -", home)
+        assert r_no_hd.returncode == 0, r_no_hd.stderr
+        assert "not scanned" in r_no_hd.stderr
+
+        # 5) Unrelated heredoc before `&& git commit -F -` does NOT satisfy -F - -> warns
+        r_sep2 = _hook(clean, "cat <<'A' > /dev/null && git commit -F -\nhello\nA", home)
+        assert r_sep2.returncode == 0
+        assert "not scanned" in r_sep2.stderr
+
+        # 6) Attached, bundled, and long `--file=-` spellings scan the heredoc too
+        r_attached = _hook(clean, f"git commit -F- <<'MSG'\nfeat: {CONSUMER}\nMSG", home)
+        assert r_attached.returncode == 2, r_attached.stderr
+        r_bundled = _hook(clean, f"git commit -aF - <<'MSG'\nfeat: {CONSUMER}\nMSG", home)
+        assert r_bundled.returncode == 2, r_bundled.stderr
+        r_long = _hook(clean, f"git commit --file=- <<'MSG'\nfeat: {CONSUMER}\nMSG", home)
+        assert r_long.returncode == 2, r_long.stderr
+
+        # 7) Backslash line continuation before `-F -` and `-F <file>` is scanned
+        r_cont_hd = _hook(clean, f"git commit -a \\\n  -F - <<'MSG'\nfeat: {CONSUMER}\nMSG", home)
+        assert r_cont_hd.returncode == 2, f"continued -F - heredoc not blocked: {r_cont_hd.stderr}"
+        msg_file = clean / "commit-msg.txt"
+        msg_file.write_text(f"feat: {CONSUMER}\n", encoding="utf-8")
+        r_cont_f = _hook(clean, f"git commit -a \\\n  -F {msg_file}", home)
+        assert r_cont_f.returncode == 2, f"continued -F file not blocked: {r_cont_f.stderr}"
+        msg_file.unlink()
+
+        # 8) One-word, quoted-with-operator, and multi-line here-strings (`<<<`) are scanned
+        r_hs_bare = _hook(clean, f"git commit -F - <<<{CONSUMER}", home)
+        assert r_hs_bare.returncode == 2, f"bare here-string not blocked: {r_hs_bare.stderr}"
+        r_hs_ops = _hook(clean, f'git commit -F - <<< "fix: a && b {CONSUMER}"', home)
+        assert r_hs_ops.returncode == 2, f"quoted here-string with && not blocked: {r_hs_ops.stderr}"
+        r_hs_ml = _hook(clean, f'git commit -F - <<< "subject\nbody {CONSUMER}"', home)
+        assert r_hs_ml.returncode == 2, f"multiline here-string not blocked: {r_hs_ml.stderr}"
+
+        # 9) Unterminated quote, $VAR, backticks, $'...', bare escapes, or mixed quotes emit not-scanned warning
+        for hs_cmd in (
+            'git commit -F - <<< "msg $SECRET"',
+            'git commit -F - <<< "unterminated',
+            "git commit -F - <<< $'a\\nb'",
+            'git commit -F - <<< "msg `id`"',
+            "git commit -F - <<< a\\ b",
+            'git commit -F - <<< "abc"def',
+            "git commit -F - <<< 'abc'def",
+            'git commit -F - <<< fix:" tail"',
+        ):
+            r_warn = _hook(clean, hs_cmd, home)
+            assert r_warn.returncode == 0 and "not scanned" in r_warn.stderr, hs_cmd
+
+        # 10) Non-commit `-F` in another segment (`grep -F`) is ignored
+        r_grep = _hook(clean, "git commit -m 'clean msg' && grep -F - <<'EOF'\n" + CONSUMER + "\nEOF", home)
+        assert r_grep.returncode == 0, f"non-commit -F falsely blocked: {r_grep.stderr}"
+
+        # 11) A push on the line AFTER a one-word here-string is NOT swallowed as a heredoc body
+        r_after_hs = _hook(two_repos[0], "echo ok <<<word\ngit push origin main", home)
+        assert r_after_hs.returncode == 2, f"push after <<< was swallowed: {r_after_hs.stderr}"
+
     def test_but_a_real_command_after_the_heredoc_still_counts(self, two_repos):
         dirty, _clean, home = two_repos
         cmd = "cat > t.py <<'XEOF'\nx = 1\nXEOF\ngit " + "push origin main"
