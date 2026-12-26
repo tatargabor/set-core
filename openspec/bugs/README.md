@@ -76,7 +76,7 @@ consumer's name, path, or content.
 - **fixed when:** `set-hook-agy-session` forwards a `sac hook stop` block decision in the form `agy`'s `Stop` hook honours, held by a unit test.
 
 ### B-432 — milestone completion email silently skips because `notifications.send_email` does not exist
-- **state:** open
+- **state:** closed (2026-12-26). Added `notifications.send_email(subject, html_body, to_addr="")` sharing the B-431 no-redirect Resend transport with `_send_email`, removed the silent `ImportError`/`AttributeError` swallow in `milestone._send_milestone_email()`, HTML-escaped dynamic table values, and logged exception class on delivery errors. Measured: `tests/unit/test_milestone.py` and `tests/unit/test_discord_webhook.py` passed on `itldev1`.
 - **reported:** 2026-12-26 by `set-verdict code-reviewer` during the B-431 review.
 - **measured:** by reading `lib/set_orch/milestone.py:171` (`from .notifications import send_email` inside `except (ImportError, AttributeError): return`); `lib/set_orch/notifications.py` defines `_send_email` and `send_summary_email`, not `send_email`.
 - **fail direction:** silent: milestone completion emails are never sent and nothing is logged.

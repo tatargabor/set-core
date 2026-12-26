@@ -167,10 +167,9 @@ def _send_milestone_email(
     phase: int, port: int, pid: int | None, state_file: str
 ) -> None:
     """Send milestone completion email with phase stats."""
-    try:
-        from .notifications import send_email
-    except (ImportError, AttributeError):
-        return
+    from html import escape as html_escape
+
+    from .notifications import send_email
 
     project_name = os.path.basename(os.getcwd())
     state = load_state(state_file) if state_file else None
@@ -185,14 +184,17 @@ def _send_milestone_email(
             if c.phase != phase:
                 continue
             total_changes += 1
-            if c.status in ("merged", "done"):
+            cstatus = c.status or ""
+            ctokens = c.tokens_used or 0
+            if cstatus in ("merged", "done"):
                 merged_changes += 1
-            phase_tokens += c.tokens_used
-            changes_data.append((c.name, c.status, c.tokens_used))
+            phase_tokens += ctokens
+            changes_data.append((c.name or "", cstatus, ctokens))
 
     subject = f"[set-core] {project_name} — Phase {phase} complete ({merged_changes}/{total_changes} changes)"
+    esc_project = html_escape(project_name)
 
-    html = f"<h2>Phase {phase} Complete: {project_name}</h2>"
+    html = f"<h2>Phase {phase} Complete: {esc_project}</h2>"
     html += f"<p><strong>Date:</strong> {time.strftime('%Y-%m-%d %H:%M:%S')}</p>"
     html += "<h3>Phase Summary</h3>"
     html += "<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;'>"
@@ -201,6 +203,8 @@ def _send_milestone_email(
 
     if pid:
         html += f"<tr><td><strong>Dev Server</strong></td><td><a href=\"http://localhost:{port}\">http://localhost:{port}</a></td></tr>"
+    else:
+        html += "<tr><td><strong>Dev Server</strong></td><td>No dev server configured — review the code directly</td></tr>"
     html += "</table>"
 
     # Per-change table
@@ -213,15 +217,15 @@ def _send_milestone_email(
             color = "#d4edda"
         elif cstatus == "failed":
             color = "#f8d7da"
-        html += f"<tr style='background:{color};'><td>{name}</td><td>{cstatus}</td><td>{ctokens}</td></tr>"
+        html += f"<tr style='background:{color};'><td>{html_escape(name)}</td><td>{html_escape(cstatus)}</td><td>{ctokens}</td></tr>"
     html += "</table>"
 
     html += "<p style='color:#888;'>Orchestrator continues automatically. Stop with: <code>set-orchestrate stop</code></p>"
 
     try:
         send_email(subject, html)
-    except Exception:
-        logger.warning("Milestone: failed to send email")
+    except Exception as exc:
+        logger.warning("Milestone: failed to send email (%s)", type(exc).__name__)
 
 
 # ─── Worktree Limit Enforcement ────────────────────────────────────

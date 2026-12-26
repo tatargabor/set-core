@@ -7,6 +7,7 @@ Migrated from: lib/orchestration/state.sh send_notification() L365-399
 Supports desktop (notify-send) and email (Resend API) channels.
 """
 
+import html as _html
 import http.client
 import json
 import logging
@@ -126,14 +127,15 @@ def send_summary_email(
     rows = ""
     for c in state.changes:
         rows += (
-            f"<tr><td>{c.name}</td><td>{c.status}</td>"
-            f"<td>{c.tokens_used:,}</td></tr>"
+            f"<tr><td>{_html.escape(str(c.name or ''))}</td><td>{_html.escape(str(c.status or ''))}</td>"
+            f"<td>{(c.tokens_used or 0):,}</td></tr>"
         )
 
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    esc_project = _html.escape(project_name)
     html = (
-        f"<h2>Orchestration Summary — {project_name}</h2>"
-        f"<p><b>Status:</b> {state.status} | <b>Time:</b> {active_secs // 60}m {active_secs % 60}s | "
+        f"<h2>Orchestration Summary — {esc_project}</h2>"
+        f"<p><b>Status:</b> {_html.escape(str(state.status or ''))} | <b>Time:</b> {active_secs // 60}m {active_secs % 60}s | "
         f"<b>Tokens:</b> {total_tokens:,}</p>"
         f"<p><b>Changes:</b> {merged} merged, {failed} failed, {blocked} blocked / {total} total</p>"
         f"<table border='1' cellpadding='4' cellspacing='0'>"
@@ -142,51 +144,38 @@ def send_summary_email(
     )
 
     if coverage_summary:
-        html += f"<h3>Coverage</h3><pre>{coverage_summary}</pre>"
+        html += f"<h3>Coverage</h3><pre>{_html.escape(coverage_summary)}</pre>"
 
     html += (
         f'<p style="color:#888;font-size:12px;">'
         f"Generated at {ts} by set-core orchestrator</p>"
     )
 
-    _send_email(subject, html, "normal", project_name, html_body=html)
-    logger.info("Summary email sent for %s", project_name)
+    if _send_email(subject, html, "normal", project_name, html_body=html):
+        logger.info("Summary email sent for %s", project_name)
 
 
-def _send_email(
-    title: str, body: str, urgency: str, project_name: str,
-    html_body: str = "",
-) -> None:
-    """Send email via Resend API. Requires RESEND_API_KEY and RESEND_TO in env.
+def send_email(subject: str, html_body: str, to_addr: str = "") -> bool:
+    """Send an HTML email via Resend API. Requires RESEND_API_KEY and RESEND_TO (or to_addr).
 
-    Migrated from: lib/orchestration/email.sh send_email()
+    Migrated from: lib/notify-email.sh send_email()
     """
     api_key = os.environ.get("RESEND_API_KEY")
-    to_addr = os.environ.get("RESEND_TO")
+    recipient = to_addr or os.environ.get("RESEND_TO", "")
     from_addr = os.environ.get("RESEND_FROM", "set-core@resend.dev")
 
-    if not api_key or not to_addr:
-        return
-
-    prefix = "[CRITICAL]" if urgency == "critical" else "[info]"
-    subject = f"{prefix} {title} — {project_name}"
-    if not html_body:
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        html_body = (
-            f"<h3>{title}</h3>"
-            f"<p>{body}</p>"
-            f'<p style="color:#888;font-size:12px;">'
-            f"{ts} | {project_name} | {urgency}</p>"
-        )
+    if not api_key or not recipient:
+        logger.debug("Email notification skipped: RESEND_API_KEY or recipient not configured")
+        return False
 
     clean_key = api_key.replace("\r", "").replace("\n", "").strip()
     if not clean_key:
         logger.warning("Email notification skipped: empty API key after sanitization")
-        return
+        return False
 
     payload = json.dumps({
         "from": from_addr,
-        "to": [to_addr],
+        "to": [recipient],
         "subject": subject,
         "html": html_body,
     }).encode("utf-8")
@@ -206,6 +195,38 @@ def _send_email(
             pass
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
         logger.warning("Email notification failed: %s", _format_http_error(e))
+        return False
+    logger.info("Email notification delivered")
+    return True
+
+
+def _send_email(
+    title: str, body: str, urgency: str, project_name: str,
+    html_body: str = "",
+) -> bool:
+    """Send email via Resend API. Requires RESEND_API_KEY and RESEND_TO in env.
+
+    Migrated from: lib/orchestration/email.sh send_email()
+    """
+    api_key = os.environ.get("RESEND_API_KEY")
+    to_addr = os.environ.get("RESEND_TO")
+
+    if not api_key or not to_addr:
+        logger.debug("Email notification skipped: RESEND_API_KEY or RESEND_TO not configured")
+        return False
+
+    prefix = "[CRITICAL]" if urgency == "critical" else "[info]"
+    subject = f"{prefix} {title} — {project_name}"
+    if not html_body:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        html_body = (
+            f"<h3>{_html.escape(title)}</h3>"
+            f"<p>{_html.escape(body)}</p>"
+            f'<p style="color:#888;font-size:12px;">'
+            f"{ts} | {_html.escape(project_name)} | {_html.escape(urgency)}</p>"
+        )
+
+    return send_email(subject, html_body, to_addr=to_addr)
 
 
 _webhook_url_cache: str | None = None

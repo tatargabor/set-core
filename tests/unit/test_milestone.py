@@ -160,3 +160,85 @@ class TestDetectDevServer:
 class TestConstants:
     def test_milestone_dir(self):
         assert MILESTONE_WORKTREE_DIR == ".claude/milestones"
+
+
+class TestSendMilestoneEmail:
+    def test_delivers_email_via_notifications_send_email(self, state_file, monkeypatch):
+        """B-432: `_send_milestone_email` reaches `notifications.send_email` and sends HTML via Resend."""
+        from unittest.mock import MagicMock, patch
+        from set_orch.milestone import _send_milestone_email
+        from set_orch.notifications import _NO_REDIRECT_OPENER
+
+        with open(state_file, "r") as f:
+            state = json.load(f)
+        state["changes"] = [
+            {"name": "add-<auth>", "status": "merged", "phase": 1, "tokens_used": 1200},
+            {"name": "fix-ui", "status": "failed", "phase": 1, "tokens_used": 300},
+            {"name": "phase-2-item", "status": "merged", "phase": 2, "tokens_used": 999},
+        ]
+        with open(state_file, "w") as f:
+            json.dump(state, f)
+
+        monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+        monkeypatch.setenv("RESEND_TO", "dev@example.com")
+
+        mock_resp = MagicMock()
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+
+        with patch.object(_NO_REDIRECT_OPENER, "open", return_value=mock_resp) as mock_open:
+            _send_milestone_email(phase=1, port=3101, pid=12345, state_file=state_file)
+
+        assert mock_open.call_count == 1
+        req = mock_open.call_args.args[0]
+        body = json.loads(req.data.decode("utf-8"))
+        assert "Phase 1 complete (1/2 changes)" in body["subject"]
+        assert body["to"] == ["dev@example.com"]
+        assert "add-&lt;auth&gt;" in body["html"]
+        assert "add-<auth>" not in body["html"]
+        assert "phase-2-item" not in body["html"]
+        assert "http://localhost:3101" in body["html"]
+        assert "1500" in body["html"]
+
+    def test_logs_warning_when_send_email_raises(self, state_file, monkeypatch, caplog):
+        """B-432: delivery exception is logged as warning and never aborts the checkpoint."""
+        import logging
+        from set_orch import notifications
+        from set_orch.milestone import _send_milestone_email
+
+        def boom(*_a, **_kw):
+            raise RuntimeError("transport down")
+
+        monkeypatch.setattr(notifications, "send_email", boom)
+        with caplog.at_level(logging.WARNING):
+            _send_milestone_email(phase=1, port=3101, pid=None, state_file=state_file)
+        assert any("RuntimeError" in rec.getMessage() for rec in caplog.records)
+
+    def test_no_server_note_and_unset_env_and_explicit_recipient(self, state_file, monkeypatch):
+        """B-432: pid=None includes the no-server note; unset env makes no request; to_addr overrides."""
+        from unittest.mock import MagicMock, patch
+        from set_orch.milestone import _send_milestone_email
+        from set_orch.notifications import _NO_REDIRECT_OPENER, send_email
+
+        monkeypatch.delenv("RESEND_API_KEY", raising=False)
+        monkeypatch.delenv("RESEND_TO", raising=False)
+        with patch.object(_NO_REDIRECT_OPENER, "open") as mock_open:
+            assert send_email("Subj", "<p>Hi</p>") is False
+            _send_milestone_email(phase=1, port=3101, pid=None, state_file=state_file)
+        assert mock_open.call_count == 0
+
+        monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
+        mock_resp = MagicMock()
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        with patch.object(_NO_REDIRECT_OPENER, "open", return_value=mock_resp) as mock_open:
+            assert send_email("Override", "<p>Body</p>", to_addr="alt@example.com") is True
+            monkeypatch.setenv("RESEND_TO", "dev@example.com")
+            _send_milestone_email(phase=1, port=3101, pid=None, state_file=state_file)
+
+        assert mock_open.call_count == 2
+        first_body = json.loads(mock_open.call_args_list[0].args[0].data.decode("utf-8"))
+        assert first_body["to"] == ["alt@example.com"]
+        second_body = json.loads(mock_open.call_args_list[1].args[0].data.decode("utf-8"))
+        assert "No dev server configured" in second_body["html"]
+        assert "http://localhost:3101" not in second_body["html"]
