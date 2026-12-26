@@ -1357,9 +1357,10 @@ def test_ac28_a_candidate_whose_change_was_archived_closes_on_the_next_scan(tmp_
     ledger = th.load_ledger_file(w.state_dir / f"{pkey}.json")
     (tid, cand) = next(iter(ledger["threads"].items()))
     assert cand["state"] == "candidate"
-    # the next morning: the change was archived under its dated name
+    # the next morning: the change was archived under a date strictly after the session
     archive = repo / "openspec" / "changes" / "archive"
-    dated = archive / "2026-12-07-copper-kettle"
+    next_day = (datetime.fromtimestamp(NOW).date() + timedelta(days=1)).isoformat()
+    dated = archive / f"{next_day}-copper-kettle"
     dated.mkdir(parents=True)
     (dated / "tasks.md").write_text("- [x] 1.1 done\n", encoding="utf-8")
     g(repo, "add", "-A")

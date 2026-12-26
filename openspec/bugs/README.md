@@ -297,10 +297,11 @@ and the hook's matcher; no walk by either has been seen. Fixed when a probe of e
 - **fixed when:** a request to a desk that was cleared resolves to its live seat, held by a test in which the seat's session id is an earlier one of the mandate's `session_ids`.
 
 ### B-392 — `test_ac28_a_candidate_whose_change_was_archived_closes_on_the_next_scan` fails on main
-- **state:** open
+- **state:** closed (2026-12-26).
 - **reported:** 2026-12-22 by this session, while running the thread tests for another change.
 - **measured:** `pytest tests/unit/test_threads_cli.py -k ac28` fails on an unmodified worktree of c1ddbf29: the scan reports `closed 0 · still-open 0 · hint 1` where the test expects `closed 1 · hint 0`. The test archives its change under the fixed name `2026-12-07-copper-kettle`; that the fixed date against today's session date is the cause is an assumption, not checked.
-- **fail direction:** unknown until the cause is: either a dated test, or an archived change that no longer closes its thread.
+- **fail direction:** loud, a false test failure; `hint` is the intended behavior when an archive directory is dated on or before the record's reference date (`lib/set_orch/threads/trace.py:550-555`).
+- **fixed by:** deriving `test_ac28`'s archive date prefix from `(datetime.fromtimestamp(NOW).date() + timedelta(days=1)).isoformat()` instead of `"2026-12-07"`. Measured: `tests/unit/test_threads_cli.py` + `tests/unit/test_threads_trace.py` went from 1 failed / 142 passed to 143 passed on `itldev1`.
 - **fixed when:** the cause is named and the test passes on any day.
 
 ### B-391 — `set-glm --check` could become autonomous work in the project it was run in
