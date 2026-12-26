@@ -873,12 +873,50 @@ def remote_dir(host: Host, project: str, root: Optional[str] = None) -> str:
     return f"{host.root.rstrip('/')}/{tree_name(project, root) if root else project}"
 
 
-def ignored_list(root: str, run=subprocess.run) -> List[str]:
-    res = run(["git", "-C", root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+def _git_ignored(repo_dir: str, run=subprocess.run, *, rel_label: str = "") -> List[str]:
+    res = run(["git", "-C", repo_dir, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
               capture_output=True, timeout=60)  # bytes: text mode would fold a name's CR LF into one
     if res.returncode != 0:
-        raise TransportError("git could not list the ignored files")
-    return [_exclude_pattern(os.fsdecode(p)) for p in os.fsencode(res.stdout).split(b"\0") if p]
+        where = f" in {rel_label}" if rel_label else ""
+        raise TransportError(f"git could not list the ignored files{where}")
+    return [os.fsdecode(p) for p in os.fsencode(res.stdout).split(b"\0") if p]
+
+
+def ignored_list(root: str, run=subprocess.run) -> List[str]:
+    """Rsync exclude lines for every ignored file/dir in `root`, including inside submodules and
+    nested git repositories (B-371). Already-ignored outer directories are pruned so the walk
+    never descends into node_modules or .venv. Unreadable directories or broken nested `.git`
+    entries fail closed with TransportError rather than silently syncing ignored files."""
+    outer = _git_ignored(root, run=run)
+    results = [_exclude_pattern(p) for p in outer]
+    if not os.path.isdir(root):
+        return results
+    pruned_rel = {p.rstrip("/") for p in outer if p.endswith("/")}
+
+    def _walk_error(exc: OSError) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return  # directory vanished while walking a live tree — nothing left to leak
+        raise TransportError(f"could not inspect tree for ignored files ({type(exc).__name__})") from exc
+
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_walk_error):
+        rel_dir = "" if dirpath == root else os.path.relpath(dirpath, root).replace(os.sep, "/")
+        if ".git" in dirnames:
+            dirnames.remove(".git")
+            has_git = dirpath != root
+        else:
+            has_git = dirpath != root and ".git" in filenames
+        if has_git:
+            sub_ignored = _git_ignored(dirpath, run=run, rel_label=rel_dir)
+            for p in sub_ignored:
+                full_rel = f"{rel_dir}/{p}"
+                results.append(_exclude_pattern(full_rel))
+                if p.endswith("/"):
+                    pruned_rel.add(f"{rel_dir}/{p.rstrip('/')}")
+        dirnames[:] = [
+            d for d in dirnames
+            if (f"{rel_dir}/{d}" if rel_dir else d) not in pruned_rel
+        ]
+    return results
 
 
 def _exclude_pattern(path: str) -> str:
@@ -1123,12 +1161,76 @@ def _sync_with_lock_hash(host: Host, project: str, root: str, rules: ProjectRule
     raise TransportError(f"lockfiles for {project} kept changing while syncing to {host.name}")
 
 
+def _prepare_dirs_mark(mark: str) -> str:
+    """Companion manifest listing the non-empty INSTALL_DIRS present in the host copy right after
+    prepare succeeded (B-369)."""
+    return f"{mark}.dirs"
+
+
 def _read_prepare_mark(host: Host, mark: str, run=subprocess.run) -> Optional[str]:
     seen = run(_ssh(host, f"cat {shlex.quote(mark)} 2>/dev/null"),
                capture_output=True, text=True, timeout=30)
+    if seen.returncode == 255:
+        raise TransportError(f"lost connection to {host.name} while reading prepare mark (exit 255)")
     if seen.returncode == 0:
         return seen.stdout.strip()
     return None
+
+
+def _prepared_outputs_present(host: Host, rdir: str, mark: str, run=subprocess.run) -> bool:
+    """True when the companion manifest exists and every install directory it recorded is still
+    present and non-empty in `rdir` on `host` (B-369). Legacy marks without a `.dirs` manifest
+    return False once so prepare runs and writes the manifest."""
+    dirs_mark = _prepare_dirs_mark(mark)
+    qdir = shlex.quote(rdir)
+    qdmark = shlex.quote(dirs_mark)
+    cmd = (
+        f"if [ ! -f {qdmark} ]; then exit 1; fi; "
+        f"while IFS= read -r d; do "
+        f'[ -n "$d" ] || continue; '
+        f'[ -d {qdir}/"$d" ] && [ -n "$(ls -A -- {qdir}/"$d" 2>/dev/null)" ] || exit 1; '
+        f"done < {qdmark}; exit 0"
+    )
+    res = run(_ssh(host, cmd), capture_output=True, text=True, timeout=30)
+    if res.returncode == 255:
+        raise TransportError(f"lost connection to {host.name} while checking prepared files (exit 255)")
+    return res.returncode == 0
+
+
+def _prepare_ready(host: Host, rdir: str, mark: str, key: str, run=subprocess.run) -> bool:
+    if _read_prepare_mark(host, mark, run) != key:
+        return False
+    return _prepared_outputs_present(host, rdir, mark, run)
+
+
+def _record_prepare_outputs(host: Host, rdir: str, mark: str, run=subprocess.run) -> None:
+    """Record every non-empty INSTALL_DIRS directory under `rdir` (depth <= 8) into `<mark>.dirs`
+    atomically so later runs notice if prepared files were removed (B-369). Fails closed if `find`
+    or writing fails."""
+    dirs_mark = _prepare_dirs_mark(mark)
+    dirs_tmp = f"{dirs_mark}.tmp.{os.getpid()}"
+    names_expr = " -o ".join(f"-name {shlex.quote(d)}" for d in sorted(INSTALL_DIRS))
+    qdir = shlex.quote(rdir)
+    qdmark = shlex.quote(dirs_mark)
+    qtmp = shlex.quote(dirs_tmp)
+    qparent = shlex.quote(os.path.dirname(dirs_mark))
+    cmd = (
+        f"mkdir -p {qparent} && ( "
+        f"if [ -d {qdir} ]; then "
+        f"cd {qdir} || exit 1; "
+        f"out=$(find . -maxdepth 8 -name .git -prune -o \\( {names_expr} \\) -type d -print -prune) || exit 1; "
+        f'if [ -n "$out" ]; then '
+        f'printf \'%s\\n\' "$out" | LC_ALL=C sort | while IFS= read -r d; do '
+        f'd=${{d#./}}; '
+        f'if [ -n "$d" ] && [ -n "$(ls -A -- "$d" 2>/dev/null)" ]; then '
+        f'printf \'%s\\n\' "$d" || exit 1; '
+        f'fi; '
+        f'done || exit 1; '
+        f"fi; fi ) > {qtmp} && mv -f {qtmp} {qdmark} || {{ rm -f {qtmp}; exit 1; }}"
+    )
+    res = run(_ssh(host, cmd), capture_output=True, text=True, timeout=60)
+    if res.returncode != 0:
+        raise TransportError(f"could not record prepared output list on {host.name} (exit {res.returncode})")
 
 
 def copy_lock_path(host: Host, rdir: str, base: Optional[Path] = None) -> Path:
@@ -1155,17 +1257,22 @@ def prepare_gate_lock_path(host: Host, rdir: str, base: Optional[Path] = None) -
 def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subprocess.run,
             popen=subprocess.Popen, image: Optional[str] = None,
             lock_digest: Optional[str] = None) -> bool:
-    """Run the project's prepare on the host when the lockfiles changed. True when it ran."""
+    """Run the project's prepare on the host when the lockfiles changed or prepared files are
+    missing (B-369). True when it ran."""
     if not rules.prepare:
         return False
     rdir = remote_dir(host, project, root)
     key, mark = _prepare_key_and_mark(host, project, root, rules, image, lock_digest=lock_digest)
-    if _read_prepare_mark(host, mark, run) == key:
+    mark_matches = _read_prepare_mark(host, mark, run) == key
+    if mark_matches and _prepared_outputs_present(host, rdir, mark, run):
         return False
-    print(f"set-run-heavy: preparing {project} on {host.name} (lockfiles changed)", file=sys.stderr)
+    why = "prepared files missing or unverified" if mark_matches else "lockfiles changed"
+    print(f"set-run-heavy: preparing {project} on {host.name} ({why})", file=sys.stderr)
+    logger.info("heavy runs: preparing %s on %s (%s)", project, host.name, why)
     # The mark goes BEFORE the install: `npm ci` empties node_modules first, so a prepare that dies
     # halfway must not leave a mark that lets a later run with the old key use that tree.
-    dropped = run(_ssh(host, f"rm -f {shlex.quote(mark)}"), capture_output=True, text=True, timeout=30)
+    dropped = run(_ssh(host, f"rm -f {shlex.quote(mark)} {shlex.quote(_prepare_dirs_mark(mark))}"),
+                  capture_output=True, text=True, timeout=30)
     if dropped.returncode != 0:
         raise TransportError(f"could not clear the prepare mark on {host.name} (exit {dropped.returncode})")
     tag = run_tag(project) + "-prepare"
@@ -1181,6 +1288,7 @@ def prepare(host: Host, project: str, root: str, rules: ProjectRules, run=subpro
         raise TransportError(f"prepare on {host.name} lost connection (exit 255)")
     if code != 0:
         raise PrepareError(f"prepare on {host.name} failed (exit {code})", exit_code=code)
+    _record_prepare_outputs(host, rdir, mark, run=run)
     wrote = run(
         _ssh(host, f"mkdir -p {shlex.quote(os.path.dirname(mark))} && printf %s {shlex.quote(key)} > {shlex.quote(mark)}"),
         capture_output=True, text=True, timeout=30,
@@ -1529,7 +1637,7 @@ def _remove_copy(host: Host, project: str, rdir: str, run=subprocess.run) -> boo
         return False
     mark = f"{host.root.rstrip('/')}/{PREPARE_MARKS}/{name}"
     try:
-        res = run(_ssh(host, f"rm -f -- {shlex.quote(mark)} && rm -rf -- {shlex.quote(rdir)}"),
+        res = run(_ssh(host, f"rm -f -- {shlex.quote(mark)} {shlex.quote(_prepare_dirs_mark(mark))} && rm -rf -- {shlex.quote(rdir)}"),
                   capture_output=True, text=True, timeout=300)
         failed = res.returncode != 0
     except (OSError, subprocess.TimeoutExpired):
@@ -1781,7 +1889,7 @@ def _run_on_synced(host: Host, project: str, root: str, rel: str, argv: Sequence
             ready = not rules.prepare
             if not ready:
                 key, mark = _prepare_key_and_mark(host, project, root, rules, image, lock_digest=lock_digest)
-                ready = _read_prepare_mark(host, mark, run) == key
+                ready = _prepare_ready(host, rdir, mark, key, run)
 
             # Slow path: mark missing or stale. Release copy LOCK_SH BEFORE taking the preparer gate
             # (strict order: gate -> copy) so a peer preparer that already wrote the mark hands us
@@ -1795,7 +1903,7 @@ def _run_on_synced(host: Host, project: str, root: str, rel: str, argv: Sequence
                     # and drop the gate so both runs execute their tests concurrently.
                     _acquire_copy_lock(lfh, fcntl.LOCK_SH, host, rdir, "an active prepare")
                     key, mark = _prepare_key_and_mark(host, project, root, rules, image, lock_digest=lock_digest)
-                    if _read_prepare_mark(host, mark, run) == key:
+                    if _prepare_ready(host, rdir, mark, key, run):
                         ready = True
                         break
                     if attempts >= 3:
@@ -1820,7 +1928,7 @@ def _run_on_synced(host: Host, project: str, root: str, rel: str, argv: Sequence
                     # sees our LOCK_SH and checks the fresh mark immediately without blocking behind us.
                     _acquire_copy_lock(lfh, fcntl.LOCK_SH, host, rdir, "an active prepare")
                     key, mark = _prepare_key_and_mark(host, project, root, rules, image, lock_digest=lock_digest)
-                    ready = _read_prepare_mark(host, mark, run) == key
+                    ready = _prepare_ready(host, rdir, mark, key, run)
                 finally:
                     fcntl.flock(gfh, fcntl.LOCK_UN)
 
@@ -1837,7 +1945,7 @@ def _run_on_synced(host: Host, project: str, root: str, rel: str, argv: Sequence
 
 def record(entry: Dict[str, Any], base: Optional[Path] = None) -> None:
     base = base or state_dir()
-    allowed = {"at", "project", "tree", "where", "why", "wait_s", "run_s", "exit"}
+    allowed = {"at", "project", "tree", "host_dir", "where", "why", "wait_s", "run_s", "exit"}
     try:
         base.mkdir(parents=True, exist_ok=True)
         with open(base / "ledger.jsonl", "a", encoding="utf-8") as fh:
@@ -1901,6 +2009,7 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
     skipped: List[str] = []
     last_prepare_err: Optional[PrepareError] = None
     last_prepare_host = ""
+    last_prepare_host_dir = ""
     waited = 0.0  # seconds spent WAITING for a busy host or a blind table, summed over the call; an offload's runtime is not wait
     wait_mark: Optional[float] = None
     while True:
@@ -1937,7 +2046,9 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
                     project, last_prepare_host, last_prepare_err.exit_code,
                 )
                 record(
-                    {"at": clock(), "project": project, "tree": tree, "where": last_prepare_host,
+                    {"at": clock(), "project": project, "tree": tree,
+                     **({"host_dir": last_prepare_host_dir} if last_prepare_host_dir else {}),
+                     "where": last_prepare_host,
                      "why": str(last_prepare_err), "wait_s": round(clock() - start, 1),
                      "run_s": 0.0, "exit": last_prepare_err.exit_code},
                     base,
@@ -1967,6 +2078,7 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
             except PrepareError as exc:
                 last_prepare_err = exc
                 last_prepare_host = d.host.name
+                last_prepare_host_dir = remote_dir(d.host, project, root)
                 print(f"set-run-heavy: {exc}; trying the next host", file=sys.stderr)
                 logger.warning("heavy runs: prepare of %s on %s failed (exit %d)",
                                project, d.host.name, exc.exit_code)
@@ -1982,7 +2094,9 @@ def run_heavy(argv: Sequence[str], *, cwd: Optional[str] = None, local_only: boo
             finally:
                 if d.slot is not None:
                     d.slot.release()
-            record({"at": began, "project": project, "tree": tree, "where": d.host.name, "wait_s": round(began - start, 1),
+            record({"at": began, "project": project, "tree": tree,
+                    "host_dir": remote_dir(d.host, project, root),
+                    "where": d.host.name, "wait_s": round(began - start, 1),
                     "run_s": round(clock() - began, 1), "exit": code, **({"why": ignored} if ignored else {})}, base)
             return code
         if no_wait:

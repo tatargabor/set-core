@@ -210,7 +210,7 @@ def test_a_remote_exit_code_is_the_result_and_is_ledgered_without_text(tmp_path,
     code, _ = _run(tmp_path, [hr.Decision("host", why="busy", slot=slot, host=host)], remote=lambda *a, **k: 1)
     assert code == 1 and "running on mini" in capsys.readouterr().err
     [entry] = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
-    assert entry["where"] == "mini" and entry["exit"] == 1 and set(entry) == {"at", "project", "tree", "where", "wait_s", "run_s", "exit"}
+    assert entry["where"] == "mini" and entry["exit"] == 1 and set(entry) == {"at", "project", "tree", "host_dir", "where", "wait_s", "run_s", "exit"}
     assert "npm" not in json.dumps(entry)
     assert hr.held_slots(tmp_path / "hosts" / "mini", 1) == 0
 
@@ -2932,3 +2932,241 @@ def test_b412_sweep_stops_at_first_unreachable_failure(tmp_path):
     hr.sweep_pending_stops(host, run=fail_run, base=tmp_path)
     assert len(attempts) == 1
     assert len(list(hr._pending_stops_dir(tmp_path).glob(f"{host.name}--*"))) == 2
+
+
+# --------------------------------------------------------------------------- B-371, B-369, B-372
+
+@pytest.mark.skipif(not shutil.which("rsync"), reason="rsync not installed")
+def test_b371_ignored_files_in_submodule_and_nested_repo_are_not_synced(tmp_path):
+    """B-371: sync must exclude ignored files inside both submodules (.git file) and nested
+    git repositories (.git directory), while keeping tracked/non-ignored files there."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    sub_origin = tmp_path / "sub_origin"
+    sub_origin.mkdir()
+    _git("init", "-q", cwd=sub_origin)
+    (sub_origin / ".gitignore").write_text(".env\nsecrets/\n")
+    (sub_origin / "lib.py").write_text("ok = 1\n")
+    _git("add", "-A", cwd=sub_origin)
+    _git("commit", "-qm", "sub init", cwd=sub_origin)
+
+    src.mkdir()
+    _git("init", "-q", cwd=src)
+    (src / ".gitignore").write_text("outer_ignored/\n")
+    (src / "root.txt").write_text("root\n")
+    _git("add", "-A", cwd=src)
+    _git("commit", "-qm", "root init", cwd=src)
+    _git("-c", "protocol.file.allow=always", "submodule", "-q", "add", str(sub_origin), "sub", cwd=src)
+    _git("commit", "-qm", "add submodule", cwd=src)
+    assert (src / "sub" / ".git").is_file()
+    (src / "sub" / ".env").write_text("SUB_SECRET=1\n")
+    (src / "sub" / "secrets").mkdir()
+    (src / "sub" / "secrets" / "tok").write_text("x\n")
+
+    # Nested untracked git repository (.git directory)
+    nested = src / "nested"
+    nested.mkdir()
+    _git("init", "-q", cwd=nested)
+    (nested / ".gitignore").write_text(".env\n")
+    (nested / "app.py").write_text("nested = 1\n")
+    _git("add", "-A", cwd=nested)
+    _git("commit", "-qm", "nested init", cwd=nested)
+    (nested / ".env").write_text("NESTED_SECRET=1\n")
+
+    # Outer-ignored directory containing a broken .git dir (must be pruned, never fail)
+    outer_ig = src / "outer_ignored"
+    (outer_ig / ".git").mkdir(parents=True)
+    (outer_ig / ".env").write_text("OUTER_IGNORED=1\n")
+
+    excludes = tmp_path / "ex.txt"
+    excludes.write_text("\n".join(hr.ignored_list(str(src))) + "\n", newline="")
+    subprocess.run(
+        ["rsync", "-a", "--exclude=/.git", f"--exclude-from={excludes}", f"{src}/", f"{dst}/"],
+        check=True,
+    )
+    assert (dst / "root.txt").is_file()
+    assert (dst / "sub" / "lib.py").is_file()
+    assert (dst / "nested" / "app.py").is_file()
+    assert not (dst / "sub" / ".env").exists()
+    assert not (dst / "sub" / "secrets").exists()
+    assert not (dst / "nested" / ".env").exists()
+    assert not (dst / "outer_ignored").exists()
+
+
+def test_b369_missing_or_emptied_prepared_outputs_retrigger_prepare(tmp_path, monkeypatch):
+    """B-369: with a matching prepare mark, removing or emptying a recorded install directory
+    must cause the next prepare / _run_on_synced to re-run prepare."""
+    _registered_as(monkeypatch, "proj")
+    host, popen, run = _fake_host(tmp_path)
+    rdir = Path(hr.remote_dir(host, "proj", str(tmp_path)))
+    rdir.mkdir(parents=True)
+    rules = hr.ProjectRules(True, ["linux"], "", "mkdir -p node_modules web/node_modules && touch node_modules/ok web/node_modules/ok", [])
+    prep_calls = []
+
+    def fake_run_grouped(host_, tag, cmd, **kw):
+        if tag.endswith("-prepare"):
+            prep_calls.append(tag)
+            (rdir / "node_modules").mkdir(parents=True, exist_ok=True)
+            (rdir / "node_modules" / "pkg").write_text("installed")
+            (rdir / "web" / "node_modules").mkdir(parents=True, exist_ok=True)
+            (rdir / "web" / "node_modules" / "pkg").write_text("installed")
+            return 0
+        return 0
+
+    monkeypatch.setattr(hr, "run_grouped", fake_run_grouped)
+    monkeypatch.setattr(hr, "sync", lambda *a, **k: None)
+
+    # First run prepares and records .dirs manifest
+    assert hr.prepare(host, "proj", str(tmp_path), rules, run=run, popen=popen) is True
+    assert len(prep_calls) == 1
+    # Second run with files intact skips prepare
+    assert hr.prepare(host, "proj", str(tmp_path), rules, run=run, popen=popen) is False
+    assert len(prep_calls) == 1
+    # Removing node_modules while keeping the matching mark forces re-prepare
+    shutil.rmtree(rdir / "node_modules")
+    assert hr.prepare(host, "proj", str(tmp_path), rules, run=run, popen=popen) is True
+    assert len(prep_calls) == 2
+    assert (rdir / "node_modules" / "pkg").is_file()
+    # Emptying nested web/node_modules also triggers re-prepare via _run_on_synced
+    (rdir / "web" / "node_modules" / "pkg").unlink()
+    rc = hr._run_on_synced(host, "proj", str(tmp_path), ".", ["echo ok"], rules,
+                           run=run, popen=popen, base=tmp_path)
+    assert rc == 0
+    assert len(prep_calls) == 3
+    assert (rdir / "web" / "node_modules" / "pkg").is_file()
+
+
+def test_b369_legacy_mark_without_dirs_manifest_prepares_once_then_skips(tmp_path, monkeypatch):
+    """B-369: a legacy prepare mark written before .dirs existed re-prepares once to build the
+    manifest, and a prepare producing no INSTALL_DIRS does not loop on subsequent runs."""
+    _registered_as(monkeypatch, "proj")
+    host, popen, run = _fake_host(tmp_path)
+    rdir = Path(hr.remote_dir(host, "proj", str(tmp_path)))
+    rdir.mkdir(parents=True)
+    rules = hr.ProjectRules(True, ["linux"], "", "true", [])
+    key, mark = hr._prepare_key_and_mark(host, "proj", str(tmp_path), rules)
+    Path(mark).parent.mkdir(parents=True, exist_ok=True)
+    Path(mark).write_text(key)  # legacy v1 mark, no .dirs file
+
+    prep_calls = []
+    monkeypatch.setattr(hr, "run_grouped", lambda *a, **k: prep_calls.append(1) or 0)
+
+    assert hr.prepare(host, "proj", str(tmp_path), rules, run=run, popen=popen) is True
+    assert len(prep_calls) == 1
+    assert Path(hr._prepare_dirs_mark(mark)).is_file()
+    assert hr.prepare(host, "proj", str(tmp_path), rules, run=run, popen=popen) is False
+    assert len(prep_calls) == 1
+
+
+def test_b372_ledger_records_tree_and_host_dir_on_remote_and_prepare_failure(tmp_path, monkeypatch):
+    """B-372: remote run ledger entries record both tree and host_dir."""
+    main, wt, registry = _repo_with_outside_worktree(tmp_path)
+    orig_tree_name = hr.tree_name
+    monkeypatch.setattr(hr, "project_name", lambda root, reg=None: "the-project")
+    monkeypatch.setattr(hr, "tree_name", lambda proj, root, reg=None: orig_tree_name(proj, root, registry))
+
+    host = hr.Host(name="mini", ssh="x", root="set-offload")
+    expected_rdir = hr.remote_dir(host, "the-project", str(wt))
+
+    slot1 = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    code1 = hr.run_heavy(
+        ["pytest"], cwd=str(wt), get=cfg(), base=tmp_path,
+        decide_fn=lambda **k: hr.Decision("host", why="prefer remote", slot=slot1, host=host),
+        remote=lambda *a, **k: 0,
+    )
+    assert code1 == 0
+
+    def fail_prepare(*a, **k):
+        raise hr.PrepareError("prepare failed", exit_code=2)
+
+    slot2 = hr.take_slot(tmp_path / "hosts" / "mini", 1)
+    calls = iter([
+        hr.Decision("host", why="prefer remote", slot=slot2, host=host),
+        hr.Decision("local", why="fallback", slot=hr.take_slot(tmp_path / "local", 1)),
+    ])
+    code2 = hr.run_heavy(
+        ["pytest"], cwd=str(wt), get=cfg(hosts=[{"name": "mini", "ssh": "x"}]), base=tmp_path,
+        decide_fn=lambda **k: next(calls),
+        remote=fail_prepare,
+    )
+    assert code2 == 2
+
+    entries = [json.loads(l) for l in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert len(entries) == 2
+    for entry in entries:
+        assert entry["tree"].startswith("the-project--")
+        assert entry["host_dir"] == expected_rdir
+
+
+def test_b369_empty_install_dir_sorting_last_does_not_fail_recording(tmp_path, monkeypatch):
+    """CRITICAL review fix: an empty install dir that sorts last must not make the recording
+    while-loop exit 1; only non-empty dirs are recorded and the mark is written."""
+    _registered_as(monkeypatch, "proj")
+    host, popen, run = _fake_host(tmp_path)
+    rdir = Path(hr.remote_dir(host, "proj", str(tmp_path)))
+    rdir.mkdir(parents=True)
+    rules = hr.ProjectRules(True, ["linux"], "", "npm ci", [])
+
+    def fake_run_grouped(host_, tag, cmd, **kw):
+        (rdir / "node_modules").mkdir(parents=True, exist_ok=True)
+        (rdir / "node_modules" / "pkg").write_text("installed")
+        (rdir / "web" / "node_modules").mkdir(parents=True, exist_ok=True)  # empty, sorts last
+        return 0
+
+    monkeypatch.setattr(hr, "run_grouped", fake_run_grouped)
+    assert hr.prepare(host, "proj", str(tmp_path), rules, run=run, popen=popen) is True
+    _, mark = hr._prepare_key_and_mark(host, "proj", str(tmp_path), rules)
+    assert Path(mark).is_file()
+    assert Path(hr._prepare_dirs_mark(mark)).read_text().splitlines() == ["node_modules"]
+    assert hr.prepare(host, "proj", str(tmp_path), rules, run=run, popen=popen) is False
+
+
+def test_b371_broken_nested_git_fails_closed_naming_directory(tmp_path):
+    """WARNING review fix: a stale/broken nested .git file inside a non-ignored directory fails
+    closed with TransportError naming its relative path."""
+    src = tmp_path / "src"
+    src.mkdir()
+    _git("init", "-q", cwd=src)
+    (src / "root.txt").write_text("ok\n")
+    _git("add", "-A", cwd=src)
+    _git("commit", "-qm", "init", cwd=src)
+    broken = src / "packages" / "stale"
+    broken.mkdir(parents=True)
+    (broken / ".git").write_text("gitdir: /nonexistent/worktree/gitdir\n")
+
+    with pytest.raises(hr.TransportError, match="packages/stale"):
+        hr.ignored_list(str(src))
+
+
+def test_b369_ssh_drop_checking_outputs_raises_and_failed_record_writes_no_mark(tmp_path, monkeypatch):
+    """Exit 255 checking prepared outputs raises TransportError, and a failed recording step
+    raises TransportError without writing the prepare mark."""
+    _registered_as(monkeypatch, "proj")
+    host = hr.Host(name="mini", ssh="x", root=str(tmp_path / "offload"))
+    rules = hr.ProjectRules(True, ["linux"], "", "npm ci", [])
+    key, mark = hr._prepare_key_and_mark(host, "proj", str(tmp_path), rules)
+
+    def drop_run(argv, **kw):
+        return subprocess.CompletedProcess(argv, 255, "", "")
+
+    with pytest.raises(hr.TransportError, match="lost connection"):
+        hr._prepared_outputs_present(host, hr.remote_dir(host, "proj", str(tmp_path)), mark, run=drop_run)
+
+    wrote_mark = []
+
+    def fail_record_run(argv, **kw):
+        cmd = argv[-1]
+        if cmd.startswith("cat "):
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if cmd.startswith("rm -f "):
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if "printf %s" in cmd:
+            wrote_mark.append(cmd)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        # The _record_prepare_outputs ssh call fails
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    monkeypatch.setattr(hr, "run_grouped", lambda *a, **k: 0)
+    with pytest.raises(hr.TransportError, match="could not record prepared output list"):
+        hr.prepare(host, "proj", str(tmp_path), rules, run=fail_record_run)
+    assert wrote_mark == []
+    assert not Path(mark).exists()

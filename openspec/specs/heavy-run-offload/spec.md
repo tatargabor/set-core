@@ -137,12 +137,12 @@ An offloaded run SHALL execute on the host the exact tree the caller has: every 
 or would track (`git ls-files --cached --others --exclude-standard`) as it is in the working
 tree, uncommitted changes included. It SHALL sync the tree with `rsync -a --delete` over ssh into
 the host's per-project directory, `.git` included (lock files excepted: tests read HEAD and history), excluding exactly what git ignores
-(`git ls-files --others --ignored --exclude-standard --directory`, anchored at the root): what
+(`git ls-files --others --ignored --exclude-standard --directory`, anchored at the root, and recursively for any non-ignored submodule or nested git repository, B-371; unreadable directories or broken nested `.git` entries fail closed): what
 the tree no longer holds is deleted on the host, while ignored paths the host's prepare produced
 (such as `node_modules`) are left there. It SHALL NOT push to any git remote. When the project sets
-`heavy_runs.prepare` and the hash of the lockfiles present (`package-lock.json`,
+`heavy_runs.prepare` and either the hash of the lockfiles present (`package-lock.json`,
 `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `requirements*.txt`, or the files named by
-`heavy_runs.prepare_key`) differs from the last prepare on that host, the runner SHALL run the
+`heavy_runs.prepare_key`) differs from the last prepare on that host OR any non-empty install directory recorded in the prepare mark's companion manifest (`<mark>.dirs`, scanned up to depth 8 under `INSTALL_DIRS`) is missing or empty on the host (B-369), the runner SHALL run the
 prepare command there first. It SHALL run the command in the same relative directory, through
 the host's `executor`: `native` runs it in a login shell; `docker` runs it with
 `docker run --rm` in the project's run image — the image built from the project's own Dockerfile
@@ -244,7 +244,7 @@ An unreadable process table (listing fails, or judging it raises) SHALL count as
 
 ### Requirement: Every run leaves a shape-only ledger entry
 Each run SHALL append one line to a machine-local ledger: time, project, tree (the synced copy /
-worktree name, B-421), where it ran (`local`
+worktree name, B-421), `host_dir` (for remote runs and remote prepare failures, the host copy directory, B-372), where it ran (`local`
 or the host name), how long it waited, how long it ran, the exit code, and for a run that stayed
 on this machine `why`: the short reason it did not leave. `why` MAY carry the caller's stated
 `--because` reason, cut to 120 characters with newlines removed, and nothing else free-form. The
