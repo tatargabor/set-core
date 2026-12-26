@@ -235,6 +235,8 @@ def test_the_installer_wires_both_events_and_keeps_foreign_entries(box):
                    env={**box["env"], "INSTALL_DIR": "/bin-dir"})
     data = json.loads((config / "hooks.json").read_text())
     assert "somebody-elses" in data and "set-core-disk-scan" in data
+    disk_matcher = set(data["set-core-disk-scan"]["PreToolUse"][0]["matcher"].split("|"))
+    assert {"run_command", "find_by_name", "find", "grep_search", "grep", "glob", "search_directory"} <= disk_matcher
     guards = data["set-core-command-guards"]
     for event in ("PreToolUse", "PostToolUse"):
         assert guards[event][0]["matcher"] == "run_command"

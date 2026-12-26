@@ -310,11 +310,12 @@ install_agy_guard_hooks() {
 import json, os, sys
 path, bindir = sys.argv[1], sys.argv[2]
 data = json.load(open(path)) if os.path.exists(path) else {}
-def entry(program, timeout):
-    return [{"matcher": "run_command", "hooks": [
+def entry(program, timeout, matcher="run_command"):
+    return [{"matcher": matcher, "hooks": [
         {"type": "command", "command": os.path.join(bindir, program), "timeout": timeout}]}]
+DISK_SCAN_MATCHER = "run_command|find_by_name|find|grep_search|grep|glob|search_directory"
 want = {
-    "set-core-disk-scan": {"PreToolUse": entry("set-hook-disk-scan", 10)},
+    "set-core-disk-scan": {"PreToolUse": entry("set-hook-disk-scan", 10, matcher=DISK_SCAN_MATCHER)},
     "set-core-command-guards": {"PreToolUse": entry("set-hook-agy-guards", 60),
                                 "PostToolUse": entry("set-hook-agy-guards", 60)},
 }

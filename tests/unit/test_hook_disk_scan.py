@@ -50,6 +50,33 @@ def run(payload) -> str:
     "find // -name x",
     "bash <<'E'\nfind / -name x\nE",
     "cat <<E > f\ntext\nE\nfind / -name x",
+    "find /.. -name x",
+    "find /tmp/../.. -name x",
+    "find ~/.. -name x",
+    "find $HOME/.. -name x",
+    "find /./usr -name x",
+    "grep -rn --color needle /usr",
+    "fd x --search-path /",
+    "fd x --search-path=/",
+    "fd --search-path / initdb",
+    "fd --search-path /",
+    "fd --base-directory / initdb",
+    "fd -td initdb /",
+    "rg -trust needle /usr",
+    "cd ~ && rg -tmake needle",
+    "cd ~ && rg -tpdf needle",
+    "rg --regexp=needle /",
+    "grep -r --regexp=needle /usr",
+    "ugrep -E needle /",
+    "cd / && ugrep -r -t cpp needle",
+    "cd / && ugrep -r -O py needle",
+    "cd / && ugrep -r --file-type cpp needle",
+    "cd / && echo | grep -r x",
+    "du -sh /var>out",
+    "find />/dev/null",
+    "cat <<<foo\nfind / -name x",
+    "bash <<E | tee log\nfind / -name x\nE",
+    "cat <<E | bash | tee log\nfind / -name x\nE",
 ])
 def test_refused(command):
     out = json.loads(run({"tool_name": "Bash", "tool_input": {"command": command}}))
@@ -101,6 +128,93 @@ def test_agy_protocol():
     assert json.loads(run(call("find / -name initdb")))["decision"] == "deny"
     # Nothing, never "allow": an allow would skip agy's permission check.
     assert run(call("git status")) == ""
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("find_by_name", {"SearchDirectory": "/"}),
+    ("find_by_name", {"SearchDirectory": "/home/u"}),
+    ("find_by_name", {"SearchDirectory": "~"}),
+    ("find_by_name", {"SearchDirectory": "lib", "Pattern": "/**/initdb"}),
+    ("find", {"searchDirectory": "/usr"}),
+    ("find", {"path": "/"}),
+    ("find", {"Pattern": "/var/**"}),
+    ("grep_search", {"SearchPath": "/"}),
+    ("grep_search", {"SearchPathUri": "file:///"}),
+    ("grep_search", {"SearchPathUri": "file://localhost/usr"}),
+    ("grep_search", {"paths": ["/tmp", "/"]}),
+    ("grep_search", {"SearchPath": "src", "Includes": ["/**/secret"]}),
+    ("grep", {"path": "/data", "pattern": "x"}),
+    ("grep", {"paths": ["/home/u"]}),
+    ("glob", {"path": "/"}),
+    ("glob", {"pattern": "/**/initdb"}),
+    ("search_directory", {"DirectoryPath": "/"}),
+    ("search_directory", {"directoryPath": "/mnt/disk"}),
+    ("find_by_name", {"SearchDirectory": "/home/u/x/.."}),
+    ("grep_search", {"SearchPathUri": "file:/usr"}),
+    ("grep_search", {"SearchPathUri": "file:///%75%73%72"}),
+])
+def test_agy_native_search_tools_refused(tool, args):
+    out = json.loads(run({"toolCall": {"name": tool, "args": args}}))
+    assert out["decision"] == "deny"
+
+
+def test_cwd_at_root_refuses_implicit_dot_or_empty_path():
+    assert "deny" in run({"tool_name": "Grep", "tool_input": {"pattern": "x"}, "cwd": "/home/u"})
+    assert "deny" in run({"tool_name": "Glob", "tool_input": {"pattern": "**/*.py", "path": "."}, "cwd": "/"})
+    assert "deny" in run({"tool_name": "Grep", "tool_input": {"pattern": "x", "path": ".."}, "cwd": "/home/u/code"})
+    assert run({"tool_name": "Grep", "tool_input": {"pattern": "x"}, "cwd": "/home/u/code/repo"}) == ""
+    assert json.loads(run({"toolCall": {"name": "find_by_name", "args": {"Pattern": "*.py"}}, "cwd": "/"}))["decision"] == "deny"
+    assert json.loads(run({"toolCall": {"name": "grep_search", "args": {"SearchPath": "."}}, "cwd": "/home/u"}))["decision"] == "deny"
+    assert json.loads(run({"toolCall": {"name": "find_by_name", "args": {"SearchDirectory": ".."}}, "cwd": "/home/u/code"}))["decision"] == "deny"
+    assert run({"toolCall": {"name": "grep_search", "args": {"SearchPath": "."}}, "cwd": "/home/u/code/repo"}) == ""
+    # Shell commands inherit cwd (and agy run_command's args.Cwd)
+    assert "deny" in run({"tool_name": "Bash", "tool_input": {"command": "find . -name x"}, "cwd": "/home/u"})
+    assert "deny" in run({"tool_name": "Bash", "tool_input": {"command": "grep -rn x"}, "cwd": "/home/u"})
+    assert "deny" in run({"tool_name": "Bash", "tool_input": {"command": "find .. -name x"}, "cwd": "/home/u/code"})
+    assert "deny" in run({"tool_name": "Bash", "tool_input": {"command": "find $PWD -name x"}, "cwd": "/home/u"})
+    # Redirects, option values, and bare `*` must not defeat root-cwd checks
+    for cmd in (
+        "cd / && grep -r x 2>/dev/null",
+        "grep -rn x 2>&1",
+        "du -sh 2>/dev/null",
+        "du -d 1",
+        "tree -L 2",
+        "fd -e py needle",
+        "grep -r --include '*.py' x",
+        "cd / && du -sh *",
+        "du -sh *",
+        "grep -r x *",
+        "cat <(find / -name x)",
+        'grep -r x 2>"/dev/null"',
+        'du -sh >"$out"',
+        "grep -r x \\\n2>/dev/null",
+    ):
+        assert "deny" in run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": "/home/u"}), cmd
+    # Safe paths, quoted `<`, and piped stdin to rg stay allowed at a root cwd
+    for cmd in (
+        "cd code/repo && find . -name x",
+        "grep -rn x src 2>/dev/null",
+        "grep -rn '<div>' src",
+        "ps aux | rg node",
+        "ps aux |& rg node",
+        "ps aux |\nrg node",
+    ):
+        assert run({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": "/home/u"}) == "", cmd
+    assert json.loads(run({"toolCall": {"name": "run_command", "args": {"CommandLine": "find . -name x", "Cwd": "/home/u"}}, "cwd": "/home/u/code/repo"}))["decision"] == "deny"
+    assert run({"toolCall": {"name": "run_command", "args": {"CommandLine": "find . -name x", "Cwd": "/home/u/code/repo"}}, "cwd": "/home/u"}) == ""
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("find_by_name", {"SearchDirectory": "/home/u/code/repo", "Pattern": "*.py"}),
+    ("grep_search", {"SearchPath": "lib", "Query": "/"}),
+    ("grep_search", {"SearchPathUri": "file:///home/u/code/repo/src"}),
+    ("grep", {"path": "lib", "pattern": "/usr"}),
+    ("glob", {"pattern": "**/*.py"}),
+    ("search_directory", {"DirectoryPath": "/usr/lib/postgresql"}),
+    ("read_file", {"Path": "/"}),
+])
+def test_agy_native_search_tools_allowed_prints_nothing(tool, args):
+    assert run({"toolCall": {"name": tool, "args": args}}) == ""
 
 
 CASES = json.loads((Path(__file__).parent / "fixtures" / "disk-scan-cases.json").read_text())

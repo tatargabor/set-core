@@ -422,9 +422,26 @@ def test_auto_answer_model_never_reaches_a_fork():
     assert ["--resume", SID] == argv[argv.index("--resume"):argv.index("--resume") + 2]
     for flag in ("--fork-session", "--no-session-persistence", "--strict-mcp-config", "-p"):
         assert flag in argv
-    assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob"
+    assert argv[argv.index("--tools") + 1] == "Read"
     fb = aa.fallback_argv("sonnet")
     assert "--fork-session" not in fb and "--resume" not in fb and fb[fb.index("--model") + 1] == "sonnet"
+
+
+def test_b424_fork_and_fallback_restrict_tools_to_read_and_preserve_settings():
+    """B-424: decider forks and fallbacks restrict `--tools` to `Read` (no `Grep`/`Glob`
+    disk-walk surface) while keeping `disableAllHooks: True` and omitting `--setting-sources`
+    so `permissions.deny` and project/user rules remain intact."""
+    launch = aa.Launch(
+        argv=["claude", "--model", "glm-5.3-flash", "--settings", json.dumps({"env": {"FOO": "1"}})],
+        env={}, unset=(), provider="glm", model="glm-5.3-flash", source="record",
+    )
+    for argv in (aa.fork_argv(launch, SID), aa.fallback_argv("sonnet")):
+        assert argv[argv.index("--tools") + 1] == "Read"
+        assert "--setting-sources" not in argv
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        assert settings["disableAllHooks"] is True
+    merged_settings = json.loads(aa.fork_argv(launch, SID)[aa.fork_argv(launch, SID).index("--settings") + 1])
+    assert merged_settings["env"] == {"FOO": "1"}
 
 
 # --------------------------------------------------------------------------- 2.5 / 3.4b: real processes

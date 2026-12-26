@@ -9,7 +9,7 @@
 // pass are tests/unit/fixtures/disk-scan-cases.json.
 // It reads both hook protocols:
 //   Claude Code: {tool_name: "Bash"|"Grep"|"Glob", tool_input: {...}}
-//   agy:         {toolCall: {name: "run_command", args: {CommandLine}}}
+//   agy:         {toolCall: {name: "run_command"|"find_by_name"|"find"|"grep_search"|"grep"|"glob"|"search_directory", args: {...}}}
 // On anything it does not refuse it prints NOTHING: for agy an "allow" answer would skip the permission check.
 // There is no escape marker: a disk-wide scan is the owner's call, run by the owner.
 
@@ -30,14 +30,44 @@ const base = (w) => String(w).replace(/^.*\//, "");
 
 // The whole disk, a system tree, a home or a mount, however it is spelled (`//`, `/.`, `/*`, `~`, `$HOME`).
 const ROOT = /^(?:\/|\/usr|\/var|\/data|\/root|\/(?:home|Users)(?:\/[^/]+)?|\/(?:media|mnt)(?:\/.*)?|\/run\/media(?:\/.*)?|~|\$HOME|\$\{HOME\})$/;
-function isRoot(p) {
-  let s = String(p).replace(/\/{2,}/g, "/");
-  for (let prev = ""; prev !== s; ) {
-    prev = s;
-    if (s.endsWith("/*") || s.endsWith("/.")) s = s.slice(0, -2) || "/";
-    else if (s.length > 1 && s.endsWith("/")) s = s.slice(0, -1);
+function stripSuffixes(s) {
+  let out = String(s).replace(/\/{2,}/g, "/");
+  for (let prev = ""; prev !== out; ) {
+    prev = out;
+    if (out.endsWith("/*") || out.endsWith("/.")) out = out.slice(0, -2) || "/";
+    else if (out.length > 1 && out.endsWith("/")) out = out.slice(0, -1);
   }
-  return ROOT.test(s);
+  return out;
+}
+
+function normalizePath(p) {
+  const s = String(p).replace(/^(~|\$HOME|\$\{HOME\})(?=\/|$)/, "/home/_");
+  const anchored = s.startsWith("/");
+  const parts = [];
+  for (const seg of s.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg !== "..") parts.push(seg);
+    else if (parts.length && parts.at(-1) !== "..") parts.pop();
+    else if (!anchored) parts.push(seg);
+  }
+  return anchored ? "/" + parts.join("/") : parts.join("/") || ".";
+}
+
+function resolveAgainst(p, cwd) {
+  let s = String(p).trim();
+  if (!s) return "";
+  if (cwd) s = s.replace(/^(?:\$PWD|\$\{PWD\})(?=\/|$)/, cwd);
+  if (cwd && !/^[/~$]/.test(s)) s = `${cwd}/${s}`;
+  return stripSuffixes(normalizePath(s));
+}
+
+function isRoot(p, cwd = "") {
+  const raw = String(p).trim();
+  if (!raw) return false;
+  const s = stripSuffixes(raw);
+  if (ROOT.test(s)) return true;
+  const resolved = resolveAgainst(s, cwd);
+  return resolved !== "" && ROOT.test(resolved);
 }
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
@@ -45,12 +75,36 @@ const PREFIX = new Set(["sudo", "setsid", "set-run-heavy", "if", "elif", "while"
 const WALKERS = new Set(["eval", "find", "bfs", "du", "tree", "fd", "fdfind", "ls", "grep", "egrep", "fgrep", "rg", "ugrep", "cd", "pushd", ...SHELLS]);
 
 /** The command as segments of words, in one pass: quotes keep a word whole; `; & | ( )`, a backtick and a new line end a
- *  segment. A here-document's body is text, unless a shell reads it. */
+ *  segment. Unquoted redirections and their targets (even when quoted or glued to a path) are dropped so they never
+ *  masquerade as path arguments or hide a preceding path. A here-document's body is text, unless a shell reads it. */
 function segments(cmd, inner) {
   const out = [];
-  let words = [], word = null, quote = "", heredoc = null;
-  const endWord = () => { if (word !== null) words.push(word); word = null; };
-  const endSegment = () => { endWord(); if (words.length) out.push(words); words = []; };
+  let words = [], word = null, quote = "", skipNext = false, heredoc = null, heredocShell = false, piped = false;
+  const endWord = () => {
+    if (word === null) return;
+    const w = word;
+    word = null;
+    if (skipNext) { skipNext = false; return; }
+    words.push(w);
+  };
+  const dropFdPrefix = () => {
+    if (word !== null && !/^\d+$/.test(word)) endWord();
+    else word = null;
+  };
+  const endSegment = (nextPiped = false) => {
+    endWord();
+    skipNext = false;
+    if (words.length) {
+      if (heredoc && words.some((w) => SHELLS.has(base(w)))) heredocShell = true;
+      out.push({ words, piped });
+      words = [];
+      piped = nextPiped;
+    } else if (nextPiped) {
+      piped = true;
+    } else {
+      piped = false;
+    }
+  };
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i];
     if (quote) {
@@ -71,81 +125,214 @@ function segments(cmd, inner) {
     } else if (c === "\\") {
       if (cmd[i + 1] !== "\n") word = (word ?? "") + (cmd[i + 1] ?? "");
       i++;
-    } else if (c === "<" && cmd[i + 1] === "<" && cmd[i + 2] !== "<") {
+    } else if (c === "<" && cmd[i + 1] === "<" && cmd[i + 2] === "<") {
+      dropFdPrefix();
+      skipNext = true;
+      i += 2;
+    } else if (c === "<" && cmd[i + 1] === "<") {
+      dropFdPrefix();
       const m = /^<<-?[ \t]*(['"]?)([A-Za-z_]\w*)\1/.exec(cmd.slice(i, i + 80));
-      if (m) { heredoc = m[2]; i += m[0].length - 1; } else word = (word ?? "") + c;
+      if (m) {
+        heredoc = m[2];
+        heredocShell = words.some((w) => SHELLS.has(base(w)));
+        i += m[0].length - 1;
+      } else {
+        skipNext = true;
+      }
+    } else if ((c === "<" || c === ">") && cmd[i + 1] === "(") {
+      endSegment(false);
+      out.push({ words: ["("], piped: false });
+      i++;
+    } else if (c === "&" && cmd[i + 1] === ">") {
+      endWord();
+      skipNext = true;
+      i += cmd[i + 2] === ">" ? 2 : 1;
+    } else if (c === ">" || c === "<") {
+      dropFdPrefix();
+      if (cmd[i + 1] === "&") {
+        // `2>&1`, `>&2`, `<&0`, `>&-`: if followed by an fd or `-`, consume inline; else drop next word.
+        const m = /^[<>]&(?:\d+|-)/.exec(cmd.slice(i, i + 12));
+        if (m) { i += m[0].length - 1; } else { skipNext = true; i++; }
+      } else {
+        if ((c === ">" && (cmd[i + 1] === ">" || cmd[i + 1] === "|")) || (c === "<" && cmd[i + 1] === ">")) i++;
+        skipNext = true;
+      }
     } else if (c === "\n") {
       endWord();
-      const shell = words.some((w) => SHELLS.has(base(w)));
-      endSegment();
-      if (heredoc && !shell) {
-        let at = i + 1;
-        while (at < cmd.length) {
-          const nl = cmd.indexOf("\n", at);
-          const line = cmd.slice(at, nl < 0 ? cmd.length : nl);
-          at = nl < 0 ? cmd.length : nl + 1;
-          if (line.trim() === heredoc) break;
+      if (words.length) {
+        const shell = heredocShell || words.some((w) => SHELLS.has(base(w)));
+        endSegment(false);
+        if (heredoc && !shell) {
+          let at = i + 1;
+          while (at < cmd.length) {
+            const nl = cmd.indexOf("\n", at);
+            const line = cmd.slice(at, nl < 0 ? cmd.length : nl);
+            at = nl < 0 ? cmd.length : nl + 1;
+            if (line.trim() === heredoc) break;
+          }
+          i = at - 1;
         }
-        i = at - 1;
+        heredoc = null;
+        heredocShell = false;
+      } else {
+        skipNext = false;
       }
-      heredoc = null;
     } else if (c === " " || c === "\t") endWord();
-    else if (c === "(" || c === ")") { endSegment(); out.push([c]); }
-    else if (";&|`".includes(c)) endSegment();
+    else if (c === "(" || c === ")") { endSegment(false); out.push({ words: [c], piped: false }); }
+    else if (c === "|") {
+      if (cmd[i + 1] === "|") { endSegment(false); i++; }
+      else if (cmd[i + 1] === "&") { endSegment(true); i++; }
+      else endSegment(true);
+    } else if (";&`".includes(c)) endSegment(false);
     else word = (word ?? "") + c;
   }
-  endSegment();
+  endSegment(false);
   return out;
 }
 
+const SHORT_VALUE_OPTS = {
+  rg: "efABCmtTgMjEd",
+  ugrep: "efABCmgtOMd",
+  grep: "efABCmdD",
+  du: "dBtX",
+  tree: "LPIoHT",
+  fd: "eEtdcjS",
+};
+
+const OPTION_TAKES_VALUE = {
+  rg: /^(-[^-efABCmtTgMjEd]*[efABCmtTgMjEd]|--(regexp|file|type|type-not|glob|iglob|max-count|max-depth|threads))$/,
+  ugrep: /^(-[^-efABCmgtOMd]*[efABCmgtOMd]|--(regexp|file|file-type|type|type-not|glob|max-count|max-depth|threads))$/,
+  grep: /^(-[^-efABCmdD]*[efABCmdD]|--(regexp|file|max-count|include|exclude|exclude-dir|exclude-from|directories|devices|binary-files|label))$/,
+  du: /^(-[^-dBtX]*[dBtX]|--(max-depth|block-size|threshold|exclude|exclude-from|time-style))$/,
+  tree: /^(-[^-LPIoHT]*[LPIoHT]|--(charset|filelimit))$/,
+  fd: /^(-[^-eEtdcjS]*[eEtdcjS]|--(extension|exclude|type|max-depth|min-depth|color|threads|size|changed-within|changed-before|search-path|base-directory))$/,
+};
+
 /** Does any command of this line walk a root? */
-function scans(cmd, depth = 0) {
-  let atRoot = false; // a `cd /` earlier in the line
+function scans(cmd, depth = 0, cwd = "") {
+  let curCwd = cwd ? normalizePath(cwd) : "";
   const outer = [], inner = [];
-  for (const words of segments(cmd, inner)) {
-    if (words[0] === "(") { outer.push(atRoot); continue; }
-    if (words[0] === ")") { atRoot = outer.pop() ?? false; continue; }
+  for (const { words, piped } of segments(cmd, inner)) {
+    if (words[0] === "(") { outer.push(curCwd); continue; }
+    if (words[0] === ")") { curCwd = outer.pop() ?? (cwd ? normalizePath(cwd) : ""); continue; }
     let i = 0;
-    // Assignments and redirections may stand before the command.
-    while (i < words.length && /^(\w+=|\d*[<>])/.test(words[i])) i += /^\d*[<>]+&?$/.test(words[i]) ? 2 : 1;
+    // Assignments may stand before the command.
+    while (i < words.length && /^\w+=/.test(words[i])) i++;
     if (PREFIX.has(base(words[i] ?? ""))) while (i < words.length - 1 && !WALKERS.has(base(words[i]))) i++;
-    if (words.slice(0, i).some((w) => base(w) === "set-run-heavy") && /\s/.test(words.at(-1) ?? "") && depth < 2 && scans(words.at(-1), depth + 1)) return true;
+    if (words.slice(0, i).some((w) => base(w) === "set-run-heavy") && /\s/.test(words.at(-1) ?? "") && depth < 2 && scans(words.at(-1), depth + 1, curCwd)) return true;
     const tool = base(words[i] ?? "");
     const args = words.slice(i + 1);
-    let plain = args.filter((w) => !w.startsWith("-"));
-    // The value of a grep or rg option is not a path (`-e /usr/`, `-A 3`).
-    if (/^(rg|ugrep)$/.test(tool)) plain = args.filter((w, n) => !w.startsWith("-") && !/^(-[a-zA-Z]*[efABCmtTgMjEd]|--(regexp|file|type|type-not|glob|max-count|max-depth|threads))$/.test(args[n - 1] ?? ""));
-    else if (/^[efz]?grep$/.test(tool)) plain = args.filter((w, n) => !w.startsWith("-") && !/^(-[a-zA-Z]*[efABCm]|--regexp|--file)$/.test(args[n - 1] ?? ""));
-    const flag = (letter, long) => args.some((w) => w === long || (w[0] === "-" && w[1] !== "-" && w.includes(letter)));
-    if (tool === "cd" || tool === "pushd") atRoot = args[0] !== "-" && isRoot(plain[0] ?? "~");
-    else if (tool === "eval") { if (depth < 2 && scans(args.join(" "), depth + 1)) return true; }
+    const toolKey = /^[ef]?grep$/.test(tool) ? "grep" : (tool === "fdfind" ? "fd" : tool);
+    const optValRe = OPTION_TAKES_VALUE[toolKey];
+    const shortValChars = SHORT_VALUE_OPTS[toolKey] ?? "";
+    const plain = optValRe
+      ? args.filter((w, n) => !w.startsWith("-") && !optValRe.test(args[n - 1] ?? ""))
+      : args.filter((w) => !w.startsWith("-"));
+    const flag = (letter, long) => args.some((w) => {
+      if (w === long || (long && w.startsWith(long + "="))) return true;
+      if (w[0] !== "-" || w[1] === "-") return false;
+      for (let k = 1; k < w.length; k++) {
+        if (w[k] === letter) return true;
+        if (shortValChars.includes(w[k])) return false; // rest of cluster is this flag's attached value
+      }
+      return false;
+    });
+    if (tool === "cd" || tool === "pushd") {
+      if (args[0] === "-") curCwd = "";
+      else curCwd = resolveAgainst(plain[0] ?? "~", curCwd);
+    }
+    else if (tool === "eval") { if (depth < 2 && scans(args.join(" "), depth + 1, curCwd)) return true; }
     else if (SHELLS.has(tool)) {
       const c = args.findIndex((w) => /^-[a-z]*c$/.test(w));
-      if (c >= 0 && depth < 2 && scans(args[c + 1] ?? "", depth + 1)) return true;
+      if (c >= 0 && depth < 2 && scans(args[c + 1] ?? "", depth + 1, curCwd)) return true;
     } else {
       let paths = null;
+      let readsStdinWhenPiped = false;
       if (tool === "find" || tool === "bfs") {
         let k = 0;
         while (/^-[HLPDO]/.test(args[k] ?? "")) k++;
         const end = args.findIndex((w, n) => n >= k && /^[-(!]/.test(w));
         paths = args.slice(k, end < 0 ? args.length : end);
       } else if (tool === "du" || tool === "tree") paths = plain;
-      else if (tool === "fd" || tool === "fdfind") paths = plain.slice(1);
-      else if (tool === "ls") { if (flag("R", "--recursive")) paths = plain; }
+      else if (tool === "fd" || tool === "fdfind") {
+        const extra = args.flatMap((w, n) =>
+          /^--(search-path|base-directory)$/.test(w) ? [args[n + 1] ?? ""]
+          : /^--(search-path|base-directory)=/.test(w) ? [w.slice(w.indexOf("=") + 1)] : []);
+        paths = [...plain.slice(1), ...extra];
+      } else if (tool === "ls") { if (flag("R", "--recursive")) paths = plain; }
       else if (["grep", "egrep", "fgrep"].includes(tool)) {
-        if (flag("r", "--recursive") || flag("R", "--dereference-recursive")) paths = plain.slice(flag("e", "--regexp") || flag("f", "--file") ? 0 : 1);
-      } else if (tool === "rg" || tool === "ugrep") paths = plain.slice(flag("e", "--regexp") || flag("f", "--file") || args.includes("--files") ? 0 : 1);
-      if (paths && (paths.some(isRoot) || (atRoot && (paths.length === 0 || paths.some((p) => p === "." || p === "./"))))) return true;
+        if (flag("r", "--recursive") || flag("R", "--dereference-recursive")) {
+          paths = plain.slice(flag("e", "--regexp") || flag("f", "--file") ? 0 : 1);
+        }
+      } else if (tool === "rg" || tool === "ugrep") {
+        paths = plain.slice(flag("e", "--regexp") || flag("f", "--file") || args.includes("--files") ? 0 : 1);
+        readsStdinWhenPiped = tool === "rg" && !args.includes("--files");
+      }
+      if (paths && (
+        paths.some((p) => isRoot(p, curCwd)) ||
+        (isRoot(curCwd) && paths.length === 0 && !(piped && readsStdinWhenPiped))
+      )) return true;
     }
   }
-  return depth < 2 && inner.some((c) => scans(c, depth + 1));
+  return depth < 2 && inner.some((c) => scans(c, depth + 1, curCwd));
 }
 
 /** Grep and Glob take a start folder; a Glob may also carry it at the front of its pattern. */
-function toolScans(tool, input) {
-  const pattern = tool === "Glob" ? String(input?.pattern ?? "") : "";
-  const fixed = /^[/~$]/.test(pattern) ? pattern.split(/[*?[{]/)[0] : "";
-  return isRoot(input?.path ?? "") || (fixed !== "" && isRoot(fixed));
+function patternScans(pattern) {
+  const s = String(pattern ?? "");
+  const fixed = /^[/~$]/.test(s) ? s.split(/[*?[{]/)[0] : "";
+  return fixed !== "" && isRoot(fixed);
+}
+
+function toolScans(tool, input, cwd) {
+  const target = String(input?.path ?? "").trim();
+  if (target ? isRoot(target, cwd) : Boolean(cwd && isRoot(cwd))) return true;
+  return tool === "Glob" && patternScans(input?.pattern);
+}
+
+const AGY_SEARCH_TOOLS = new Set(["find_by_name", "find", "grep_search", "grep", "glob", "search_directory"]);
+const AGY_GLOB_TOOLS = new Set(["find_by_name", "find", "glob"]);
+const AGY_PATH_KEYS = [
+  "SearchDirectory", "searchDirectory", "search_directory",
+  "SearchPath", "SearchPathUri", "searchPath", "searchPathUri", "search_path", "search_path_uri",
+  "DirectoryPath", "DirectoryPathUri", "directoryPath", "directoryPathUri", "directory_path", "directory_path_uri",
+  "Directory", "directory", "Path", "path", "Paths", "paths",
+];
+const AGY_GLOB_PATTERN_KEYS = ["Pattern", "pattern", "Patterns", "patterns"];
+const AGY_INCLUDE_KEYS = ["Includes", "includes"];
+
+function stringList(val) {
+  if (typeof val === "string") return [val];
+  if (Array.isArray(val)) return val.filter((v) => typeof v === "string");
+  return [];
+}
+
+function stripFileUri(raw) {
+  let s = raw.replace(/^file:(?:\/\/(?:localhost)?)?(?=\/)/, "");
+  if (s !== raw && s.includes("%")) {
+    try { s = decodeURIComponent(s); } catch { /* keep raw */ }
+  }
+  return s;
+}
+
+function agyToolScans(name, args, cwd) {
+  if (!AGY_SEARCH_TOOLS.has(name) || !args || typeof args !== "object") return false;
+  let sawPath = false;
+  for (const key of AGY_PATH_KEYS) {
+    for (const raw of stringList(args[key])) {
+      const p = stripFileUri(raw).trim();
+      if (p) sawPath = true;
+      if (p && isRoot(p, cwd)) return true;
+    }
+  }
+  if (!sawPath && cwd && isRoot(cwd)) return true;
+  const patKeys = AGY_GLOB_TOOLS.has(name) ? [...AGY_GLOB_PATTERN_KEYS, ...AGY_INCLUDE_KEYS] : AGY_INCLUDE_KEYS;
+  for (const key of patKeys) {
+    for (const pat of stringList(args[key])) {
+      if (patternScans(pat)) return true;
+    }
+  }
+  return false;
 }
 
 const REASON =
@@ -155,11 +342,18 @@ const REASON =
   "~/.config/set-core/projects.json, `set-kb search`). If the file is still not found, ask the owner where it is.";
 
 function refused(input) {
+  const cwd = typeof input?.cwd === "string" ? input.cwd : "";
   const agy = input?.toolCall;
-  if (agy) return agy.name === "run_command" && scans(String(agy.args?.CommandLine ?? ""));
+  if (agy) {
+    if (agy.name === "run_command") {
+      const cmdCwd = typeof agy.args?.Cwd === "string" && agy.args.Cwd.trim() ? agy.args.Cwd : cwd;
+      return scans(String(agy.args?.CommandLine ?? ""), 0, cmdCwd);
+    }
+    return agyToolScans(agy.name, agy.args, cwd);
+  }
   const tool = input?.tool_name;
-  if (tool === "Bash") return scans(String(input?.tool_input?.command ?? ""));
-  return (tool === "Grep" || tool === "Glob") && toolScans(tool, input?.tool_input);
+  if (tool === "Bash") return scans(String(input?.tool_input?.command ?? ""), 0, cwd);
+  return (tool === "Grep" || tool === "Glob") && toolScans(tool, input?.tool_input, cwd);
 }
 
 let raw = "";

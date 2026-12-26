@@ -130,10 +130,10 @@ no local heavy run overlapped. The remover is not known. A temporary user unit `
 named and stopped; remove the unit then.
 
 ### B-424 — two headless paths can still search the whole disk
-Reported 2026-12-25 (from the disk-scan guard work). `set-hook-disk-scan` covers `run_command` for `agy`, not its
-native `find_by_name`/`grep_search` tools (their argument names are not measured); the auto-answer decider fork runs
-with `disableAllHooks` and has `Grep`/`Glob`. Measured by reading `lib/set_orch/fleet/auto_answer.py` (FORK_FLAGS)
-and the hook's matcher; no walk by either has been seen. Fixed when a probe of each against `/` is refused.
+- **state:** open (partially fixed 2026-12-26; awaiting live payload capture from an `agy` surface that exposes `find_by_name`/`grep_search`).
+- **reported:** 2026-12-25 (from the disk-scan guard work). `set-hook-disk-scan` covers `run_command` for `agy`, not its native `find_by_name`/`grep_search` tools (their argument names are not measured); the auto-answer decider fork runs with `disableAllHooks` and has `Grep`/`Glob`. Measured by reading `lib/set_orch/fleet/auto_answer.py` (FORK_FLAGS) and the hook's matcher; no walk by either has been seen.
+- **progress (2026-12-26):** (1) restricted `lib/set_orch/fleet/auto_answer.py` `FORK_FLAGS` to `--tools Read` (removing `Grep`/`Glob` completely while keeping `disableAllHooks: True` and omitting `--setting-sources` so `permissions.deny` and project/user rules stay intact); (2) extended `bin/set-hook-disk-scan` and `install.sh` + `~/.gemini/config/hooks.json` to guard `find_by_name|find|grep_search|grep|glob|search_directory` (with lexical `..`/`/./`/home normalization, `file:` URI decoding, and root/relative-`cwd` checks across shell and tool protocols), using protobuf field names extracted from `~/.local/bin/agy` (`1.6.4`). Note: `agy` CLI `1.6.4` itself exposes only `run_command`/`read_file`/`write_file`/`edit_file` (not `find_by_name`/`grep_search`), so a live `agy` native-search-tool payload has not yet been captured; unit tests cover all binary-derived shapes.
+- **fixed when:** a probe of each against `/` is refused.
 
 ### B-423 — a change coded outside the apply-cycle leaves no ledger row, so its cost is invisible per change
 - **state:** open. A wish, advisory.

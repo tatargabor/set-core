@@ -1115,7 +1115,7 @@ the operator's own agents, not outward.
 
 References are checked mechanically and verbatim. An "operator" reference must quote the \
 operator's own words from this conversation exactly; a "file" reference must give the path and \
-an exact excerpt of that file (use your Read/Grep tools; never quote from memory). A \
+an exact excerpt of that file (use your Read tool; never quote from memory). A \
 "decision" reference is a file excerpt that records the operator's decision. A reference that \
 does not check out is discarded and your tier drops to "likely".
 
@@ -1296,7 +1296,7 @@ PRECEDENCE of the sources, highest first — cite the HIGHEST level that settles
 Within one level the newer statement wins over the older one. When a newer source on a LOWER level
 contradicts a higher one, abstain and name the conflict in your reason. An answer that rests only on
 level 6 is shown to the operator as a proposal and is not written automatically — so search the
-levels above it (Read/Grep the files listed below) before you settle for it.
+levels above it (Read the files listed below) before you settle for it.
 """
 
 
@@ -1358,8 +1358,11 @@ def build_prompt(kind: str, questions: Sequence[Question], kb_hits: Sequence[Dic
 # the fork, its fallback, and its end (tasks 2.5, 3.4b)
 # --------------------------------------------------------------------------- #
 
+# Keep `disableAllHooks` without `--setting-sources ""` so the fork retains the
+# session's `permissions.deny` and project/user rules, and restrict tools to
+# `Read` alone so the fork cannot invoke `Grep` or `Glob` to walk the disk (B-424).
 FORK_FLAGS = ("-p", "--fork-session", "--no-session-persistence", "--strict-mcp-config",
-              "--tools", "Read,Grep,Glob", "--output-format", "json",
+              "--tools", "Read", "--output-format", "json",
               "--settings", json.dumps({"disableAllHooks": True}))
 AGY_DECIDE_FLAGS = ("--input-format", "stream-json", "--output-format", "stream-json",
                     "--disable-slash-commands")
