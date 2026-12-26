@@ -206,6 +206,73 @@ def test_a_refused_start_leaves_no_mandate_behind(world):
     assert world.mandates.all() == {}
 
 
+def test_b358_start_failure_after_send_keeps_mandate_for_hourly_cap(world):
+    """B-358: once the start line reached the owner, the owner finishes starting even
+    if the client disconnects or cannot parse the reply, so the mandate stays recorded
+    and counts toward the hourly cap."""
+    world.start_error = StartFailed("owner-unavailable", "connection dropped after send", maybe_started=True)
+    with pytest.raises(DeskRefused) as err:
+        world.resolver().resolve("beta", requested_by="alpha#aaaaaaaa")
+    assert err.value.reason == "owner-unavailable"
+    desks = [r for r in world.mandates.all().values() if r["kind"] == "desk"]
+    assert len(desks) == 1
+    assert world.resolver()._recent_desk_starts() == 1
+
+
+def test_b358_owner_client_sent_flag_distinguishes_pre_and_post_send_failures(monkeypatch):
+    """B-358: failed connect, pre-flight health drop, and explicit refusal report sent=False;
+    post-connect disconnect and unparseable reply report sent=True."""
+    from set_orch.fleet.owner_client import OwnerClient, OwnerClientError, OwnerUnavailable
+
+    class FakeSock:
+        def __init__(self, reply=b"", send_exc=None):
+            self.reply = reply
+            self.send_exc = send_exc
+            self.closed = False
+
+        def sendall(self, data):
+            if self.send_exc:
+                raise self.send_exc
+
+        def recv(self, n):
+            out, self.reply = self.reply, b""
+            return out
+
+        def close(self):
+            self.closed = True
+
+    # 1. Failed connect -> sent=False
+    c = OwnerClient("/nonexistent/socket/b358.sock")
+    with pytest.raises(OwnerUnavailable) as err:
+        c.request("start", {"label": "x"})
+    assert err.value.sent is False
+
+    # 2. EOF after send -> sent=True
+    monkeypatch.setattr(c, "_connect", lambda: FakeSock(reply=b""))
+    with pytest.raises(OwnerUnavailable) as err:
+        c.request("start", {"label": "x"})
+    assert err.value.sent is True
+
+    # 3. Unparseable reply (invalid JSON or non-object JSON) -> kind="unparseable-response", sent=True
+    for bad in (b"not-json\n", b"[1, 2]\n"):
+        monkeypatch.setattr(c, "_connect", lambda b=bad: FakeSock(reply=b))
+        with pytest.raises(OwnerClientError) as err:
+            c.request("start", {"label": "x"})
+        assert err.value.kind == "unparseable-response" and err.value.sent is True
+
+    # 4. Explicit refusal -> sent=False
+    monkeypatch.setattr(c, "_connect", lambda: FakeSock(reply=b'{"id":"1","ok":false,"error":"held"}\n'))
+    with pytest.raises(OwnerClientError) as err:
+        c.request("start", {"label": "x"})
+    assert err.value.sent is False
+
+    # 5. Pre-flight health drop in start() -> sent=False (start itself was never sent)
+    monkeypatch.setattr(c, "_connect", lambda: FakeSock(reply=b""))
+    with pytest.raises(OwnerUnavailable) as err:
+        c.start(label="beta-desk", cwd="/tmp", provider="anthropic")
+    assert err.value.sent is False
+
+
 # -- refusals, all before any start ----------------------------------------------------
 
 

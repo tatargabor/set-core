@@ -1950,14 +1950,19 @@ def fleet_start_agent(body: StartAgentBody) -> Dict[str, Any]:
             **({"mandate_id": mandate_id, "mandate_kind": "work"} if mandate_id else {}),
         )
     except (OwnerUnavailable, OwnerClientError) as exc:
-        # The start did not happen, so neither did the mandate: a record left
-        # behind would claim an agent that never ran.
+        # Remove the mandate only when the start certainly did not reach the owner (B-358).
         if record is not None:
-            try:
-                store.remove(record["id"])
-            except Exception as gone:  # noqa: BLE001
-                logger.warning("fleet api: mandate %s of a refused start was not removed (%s)",
-                               record["id"], type(gone).__name__)
+            if not getattr(exc, "sent", False):
+                try:
+                    store.remove(record["id"])
+                except Exception as gone:  # noqa: BLE001
+                    logger.warning("fleet api: mandate %s of a refused start was not removed (%s)",
+                                   record["id"], type(gone).__name__)
+            else:
+                logger.warning(
+                    "fleet api: start failed after send; keeping mandate %s (B-358)",
+                    record["id"],
+                )
         if isinstance(exc, OwnerUnavailable):
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         # The owner refused — a label already held, a scope already running. A

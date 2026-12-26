@@ -16,12 +16,12 @@ TBD - created by archiving change fleet-ask-fact. Update Purpose after archive.
 - **WHEN** the bus send fails
 - **THEN** the command exits non-zero with the bus's reason and nothing is recorded anywhere
 
-### Requirement: A fact can close the entry it answers
-`--re <ts>` SHALL pass the timestamp to the bus as the entry's link, so a closing report reads as a reply to the request it closes. Without `--re` the fact is unlinked.
+### Requirement: A fact can reference an earlier entry without closing an engagement
+`--re <ts>` SHALL pass the timestamp to the bus as the entry's link (sent `--quiet` so it wakes nobody), so a notice or acknowledgement reads in the same thread without closing an open engagement (only a linked `ANSWER` closes an engagement). Without `--re` the fact is unlinked.
 
-#### Scenario: A linked closing report
+#### Scenario: A linked notice
 - **WHEN** the command runs with `--fact --re 2026-11-28T19:04:29.000+01:00`
-- **THEN** the bus send carries that timestamp as its link
+- **THEN** the bus send carries that timestamp as its link and sends it quietly without closing an open engagement
 
 ### Requirement: The fact route excludes the asking flags
 `--fact` SHALL be refused together with `--question` or `--subject`, with a usage error and nothing sent, because both describe a request.

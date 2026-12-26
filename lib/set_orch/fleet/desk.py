@@ -109,11 +109,18 @@ class LabelHeld(Exception):
 
 
 class StartFailed(Exception):
-    """The start did not happen. `reason` is `start-refused` or `owner-unavailable`."""
+    """The start did not succeed. `reason` is `start-refused` or `owner-unavailable`.
 
-    def __init__(self, reason: str, detail: str = "") -> None:
+    `maybe_started` is True when the start request was already sent to the owner
+    and the connection dropped or returned an unparseable response (B-358):
+    `ownerd` runs `owner.start()` to completion even after the client leaves, so
+    the mandate record must be kept rather than removed from the hourly cap.
+    """
+
+    def __init__(self, reason: str, detail: str = "", *, maybe_started: bool = False) -> None:
         super().__init__(detail or reason)
         self.reason = reason
+        self.maybe_started = maybe_started
 
 
 @dataclass
@@ -533,7 +540,13 @@ class DeskResolver:
             logger.info("fleet desk: the desk label was already held; resolving to that desk")
             return self._wait_for_seat(project, started=False)
         except StartFailed as exc:
-            self.mandates.remove(record["id"])
+            if not exc.maybe_started:
+                self.mandates.remove(record["id"])
+            else:
+                logger.warning(
+                    "fleet desk: start of %s failed after send; keeping mandate %s for the hourly cap (B-358)",
+                    label, record["id"],
+                )
             raise DeskRefused(exc.reason, str(exc)) from exc
         unit = started.get("unit") if isinstance(started, dict) else None
         if unit:

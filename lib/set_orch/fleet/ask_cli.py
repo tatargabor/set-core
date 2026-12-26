@@ -190,6 +190,35 @@ def _dm_room(seat: str, *, run: Run) -> Optional[str]:
     return room if isinstance(room, str) and room else None
 
 
+def _send_with_room_fallback(
+    send_args: List[str], target: str, *, run: Run, tail_flags: Optional[List[str]] = None
+) -> Tuple[Any, Optional[Dict[str, Any]]]:
+    """Send on the bus addressed to `target`, falling back to a DM room if needed (B-338, B-380).
+
+    When `sac send` refuses with `ROOM_REQUIRED` or `SEAT_NOT_IN_ROOM`, opens a room of two
+    via `sac dm <target>` and retries inside it. If that newly-created `dm-` room still has
+    `(nobody yet)` and refuses `--to <target>`, retries in that two-party `dm-` room without
+    `--to` (as `sac` itself instructs for an empty room of two).
+    """
+    extra = list(tail_flags or [])
+    done = run([SAC, "send", *send_args, "--to", target, *extra],
+               capture_output=True, text=True, timeout=60)
+    refused = (getattr(done, "stderr", "") or "") if getattr(done, "returncode", 1) != 0 else ""
+    if ROOM_REQUIRED in refused or SEAT_NOT_IN_ROOM in refused:
+        room = _dm_room(target, run=run)
+        if room:
+            logger.info("set-fleet-ask: the bus needed a room; sending in a room of two")
+            done = run([SAC, "send", room, *send_args, "--to", target, *extra],
+                       capture_output=True, text=True, timeout=60)
+            refused2 = (getattr(done, "stderr", "") or "") if getattr(done, "returncode", 1) != 0 else ""
+            if SEAT_NOT_IN_ROOM in refused2 and "(nobody yet)" in refused2 and room.startswith("dm-"):
+                logger.info("set-fleet-ask: room of two has no member yet; sending without --to (B-338)")
+                done = run([SAC, "send", room, *send_args, *extra],
+                           capture_output=True, text=True, timeout=60)
+    sent = json.loads(done.stdout or "{}") if getattr(done, "returncode", 1) == 0 else None
+    return done, sent
+
+
 def ask(project: str, text: str, *, seat: str, kind: str = "REQUEST", subject: Optional[str] = None,
         http: Http = _http, run: Run = subprocess.run, out=None, err=None) -> int:
     """Resolve, send as the asker, report. Returns the exit code."""
@@ -214,20 +243,7 @@ def ask(project: str, text: str, *, seat: str, kind: str = "REQUEST", subject: O
     engagement_id = payload["engagement_id"]
     desk = payload["desk"]
     try:
-        done = run([SAC, "send", kind, text, "--to", desk["seat"]],
-                   capture_output=True, text=True, timeout=60)
-        refused = (getattr(done, "stderr", "") or "") if getattr(done, "returncode", 1) != 0 else ""
-        if ROOM_REQUIRED in refused or SEAT_NOT_IN_ROOM in refused:
-            # Asking a desk of one's OWN project (measured 2026-11-24): asker and desk share
-            # every project room, so the bus cannot pick one and refuses. A room of two with
-            # the desk's seat is unambiguous, and wakes exactly that seat. The same room serves a
-            # project room that holds nobody by the desk's name (B-380).
-            room = _dm_room(desk["seat"], run=run)
-            if room:
-                logger.info("set-fleet-ask: the bus needed a room; sending in a room of two")
-                done = run([SAC, "send", room, kind, text, "--to", desk["seat"]],
-                           capture_output=True, text=True, timeout=60)
-        sent = json.loads(done.stdout or "{}") if getattr(done, "returncode", 1) == 0 else None
+        done, sent = _send_with_room_fallback([kind, text], desk["seat"], run=run)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.warning("set-fleet-ask: the bus send raised %s", type(exc).__name__)
         done, sent = None, None
@@ -274,9 +290,7 @@ def batch(project: str, text: str, *, seat: str, mode: str = "daily", kind: str 
     body_text = (f"[held {kind} for {project}'s desk — engagement {engagement_id}; the fleet hands "
                  f"it over when the desk is live. Not for any other session.]\n{text}")
     try:
-        done = run([SAC, "send", "FACT", body_text, "--to", project, "--quiet"],
-                   capture_output=True, text=True, timeout=60)
-        sent = json.loads(done.stdout or "{}") if getattr(done, "returncode", 1) == 0 else None
+        done, sent = _send_with_room_fallback(["FACT", body_text], project, run=run, tail_flags=["--quiet"])
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.warning("set-fleet-ask --batch: the bus send raised %s", type(exc).__name__)
         done, sent = None, None
@@ -327,17 +341,16 @@ def tell(project: str, text: str, *, seat: str, re_ts: Optional[str] = None,
     """
     out = sys.stdout if out is None else out
     err = sys.stderr if err is None else err
-    argv = [SAC, "send", "FACT", text, "--to", project]
+    tail_flags: List[str] = []
     if re_ts:
-        argv += ["--re", re_ts]
+        tail_flags += ["--re", re_ts]
     # A closer (`--re`) wakes nobody: the bus delivers it at the next read (`--quiet`, measured
     # 2026-11-28: a "nothing to do" answer woke a 470 k-token asker twice). A fact without
     # `--re` keeps the bus's waking rule, because a notice may need to interrupt.
     if quiet if quiet is not None else bool(re_ts):
-        argv.append("--quiet")
+        tail_flags.append("--quiet")
     try:
-        done = run(argv, capture_output=True, text=True, timeout=60)
-        sent = json.loads(done.stdout or "{}") if getattr(done, "returncode", 1) == 0 else None
+        done, sent = _send_with_room_fallback(["FACT", text], project, run=run, tail_flags=tail_flags)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.warning("set-fleet-ask --fact: the bus send raised %s", type(exc).__name__)
         done, sent = None, None
@@ -433,8 +446,9 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
     parser.add_argument("--fact", action="store_true",
                         help="a report, thanks or notice that asks for nothing: sent as a FACT, "
                              "starts no desk, records nothing")
-    parser.add_argument("--re", help="with --fact: the timestamp of the entry this one closes "
-                                      "(sent --quiet: it wakes nobody)")
+    parser.add_argument("--re", help="with --fact: the timestamp of the entry this notice refers to "
+                                      "(sent --quiet: it wakes nobody; does not close an open engagement — "
+                                      "send a linked ANSWER to close a request)")
     parser.add_argument("--quiet", action="store_true",
                         help="with --fact: wake nobody; read at the recipient's next inbox")
     parser.add_argument("--batch", nargs="?", const="daily", choices=("daily", "release"),

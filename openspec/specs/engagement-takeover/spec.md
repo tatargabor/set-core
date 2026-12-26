@@ -159,7 +159,7 @@ The takeover round SHALL open an engagement with source `room`, in state `open`,
 - **THEN** it is not adopted
 
 ### Requirement: An adopted request is answered by a linked or an unlinked answer
-An engagement with source `room` SHALL become `answered` when a seat of the addressed project posts, in the same room after the request, an entry linked to the request, or an ANSWER entry linked to nothing. An ANSWER linked to a different request, and an entry of any other type, SHALL NOT answer it. An engagement opened by `set-fleet-ask` SHALL keep being answered only by a linked reply.
+An engagement with source `room` SHALL become `answered` when a seat of the addressed project posts, in the same room after the request, an `ANSWER` entry linked to the request (directly, or transitively through earlier linked entries of the addressed project), or an `ANSWER` entry linked to nothing, or when the asker posts an `ANSWER` linked directly to the request. Non-`ANSWER` entries (`FACT`, `QUESTION`, `REQUEST`) — including an interim "started" notice — SHALL NOT close an engagement, and an asker's `ANSWER` replying to a desk's `QUESTION` SHALL NOT close it. An engagement opened by `set-fleet-ask` SHALL keep being answered only by a linked `ANSWER` (never an unlinked one).
 
 #### Scenario: Unlinked answer
 - **WHEN** after an adopted request the addressed project posts an ANSWER without a reply link in that room
@@ -168,6 +168,14 @@ An engagement with source `room` SHALL become `answered` when a seat of the addr
 #### Scenario: An answer to something else
 - **WHEN** the only later entry by the addressed project is an ANSWER linked to a different request
 - **THEN** the engagement stays `open`
+
+#### Scenario: Interim FACT or clarifying question does not close
+- **WHEN** the addressed project posts a `FACT (re: <request ts>)` or `QUESTION (re: <request ts>)` and the asker replies `ANSWER (re: <question ts>)`
+- **THEN** the engagement stays `open` until an `ANSWER` closes it
+
+#### Scenario: Handover successor seat or asker closing ANSWER
+- **WHEN** after handover a successor seat of the addressed project posts an `ANSWER` linked to the request (or to a predecessor's linked entry), or the asker posts an `ANSWER` linked directly to the request
+- **THEN** the engagement becomes `answered`
 
 ### Requirement: An unclaimed adopted request gets a desk
 An adopted engagement with no desk SHALL be assigned the addressed project's live framework desk when one exists, without counting a handover. When none exists and the request is younger than the stall bound, nothing SHALL be done. When none exists but a live session of the project has read the request (its bus read cursor in that room is at or past the request), no desk SHALL be started; an unreadable cursor store SHALL count as unread. When none exists, nobody live has read it, and the request is at least one stall bound old, a desk SHALL be started for the project with a takeover that names the request and no predecessor, and assigned to the engagement without counting a handover. That desk's context SHALL say that nobody picked the request up and that it was started to answer it.

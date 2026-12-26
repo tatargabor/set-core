@@ -15,11 +15,15 @@ text; the only free text is an optional short subject the asker supplies for the
 
 ## Closure is the bus's own link, read from headings only
 
-An engagement is answered when an entry by a seat of the addressed project, in the same room,
-links to the request's timestamp. That is the bus's own definition (its `re:`), not a second
-one invented here. It is decided by parsing entry **headings** — the same structural line
-`fleet/channels.py` holds: a heading is the only line that is matched, and nothing below it
-can reach a payload or a log.
+An engagement is answered when an `ANSWER` entry in the same room links to the request's
+timestamp: either from any seat of the addressed project (directly to `request_ts` or
+transitively through an earlier linked entry of the addressed project, covering handovers),
+or the asker's own closing `ANSWER` linked directly to `request_ts`. Non-`ANSWER` entries
+(`FACT`, `QUESTION`, `REQUEST`) — such as an interim "started / holding" notice or a
+clarifying question — never close the engagement, and an asker's `ANSWER` replying to a
+desk's `QUESTION` never closes it either. That is decided by parsing entry **headings** —
+the same structural line `fleet/channels.py` holds: a heading is the only line that is
+matched, and nothing below it can reach a payload or a log.
 
 Heading shapes, verbatim from the bus's writer (`measurements.md` M5)::
 
@@ -631,11 +635,22 @@ class EngagementStore:
 
 
 def linked_reply(room: str, request_ts: str, project: str,
-                 *, store_root: Optional[Path] = None) -> Optional[str]:
-    """The timestamp of the earliest entry by `project` in `room` that links to `request_ts`.
+                 *, store_root: Optional[Path] = None,
+                 asker: Optional[str] = None) -> Optional[str]:
+    """The timestamp of the earliest ANSWER in `room` linked to `request_ts`.
 
-    None when there is none. Raises `BusUnreadable` when the room cannot be read at all —
-    "nobody answered" and "we could not look" are different answers and only one is a state.
+    Reads headings ONLY (never body text). Matches an `ANSWER` entry:
+    - from any seat of `project` linked directly to `request_ts` or transitively
+      through earlier linked entries of `project` (B-267 handover seats), OR
+    - from any seat of `asker` linked DIRECTLY to `request_ts` (B-267 asker's
+      own closing ANSWER; replying to a desk's QUESTION/FACT never closes).
+
+    Non-ANSWER entries (`FACT`, `QUESTION`, `REQUEST`) — such as an interim
+    "started / holding" notice — never close the engagement (B-394).
+
+    None when there is none. Raises `BusUnreadable` when the room cannot be read
+    at all — "nobody answered" and "we could not look" are different answers and
+    only one is a state.
     """
     root = Path(store_root) if store_root is not None else resolve_store_root()
     room_dir = root / "channels" / room
@@ -643,24 +658,55 @@ def linked_reply(room: str, request_ts: str, project: str,
         files = sorted(p for p in room_dir.iterdir() if p.suffix == ".md")
     except OSError as exc:
         raise BusUnreadable(type(exc).__name__) from exc
-    best: Optional[str] = None
+
+    asker_proj = project_of(asker) if asker else ""
+    project_entries: List[Tuple[str, str, Optional[str]]] = []
+    asker_entries: List[Tuple[str, str, Optional[str]]] = []
+
     for path in files:
-        if project_of(path.stem) != project:
+        sender_proj = project_of(path.stem)
+        is_project = sender_proj == project
+        is_asker = bool(asker_proj) and sender_proj == asker_proj
+        if not (is_project or is_asker):
             continue
         try:
-            with open(path, encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    # Only a heading is ever matched; every other line is skipped unread.
-                    if not line.startswith("## "):
-                        continue
-                    match = _HEADING.match(line.rstrip("\n"))
-                    if match and match.group("re") == request_ts:
-                        ts = match.group("ts")
-                        if best is None or ts < best:
-                            best = ts
+            for match in _headings(path):
+                row = (match.group("ts"), match.group("type"), match.group("re"))
+                if is_project:
+                    project_entries.append(row)
+                elif is_asker:
+                    asker_entries.append(row)
         except OSError as exc:
             raise BusUnreadable(type(exc).__name__) from exc
-    return best
+
+    # Transitive re: chain is followed ONLY through the addressed project's own
+    # entries (e.g. seat 1 posts a linked FACT, handover seat 2 posts ANSWER re:
+    # that FACT). An asker replying ANSWER to a desk's QUESTION must NEVER close.
+    project_thread = {request_ts}
+    changed = True
+    while changed:
+        changed = False
+        for ts, _kind, re_ts in project_entries:
+            if re_ts in project_thread and ts not in project_thread:
+                project_thread.add(ts)
+                changed = True
+
+    best: Optional[Tuple[float, str]] = None
+    for ts, kind, re_ts in project_entries:
+        if kind != "ANSWER" or re_ts not in project_thread:
+            continue
+        when = _epoch(ts)
+        key = (when if when is not None else float("inf"), ts)
+        if best is None or key < best:
+            best = key
+    for ts, kind, re_ts in asker_entries:
+        if kind != "ANSWER" or re_ts != request_ts:
+            continue
+        when = _epoch(ts)
+        key = (when if when is not None else float("inf"), ts)
+        if best is None or key < best:
+            best = key
+    return best[1] if best else None
 
 
 def _epoch(ts: Any) -> Optional[float]:
@@ -900,7 +946,10 @@ def refresh(store: EngagementStore, *, store_root: Optional[Path] = None) -> Dic
         if not record["room"] or not record["ts"]:
             continue
         try:
-            reply = linked_reply(record["room"], record["ts"], record["project"], store_root=store_root)
+            reply = linked_reply(
+                record["room"], record["ts"], record["project"],
+                store_root=store_root, asker=record.get("asker"),
+            )
             if not reply and record.get("source") == "room":
                 reply = unlinked_answer(record["room"], record["ts"], record["project"],
                                         store_root=store_root)

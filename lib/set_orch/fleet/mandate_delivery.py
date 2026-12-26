@@ -56,8 +56,8 @@ DONE_COMMAND = "set-fleet-mandate done"
 #: bus hooks only run inside a turn.
 OPENING_DESK = (
     "You were started as this project's desk. Your mandate is in the session-start context. "
-    "Read your bus inbox now, do what the request addressed to you asks, and answer it with a "
-    "reply linked to that request."
+    "Read your bus inbox now, do what the request addressed to you asks, and answer it with an "
+    "ANSWER linked to that request (`--re <ts>`)."
 )
 OPENING_WORK = (
     "You were started by another agent with a mandate. It is in the session-start context. "
@@ -154,8 +154,9 @@ def render_context(record: Mapping[str, Any]) -> str:
             "address to this project.",
             "- The request that started you is in your bus inbox. Read it there.",
             "- Do what it asks, inside this project.",
-            "- Answer on the bus with a reply LINKED to the request (its timestamp in `re:`). "
-            "An unlinked reply does not close the request.",
+            "- Answer on the bus with an `ANSWER` LINKED to the request (its timestamp in `re:`). "
+            "An unlinked reply does not close the request. For an interim 'started / working on it' "
+            "notice, send a `FACT` (never an `ANSWER`) so the engagement stays open until the work is done.",
             "- A request that only reports or thanks and asks for nothing gets a one-line linked "
             "answer sent with `--quiet` (`sac send ANSWER \"…\" --re <ts> --quiet`), and no "
             "further message: a plain reply wakes the sender again for nothing.",
@@ -196,8 +197,10 @@ def render_context(record: Mapping[str, Any]) -> str:
         f"To reach another project yourself: `{ASK_COMMAND} <project> \"<request>\"` when it has to "
         "do or answer something. It finds or starts that project's desk and records the request.",
         f"A report, a thank-you or a notice that asks for nothing goes as `{ASK_COMMAND} <project> "
-        "\"<text>\" --fact` (add `--re <ts>` to close a request): it starts nothing and records "
-        "nothing. A plain request starts a whole agent just to answer \"nothing to do\".",
+        "\"<text>\" --fact` (add `--re <ts>` to reference a thread quietly — `--fact` never closes "
+        "an open engagement; use `sac send <room> ANSWER \"<text>\" --re <ts>` to close a request): "
+        "it starts nothing and records nothing. A plain request starts a whole agent just to answer "
+        "\"nothing to do\".",
         "A request that can wait (an update of another project's page, registry or docs after "
         f"your change) goes as `{ASK_COMMAND} <project> \"<request>\" --batch`: it is handed to "
         "that project's desk together with the others, once a day or when its desk is live. Use "
@@ -243,9 +246,9 @@ def _takeover_lines(takeover: Mapping[str, Any]) -> List[str]:
         + "Unlinked, so it does not close the request. (In a "
         "project room an unaddressed entry wakes nobody; in a room of two every entry wakes the "
         "other seat.)",
-        f"- When done, answer IN `{room}` with a reply linked to the ORIGINAL request "
+        f"- When done, answer IN `{room}` with an `ANSWER` linked to the ORIGINAL request "
         f"(`--re {ts}`) — sending there works even where reading does not, and only a linked "
-        "reply in that room closes the request.",
+        "`ANSWER` in that room closes the request.",
     ]
     return lines
 

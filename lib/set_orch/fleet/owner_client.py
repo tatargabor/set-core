@@ -66,10 +66,15 @@ class OwnerClientError(RuntimeError):
     #: unclassified — from an older owner, or a refusal with no kind — and a
     #: caller must not read that as a kind of its own.
     kind: Optional[str] = None
+    #: Whether the request may already have reached the owner before the error
+    #: occurred (B-358). False on failed connect or explicit refusal; True when
+    #: the connection dropped or returned an unparseable answer after sending.
+    sent: bool = False
 
-    def __init__(self, message: str, kind: Optional[str] = None) -> None:
+    def __init__(self, message: str, kind: Optional[str] = None, *, sent: bool = False) -> None:
         super().__init__(message)
         self.kind = kind
+        self.sent = sent
 
 
 
@@ -105,19 +110,26 @@ class OwnerClient:
         try:
             sock.sendall((req.to_json() + "\n").encode("utf-8"))
             line = self._read_line(sock)
+        except OwnerUnavailable as exc:
+            raise OwnerUnavailable(str(exc), sent=True) from exc
         except OSError as exc:
-            raise OwnerUnavailable(f"the agent owner stopped answering: {exc}") from exc
+            raise OwnerUnavailable(f"the agent owner stopped answering: {exc}", sent=True) from exc
         finally:
             sock.close()
 
         try:
             resp = Response.from_json(line)
         except (ValueError, json.JSONDecodeError) as exc:
-            raise OwnerClientError(f"unparseable answer from the agent owner: {exc}") from exc
+            raise OwnerClientError(
+                f"unparseable answer from the agent owner: {exc}",
+                "unparseable-response",
+                sent=True,
+            ) from exc
         if not resp.ok:
             raise OwnerClientError(
                 resp.error or "the agent owner refused without saying why",
                 resp.error_kind,
+                sent=False,
             )
         return resp.result
 
@@ -207,44 +219,49 @@ class OwnerClient:
             params["argv"] = list(argv)
         if env:
             params["env"] = dict(env)
-        if provider or model:
-            # ⚠ ASK FIRST. An owner that does not know these parameters does not
-            # fail — it drops them and starts the agent on whatever the ambient
-            # environment supplies, which is a 200, a running agent, and an
-            # ordinary-looking tile. Measured as B-110 against a daemon nineteen
-            # hours older than its caller: the user chose a provider and got the
-            # machine default, billed to a different account.
-            #
-            # Fail closed, and name the remedy: an operator restarts a service,
-            # which is a different act from choosing another provider.
-            self.require_feature("provider-selection",
-                                 because="the provider and model")
-        if provider:
-            params["provider"] = provider
-        if model:
-            params["model"] = model
-        if project:
-            params["project"] = project
-        if kind:
-            # In the environment too: every owner passes that on, and the session-start hook reads it there.
-            params["env"] = {**params.get("env", {}), ENV_KIND: kind}
-        if effort or kind:
-            # Not a refusal, unlike the provider: an older owner starts the RIGHT model, at the CLI's own effort, and
-            # restarting it would interrupt every agent it holds. Not sent and not recorded, so no tile claims it.
-            if self.has_feature("work-routing"):
-                params.update({k: v for k, v in (("effort", effort), ("kind", kind)) if v})
-            else:
-                logger.warning("fleet owner is older than work routing: %s starts without effort %s, and its kind "
-                               "%s is not recorded; restart it with set-fleet-owner-restart when the agents are idle",
-                               label, effort, kind)
-        if mandate_id:
-            # ASK FIRST, for the reason above: an owner that does not know the
-            # parameter drops it, and the agent starts without the carrier and
-            # without the id — a mandate on the tile that the agent was never told.
-            self.require_feature("mandate", because="the mandate")
-            params["mandate_id"] = mandate_id
-            if mandate_kind:
-                params["mandate_kind"] = mandate_kind
+        try:
+            if provider or model:
+                # ⚠ ASK FIRST. An owner that does not know these parameters does not
+                # fail — it drops them and starts the agent on whatever the ambient
+                # environment supplies, which is a 200, a running agent, and an
+                # ordinary-looking tile. Measured as B-110 against a daemon nineteen
+                # hours older than its caller: the user chose a provider and got the
+                # machine default, billed to a different account.
+                #
+                # Fail closed, and name the remedy: an operator restarts a service,
+                # which is a different act from choosing another provider.
+                self.require_feature("provider-selection",
+                                     because="the provider and model")
+            if provider:
+                params["provider"] = provider
+            if model:
+                params["model"] = model
+            if project:
+                params["project"] = project
+            if kind:
+                # In the environment too: every owner passes that on, and the session-start hook reads it there.
+                params["env"] = {**params.get("env", {}), ENV_KIND: kind}
+            if effort or kind:
+                # Not a refusal, unlike the provider: an older owner starts the RIGHT model, at the CLI's own effort, and
+                # restarting it would interrupt every agent it holds. Not sent and not recorded, so no tile claims it.
+                if self.has_feature("work-routing"):
+                    params.update({k: v for k, v in (("effort", effort), ("kind", kind)) if v})
+                else:
+                    logger.warning("fleet owner is older than work routing: %s starts without effort %s, and its kind "
+                                   "%s is not recorded; restart it with set-fleet-owner-restart when the agents are idle",
+                                   label, effort, kind)
+            if mandate_id:
+                # ASK FIRST, for the reason above: an owner that does not know the
+                # parameter drops it, and the agent starts without the carrier and
+                # without the id — a mandate on the tile that the agent was never told.
+                self.require_feature("mandate", because="the mandate")
+                params["mandate_id"] = mandate_id
+                if mandate_kind:
+                    params["mandate_kind"] = mandate_kind
+        except OwnerClientError as exc:
+            # A pre-flight `health` probe failed before `start` was ever sent (B-358).
+            exc.sent = False
+            raise
         return self.request("start", params)
 
     def stop(self, label: str) -> Dict[str, Any]:

@@ -287,7 +287,7 @@ def interrupt_line(engagement: Dict[str, Any], why: str, *, now: float) -> str:
         head = (f"[fleet] The request in bus room {room} at {ts} from {asker} is still open and "
                 "your session showed no progress, so the fleet interrupted your turn.")
     return (f"{head} Continue it now: re-run only what you still need, with a short bound, then "
-            f"answer with a reply linked to it (--re {ts}). If you cannot finish, answer with what "
+            f"send an ANSWER linked to it (--re {ts}). If you cannot finish, send an ANSWER with what "
             "you have and what is left.")
 
 

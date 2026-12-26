@@ -208,11 +208,19 @@ def test_the_desk_start_maps_the_owner_s_answers(monkeypatch):
     monkeypatch.setattr(fm, "OwnerClient", lambda *a, **k: _C(OwnerUnavailable("down")))
     with pytest.raises(desk_mod.StartFailed) as err:
         fm._start_desk(**args)
-    assert err.value.reason == "owner-unavailable"
+    assert err.value.reason == "owner-unavailable" and err.value.maybe_started is False
+    monkeypatch.setattr(fm, "OwnerClient", lambda *a, **k: _C(OwnerUnavailable("dropped", sent=True)))
+    with pytest.raises(desk_mod.StartFailed) as err:
+        fm._start_desk(**args)
+    assert err.value.reason == "owner-unavailable" and err.value.maybe_started is True
+    monkeypatch.setattr(fm, "OwnerClient", lambda *a, **k: _C(OwnerClientError("bad json", "unparseable-response", sent=True)))
+    with pytest.raises(desk_mod.StartFailed) as err:
+        fm._start_desk(**args)
+    assert err.value.reason == "owner-unavailable" and err.value.maybe_started is True
     monkeypatch.setattr(fm, "OwnerClient", lambda *a, **k: _C(OwnerClientError("old", "owner-too-old")))
     with pytest.raises(desk_mod.StartFailed) as err:
         fm._start_desk(**args)
-    assert err.value.reason == "start-refused"
+    assert err.value.reason == "start-refused" and err.value.maybe_started is False
     monkeypatch.setattr(fm, "OwnerClient", lambda *a, **k: _C(OwnerClientError("beta-desk is already owned here")))
     with pytest.raises(desk_mod.LabelHeld):
         fm._start_desk(**args)

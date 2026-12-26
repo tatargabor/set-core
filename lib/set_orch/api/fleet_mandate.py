@@ -198,12 +198,20 @@ def _start_desk(*, label: str, cwd: str, project: str, mandate_id: str,
             mandate_id=mandate_id, mandate_kind=mandate_kind,
         )
     except OwnerUnavailable as exc:
-        raise fleet_desk.StartFailed("owner-unavailable", str(exc)) from exc
+        raise fleet_desk.StartFailed(
+            "owner-unavailable", str(exc), maybe_started=bool(getattr(exc, "sent", False))
+        ) from exc
     except OwnerClientError as exc:
         if getattr(exc, "kind", None) == "owner-too-old":
             # Not "unavailable": the owner answers, it just predates the parameter. The
             # message names the restart that fixes it.
             raise fleet_desk.StartFailed("start-refused", str(exc)) from exc
+        if getattr(exc, "kind", None) == "unparseable-response":
+            # B-358: the start was sent; the owner may have started the desk even though
+            # its reply could not be parsed. Keep the mandate rather than probing LabelHeld.
+            raise fleet_desk.StartFailed(
+                "owner-unavailable", str(exc), maybe_started=bool(getattr(exc, "sent", False))
+            ) from exc
         # The owner refuses a held label and a scope that is still running. Which of the
         # two it was is not read from its sentence: the resolver looks again, and a desk
         # that is there settles it.

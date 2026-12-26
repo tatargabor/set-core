@@ -110,6 +110,8 @@ class Response:
     @classmethod
     def from_json(cls, line: str) -> "Response":
         data = json.loads(line)
+        if not isinstance(data, dict):
+            raise ValueError("a response must be a JSON object")
         return cls(
             id=str(data.get("id", "")),
             result=data.get("result"),

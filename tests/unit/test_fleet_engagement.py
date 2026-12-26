@@ -320,3 +320,61 @@ def test_b387_engagement_store_caches_load_until_file_changes(store, monkeypatch
     raw["engagements"][a["id"]]["subject"] = "changed outside store"
     Path(store.path).write_text(json.dumps(raw))
     assert store.get(a["id"])["subject"] == "changed outside store"
+
+
+def test_b394_linked_fact_or_question_does_not_close_engagement(tmp_path, store):
+    """B-394 & B-267: an interim FACT ('started / holding') or clarifying QUESTION
+    carrying (re: request_ts) — AND the asker's ANSWER replying to that desk QUESTION —
+    must keep the engagement open until an ANSWER closes the request itself."""
+    fact_ts = "2026-11-23T19:02:00.000+01:00"
+    q_ts = "2026-11-23T19:04:00.000+01:00"
+    asker_reply_to_q = "2026-11-23T19:05:00.000+01:00"
+    root = _bus(tmp_path, {"dm-alpha--beta": {
+        "alpha#aaaaaaaa": [
+            (f"## {REQ_TS} — REQUEST → beta", "please build"),
+            (f"## {asker_reply_to_q} — ANSWER (re: {q_ts})", "main"),
+        ],
+        "beta#bbbbbbbb": [
+            (f"## {fact_ts} — FACT (re: {REQ_TS})", "started working on it"),
+            (f"## {q_ts} — QUESTION (re: {REQ_TS})", "which branch?"),
+        ],
+    }})
+    rec = _sent(store)
+    out = engagement.refresh(store, store_root=root)
+    assert out["answered"] == []
+    assert store.get(rec["id"])["state"] == "open"
+
+
+def test_b267_handover_successor_and_asker_closing_answer_close_engagement(tmp_path, store):
+    """B-267: after a handover, an ANSWER from a successor seat linking to the request
+    (or transitively to a predecessor FACT in the thread), or the asker's own closing
+    linked ANSWER, moves the engagement to answered."""
+    fact_ts = "2026-11-23T19:03:00.000+01:00"
+    seat2_ans = "2026-11-23T19:15:00.000+01:00"
+    root1 = _bus(tmp_path / "case1", {"dm-alpha--beta": {
+        "alpha#aaaaaaaa": [(f"## {REQ_TS} — REQUEST → beta", "please")],
+        "beta#seat1111": [(f"## {fact_ts} — FACT (re: {REQ_TS})", "started")],
+        "beta#seat2222": [(f"## {seat2_ans} — ANSWER (re: {fact_ts})", "done after handover")],
+    }})
+    rec1 = _sent(store)
+    store.mark_handover(rec1["id"], label="beta-desk", seat="beta#seat2222", mandate_id="m-2")
+    out1 = engagement.refresh(store, store_root=root1)
+    assert out1["answered"] == [rec1["id"]]
+    assert store.get(rec1["id"])["state"] == "answered"
+    assert store.get(rec1["id"])["answer_ts"] == seat2_ans
+
+    # Asker's own closing linked ANSWER (e.g. "this side is done") also closes it.
+    asker_close = "2026-11-23T19:20:00.000+01:00"
+    req2_ts = "2026-11-23T19:10:00.000+01:00"
+    root2 = _bus(tmp_path / "case2", {"dm-alpha--beta": {
+        "alpha#aaaaaaaa": [
+            (f"## {req2_ts} — REQUEST → beta", "please"),
+            (f"## {asker_close} — ANSWER (re: {req2_ts})", "confirmed and closed on asker side"),
+        ],
+    }})
+    rec2 = store.open(asker="alpha#aaaaaaaa", project="beta")
+    store.mark_sent(rec2["id"], room="dm-alpha--beta", ts=req2_ts)
+    out2 = engagement.refresh(store, store_root=root2)
+    assert out2["answered"] == [rec2["id"]]
+    assert store.get(rec2["id"])["state"] == "answered"
+    assert store.get(rec2["id"])["answer_ts"] == asker_close

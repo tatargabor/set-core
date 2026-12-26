@@ -497,3 +497,82 @@ def test_a_project_room_without_the_desk_s_seat_falls_back_to_a_room_of_two():
     code, out, err = _ask(api, bus)
     assert code == 0, err
     assert bus.calls[1][1] == "dm" and bus.calls[2][-2:] == ["--to", DESK["seat"]]
+
+
+def test_b338_batch_and_direct_ask_succeed_when_dm_room_has_nobody_yet():
+    """B-338: safeguard for older `sac` versions where a newly opened pair room
+    reports `(nobody yet)` — both `--batch` and a direct request fall back through
+    `sac dm` and drop `--to` inside the empty two-party `dm-` room instead of refusing."""
+    import io
+    import types
+
+    class BrandNewPairBus:
+        def __init__(self, room_name):
+            self.room_name = room_name
+            self.calls = []
+
+        def __call__(self, cmd, **kw):
+            self.calls.append(cmd)
+            if cmd[1] == "dm":
+                return types.SimpleNamespace(returncode=0, stdout=json.dumps({"room": self.room_name}), stderr="")
+            if cmd[1] == "send" and "--to" in cmd:
+                target = cmd[cmd.index("--to") + 1]
+                return types.SimpleNamespace(
+                    returncode=1, stdout="",
+                    stderr=f'sac: send: nobody in "{self.room_name}" is called \'{target}\' — the room has: (nobody yet).',
+                )
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"room": cmd[2], "ts": "2026-12-26T18:00:00.000+01:00"}),
+                stderr="",
+            )
+
+    class BatchApi:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, method, path, body, timeout):
+            self.calls.append((method, path, body))
+            if path == "/api/fleet/engagements/hold":
+                return 200, {"engagement_id": "e-newproj0001", "engagement": {"hold_until": 1800000000.0}}
+            return 200, {"ok": True}
+
+    batch_api, batch_bus = BatchApi(), BrandNewPairBus("dm-alpha--gamma")
+    out, err = io.StringIO(), io.StringIO()
+    code = ask_cli.batch("gamma", "please update", seat="alpha#aaaaaaaa", http=batch_api, run=batch_bus, out=out, err=err)
+    assert code == 0, err.getvalue()
+    assert "e-newproj0001" in out.getvalue()
+    assert batch_bus.calls[1][:3] == ["sac", "dm", "gamma"]
+    assert batch_bus.calls[-1][:4] == ["sac", "send", "dm-alpha--gamma", "FACT"]
+    assert "--to" not in batch_bus.calls[-1] and "--quiet" in batch_bus.calls[-1]
+
+    direct_api, direct_bus = Api(), BrandNewPairBus("dm-alpha-aaaaaaaa--beta-0000dddd")
+    code2, out2, err2 = _ask(direct_api, direct_bus)
+    assert code2 == 0, err2
+    assert direct_bus.calls[1][:3] == ["sac", "dm", DESK["seat"]]
+    assert direct_bus.calls[-1][:4] == ["sac", "send", "dm-alpha-aaaaaaaa--beta-0000dddd", "REQUEST"]
+    assert "--to" not in direct_bus.calls[-1]
+
+
+def test_b338_populated_dm_room_missing_target_does_not_drop_to():
+    """Only an empty `(nobody yet)` room of two drops `--to`; if the room already has
+    other members and refuses the target seat, the send must stay refused loudly."""
+    import types
+
+    class PopulatedRoomBus:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, cmd, **kw):
+            self.calls.append(cmd)
+            if cmd[1] == "dm":
+                return types.SimpleNamespace(returncode=0, stdout=json.dumps({"room": "dm-alpha--beta"}), stderr="")
+            return types.SimpleNamespace(
+                returncode=1, stdout="",
+                stderr=f'sac: send: nobody in "dm-alpha--beta" is called \'{DESK["seat"]}\' — the room has: beta#11111111.',
+            )
+
+    api, bus = Api(), PopulatedRoomBus()
+    code, _out, err = _ask(api, bus)
+    assert code == 1 and "refused the send" in err
+    assert all("--to" in c for c in bus.calls if c[1] == "send")
