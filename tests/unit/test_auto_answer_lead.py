@@ -88,6 +88,7 @@ def sources_only():
 @pytest.mark.parametrize("second,lead", [
     (nothing, "repo"), (lambda: 1 / 0, "repo"), (answered, None),
     (from_file, "repo"),      # what the lead's files say is not what the person said to it
+    (lambda: answered("likely"), "repo"),   # it quotes the person, and calls it a guess itself
     (sources_only, "repo"),   # its conversation was not read at all
 ])
 def test_without_an_answer_there_the_question_goes_on_to_the_person(work, second, lead):
@@ -103,6 +104,20 @@ def test_a_lead_in_another_project_or_switched_off_is_not_read(work, lead, off, 
 def test_the_lead_is_not_read_when_the_person_answered_meanwhile(work, tmp_path):
     outcome, asked, _ = work(nothing(), answered(), during=lambda: qr.waiting_path(WORKER, tmp_path).unlink())
     assert len(asked) == 1
+
+
+def test_a_guess_below_the_bar_does_not_keep_the_lead_from_being_read(work):
+    weak = answered("likely")
+    weak.answers["Q1"].confidence, weak.answers["Q1"].references = 0.3, []
+    outcome, asked, _ = work(weak, answered())
+    assert len(asked) == 2 and outcome == aw.OUT_WRITTEN
+
+
+def test_a_worktree_is_the_same_project(work, tmp_path):
+    git = ["git", "-C", str(tmp_path / "repo"), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", str(tmp_path / "wt")], check=True, capture_output=True)
+    assert len(work(nothing(), answered(), "wt")[1]) == 2
 
 
 def test_an_outward_step_stays_with_the_person_whoever_answers_it(work):
@@ -127,6 +142,7 @@ def agent(pid, session, starter=None, **over):
     (view(agent(1, LEAD), agent(2, WORKER, 1)), {"session_id": LEAD, "label": "l1", "cwd": "/1"}),
     (view(agent(1, LEAD), agent(2, WORKER)), None),
     (view(agent(1, LEAD), agent(2, WORKER, 1, desk=True)), None),
+    (view(agent(1, LEAD, desk=True), agent(2, WORKER, 1)), None),
     (view(agent(2, WORKER, 1)), None),
     (view(agent(1, LEAD)), None),
     ((0, {"detail": "down"}), None),

@@ -455,3 +455,12 @@ def test_a_one_shot_agy_run_is_left_alone(agy, tmp_path, monkeypatch):
     assert agy.handle(agy_stop(tmp_path), proc_root="/nonexistent") == {}
     assert agy.handle(agy_question(), proc_root="/nonexistent") == {"decision": "allow"}
     assert calls == []
+
+
+def test_a_turn_the_bus_continues_is_not_judged_by_the_detector(agy, monkeypatch):
+    monkeypatch.setattr("set_orch.fleet.agy_ecosystem.run_sac_stop", lambda **k: {"decision": "continue", "reason": "mail"})
+    asked = []
+    monkeypatch.setattr(agy, "_detect_wait", lambda *a, **k: asked.append(1))
+    out = agy.handle({"hookEventName": "Stop", "conversationId": "conv-1", "cwd": "/x", "terminationReason": "NO_TOOL_CALL",
+                      "fullyIdle": True}, proc_root="/nonexistent")
+    assert out == {"decision": "continue", "reason": "mail"} and asked == []

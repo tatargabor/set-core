@@ -43,7 +43,7 @@ A question that was handed over in relay mode SHALL be released when the relay i
 
 #### Scenario: The relay is switched on while a local question waits
 - **WHEN** a question is being decided in local mode and the relay is switched on
-- **THEN** the hook lets it go and the pull-in hands it to the relay
+- **THEN** the hook lets it go and the pull-in hands it to the relay; a question of an `agy` session goes to its own picker
 - **AND** the local decision posts nothing
 
 #### Scenario: Auto Mode is switched off during a decision

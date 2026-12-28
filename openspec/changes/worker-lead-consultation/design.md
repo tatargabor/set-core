@@ -12,5 +12,6 @@
 - **Same repository only.** A lead in another project would bring that project's rules and words into
   this one, possibly a public one.
 - **One step up.** Not the lead's own starter: each step costs another call and is further from the work.
-- **No desk on either side of "starter".** A desk's recorded starter is who woke it last.
+- **No desk on either side of "starter".** A desk's recorded starter is who woke it last, and the person
+  does not steer a project through its desk.
 - **Urgent and batch lanes** are left out. `auto_answer.away_until` already defers what can wait.

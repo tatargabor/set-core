@@ -8,8 +8,8 @@
 ### Requirement: The detector acts only while the relay or Auto Mode is on
 
 The hook SHALL exit 0 with no output, without starting any process, when the mode of
-`local-auto-mode` is `off`, when the turn continues the detector's own re-ask, when the final message
-is empty, or when it runs inside the classifier's own session. In local mode it SHALL also leave an
+`local-auto-mode` is `off`, when the final message is empty, or when it runs inside the classifier's own session. A turn that continues the detector's own re-ask SHALL be classified and
+SHALL NOT be blocked again. In local mode it SHALL also leave an
 agent alone that is on the automatic-answer off list, and its instruction SHALL NOT say that the
 owner is away.
 

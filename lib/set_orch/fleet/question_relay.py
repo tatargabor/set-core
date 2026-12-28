@@ -1771,8 +1771,8 @@ def notify(hook_input: Dict[str, Any], *,
     line carries the reason and the session label, never the message text.
     """
     state = readiness(get)
-    if not state["enabled"]:
-        return None
+    if not state["enabled"] or mode(get) == MODE_LOCAL:
+        return None  # local mode sends nothing off this machine (local-auto-mode)
     message = enrich_message(hook_input)
     session_id = str(hook_input.get("session_id") or "")
     sid = _safe_id(session_id)[:8] or "unknown"

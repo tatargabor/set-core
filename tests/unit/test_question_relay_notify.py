@@ -68,6 +68,15 @@ def test_switch_off_touches_nothing():
     assert calls == []
 
 
+def test_local_mode_sends_nothing_off_the_machine():
+    from set_orch.fleet import auto_answer as aa
+    get = config(**{qr.KEY_AUDIENCE: None, aa.KEY_ENABLED: "true"})   # the relay is on but not ready
+    assert qr.mode(get) == qr.MODE_LOCAL
+    calls = []
+    assert qr.notify(event(), get=get, run=lambda c, p: calls.append(c) or 0) is None
+    assert calls == []
+
+
 def test_no_message_is_dropped_and_named():
     calls = []
     reason = qr.notify(event(message=""), get=config(),

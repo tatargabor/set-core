@@ -552,7 +552,7 @@ def lead_of(session_id: str) -> Optional[Dict[str, str]]:
     if own is None or own.get("desk"):
         return None
     lead = agents.get((own.get("started_by") or {}).get("pid"))
-    if lead is None or not lead.get("session_id") or lead is own:
+    if lead is None or not lead.get("session_id") or lead is own or lead.get("desk"):
         return None
     return {"session_id": str(lead["session_id"]), "label": str(lead.get("label") or lead.get("name") or ""),
             "cwd": str(lead.get("cwd") or "")}
@@ -586,7 +586,8 @@ def _ask_the_lead(w: "World", decision: aa.Decision, envelope: Dict[str, Any], s
     answers = {}
     for key, answer in second.answers.items():
         said = [r for r in answer.references if r.kind == "operator" and r.checked]
-        if said:
+        # The model must itself call it decided: a line that only stands near its guess decides nothing.
+        if said and answer.claimed_tier == aa.TIER_DECIDED:
             answer.references = said
             answer.note = f"from the conversation of its lead, {lead['label']}. {answer.note or ''}".strip()
             answers[key] = answer
@@ -639,7 +640,8 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
     else:
         decision = w.decide(envelope, kind=kind, session_id=session_id, cwd=cwd, asked_at=asked_at, get=w.get)
         # Not when the person answered during the first reading: the hook's record is gone then.
-        if (kind == aa.KIND_ASK and not decision.answers
+        if (kind == aa.KIND_ASK and all(a.tier == aa.TIER_LIKELY and a.confidence < aa.likely_min(w.get)
+                                        for a in decision.answers.values())
                 and (relay_vars.get(ENV_NO_FORWARD) == "1" or _record_live(base, session_id, cid))):
             decision = _ask_the_lead(w, decision, envelope, session_id, cwd, asked_at, label)
     latency = round(time.monotonic() - t0, 1)

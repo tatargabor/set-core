@@ -109,6 +109,11 @@ def test_a_declared_work_does_not_take_an_agent_out_of_its_project():
     assert [(p["name"], [a["pid"] for a in p["agents"]]) for p in answer["projects"]] == [("p", [1, 2])]
 
 
+def test_a_node_carries_its_directory():
+    """The automatic answers fork a lead's session from there (`worker-lead-consultation`)."""
+    assert arrange(row(1, "a", cwd="/w/a"))["groups"][0]["agents"][0]["cwd"] == "/w/a"
+
+
 def test_every_agent_is_in_exactly_one_project_even_when_two_name_each_other():
     assert projects(row(1, "a", started_by=by(2)), row(2, "b", started_by=by(1))) == [("p", 1, [(1, 0), (2, 1)])]
 

@@ -366,12 +366,10 @@ function ProjectCard({ entry, force, row }: { entry: ProjectEntry; force: boolea
 /** What in a fold wants a look, on the fold's own line. */
 function FoldFlags({ agents }: { agents: WorkAgent[] }) {
   const fresh = agents.filter(hasNewText).length
-  const killed = agents.filter(a => a.memory_kill_at != null).length
   const switched = agents.filter(a => a.runs?.differs).length
   return <>
     {switched > 0 && <span className="text-amber-400">{switched} on another model</span>}
     {fresh > 0 && <span className="text-sky-300">{fresh} with new text</span>}
-    {killed > 0 && <span className="text-red-400">{killed} with a process killed</span>}
   </>
 }
 
@@ -386,6 +384,7 @@ export function WorkColumn({ query, focusedPid = null, onOpen }: {
   useEffect(() => { setClicked(null) }, [focusedPid])
   const [over, setOver] = useState(false)
   const jumped = useRef<number | null>(null)
+  const held = useRef<{ query: string; pids: Set<number> }>({ query: '', pids: new Set() })
   // The agent just opened is brought into view, once: a poll must not pull the list back from where
   // the reader has scrolled it. One that is not listed yet is waited for.
   const list = useRef<HTMLDivElement | null>(null)
@@ -400,7 +399,9 @@ export function WorkColumn({ query, focusedPid = null, onOpen }: {
   })
   if (!data) return <div data-fleet-work="reading">{error ? <WorkNotices data={null} error={error} />
     : <div className="px-2 py-1.5 text-xs text-fg-muted">reading what runs…</div>}</div>
-  const entries = projectEntries(data, query)
+  // Under the pointer a search keeps what it showed: an answered question must not pull its row away.
+  const entries = projectEntries(data, query, over && held.current.query === query ? held.current.pids : undefined)
+  held.current = { query, pids: new Set(entries.flatMap(e => [e.lead, ...e.others].flatMap(a => a?.pid ?? []))) }
   const need = agentsIn(data.groups, 'need')
   /** To the next agent that needs the person, in the order of the list; round again at the end. */
   const jump = () => {

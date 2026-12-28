@@ -286,6 +286,8 @@ describe('what the screen decides', () => {
     expect(pids('L3')).toEqual([3, 4])
     expect(pids('release')).toEqual([1, 2, 3, 4])
     expect(pids('nothing')).toEqual([4])
+    // What is under the pointer stays while the same search stands.
+    expect(projectEntries({ groups: [GROUP] }, 'backup', new Set([3]))[0].others.map(a => a.pid)).toEqual([2, 3, 4])
   })
 
   it('takes the projects, their order and their lead from the server, and puts a closed agent in its project', () => {
@@ -375,7 +377,7 @@ describe('what each runs as', () => {
     expect(text('[data-fleet-work-node="3"]')).toBe('opus')
     const marked = $('[data-fleet-work-node="2"] [data-fleet-work-runs]')!
     expect(marked.className).toContain('text-amber-400')
-    expect(marked.title).toBe('Started on anthropic/sonnet, runs on claude-opus-5-6')
+    expect(marked.title).toBe('hard · Started on anthropic/sonnet, runs on claude-opus-5-6 · high')
     expect($('[data-fleet-work-node="1"] [data-fleet-work-runs]')!.className).not.toContain('amber')
   })
 

@@ -152,9 +152,9 @@ export default function FleetRelay({ roots = [], onOpenFile }: {
                 className={`inline-flex items-center gap-0.5 text-xs tabular-nums ${
                   waiting.length > 0 ? 'text-amber-400' : 'text-fg-muted'} hover:underline underline-offset-2`}
                 title={waiting.length > 0
-                  ? `${waiting.length} question(s) waiting on the chat channel (${counts.map(c => `${c.n} ${c.label}`).join(', ')}) — click to answer here`
+                  ? `${waiting.length} question(s) waiting for an answer (${counts.map(c => `${c.n} ${c.label}`).join(', ')}) — click to answer here`
                   : 'Question relay detail'}
-                aria-label={waiting.length > 0 ? `${waiting.length} question(s) waiting on the channel` : 'question relay detail'}
+                aria-label={waiting.length > 0 ? `${waiting.length} question(s) waiting for an answer` : 'question relay detail'}
                 data-fleet-relay-waiting={waiting.length}>
           {waiting.length > 0
             ? <><Hourglass size={12} strokeWidth={1.75} aria-hidden />{waiting.length}

@@ -48,6 +48,7 @@ def test_it_asks_once_read_only_and_prints_the_advice(adv, capsys):
     assert adv.ask("Which way?", "a.py", "--diff") == 0
     argv, prompt, kw = adv.calls[0]
     assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob" and "--strict-mcp-config" in argv
+    assert "--restricted" in argv and json.loads(argv[argv.index("--settings") + 1])["disableAllHooks"] is True
     assert "bypassPermissions" not in " ".join(argv) and "--dangerously-skip-permissions" not in argv
     assert (argv[argv.index("--model") + 1], argv[argv.index("--effort") + 1]) == ("opus", "xhigh")
     assert "Which way?" in prompt and "- a.py" in prompt and "+one = 2" in prompt

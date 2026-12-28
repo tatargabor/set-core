@@ -2198,9 +2198,10 @@ def decide(envelope: Dict[str, Any], *, kind: str, session_id: str, cwd: str, as
             said = [t for t, _ in operator_turns_dated(path, asked_at, written(session_id))]
             kept: List[str] = []
             for text in reversed(said):
-                if sum(map(len, kept)) + len(text) > AGY_OPERATOR_CHARS:
+                room = AGY_OPERATOR_CHARS - sum(map(len, kept))
+                if len(text) > room and kept:
                     break
-                kept.insert(0, text)
+                kept.insert(0, text[-room:])
             if kept:
                 prompt += "\n\nWhat the operator typed in this session, oldest first:\n" + "\n---\n".join(kept)
             recent = _agy_recent_context(path)

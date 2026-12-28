@@ -104,7 +104,7 @@ export function runsText(r: WorkRuns | undefined): { kind: string | null; model:
   return {
     kind: r.kind,
     model: [shown, effort].filter(Boolean).join(' · '),
-    full: r.differs ? `Started on ${name}, runs on ${r.running_model}`
+    full: r.differs ? [r.kind, `Started on ${name}, runs on ${r.running_model}`, r.effort].filter(Boolean).join(' · ')
       : [r.kind, name, r.effort, r.running_model && r.running_model !== model && `runs ${r.running_model}`].filter(Boolean).join(' · '),
     differs: r.differs,
   }
@@ -153,7 +153,7 @@ export interface ProjectEntry { name: string; lead: WorkAgent | null; others: Wo
  * The projects in the server's order, which is by name and never by state: a project is found where
  * it was a minute ago. A name filter keeps a whole project when its own name matches.
  */
-export function projectEntries(data: Pick<WorkPayload, 'groups' | 'projects'>, query = ''): ProjectEntry[] {
+export function projectEntries(data: Pick<WorkPayload, 'groups' | 'projects'>, query = '', keep: ReadonlySet<number> = new Set()): ProjectEntry[] {
   const agents = new Map(data.groups.flatMap(g => g.agents.map(a => [a.pid, a])))
   const q = query.trim().toLowerCase()
   // An older server sends no projects. Its groups are shown then: an empty list would read as "nothing runs".
@@ -162,7 +162,7 @@ export function projectEntries(data: Pick<WorkPayload, 'groups' | 'projects'>, q
   const entries = projects.map((p): ProjectEntry => {
     const all = p.agents.flatMap(({ pid, depth }) => { const a = agents.get(pid); return a ? [{ ...a, depth }] : [] })
       // Who needs the person is shown whatever is searched for, or the count on top would point at nothing.
-      .filter(a => !q || a.state === 'need' || hit(q, p.name, a.title, a.label, a.project, a.work))
+      .filter(a => !q || a.state === 'need' || keep.has(a.pid) || hit(q, p.name, a.title, a.label, a.project, a.work))
     const lead = all.find(a => a.pid === p.lead_pid) ?? null
     return { name: p.name, lead, others: all.filter(a => a !== lead), closed: [] }
   })

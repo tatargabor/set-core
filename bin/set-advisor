@@ -5,7 +5,7 @@ Usage:
     set-advisor "<question>" [path…] [--diff [REF]] [--timeout SECONDS]
 
     path…      files or folders the advisor should read first (inside this repository)
-    --diff     add `git diff REF` (default HEAD: everything uncommitted) to the question
+    --diff     add `git diff REF` (default HEAD: everything uncommitted; a file git does not know yet is not in it, name it as a path) to the question
     --timeout  how long to wait (default 300 s)
 
 For an agent that is stuck or is about to choose between designs. It reads and advises; the
@@ -90,7 +90,7 @@ def command(model: str, effort: str):
     cfg, _ = load_or_legacy()
     plan = resolve(provider=PROVIDER, model=model, config=cfg)
     argv = ["claude", "-p", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config",
-            "--tools", "Read,Grep,Glob", "--settings", '{"disableAllHooks": true}', "--effort", effort]
+            "--tools", "Read,Grep,Glob", "--restricted", "--settings", '{"disableAllHooks": true}', "--effort", effort]
     return (merge_settings_args(argv + list(plan.launch_args(argv[1:]))), dict(plan.env), tuple(plan.unset),
             plan.describe())
 
