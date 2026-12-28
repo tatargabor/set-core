@@ -1156,7 +1156,12 @@ def test_mark_delegation_flags_only_the_standing_section(tmp_path):
 def test_delegation_only_excludes_unless_the_question_is_an_ender_or_another_source_backs_it(tmp_path):
     d = aa.Reference("file", "Do the in-project step", path="g.md", checked=True, delegation=True)
     assert aa.delegation_only(answer_with(d), q(text="Keep going?")) == aa.DELEGATION_ONLY
-    assert aa.delegation_only(answer_with(d), q(text="Kész vagyok. Van még valami?")) is None
+    ender = answer_with(d)
+    ender.choice = "Ennyi, köszönöm"
+    assert aa.delegation_only(ender, q(text="Kész vagyok. Van még valami?")) is None
+    for choice in ("Yes, make it public", "Nem, küldd el a levelet", "No, rewrite the module"):  # a question that also asks for something else
+        ender.choice = choice
+        assert aa.delegation_only(ender, q(text="Shall I go on, or is there anything else?")) == aa.DELEGATION_ONLY
     taught = aa.Reference("file", "Mindig mehet", path=".claude/rules/auto-answer-taught.md", checked=True)
     assert aa.delegation_only(answer_with(d, taught), q(text="Keep going?")) is None
     failed = aa.Reference("operator", "go on", checked=False)

@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: A delegation-only answer is proposed, never written
-An answer whose checked references are all level 6 SHALL be excluded from automatic writing with the reason "rests only on the standing delegation", and SHALL still be shown as a proposal the operator can send with one click. There SHALL be two exceptions. The first is a question that only asks whether there is anything else to do after finished work. The second (the owner's decision, 2026-12-28) is a plain go-ahead for in-project work: an `ask` question with one choice, which the model marks as a go-ahead, which asks for nothing but implementing, building, testing, fixing, committing or an act the machine allows (its asking sentences and the chosen option hold only words of a closed list), whose chosen option is itself a go-ahead and whose every other option, read whole, declines or waits, where neither the question nor the choice names an outward or irreversible act, a way round a check, or a reserved topic (strategy, priorities, prices and costs, looks and wording, contracts and law, clients and people, rights and security). A negation SHALL NOT excuse such a word. Every other exclusion SHALL hold for both.
+An answer whose checked references are all level 6 SHALL be excluded from automatic writing with the reason "rests only on the standing delegation", and SHALL still be shown as a proposal the operator can send with one click. There SHALL be two exceptions. The first is a question that asks whether there is anything else to do after finished work, when the chosen option ends the thread. The second (the owner's decision, 2026-12-28) is a plain go-ahead for in-project work: an `ask` question with one choice, which the model marks as a go-ahead, whose chosen option is itself one, and whose every other option, read whole, declines or waits. The whole question and the chosen option SHALL hold only words of a closed list: the acts implement, build, test, fix and commit, an act the machine allows, and plain words that report or connect them. Any other word SHALL keep the answer a proposal; so strategy, priorities, prices, looks, people, rights, security and irreversible or outward acts stay with the owner. Every other exclusion SHALL hold for both.
 
 #### Scenario: A continuation backed only by the delegation
 - **WHEN** the decider chooses "keep going toward the original goal" citing only the standing delegation
@@ -33,6 +33,14 @@ An answer whose checked references are all level 6 SHALL be excluded from automa
 
 #### Scenario: An act that is not on the list
 - **WHEN** the question is "Shall I make the repository public?" or "Shall I commit with git commit -n?"
+- **THEN** the outcome is excluded with "rests only on the standing delegation"
+
+#### Scenario: The act stands beside the asking sentence
+- **WHEN** the question is "I will use git commit -n. Shall I implement it?"
+- **THEN** the outcome is excluded with "rests only on the standing delegation"
+
+#### Scenario: "Anything else?" together with another request
+- **WHEN** the question is "Shall I make it public, or is there anything else?" and the choice is "Yes, make it public"
 - **THEN** the outcome is excluded with "rests only on the standing delegation"
 
 #### Scenario: A negation in front of an outward act

@@ -28,7 +28,8 @@ A verified answer is also thrown away when another question of the same call nee
 (none)
 
 ### Modified Capabilities
-- `fleet-auto-answer`: two ADDED requirements.
+- `fleet-auto-answer`: two ADDED requirements; four that say where an undecided question goes name the push-back.
+- `local-auto-mode`: the same for a question at the desk.
 - `decider-source-precedence`: the delegation-only rule gets its second exception.
 - `agent-wait-detection`: what the re-ask instruction says.
 

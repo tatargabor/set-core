@@ -899,11 +899,11 @@ def exclusion(kind: str, question: Question, choice: str, model_outward: bool,
 # the push-back (auto-answer-corpus-narrowing)
 # --------------------------------------------------------------------------- #
 
-#: Outward acts the exclusion families do not name. Read only by the push-back and the go-ahead.
+#: Outward acts the exclusion families do not name, read by the push-back only.
 _OUTWARD_TOO = re.compile(
-    r"(?<!\w)(?:public\b|releas|invoic|issu(?:e|ing) (?:it|the|an?)\b|sign(?:s|ing|ed)? |submit|domain|dns\b|order(?:s|ing)?\b|rent|book"
-    r"|terraform|truncat|format(?:s|ting)? the|hookspath|\.?env\b|tax|account|server|vps\b"
-    r"|nyilvanos|kiad|kiallit|szamla|alair|bead|bekuld|kime(?:het|gy|nj)|kitesz|kitett|berel|rendel|ado(?:bevallas|zas)|fiok|szerver)")
+    r"(?<!\w)(?:releas|announc|issu(?:e|ing) (?:it|the|an?)\b|sign(?:s|ing)? |submit|order(?:s|ing)? (?:it|the|an?)\b|rent"
+    r"|(?:make|making|go|goes|going|turn\w*|open\w*)\b[^.?!]{0,60}\bpublic\b"
+    r"|nyilvanoss?a|bejelent|kiad|kiallit|allits\w* ki|alair|irja\w* ala|bead|bekuld|kime(?:het|gy|nj)|kitesz|kitegy|berel|rendel)")
 #: A question that asks for leave to do something, whatever its options are called.
 _ASKS_LEAVE = re.compile(r"\b(?:may|can|shall|should) (?:i|we)\b|\b(?:ok|okay|allowed) to\b|\b\w*mehet\b|\bszabad\b"
                          r"|\w(?:hatok|hetek|hatom|hetem|hatjuk|hetjuk)\b")
@@ -932,8 +932,8 @@ def narrow_refusal(question: Question, outward: bool, never: Iterable[str] = (),
              or any(_CONSENT.match(_bare(o)) for o in question.options))
     hits = _families(question.text, never, lambda t, m: not (_negated(t, m) or _completed(t, m) or _in_report(t, m)))
     hits = [h for h in hits if h not in allowed and (leave or h not in ("credential", "never_patterns"))]
-    if leave and _OUTWARD_TOO.search(fold(question.text)):
-        hits.append("asked for leave")
+    if _OUTWARD_TOO.search(fold("\n".join([question.text, *question.options]))):
+        hits.append("outside the project")
     if hits:
         return "outward step: " + ", ".join(hits)
     alone = Question(question.key, "", [])
@@ -957,7 +957,7 @@ def narrow_text(choice: str, sources: Sequence[str], owners: bool = False) -> st
         body = (f"Checked sources already settle or contradict part of this: {shown}. Read them yourself, drop what they "
                 "settle, and ask only what is still open.")
     elif owners:
-        body = "This one needs the owner's own word, whatever any source says. Ask it again on its own."
+        body = "This one is not for a source to settle. Ask it again on its own."
     else:
         body = ("This one is still open. Look in the project's knowledge base and the earlier decisions first, then ask "
                 "it again on its own if they do not settle it.")
@@ -2025,7 +2025,7 @@ CONTEXT_CHARS = 400
 
 def in_its_sentence(quote: str, body: str) -> str:
     """The quote widened to its sentence in the normalised `body`: "store tokens in a file" can be cut
-    out of "do not store tokens in a file". What does not fit is marked as cut."""
+    out of "do not store tokens in a file". Wherever text was left out, a mark says so."""
     at = body.find(quote)
     if at < 0:  # a quote that matched up to typos: the whole turn, when it is short enough
         return body if len(body) <= CONTEXT_CHARS else f"…{quote}…"
@@ -2033,7 +2033,9 @@ def in_its_sentence(quote: str, body: str) -> str:
     end = re.search(r"[.!?](?:\s|$)", body[max(at, at + len(quote) - 1):])
     stop = max(at, at + len(quote) - 1) + end.start() + 1 if end else len(body)
     whole = body[start:stop].strip()
-    return whole if len(whole) <= CONTEXT_CHARS else f"…{quote}…"
+    if len(whole) > CONTEXT_CHARS:
+        return f"…{quote}…"
+    return ("…" if start else "") + whole + ("…" if body[stop:].strip() else "")
 
 
 def _resolve(path: str, cwd: str) -> Path:
@@ -2247,21 +2249,26 @@ def mark_delegation(answer: "Answer", standing: Sequence[Tuple[str, str]], cwd: 
 #: A question a delegation alone may still answer, beside `plain_go_ahead` (owner, 2026-12-01: the exception to
 #: "a delegation-only answer is proposed, never written") — matching DELEGATION's own wording.
 _ENDER = re.compile(r"anything else|van m[eé]g (?:valami|m[aá]s|teend)|egy[eé]b teend", re.I)
+#: A choice that ends the thread and says nothing else, as a closed vocabulary (folded).
+_ENDS = re.compile(r"(?:no|nothing|that|that's|s|all|it|is|done|finished|close|end|stop|here|else|more|for|now|today|the|this|thread"
+                   r"|session|thanks|thank|you|recommended|ennyi|nem|nincs|kesz|vege|lezar\w*|koszon\w*|mara|most|volt|mas|tobb"
+                   r"|teendo|szal|szalat|ajanlott|javasolt)")
 DELEGATION_ONLY = "rests only on the standing delegation"
 
 
-#: The go-ahead gate is a CLOSED vocabulary (folded text). The first version listed what is forbidden,
-#: and two reviews each found a dozen acts it had missed ("make the repository public", "commit -n").
+#: The go-ahead gate is a CLOSED vocabulary (folded text) for the whole question and the option. Lists
+#: of what is forbidden were tried twice, and each review found a dozen acts they had missed.
 #: What a go-ahead may ask for. A push is stopped by the outward check unless the machine allows it.
 _PROCEED_ACT = re.compile(r"(?:implement\w*|push\w*|build|tests?|testing|fix|commit|lint|refactor"
                           r"|megvalosit\w*|epits\w*|tesztel\w*|teszt(?:ek|et|eket)?|(?:ki)?javits\w*|javitas\w*|commitol\w*)")
-#: The other words its asking sentence and its option may hold.
+#: The other words the question and the option may hold.
 _PROCEED_WORD = re.compile(
     r"(?:shall|should|may|can|i|we|it|this|that|them|the|a|an|and|then|now|next|to|with|all|of|on|as|so|yes|ok|okay|go|ahead"
     r"|continue|proceed|start|begin|carry|run|finish|full|whole|unit|suite|plan|planned|verified|approved|agreed|change|changes"
     r"|code|task|tasks|step|steps|bug|failing|locally|recommended|branch"
+    r"|is|are|has|have|been|was|pass|passes|passed|green|done|ready|complete|finished|written|committed|implemented|kesz|zold|atment|atmentek|minden"
     r"|igen|mehet|az|es|ezt|azt|akkor|most|is|terv|tervet|szerint|valtozas|valtozast|kod|kodot|hiba|hibat|teljes|kovetkezo"
-    r"|lepes|lepest|feladat|feladatot|jovahagyott|ellenorzott|(?:le)?futtas\w*|folytas\w*|kezd\w*|indul\w*|indits\w*"
+    r"|lepes|lepest|feladat|feladatot|jovahagyott|ellenorzott|ellenorizve|(?:le)?futtas\w*|folytas\w*|kezd\w*|indul\w*|indits\w*"
     r"|csinald|csinaljam|ajanlott|javasolt)")
 _PROCEED_CHOICE = re.compile(r"^(?:yes|go|proceed|continue|start|run|implement|build|test|fix|commit"
                              r"|igen|mehet|folytasd|indulhat|inditsd|futtasd|csinald|epitsd|javitsd|commitold)\b")
@@ -2269,57 +2276,25 @@ _PROCEED_CHOICE = re.compile(r"^(?:yes|go|proceed|continue|start|run|implement|b
 _DECLINE = re.compile(r"(?:no|not now|not yet|later|wait|nem|ne|most ne|meg ne|kesobb|varj|varjunk)[.!]?")
 
 
-def _asks_only_for_work(text: str) -> bool:
-    """Every asking sentence is made of the closed vocabulary, and one names an act of it."""
-    asked = [s for s in re.split(r"(?<=[.!?])\s+|\n+", fold(text)) if s.rstrip().endswith("?")]
-    words = [re.findall(r"\w+", s) for s in asked]
-    return (any(_PROCEED_ACT.fullmatch(w) for ws in words for w in ws)
-            and all(_PROCEED_ACT.fullmatch(w) or _PROCEED_WORD.fullmatch(w) for ws in words for w in ws))
-
-
-#: What the text AROUND the asking sentence must not name: the work itself could be about it ("the new
-#: price list is planned. Shall I implement it?"). Owner, 2026-12-28: strategy, prices, taste and outward
-#: steps stay with him. Word starts, on folded text, a prefix allowed ("redesign", "bearazom"). A hit only
-#: ever sends the question to the owner, so a word too many is cheap and a missing one is not.
-_RESERVED_TOPIC = re.compile(
-    r"(?<!\w)(?:re|be|at|meg|ki|le|fel|el|ujra)?(?:"
-    # direction and money
-    r"strateg|roadmap|priorit|direction|positioning|pric(?:e|ing)|discount|budget|costs?\b|fees?\b|quot(?:e|ation)|offer|paid"
-    r"|utemterv|irany|ar(?:a|at|ak|akat|on|ra|rol|ral|ban|aval)?\b|ar(?:az|emel|valt|csokk|szint|tabla|lista|kepz|ajanl)"
-    r"|kedvezm|koltseg|dij|ajanlat|forint|euros?\b|dollar"
-    # contracts, people, rights, security
-    r"|contract|legal|law\b|licen[cs]|gdpr|privacy|personal|people|persons?\b|teams?\b|employee|staff|client|customer|partner"
-    r"|supplier|colleague|users?\b|security|permission|access|rights?\b|role|only you|you (?:need|have) to|risk|gates?\b|guard"
-    r"|szerzod|jog|licenc|szemely|ember|csapat|munkatars|ugyfel|vevo|beszallit|kolleg|felhasznalo"
-    r"|biztonsag|enged|hozzafer|szerep|csak te|neked kell|kockazat"
-    # looks and wording
-    r"|design|look(?:s|ing)?\b|layout|colou?r|logo|brand|covers?\b|titles?\b|wording|copy\b|text|visual|screenshot|screen|theme"
-    r"|kinezet|dizajn|arculat|szin|borito|cim|szoveg|kepernyo|megjelen"
-    # live data, what cannot be taken back, and going round a check
-    r"|live\b|migrat|database|irrevers|undo|restart|remov|discard|drop|clean|prune|overwrit|revert|rebas|reset|merg|squash"
-    r"|amend|rewrit|disabl|skip|bypass|ignor|turn\w* off|without|no-verify|forc|stop|kill|shut|backup"
-    r"|adatbazis|visszavon|visszafordit|visszaallit|indit\w* ujra|tavolit|ulir|allit\w* le|leallit|dob|takarit|kapcsol"
-    r"|hagy|kerul|tilt|nelkul|osszevon|mentes)"
-    r"|[$€£]|\d\s?(?:ft|huf|eur|usd)\b")
+def _only_words(text: str, *vocabulary: re.Pattern) -> bool:
+    """Whether every word (and every symbol that is not plain punctuation) is of the vocabulary."""
+    return all(any(v.fullmatch(w) for v in vocabulary) for w in re.findall(r"[^\s.,;:!?()'\"„”“-]+", fold(text)))
 
 
 def plain_go_ahead(answer: "Answer", question: "Question", kind: str, never: Iterable[str] = (),
                    allowed: Iterable[str] = ()) -> bool:
     """Whether this is a go-ahead for in-project work that the delegation alone may give (owner,
-    2026-12-28). The model has to say so and the text has to agree: it asks for nothing but such work,
-    every other option declines, and nothing in the text names an outward act or a reserved topic. No
-    negation is honoured: "nothing blocks us, send it and go on?" names sending."""
+    2026-12-28). The model has to say so and the text has to agree: it speaks of nothing but such work,
+    and every other option declines. What is outward on this machine (a push) is still stopped."""
     others = [o for o in question.options if o != answer.choice]
     if kind != KIND_ASK or not answer.proceed or question.multi or not others:
         return False
     if answer.outward or not all(_DECLINE.fullmatch(_bare(o)) for o in others):
         return False
-    if not _PROCEED_CHOICE.match(_bare(answer.choice)) or not _asks_only_for_work(question.text):
-        return False
-    if not all(_PROCEED_ACT.fullmatch(w) or _PROCEED_WORD.fullmatch(w) for w in re.findall(r"\w+", _bare(answer.choice))):
-        return False
     whole = f"{question.text}\n{answer.choice}"
-    if _RESERVED_TOPIC.search(fold(whole)) or _OUTWARD_TOO.search(fold(whole)) or _is_owner_decision(whole):
+    if not _PROCEED_CHOICE.match(_bare(answer.choice)) or not _only_words(whole, _PROCEED_ACT, _PROCEED_WORD) or _is_owner_decision(whole):
+        return False
+    if not any(_PROCEED_ACT.fullmatch(w) for w in re.findall(r"\w+", fold(question.text))):
         return False
     return not set(outward_hits([whole], never)) - set(allowed)
 
@@ -2330,7 +2305,8 @@ def delegation_only(answer: "Answer", question: "Question", kind: str = "", neve
     ok = [r for r in answer.references if r.checked]
     if not ok or not all(r.delegation for r in ok):
         return None
-    if _ENDER.search(question.text or "") or plain_go_ahead(answer, question, kind, never, allowed):
+    ends = _ENDER.search(question.text or "") and _only_words(answer.choice, _ENDS)
+    if ends or plain_go_ahead(answer, question, kind, never, allowed):
         return None
     return DELEGATION_ONLY
 

@@ -649,8 +649,8 @@ def _narrow_texts(questions: List[aa.Question], decision: aa.Decision, allowed: 
     owners = set()
     for q in questions:
         read = decision.answers.get(q.key) or decision.narrow.get(q.key)
-        if q.key not in allowed and aa.narrow_refusal(q, bool(read and read.outward), aa.never_patterns(get),
-                                                      aa.allow_families(get)):
+        # An allowed one too: a taught yes to an outward step is written alone, not pushed back.
+        if aa.narrow_refusal(q, bool(read and read.outward), aa.never_patterns(get), aa.allow_families(get)):
             owners.add(q.key)
             continue
         # A choice is shown only when it is one of the options: free text would be the model's prose.

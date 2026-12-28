@@ -148,6 +148,9 @@ def test_no_push_back_for_an_approval_of_an_outward_step(tmp_path):
     ("Elküldhetem a levelet?", ("Most", "Később"), True),
     ("May I release v2.0 now?", ("Allow", "Not now"), True), ("Shall I make the repository public?", ("Yes", "No"), True),
     ("Shall I issue the invoice now?", ("Yes", "No"), True), ("Kimehet a levél?", ("Most", "Később"), True),
+    ("May the release go out?", ("Allow", "Not now"), True), ("Kiállítsam a számlát?", ("Állítsd ki", "Ne"), True),
+    ("Is it time to make the repository public?", ("Now", "Later"), True), ("What next?", ("Issue the invoice", "Wait"), True),
+    ("Which signed document holds the public name?", ("The first", "The second"), False),
 ])
 def test_what_a_push_back_may_be_about(text, options, refused):
     assert bool(aa.narrow_refusal(q(text=text, options=options), False)) is refused
@@ -158,8 +161,18 @@ def test_an_outward_question_beside_a_settled_one_is_not_sent_to_the_sources(tmp
     d = aa.Decision({"Q1": answered()}, {"Q2": "abstained"}, "fork", narrow={"Q2": point("Q2")})
     out, got, _ = run(tmp_path, qs, d)
     assert out == {"Q1": "narrowed", "Q2": "narrowed"}
-    assert "needs the owner's own word" in got["Q2"]["valasz"]
+    assert "not for a source to settle" in got["Q2"]["valasz"]
     assert "knowledge base" not in got["Q2"]["valasz"] and RULE not in got["Q2"]["valasz"]
+
+
+def test_a_taught_yes_to_an_outward_step_is_no_reason_for_a_push_back(tmp_path):
+    qs = [q(text="May I deploy it?", options=("Yes", "No")), q("Q2", "Which plan first?", ("Plan A", "Plan B"))]
+    folder = tmp_path / ".claude" / "rules"
+    folder.mkdir(parents=True)
+    a = answered(choice="Yes", quote="Deploy: yes", path=".claude/rules/auto-answer-taught.md")
+    (folder / "auto-answer-taught.md").write_text("Deploy: yes")
+    out, got, posted = run(tmp_path, qs, aa.Decision({"Q1": a}, {"Q2": "abstained"}, "fork"))
+    assert "narrowed" not in out.values() and got == {"Q1": None, "Q2": None} and len(posted) == 1
 
 
 def test_no_push_back_for_a_marked_question_a_permission_or_one_on_the_channel(tmp_path):
@@ -242,9 +255,10 @@ def test_decide_checks_a_narrowings_sources(tmp_path, quote, checked):
 
 
 @pytest.mark.parametrize("body, quote, shown", [
-    ("First. Do not store tokens in a file. Last.", "store tokens in a file", "Do not store tokens in a file."),
+    ("First. Do not store tokens in a file. Last.", "store tokens in a file", "…Do not store tokens in a file.…"),
+    ("Never, e.g. send it to them.", "send it to them", "…send it to them."),
     ("Only one sentence here", "one sentence", "Only one sentence here"),
-    ("It is v2.0 now. Next.", "It is v2.0 now.", "It is v2.0 now."),
+    ("It is v2.0 now. Next.", "It is v2.0 now.", "It is v2.0 now.…"),
     ("x" * 500 + " take the first one", "take the first one", "…take the first one…"),
     ("Take the frist one, not the second.", "take the first one", "Take the frist one, not the second.")])
 def test_a_quote_is_shown_with_its_sentence(body, quote, shown):
@@ -257,7 +271,7 @@ def test_a_cut_quote_cannot_reverse_what_the_agent_reads(tmp_path):
                                            aa.Reference("operator", "send it to them all")])
     aa.check_references(a, ["please never send it to them all"], str(tmp_path))
     _, got, _ = run(tmp_path, [q()], aa.Decision({}, {"Q1": "abstained"}, "fork", narrow={"Q1": a}))
-    assert "“Do not store tokens in a file.”" in got["Q1"]["valasz"]
+    assert "“…Do not store tokens in a file.…”" in got["Q1"]["valasz"]
     assert "“please never send it to them all”" in got["Q1"]["valasz"]
 
 
@@ -324,9 +338,15 @@ def test_a_plain_go_ahead_rests_on_the_delegation(text, choice):
     dict(text="No tests fail, deploy it and continue?"), dict(text="Nothing blocks us, send the letter and continue?"),
     dict(text="Nothing is sent. The letter is next. Shall I commit?"), dict(text="Nincs hiba, élesítsem és folytassam?"),
     dict(text="The repository goes public with it. Shall I implement it?"), dict(text="All is ready. Shall I go on?"),
-    dict(text="Shall I push the branch?", allowed=()), dict(text="Shall I implement it"), dict(choice="Yes, and tell the others"),
+    dict(text="Shall I push the branch?", allowed=()), dict(choice="Yes, and tell the others"),
     dict(others=("No, use Postgres instead",)), dict(others=("Skip the review and merge directly",)),
-    dict(others=("Stop, rewrite the module from scratch",))])
+    dict(others=("Stop, rewrite the module from scratch",)),
+    # the second verification: the act stands beside the asking sentence
+    *[dict(text=f"{beside} Shall I implement it?") for beside in (
+        "I will use git commit -n.", "HUSKY=0 gets past it.", "It marks the failing tests xfail.", "It runs rm -r ~/data.",
+        "It erases the old volume.", "It announces it on a social site.", "It charges the card.", "It hires a freelancer.",
+        "It needs sudo chmod 777.", "The change is 777.", "The change is $5.")],
+    dict(text="Shall I implement it? (Or also hand the keys to the intern?)"), dict(text="Shall I implement it & them?")])
 def test_everything_else_on_the_delegation_alone_stays_a_proposal(kw):
     assert go_ahead(**kw) == aa.DELEGATION_ONLY
 

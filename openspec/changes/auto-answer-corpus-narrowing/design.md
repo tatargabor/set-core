@@ -27,11 +27,10 @@
 - **D5. Before the owner sees it.** No post and no window: nothing is written in the owner's name. A question already on
   the owner's channel is not pushed back, because the owner was interrupted already.
 - **D6. The go-ahead needs two yeses.** The model marks the question as a plain go-ahead (`proceed`), and code checks it.
-  The code's check is a closed vocabulary: the asking sentence and the option may hold only the listed acts (implement,
-  build, test, fix, commit) and plain words around them; every other option is a bare "no" or "later". The first version
-  listed what is forbidden instead, and the review and the verification each found a dozen acts it let through. The text
-  around the asking sentence is still read for outward acts and reserved topics, with no negation honoured. Continuations
-  keep the old rule.
+  The code's check is a closed vocabulary for the whole question and the option: the acts (implement, build, test, fix,
+  commit, and a push where the machine allows it) and plain words around them. Every other option is a bare "no" or
+  "later". Two earlier versions listed what is forbidden, for the whole text and then for the text around the asking
+  sentence, and each check of them found a dozen acts they let through. Continuations keep the old rule.
 - **D7. A quote is shown with its sentence.** "Store tokens in a file" can be cut out of "do not store tokens in a file".
 
 ## Alternatives not taken
