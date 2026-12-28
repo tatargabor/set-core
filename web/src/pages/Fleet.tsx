@@ -50,6 +50,7 @@ import FleetIdleClose from '../components/FleetIdleClose'
 import FleetCloses from '../components/FleetCloses'
 import FleetWatchdog from '../components/FleetWatchdog'
 import FleetThreads from '../components/FleetThreads'
+import FleetCapture from '../components/FleetCapture'
 import FleetSplitter from '../components/FleetSplitter'
 import { useFileListings } from '../hooks/useFileListings'
 import {
@@ -4102,6 +4103,8 @@ export default function Fleet() {
             />
           </span>
         )}
+        {/* One line for any project, typed or dictated (fleet-super-coordinator). */}
+        <FleetCapture />
         {/* The question relay: while it is on, agents' blocking questions go to the chat
             channel. Beside the PM switch because both are machine-wide modes; the count
             of questions waiting on the channel rides on it, closed. */}

@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-442 — the automatic wakes type into a terminal without asking whether a line stands half-written there
+- **state:** open
+- **reported:** 2026-12-28, a review of the header's one-line input, which had the same defect.
+- **measured:** by reading: `takeover.wake_decision`, `rewake_decision` and `parked_wake.decide` ask `attended_seconds`, which knows only input that was submitted. A line the owner left unsent for more than 2 minutes is joined with the wake line and submitted. `drafts.stands(label)` (new, `lib/set_orch/fleet/drafts.py`) answers it and is not asked there.
+- **fail direction:** loud but wrong: the agent gets the owner's half sentence as an order.
+- **fixed when:** the three deciders return a not-now outcome while `drafts.stands` is true, held by tests.
+
 ### B-441 — the `agy` status line test fails on the docker run host and passes on the native one
 - **state:** open.
 - **reported:** 2026-12-28 by this session, while testing `local-auto-mode`.

@@ -40,6 +40,11 @@ export interface OutcomeMeaning {
  * exists and claims nobody's attention.
  */
 export const OUTCOMES: Record<string, OutcomeMeaning> = {
+  typed: {
+    label: 'typed into its terminal',
+    note: 'the agent stood at a free prompt and has it as your own words',
+    tone: 'delivered',
+  },
   'arrives-now': {
     label: 'arrives now',
     note: 'a waiter under that session can start a turn with it',

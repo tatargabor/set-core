@@ -291,10 +291,10 @@ def test_the_listing_says_who_started_each_agent_and_counts_downwards(monkeypatc
                 "mandate": None, "parent": {"seat": parent, "source": source} if parent else None,
                 "descendants": {"known": False, "live": 0, "pids": [], "live_only": True, "reason": "r"}}
     rows = [row(1, "lead"), row(2, "w-a", "proj#724ede33"), row(3, "w-b", "lead"),
-            row(4, "w-c", "nobody-knows"), row(5, "w-d", "w-d"), row(6, "sub", "p#1", "ancestry")]
+            row(4, "w-c", "nobody-knows"), row(5, "w-d", "w-d"), row(6, "sub", "p#1", "ancestry"), row(7, "mine", R.OPERATOR)]
     api._attach_lineage([{"name": "p", "agents": rows[:3]}, {"name": "q", "agents": rows[3:]}], {})
     assert [(r["started_by"] or {}).get("state") for r in rows] == \
-        [None, "live", "live", "unresolved", "unresolved", None]
+        [None, "live", "live", "unresolved", "unresolved", None, None]
     assert rows[1]["parent"] == {"seat": "proj#724ede33", "source": "recorded"}
     assert rows[0]["descendants"]["pids"] == [2, 3] and rows[0]["descendants"]["known"]
     assert rows[1]["descendants"]["known"] is False

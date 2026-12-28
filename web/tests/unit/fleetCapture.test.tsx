@@ -1,0 +1,134 @@
+/** The one-line input: nothing is sent before it was shown, and nothing is sent twice. */
+import { afterEach, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+
+const voice = vi.hoisted(() => ({ say: null as null | ((t: string) => void), hear: null as null | ((t: string) => void) }))
+vi.mock('../../src/components/VoiceInput', () => ({ default: (p: { onTranscript: (t: string) => void; onPartial: (t: string) => void }) => { voice.say = p.onTranscript; voice.hear = p.onPartial; return null } }))
+import FleetCapture from '../../src/components/FleetCapture'
+import { sendPart } from '../../src/lib/fleetCapture'
+
+afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+const PROJECTS = [{ name: 'alpha', root: '/w/alpha', to: { pid: 7, session_id: 's', title: 'Steers', label: 'alpha-1' } },
+  { name: 'beta', root: '/w/beta', to: null }, { name: 'nowhere', root: null, to: null }]
+const OUTCOME = 'arrives-now'
+type Call = { url: string; body: any }
+let begun = true
+function serve(answer: object, refuse: string[] = [], outcome = OUTCOME) {
+  const calls: Call[] = []
+  begun = true
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (!init) return { ok: true, json: async () => ({ projects: [{ agents: [{ terminal_label: 'beta-1', session_id: begun ? 's9' : null }] }] }) }
+    calls.push({ url, body: JSON.parse(String(init.body)) })
+    if (url === '/api/fleet/capture') return { ok: true, json: async () => ({ answer: null, note: null, projects: PROJECTS, parts: [], ...answer }) }
+    if (refuse.includes(url)) { refuse.length = 0; return { ok: false, json: async () => ({ detail: { reason: 'no seat' } }) } }
+    return { ok: true, json: async () => url.endsWith('/send') ? { accepted: true, outcome } : { label: 'beta-1' } }
+  }))
+  return calls
+}
+const open = () => { render(<FleetCapture />); fireEvent.click(screen.getByLabelText('Tell or ask the fleet')) }
+const box = () => screen.getByLabelText('what to tell or ask') as HTMLTextAreaElement
+const type = (t: string) => { fireEvent.change(box(), { target: { value: t } }); fireEvent.keyDown(box(), { key: 'Enter' }) }
+const send = () => document.querySelector<HTMLButtonElement>('[data-fleet-capture-send]')!
+const two = { parts: [{ text: 'do X', project: 'alpha' }, { text: 'do Y', project: 'beta' }] }
+
+it('shows where each part goes, then sends to the lead and starts an agent where none runs', async () => {
+  const calls = serve(two); open(); type('do X, do Y')
+  await waitFor(() => expect(send()).not.toBeNull())
+  expect(document.body.textContent).toContain('to alpha-1'); expect(document.body.textContent).toContain('starts an agent')
+  expect(calls).toHaveLength(1)
+  expect(document.activeElement).toBe(send())
+  fireEvent.click(send())
+  await waitFor(() => expect(box().value).toBe(''))
+  expect(calls.slice(1).map(c => c.url)).toEqual(['/api/fleet/capture/send', '/api/fleet/agents'])
+  expect(calls[1].body).toEqual({ pid: 7, session_id: 's', text: 'do X' })
+  expect(calls[2].body).toMatchObject({ cwd: '/w/beta', kind: 'coordinate', title: 'do Y', requested_by: 'operator', mandate: { goal: 'do Y' } })
+})
+
+it('keeps what was refused, says why, and does not send the other one again', async () => {
+  const calls = serve(two, ['/api/fleet/capture/send']); open(); type('do X, do Y')
+  await waitFor(() => expect(send()).not.toBeNull()); fireEvent.click(send())
+  await waitFor(() => expect(document.body.textContent).toContain('not sent: no seat'))
+  await waitFor(() => expect(send().disabled).toBe(false))
+  // Only what was not sent is left in the box, so sorting again cannot repeat the other.
+  expect(box().value).toBe('do X')
+  fireEvent.click(send())
+  await waitFor(() => expect(box().value).toBe(''))
+  expect(calls.filter(c => c.url === '/api/fleet/agents')).toHaveLength(1)
+  expect(calls.filter(c => c.url.endsWith('/send'))).toHaveLength(2)
+})
+
+it('sends nothing while the project is open or cannot be reached', async () => {
+  serve({ parts: [{ text: 'do Z', project: null }] }); open(); type('do Z')
+  await waitFor(() => expect(send()).not.toBeNull())
+  expect(send().disabled).toBe(true)
+  fireEvent.change(screen.getByLabelText('project'), { target: { value: 'nowhere' } }); expect(send().disabled).toBe(true)
+  fireEvent.change(screen.getByLabelText('project'), { target: { value: 'alpha' } }); expect(send().disabled).toBe(false)
+})
+
+it('puts dictation into the box without sending it, and an edit takes the shown parts away', async () => {
+  const calls = serve(two); open()
+  voice.say!('do X'); await waitFor(() => expect(box().value).toBe('do X')); expect(calls).toHaveLength(0)
+  fireEvent.keyDown(box(), { key: 'Enter' })
+  await waitFor(() => expect(send()).not.toBeNull())
+  fireEvent.change(box(), { target: { value: 'do X now' } })
+  expect(send()).toBeNull()
+})
+
+it('answers a question in place, and keeps the text when it is closed', async () => {
+  const calls = serve({ answer: 'Two finished.' }); open(); type('what finished?')
+  await waitFor(() => expect(document.querySelector('[data-fleet-capture-answer]')!.textContent).toBe('Two finished.'))
+  expect(send()).toBeNull(); expect(calls).toHaveLength(1)
+  fireEvent.keyDown(box(), { key: 'Escape' })
+  expect(document.querySelector('[data-fleet-capture-panel]')).toBeNull()
+  fireEvent.click(screen.getByLabelText('Tell or ask the fleet'))
+  expect(box().value).toBe('what finished?')
+})
+
+it('does not call it sent while no agent has it, or when no answer came', async () => {
+  const calls = serve({ parts: [{ text: 'do X', project: 'alpha' }] }, [], 'held'); open(); type('do X')
+  await waitFor(() => expect(send()).not.toBeNull()); fireEvent.click(send())
+  await waitFor(() => expect(document.querySelector('[data-fleet-capture-part] [role="status"]')!.className).toContain('amber'))
+  expect(box().value).toBe('do X'); expect(send()).toBeNull(); expect(calls).toHaveLength(2)
+})
+
+it('sends two parts of one project as one text, and keeps in the box what is in no part', async () => {
+  const calls = serve({ parts: [{ text: 'one', project: 'beta' }, { text: 'two', project: 'beta' }], left_out: 'do not' }); open(); type('do not one, two')
+  await waitFor(() => expect(document.querySelector('[data-fleet-capture-left]')!.textContent).toContain('do not')); fireEvent.click(send())
+  await waitFor(() => expect(box().value).toBe('do not'))
+  expect(calls.filter(c => c.url === '/api/fleet/agents').map(c => c.body.mandate.goal)).toEqual(['one\ntwo'])
+})
+
+it('leaves the cursor in a part that is edited', async () => {
+  serve(two); open(); type('do X, do Y')
+  await waitFor(() => expect(document.activeElement).toBe(send()))
+  const part = screen.getAllByLabelText('text for this project')[0]
+  part.focus(); fireEvent.change(part, { target: { value: 'do X!' } })
+  expect(document.activeElement).toBe(part)
+})
+
+it('adds dictation to what the box holds when it ends, and keeps what was heard when the panel closes', async () => {
+  serve(two); open()
+  const started = { ...voice }                      // the recorder keeps the callbacks it began with
+  fireEvent.change(box(), { target: { value: 'typed since' } })
+  started.say!('and said'); await waitFor(() => expect(box().value).toBe('typed since and said'))
+  voice.hear!('last words'); await waitFor(() => expect(document.body.textContent).toContain('hearing: last words'))
+  fireEvent.click(screen.getByLabelText('Close')); fireEvent.click(screen.getByLabelText('Tell or ask the fleet'))
+  expect(box().value).toBe('typed since and said last words')
+})
+
+it('sorts anew what was said while a part was being refused', async () => {
+  const calls = serve(two, ['/api/fleet/capture/send']); open(); type('do X, do Y')
+  await waitFor(() => expect(send()).not.toBeNull())
+  fireEvent.click(send()); voice.say!('and Z')
+  await waitFor(() => expect(box().value).toBe('do X\nand Z'))
+  expect(send()).toBeNull(); expect(calls.filter(c => c.url === '/api/fleet/agents')).toHaveLength(1)
+})
+
+it('does not call a started agent the end of it until the agent has begun', async () => {
+  serve({}); begun = false
+  const sent = await sendPart('do Y', PROJECTS[1], new Date(), 0)
+  expect(sent.state).toBe('unsure'); expect(sent.says).toContain('has not begun')
+  begun = true
+  expect((await sendPart('do Y', PROJECTS[1], new Date(), 0)).state).toBe('sent')
+})

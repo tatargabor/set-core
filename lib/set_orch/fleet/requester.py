@@ -80,6 +80,9 @@ class RecordedSession:
     former: Tuple[str, ...] = ()
 
 
+#: `requested_by` of a start by the person at the screen. Not a seat: nothing is reported back to it.
+OPERATOR = "operator"
+
 _cache: Dict[str, Tuple[tuple, List[RecordedSession]]] = {}
 _cache_lock = threading.Lock()
 

@@ -59,6 +59,7 @@ from ..fleet import requester as fleet_requester
 from ..fleet import work_close
 from ..fleet import desk as fleet_desk
 from ..fleet import engagement as fleet_engagement
+from ..fleet import drafts as fleet_drafts
 from ..fleet import instruct as fleet_instruct
 from ..fleet import channels as fleet_channels_mod
 from ..fleet import purpose as fleet_purpose
@@ -838,7 +839,7 @@ def _attach_lineage(grouped: List[Dict[str, Any]],
     children: Dict[int, List[int]] = {}
     for row in rows:
         parent = row.get("parent") or {}
-        if parent.get("source") != "recorded" or not parent.get("seat"):
+        if parent.get("source") != "recorded" or parent.get("seat") in (None, "", fleet_requester.OPERATOR):
             row["started_by"] = None
             continue
         # The mandate says when the request was made; without one, the process does.
@@ -1403,7 +1404,8 @@ class StartAgentBody(BaseModel):
     cols: int = 120
     #: Who asked, as a seat identity. Optional and recorded verbatim — the
     #: framework does not verify it, and the surface must present it as a claim
-    #: rather than as a measured relation.
+    #: rather than as a measured relation. `operator` is the person at the screen: the agent then
+    #: begins on its goal at once, as one started by an agent does, and has no starter.
     requested_by: Optional[str] = None
     #: The provider and the model, as NAMES drawn from the declared catalogue.
     #: Deliberately not a credential, an endpoint or an environment mapping: the
@@ -1930,7 +1932,8 @@ def fleet_start_agent(body: StartAgentBody) -> Dict[str, Any]:
             record = store.create(
                 mandate_id=mandate_id, kind="work", goal=goal,
                 scope={"paths": list(body.mandate.paths), "change": body.mandate.change},
-                done_when=body.mandate.done_when, requested_by=body.requested_by,
+                done_when=body.mandate.done_when,
+                requested_by=None if body.requested_by == fleet_requester.OPERATOR else body.requested_by,
                 project=project, cwd=cwd, label=body.label, source="start", carrier=True,
             )
         except (fleet_mandate.MandateStoreUnreadable, OSError) as exc:
@@ -3178,6 +3181,7 @@ async def fleet_terminal(websocket: WebSocket, label: str) -> None:
             if message.get("type") == "websocket.disconnect":
                 return
             if (payload := message.get("bytes")) is not None:
+                fleet_drafts.feed(label, payload)
                 await stream.write(payload)
                 if b"\r" in payload:
                     # B-214: Enter in this terminal hands a relay-held question back here.

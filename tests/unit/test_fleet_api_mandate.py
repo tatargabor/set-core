@@ -90,6 +90,15 @@ def test_a_start_with_a_goal_records_the_mandate_and_hands_the_owner_its_id(worl
     assert out["mandate"]["goal"] == "ship the importer" and out["mandate_absent"] is None
 
 
+def test_a_start_by_the_person_begins_at_once_and_reports_to_nobody(world):
+    """The owner gives an opening line only to a start somebody requested. Measured 2026-12-28: without
+    one, an agent the screen started with a goal stood at an empty prompt."""
+    owner, root, store = world
+    _start(root, requested_by="operator", mandate=MandateBody(goal="ship it"))
+    assert owner.calls[0]["requested_by"] == "operator"
+    assert store.get(owner.calls[0]["mandate_id"])["requested_by"] is None
+
+
 def test_the_goal_is_never_sent_to_the_owner(world):
     owner, root, _store = world
     _start(root, mandate=MandateBody(goal=f"do the {MARKER} thing", done_when=MARKER, paths=[MARKER]))
