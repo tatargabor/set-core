@@ -48,7 +48,7 @@ def main() -> int:
     try:
         from set_orch.fleet import question_relay as qr
 
-        if not qr.readiness()["enabled"]:
+        if qr.mode() == qr.MODE_OFF:
             return 0
         folder = qr.state_dir()
         folder.mkdir(parents=True, exist_ok=True)

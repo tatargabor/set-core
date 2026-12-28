@@ -136,7 +136,7 @@ export function FleetAutoAnswerPanel({ state, decisions, readAt, busy, error, on
                   data-fleet-auto-switch={state.enabled ? 'on' : 'off'}
                   className={`px-1.5 rounded border ${state.enabled
                     ? 'border-sky-400/60 bg-sky-400/10 text-sky-300' : 'border-surface-line text-fg-muted hover:text-fg-strong'}`}
-                  title={state.enabled ? 'Turn automatic answers off — every relayed question waits for you'
+                  title={state.enabled ? 'Turn automatic answers off — every question waits for you'
                     : 'Turn automatic answers on — allowed proposals are written after the window'}>
             {state.enabled ? 'on' : 'off'}
           </button>
@@ -150,6 +150,19 @@ export function FleetAutoAnswerPanel({ state, decisions, readAt, busy, error, on
 
       <div className="overflow-auto px-3 py-2 space-y-3">
         {error && <p className="text-red-400" data-fleet-auto-error>{error}</p>}
+        {mode === 'local' && (
+          <p className="text-fg-muted" data-fleet-auto-local>
+            On this machine only: the remote relay is off, so nothing goes to the chat channel. What cannot be
+            decided here waits in its terminal.
+          </p>
+        )}
+        {state?.away && (
+          <p className={state.away.active ? 'text-amber-400' : 'text-fg-muted'} data-fleet-auto-away={state.away.active ? 'active' : 'expired'}>
+            {state.away.active
+              ? `Away until ${state.away.until.replace('T', ' ')}: while the relay is on, questions only you can answer are deferred.`
+              : `Away time expired (${state.away.until.replace('T', ' ')}): it has no effect.`}
+          </p>
+        )}
         {mode === 'on-not-wired' && (
           <div className="text-amber-400" data-fleet-auto-not-wired>
             <p>The switch is on, but the question relay does not run the decider, so nothing is decided. Wire it:</p>
@@ -337,7 +350,7 @@ export default function FleetAutoAnswer() {
 
   const mode = autoMode(state)
   const pending = state?.pending.length ?? 0
-  const tone = mode === 'on' ? 'border-sky-400/60 bg-sky-400/10 text-sky-300'
+  const tone = mode === 'on' || mode === 'local' ? 'border-sky-400/60 bg-sky-400/10 text-sky-300'
     : mode === 'on-not-wired' ? 'border-amber-400/60 text-amber-400'
       : mode === 'unread' ? 'border-transparent text-fg-ghost'
         : 'border-transparent text-fg-muted hover:text-fg-strong'

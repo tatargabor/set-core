@@ -15,7 +15,7 @@ back to the runtime.
 
 `--ask-reason`: a hook that returned "ask" pipes its PreToolUse input plus `reason` (and
 an optional `source`) on stdin; the relay's permission post for that exact call then shows
-the reason. Stored only while the switch is on; see `question_relay.store_ask_reason`.
+the reason. Stored while the relay or Auto Mode is on (the verdict pass reads it); see `question_relay.store_ask_reason`.
 
 Configuration (machine-local, `set-config set <key> <value>`):
     question_relay.notify_command  one-way outbound: reads {"kind":"notification",...}
@@ -54,7 +54,7 @@ def ask_reason() -> int:
     try:
         from set_orch.fleet import question_relay as qr
 
-        if not qr.readiness()["enabled"]:
+        if qr.mode() == qr.MODE_OFF:
             return 0
         folder = qr.state_dir()
         folder.mkdir(parents=True, exist_ok=True)

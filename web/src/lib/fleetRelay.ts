@@ -102,7 +102,7 @@ export function relayTitle(state: RelayState): string {
         ? `Question relay ON — but ${state.unwired.length} project(s) are not wired, and their questions stay in the terminal. Click to turn off.`
         : `Question relay ON — agents' blocking questions go to ${where}. Click to turn off.`
     case 'off':
-      return `Question relay off — questions are answered at the terminal. Click to send them to ${where}.`
+      return `Remote relay off — nothing is posted to the chat channel; what automatic answers do not settle waits in its terminal. Click to send questions to ${where}.`
     case 'not-ready':
       return `Question relay not configured — missing ${state.missing.join(', ')}. Click for how to set it.`
     case 'on-not-ready':

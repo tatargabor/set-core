@@ -158,9 +158,10 @@ def test_the_relayed_post_carries_the_reason_end_to_end(tmp_path):
 # ── the carrier, end to end ──────────────────────────────────────────────────
 
 
-def carrier(tmp_path: Path, enabled: str, stdin: str):
+def carrier(tmp_path: Path, enabled: str, stdin: str, **config: str):
     (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "cfg" / "config.json").write_text(json.dumps({qr.KEY_ENABLED: enabled}))
+    (tmp_path / "cfg" / "config.json").write_text(json.dumps(
+        {qr.KEY_ENABLED: enabled, qr.KEY_TARGET: "command", qr.KEY_COMMAND: "bridge be", qr.KEY_AUDIENCE: "DEV", **config}))
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "SET_CONFIG_DIR": str(tmp_path / "cfg"),
            "SET_QUESTION_RELAY_DIR": str(tmp_path / "state")}
     return subprocess.run([str(ROOT / "bin" / "set-hook-notify-relay"), "--ask-reason"], input=stdin,
@@ -174,6 +175,12 @@ def test_the_carrier_stores_while_on(tmp_path):
     assert len(records(tmp_path / "state")) == 1
     log = (tmp_path / "state" / "relay.log").read_text()
     assert REASON not in log and "scheduled-publish" not in log
+
+
+def test_the_carrier_stores_with_the_relay_off_and_auto_mode_on(tmp_path):
+    """The verdict pass must see why a gate asked, or it judges as if none had (local-auto-mode D4)."""
+    assert carrier(tmp_path, "false", json.dumps(hook_input()), **{qr.KEY_AUTO: "true"}).returncode == 0
+    assert len(records(tmp_path / "state")) == 1
 
 
 def test_the_carrier_stores_nothing_while_off(tmp_path):

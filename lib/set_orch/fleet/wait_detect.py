@@ -85,6 +85,16 @@ REASON = (
     "answer in free text."
 )
 
+#: The same instruction while the relay is off (change local-auto-mode): the owner may be sitting
+#: right here, and a routine choice is answered without them.
+LOCAL_REASON = (
+    "You ended your turn waiting on the user in prose. Ask it again now with the AskUserQuestion "
+    "tool: a routine choice may then be answered automatically, and anything else reaches the user "
+    "as a clear question. Put the context needed to answer into the question itself, offer short "
+    "options that fit, and mark the one you recommend. If you can decide it yourself under the "
+    "project's rules, decide it and go on instead of asking."
+)
+
 Classifier = Callable[[str], Optional[str]]
 
 #: The verdict a turn got, for the continuation carrier (`continuation.py`): it acts only on
@@ -332,7 +342,8 @@ def awaiting_clear(hook_input: Dict[str, Any], get=local_config.get,
 def decide(hook_input: Dict[str, Any], *, get=local_config.get,
            classifier: Optional[Classifier] = None,
            env: Optional[Dict[str, str]] = None,
-           base: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+           base: Optional[Path] = None,
+           opted_out: Optional[Callable[[str], Optional[str]]] = None) -> Optional[Dict[str, Any]]:
     """The Stop hook's output, or None to let the turn end.
 
     Every turn decided while the relay is on leaves a verdict record (no text). A turn with
@@ -344,11 +355,15 @@ def decide(hook_input: Dict[str, Any], *, get=local_config.get,
     env = os.environ if env is None else env
     if env.get(GUARD_ENV):
         return None
-    state = qr.readiness(get)
-    if not (state["enabled"] and state["ready"]):
+    mode = qr.mode(get)
+    if mode == qr.MODE_OFF:
         return None
     session_id = str(hook_input.get("session_id") or "")
     sid = qr._safe_id(session_id)[:8] or "unknown"
+    if mode == qr.MODE_LOCAL:
+        from . import auto_answer
+        if (opted_out or (lambda s: auto_answer.agent_off(s, get)))(session_id):
+            return None
     guarded = False
     if hook_input.get("stop_hook_active"):
         previous = read_verdict(session_id, base)
@@ -407,4 +422,4 @@ def decide(hook_input: Dict[str, Any], *, get=local_config.get,
     if verdict != "WAITING":
         return None
     logger.info("wait detect [%s]: the turn ended waiting on the user; asking for a re-ask", sid)
-    return {"decision": "block", "reason": REASON}
+    return {"decision": "block", "reason": LOCAL_REASON if mode == qr.MODE_LOCAL else REASON}

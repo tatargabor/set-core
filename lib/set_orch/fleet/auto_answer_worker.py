@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -295,10 +295,11 @@ def status(get: Getter = local_config.get, base: Optional[Path] = None,
     pending = pending_view(now, base)
     # The relay's current outbound, so the "not wired" hint can name it — or say there is
     # none to keep (B-236). Local config shown on a local screen; never logged.
-    return {"enabled": aa.enabled(get), "wired": wired(get), "forward": bool(aa.forward_command(get)),
+    return {"enabled": aa.enabled(get), "mode": qr.mode(get), "away": aa.away_state(get, now),
+            "wired": wired(get), "forward": bool(aa.forward_command(get)),
             "off_agents": aa.off_agents(get),
             "relay_command": aa._text(get(qr.KEY_COMMAND)),
-            "window_s": aa.window_s(get), "likely_min": aa.likely_min(get),
+            "window_s": aa.window_s(aa.desk_getter(get)), "likely_min": aa.likely_min(get),
             "pending": pending, "pending_count": len(pending)}
 
 
@@ -410,6 +411,7 @@ def outbound(payload: str, *, get: Getter = local_config.get, environ: Optional[
              run: Runner = qr._run_command, spawn: Optional[Callable[[str, Dict[str, str]], None]] = None,
              opted_out: Optional[Callable[[str], Optional[str]]] = None) -> int:
     """What `set-auto-answer` does with one envelope. Returns its exit code."""
+    get = aa.desk_getter(get)
     environ = dict(os.environ if environ is None else environ)
     forward = aa.forward_command(get)
     relay_vars = {k: environ.get(k, "") for k in (qr.ENV_KIND, qr.ENV_SESSION, qr.ENV_CWD)}
@@ -542,6 +544,7 @@ def _record_live(base: Path, session_id: str, cid: str) -> bool:
 def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None) -> Dict[str, str]:
     """Decide, forward, wait, write. Returns the outcome per question key."""
     w = world or World()
+    w = replace(w, get=aa.desk_getter(w.get))  # local-auto-mode D2
     envelope = json.loads(payload)
     questions = aa.questions_of(envelope)
     first = (envelope.get("questions") or [{}])[0]
@@ -707,6 +710,9 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
                     outcome[key] = OUT_CANCELLED
             logger.info("auto answer [%s]: cancelled before the write", label)
             allowed, write_at = [], None
+            if not forward and not no_forward:
+                # Nobody else was asked: held on, the question would only stay hidden.
+                qr.request_release(session_id, base)
             pending["state"] = "cancelled"
             if current is not None:
                 _private_write(pending_path(base, cid), {**current, "state": "cancelled"})

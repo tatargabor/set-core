@@ -237,6 +237,9 @@ def test_the_installer_wires_both_events_and_keeps_foreign_entries(box):
     assert "somebody-elses" in data and "set-core-disk-scan" in data
     disk_matcher = set(data["set-core-disk-scan"]["PreToolUse"][0]["matcher"].split("|"))
     assert {"run_command", "find_by_name", "find", "grep_search", "grep", "glob", "search_directory"} <= disk_matcher
+    session = data["set-core-fleet-session"]
+    assert (session["PreToolUse"][0]["matcher"], session["PreToolUse"][0]["hooks"][0]["timeout"]) == ("ask_question", 3600)
+    assert session["Stop"][0]["timeout"] >= 60 and {"SessionStart", "PreInvocation", "PostToolUse"} <= set(session)
     guards = data["set-core-command-guards"]
     for event in ("PreToolUse", "PostToolUse"):
         assert guards[event][0]["matcher"] == "run_command"

@@ -58,6 +58,18 @@ KEY_TIMEOUT = "question_relay.timeout_s"
 #: permission prompt or a waiting-for-input notice cannot be answered through the
 #: channel, so it takes its own outbound — a command that posts, or the webhook.
 KEY_NOTIFY_COMMAND = "question_relay.notify_command"
+#: `auto_answer.KEY_ENABLED`; that module imports this one, so the name is repeated here.
+KEY_AUTO = "auto_answer.enabled"
+
+#: What the carriers do on this machine (change local-auto-mode): `relay` = blocking points go to
+#: the configured outbound; `local` = the relay is off and automatic answers are on, so they are
+#: decided here or left to the terminal, and nothing is sent out; `off` = nothing happens.
+MODE_RELAY, MODE_LOCAL, MODE_OFF = "relay", "local", "off"
+TARGET_LOCAL = "local"
+#: How long the question hook may hide the picker in local mode: the decision's bound (45 s), the
+#: veto window (10 s) and the worker's start. On the relay a dead worker costs nothing, because
+#: the question is on the channel; here it would hide the question for 55 minutes.
+LOCAL_TIMEOUT_S = 90.0
 
 #: What each target cannot work without. The framework supplies none of these.
 REQUIRED = {
@@ -300,6 +312,30 @@ def wire_project(root: Path, user_settings: Optional[Path] = None) -> List[str]:
     _exclude_from_git(root, ".claude/settings.local.json")
     logger.info("question relay: wired %s into %s", ", ".join(missing), local)
     return missing
+
+
+def mode(get: Getter = local_config.get) -> str:
+    """The one decision every carrier acts on. An incomplete relay is not a relay."""
+    state = readiness(get)
+    if state["enabled"] and state["ready"]:
+        return MODE_RELAY
+    return MODE_LOCAL if _truthy(get(KEY_AUTO, default=False)) else MODE_OFF
+
+
+def still_on(target: Any, get: Getter = local_config.get) -> bool:
+    """Whether a blocking point handed over to `target` may go on waiting.
+
+    One that went to the channel ends with the relay, also while automatic answers stay on: its
+    answer can no longer arrive. A local one ends when both switches are off.
+    """
+    if target == TARGET_LOCAL:
+        return mode(get) != MODE_OFF
+    return bool(readiness(get)["enabled"])
+
+
+def local_command() -> str:
+    """The built-in decider: local mode never runs a configured outbound."""
+    return shlex.quote(str(Path(__file__).resolve().parents[3] / "bin" / "set-auto-answer"))
 
 
 def set_enabled(enabled: bool, get: Getter = local_config.get) -> Dict[str, Any]:
@@ -1898,12 +1934,14 @@ def _relay(hook_input: Dict[str, Any], *,
           wall: Callable[[], float] = time.time,
           sleep: Callable[[float], None] = time.sleep,
           base: Optional[Path] = None,
-          note: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+          note: Optional[Dict[str, Any]] = None,
+          opted_out: Optional[Callable[[str], Optional[str]]] = None) -> Optional[Dict[str, Any]]:
     """Decide one `AskUserQuestion` call. Returns the hook output to print, or None to release."""
     if hook_input.get("tool_name") != TOOL:
         return None
     state = readiness(get)
-    if not state["enabled"]:
+    local = mode(get) == MODE_LOCAL
+    if not state["enabled"] and not local:
         return None
     session_id = str(hook_input.get("session_id") or "")
     sid = _safe_id(session_id)[:8] or "unknown"
@@ -1912,15 +1950,20 @@ def _relay(hook_input: Dict[str, Any], *,
     if count == 0:
         logger.warning("question relay [%s]: no questions in the call; released", sid)
         return None
-    if not state["ready"]:
+    if not state["ready"] and not local:
         logger.warning("question relay [%s]: not ready, missing %s; released", sid, ", ".join(state["missing"]))
         return None
+    if local:
+        from . import auto_answer
+        if (opted_out or (lambda s: auto_answer.agent_off(s, get)))(session_id):
+            logger.info("question relay [%s]: automatic answers are off for this agent; left to the terminal", sid)
+            return None
 
     cwd = str(hook_input.get("cwd") or os.getcwd())
     project = project_name(cwd)
     base = base or state_dir()
 
-    if state["target"] == "webhook":
+    if state["target"] == "webhook" and not local:
         detail = "full" if _text(get(KEY_DETAIL)) == "full" else "minimal"
         try:
             post(_text(get(KEY_WEBHOOK)), webhook_message(project, session_id, tool_input, detail))
@@ -1945,8 +1988,9 @@ def _relay(hook_input: Dict[str, Any], *,
             return answer_output(tool_input, cached_texts, cached_sources)
     cid = call_id(session_id, str(hook_input.get("tool_use_id") or now_ts))
     envelope = build_envelope(tool_input, cid, _text(get(KEY_AUDIENCE)), f"{project} · {sid}", answer_dir)
+    target = TARGET_LOCAL if local else "command"
     try:
-        code = _hand(run, _text(get(KEY_COMMAND)), json.dumps(envelope, ensure_ascii=False),
+        code = _hand(run, local_command() if local else _text(get(KEY_COMMAND)), json.dumps(envelope, ensure_ascii=False),
                      relay_env(KIND_ASK, session_id, cwd))
     except Exception as exc:
         logger.warning("question relay [%s]: outbound could not run (%s); released", sid, type(exc).__name__)
@@ -1961,11 +2005,12 @@ def _relay(hook_input: Dict[str, Any], *,
     forget_ended(cid, base)
     _write_json(waiting_path(session_id, base), {
         "session_id": session_id, "id": cid, "project": project, "cwd": cwd,
-        "questions": count, "target": "command", "started": wall(), "pid": os.getpid(),
+        "questions": count, "target": target, "started": wall(), "pid": os.getpid(),
     })
-    logger.info("question relay [%s]: %d question(s) handed over as %s; waiting", sid, count, cid)
+    logger.info("question relay [%s]: %d question(s) handed over as %s (%s); waiting", sid, count, cid, target)
 
-    deadline = clock() + timeout_s(get)
+    limit = min(timeout_s(get), LOCAL_TIMEOUT_S) if local else timeout_s(get)
+    deadline = clock() + limit
     try:
         while True:
             texts = collect_answers(answer_dir, cid, count)
@@ -1980,15 +2025,22 @@ def _relay(hook_input: Dict[str, Any], *,
                 for i in range(1, count + 1):
                     answer_file(answer_dir, cid, f"Q{i}").unlink(missing_ok=True)
                 return answer_output(tool_input, clean_texts, sources)
-            if not readiness(get)["enabled"]:
+            if not still_on(target, get):
                 logger.info("question relay [%s]: switch turned off while waiting; released", sid)
                 return None
             if release_path(session_id, base).exists():
                 logger.info("question relay [%s]: released from the fleet", sid)
                 return None
-            if clock() >= deadline:
-                logger.info("question relay [%s]: no answer within %.0f s; released", sid, timeout_s(get))
+            if local and mode(get) == MODE_RELAY:
+                # Asked without the channel; the switch-on's own pull-in ran while this hook held
+                # the question. Let it go as an unfinished wait, so the pull-in takes it now.
+                logger.info("question relay [%s]: the relay was switched on; handed over to it", sid)
                 if note is not None:
+                    note["timed_out"] = True
+                return None
+            if clock() >= deadline:
+                logger.info("question relay [%s]: no answer within %.0f s; released", sid, limit)
+                if note is not None and not local:
                     note["timed_out"] = True
                 return None
             sleep(POLL_S)
@@ -2026,7 +2078,10 @@ def hand_over_one(hook_input: Dict[str, Any], kind: str, question: str, options:
     session_id = str(hook_input.get("session_id") or "")
     sid = _safe_id(session_id)[:8] or "unknown"
     state = readiness(get)
-    if not (state["enabled"] and state["ready"]) or state["target"] != "command":
+    # Only a permission prompt is held in local mode, and no outbound runs for it: the decider
+    # never answers one (0 of 146 in 30 days), so the verdict pass is all there is to run.
+    local = kind == KIND_PERMISSION and mode(get) == MODE_LOCAL
+    if not local and (not (state["enabled"] and state["ready"]) or state["target"] != "command"):
         return None
     cwd = str(hook_input.get("cwd") or os.getcwd())
     project = project_name(cwd)
@@ -2038,8 +2093,8 @@ def hand_over_one(hook_input: Dict[str, Any], kind: str, question: str, options:
                                               "options": [{"label": o} for o in options]}]},
                               cid, _text(get(KEY_AUDIENCE)), f"{project} · {sid}", answer_dir)
     try:
-        code = _hand(run, _text(get(KEY_COMMAND)), json.dumps(envelope, ensure_ascii=False),
-                     relay_env(kind, session_id, cwd))
+        code = 0 if local else _hand(run, _text(get(KEY_COMMAND)), json.dumps(envelope, ensure_ascii=False),
+                                     relay_env(kind, session_id, cwd))
     except Exception as exc:
         logger.warning("question relay %s [%s]: outbound could not run (%s); released", kind, sid, type(exc).__name__)
         return None
@@ -2047,7 +2102,7 @@ def hand_over_one(hook_input: Dict[str, Any], kind: str, question: str, options:
         logger.warning("question relay %s [%s]: outbound exited %s; released", kind, sid, code)
         return None
     record = {"session_id": session_id, "id": cid, "project": project, "cwd": cwd, "questions": 1,
-              "target": "command", "started": wall(), "pid": os.getpid(), "kind": kind}
+              "target": TARGET_LOCAL if local else "command", "started": wall(), "pid": os.getpid(), "kind": kind}
     clear_waiting_for(session_id, cid, base)
     # The id may be reused (the same blocking point handed over again): a stale ended
     # record under it must not close the post this hand-over is creating (C1).
@@ -2129,7 +2184,7 @@ def wait_one(record: Dict[str, Any], *, get: Getter, clock: Callable[[], float],
         if not record_is_own(record, base):
             logger.info("question relay %s [%s]: waiting record replaced or removed; released", kind, sid)
             return None
-        if not readiness(get)["enabled"]:
+        if not still_on(record.get("target"), get):
             logger.info("question relay %s [%s]: switch turned off while waiting; released", kind, sid)
             return None
         if release_path(str(record.get("session_id")), base).exists():
@@ -2351,7 +2406,8 @@ def permission(hook_input: Dict[str, Any], *,
                sleep: Callable[[float], None] = time.sleep,
                read_entries: Callable[[Any], List[Dict[str, Any]]] = transcript_entries,
                base: Optional[Path] = None,
-               verdict: Optional[Callable[..., Any]] = None) -> Optional[Dict[str, Any]]:
+               verdict: Optional[Callable[..., Any]] = None,
+               opted_out: Optional[Callable[[str], Optional[str]]] = None) -> Optional[Dict[str, Any]]:
     """Decide one `PermissionRequest`. Returns the hook output, or None to leave it to the terminal.
 
     The dialog is drawn while this waits (measured), so the terminal stays live; whichever
@@ -2361,7 +2417,7 @@ def permission(hook_input: Dict[str, Any], *,
     if not tool or tool == TOOL:
         return None  # the question tool is the question relay's own
     state = readiness(get)
-    if not (state["enabled"] and state["ready"]) or state["target"] != "command":
+    if mode(get) != MODE_LOCAL and (not (state["enabled"] and state["ready"]) or state["target"] != "command"):
         return None  # off, incomplete, or a webhook that cannot bring an answer back
     base = base or state_dir()
     tool_input = hook_input.get("tool_input")
@@ -2404,7 +2460,11 @@ def permission(hook_input: Dict[str, Any], *,
             logger.warning("question relay permission [%s]: kept rules unavailable (%s)",
                            sid, type(exc).__name__)
         try:  # the verdict pass may only ADD an Allow; any failure of its own leaves the human
-            from . import permission_verdict
+            from . import auto_answer, permission_verdict
+            # At the desk an agent on the off list keeps its prompts to the person.
+            if record.get("target") == TARGET_LOCAL \
+                    and (opted_out or (lambda s: auto_answer.agent_off(s, get)))(session_id):
+                verdict = lambda *_a, **_k: None  # noqa: E731
             command = _text(tool_input.get("command")) if isinstance(tool_input, dict) \
                 and str(tool) == "Bash" else _permission_command(str(tool), tool_input)
             (verdict or permission_verdict.consider)(record, str(tool), command, why,

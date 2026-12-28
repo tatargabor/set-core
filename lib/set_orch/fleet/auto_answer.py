@@ -128,6 +128,32 @@ def forward_command(get: Getter = local_config.get) -> str:
     return _text(get(KEY_FORWARD))
 
 
+#: At the desk the picker is hidden while the hook holds a question, so both bounds are short
+#: (change local-auto-mode D2). Measured decision time: 10 s at the median, 27 s at the 90th percentile.
+LOCAL_WINDOW_S = 10.0
+LOCAL_DECIDE_TIMEOUT_S = 45.0
+
+
+def desk_getter(get: Getter) -> Getter:
+    """`get` as one decision must read it: without the relay, nothing to forward to and short bounds.
+
+    A decision that starts without the relay stays local to its end: when the relay comes on
+    meanwhile, the hook lets the question go and the pull-in relays it. The forward command is
+    also gone once the relay is switched off, so nothing is posted while it is off.
+    """
+    local = relay_mode(get) != MODE_RELAY
+
+    def read(key: str, *args: Any, **kwargs: Any) -> Any:
+        if key == KEY_FORWARD and (local or relay_mode(get) != MODE_RELAY):
+            return None
+        if local and key == KEY_WINDOW:
+            return min(window_s(get), LOCAL_WINDOW_S)
+        if local and key == KEY_DECIDE_TIMEOUT:
+            return min(decide_timeout_s(get), LOCAL_DECIDE_TIMEOUT_S)
+        return get(key, *args, **kwargs)
+    return read
+
+
 def window_s(get: Getter = local_config.get) -> float:
     return _number(get, KEY_WINDOW, DEFAULT_WINDOW_S, 0.0, 3000.0)
 
@@ -148,6 +174,14 @@ def away_until(get: Getter = local_config.get, now: Optional[float] = None) -> O
         return None
     current = time.time() if now is None else now
     return until if until > current else None
+
+
+def away_state(get: Getter = local_config.get, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """`{"until": the configured text, "active": bool}`, or None when no away time is set.
+
+    An expired time changes nothing any more, and a reader of the configuration cannot see that."""
+    raw = _text(get(KEY_AWAY_UNTIL))
+    return {"until": raw, "active": away_until(get, now) is not None} if raw else None
 
 
 def away_after_s(get: Getter = local_config.get) -> float:
@@ -1397,8 +1431,6 @@ def build_prompt(kind: str, questions: Sequence[Question], kb_hits: Sequence[Dic
 FORK_FLAGS = ("-p", "--fork-session", "--no-session-persistence", "--strict-mcp-config",
               "--tools", "Read", "--output-format", "json",
               "--settings", json.dumps({"disableAllHooks": True}))
-AGY_DECIDE_FLAGS = ("--input-format", "stream-json", "--output-format", "stream-json",
-                    "--disable-slash-commands")
 
 
 def _uses_stream_json_input(argv: Sequence[str]) -> bool:
@@ -1411,10 +1443,7 @@ def _uses_stream_json_input(argv: Sequence[str]) -> bool:
 
 
 def fork_argv(launch: Launch, session_id: str) -> List[str]:
-    if getattr(launch, "harness", "claude") == "agy":
-        # Never `--resume` a live `agy` session (it has no `--fork-session` flag);
-        # run a clean read-only `agy -p` decider on the same provider/model instead.
-        return [*launch.argv, *AGY_DECIDE_FLAGS]
+    """For a Claude Code session only: `agy` has no `--fork-session`, and `decide()` never forks it."""
     # One --settings (B-285): the launch's own (a provider override) and the fork's hooks-off.
     from ..providers.resolver import merge_settings_args
     return merge_settings_args([*launch.argv, "--resume", session_id, *FORK_FLAGS])
@@ -1644,6 +1673,8 @@ _RELAY_CONTINUE = re.compile(
 #: wordings are the runtime's own, measured in this machine's transcripts (2026-11-26):
 #: `"<question>"="<answer>", … . <a closing sentence>`.
 from .question_relay import (
+    MODE_RELAY,
+    mode as relay_mode,
     extract_human_backfill_answers as _extract_human_backfill_answers,
     is_auto_answer_text as _is_auto_answer_text,
 )
@@ -2161,8 +2192,15 @@ def decide(envelope: Dict[str, Any], *, kind: str, session_id: str, cwd: str, as
             recent = _agy_recent_context(path)
             if recent:
                 prompt += "\n\nRecent conversation turns from this session:\n" + recent
-        out, reason = runner(fork_argv(launch, session_id), prompt, cwd=cwd, env=launch.env,
-                             unset=launch.unset, timeout=bound)
+        if is_agy:
+            # An `agy` session cannot be forked, so this is a clean call with the conversation in
+            # the prompt, and it need not run on the session's own model. It runs where a verdict
+            # belongs (`model-routing`): measured 2026-12-28, the first decision ever made for an
+            # `agy` session ran on its own model and did not finish in 45 s.
+            launch = Launch(argv=[], env={}, unset=(), provider="anthropic", model=fallback_model(get),
+                            source="verdict")
+        out, reason = runner(fallback_argv(launch.model) if is_agy else fork_argv(launch, session_id), prompt,
+                             cwd=cwd, env=launch.env, unset=launch.unset, timeout=bound)
         notes.append(f"fork on {launch.describe()}: {reason}")
     else:
         method = "fallback"

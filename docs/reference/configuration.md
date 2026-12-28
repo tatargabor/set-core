@@ -407,9 +407,12 @@ Ultra subscription directly with no translating gateway and no AI Studio API key
 
 For fleet session binding, mandate delivery, `.claude/` ecosystem bridging, and
 `sac` bus integration, wire `set-hook-agy-session` in `~/.gemini/config/hooks.json`
-on `SessionStart`, `PreInvocation`, `PostToolUse`, and `Stop` (do not wire
-`PreToolUse` with `*`, as `agy` requires an explicit permission decision on
-`PreToolUse`). Session records are written atomically to
+on `SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`, and on `PreToolUse` for
+`ask_question` only (never `*`, as `agy` requires an explicit permission decision
+on `PreToolUse`); `install.sh` writes these entries. An `ask_question` call then goes
+through the question relay and automatic answers, and a turn that ends waiting in
+prose is asked to use the tool. `agy` has no permission event (1.6.4): the prompts of
+a session started without `--dangerously-skip-permissions` stay in its terminal. Session records are written atomically to
 `~/.local/share/set-core/agy-sessions/<pid>.json`. Shared global MCP servers
 (`set-core` via `set-mcp-server`, `agent-comm`, `devauth`) live in
 `~/.gemini/config/mcp_config.json`; shared global skills (`<HOME>/.claude/skills`,

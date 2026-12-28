@@ -39,7 +39,9 @@ def live_hook(monkeypatch):
 
 def cfg(**over):
     store = {aa.KEY_ENABLED: "true", aa.KEY_FORWARD: "bridge be --json -", aa.KEY_WINDOW: "60",
-             qr.KEY_TIMEOUT: "600"}
+             qr.KEY_TIMEOUT: "600",
+             # The relay is on: with it off this is local mode (`test_local_auto_mode.py`).
+             qr.KEY_ENABLED: "true", qr.KEY_TARGET: "command", qr.KEY_COMMAND: "set-auto-answer", qr.KEY_AUDIENCE: "DEV"}
     store.update(over)
     store = {k: v for k, v in store.items() if v is not None}
     return lambda key, project=None, default=None: store.get(key, default)

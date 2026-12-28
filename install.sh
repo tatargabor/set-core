@@ -302,7 +302,7 @@ check_prerequisites() {
     success "Prerequisites OK"
 }
 
-# agy loads no Claude hooks: the disk-scan guard and the adapter for the other command guards get their own
+# agy loads no Claude hooks: the session hook, the disk-scan guard and the adapter for the other command guards get their own
 # entries in agy's machine-wide hooks file.
 install_agy_guard_hooks() {
     [[ -d "$HOME/.gemini/config" ]] || return 0
@@ -313,8 +313,16 @@ data = json.load(open(path)) if os.path.exists(path) else {}
 def entry(program, timeout, matcher="run_command"):
     return [{"matcher": matcher, "hooks": [
         {"type": "command", "command": os.path.join(bindir, program), "timeout": timeout}]}]
+def flat(program, timeout):
+    return [{"type": "command", "command": os.path.join(bindir, program), "timeout": timeout}]
+SESSION = "set-hook-agy-session"
 DISK_SCAN_MATCHER = "run_command|find_by_name|find|grep_search|grep|glob|search_directory"
 want = {
+    # Stop runs the wait detector (25 s bound); ask_question is held while the relay waits for an
+    # answer, as the Claude Code hook is.
+    "set-core-fleet-session": {"SessionStart": flat(SESSION, 10), "PreInvocation": flat(SESSION, 10),
+                               "PreToolUse": entry(SESSION, 3600, matcher="ask_question"),
+                               "PostToolUse": entry(SESSION, 10, matcher="*"), "Stop": flat(SESSION, 60)},
     "set-core-disk-scan": {"PreToolUse": entry("set-hook-disk-scan", 10, matcher=DISK_SCAN_MATCHER)},
     "set-core-command-guards": {"PreToolUse": entry("set-hook-agy-guards", 60),
                                 "PostToolUse": entry("set-hook-agy-guards", 60)},

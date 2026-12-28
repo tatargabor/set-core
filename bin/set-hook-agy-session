@@ -2,12 +2,12 @@
 """set-hook-agy-session — Antigravity CLI (`agy`) lifecycle hook for set-core fleet.
 
 Wired in `~/.gemini/config/hooks.json` for `SessionStart`, `PreInvocation`,
-`PostToolUse`, and `Stop` (deliberately NOT `PreToolUse` with `*`, because
+`PostToolUse`, `Stop`, and `PreToolUse` on `ask_question` only (NOT with `*`, because
 `PreToolUse` requires an explicit permission `decision` — `{}` denies tool
 execution, while `"allow"` would bypass permission prompts; measured live
 2026-12-09).
 
-Does two things, and must NEVER crash an `agy` turn (always exits 0 and prints
+Does three things, and must NEVER crash an `agy` turn (always exits 0 and prints
 strict protojson on stdout; on `Stop`, it may return `{"decision": "continue",
 "reason": ...}` when `sac hook stop` reports unread bus mail — B-433):
 
@@ -22,6 +22,10 @@ strict protojson on stdout; on `Stop`, it may return `{"decision": "continue",
    renders the fleet mandate via `set_orch.fleet.mandate_delivery` and emits
    `{"injectSteps": [{"systemMessage": {"systemMessage": ...}}]}` so mandates
    reach `agy` sessions identically to Claude Code sessions.
+3. Brings blocking points to the question relay's own code (change local-auto-mode): an
+   `ask_question` call is held and, when answered, refused with the answers as the reason — the
+   one way a hook can answer it (measured on 1.6.4, 2026-12-28) — and a turn that ends waiting in
+   prose is continued once with the wait detector's instruction. `agy` has no permission event.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 import time
@@ -281,6 +286,137 @@ def _maybe_supersede_continuation(session_id: Optional[str]) -> None:
         pass
 
 
+def _exit_cleanly(_signum: int, _frame: Any) -> None:
+    raise SystemExit(0)
+
+
+def _relay_log() -> None:
+    import logging
+    from set_orch.fleet import question_relay as qr
+
+    folder = qr.state_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=str(folder / "relay.log"), level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+
+def _question_input(payload: Dict[str, Any], cwd: Optional[str]) -> Optional[Dict[str, Any]]:
+    """An `ask_question` call in the shape the relay reads, or None when it holds no question."""
+    call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    raw = args.get("questions")
+    if isinstance(raw, str):  # the transcript holds the list as text; accept the same here
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    questions = []
+    for q in raw if isinstance(raw, list) else []:
+        if not isinstance(q, dict) or not str(q.get("question") or "").strip():
+            return None
+        options = q.get("options") if isinstance(q.get("options"), list) else []
+        questions.append({"question": str(q["question"]), "header": "",
+                          "multiSelect": bool(q.get("is_multi_select")),
+                          "options": [{"label": str(o)} for o in options]})
+    if not questions:
+        return None
+    return {"tool_name": "AskUserQuestion", "tool_input": {"questions": questions},
+            "tool_use_id": str(call.get("id") or ""), "session_id": str(payload.get("conversationId") or ""),
+            "cwd": cwd or "", "transcript_path": _compact_transcript(payload.get("transcriptPath")) or ""}
+
+
+def _answer_question(payload: Dict[str, Any], *, cwd: Optional[str]) -> Optional[Dict[str, str]]:
+    """The refusal that carries the answers, or None to let the picker appear."""
+    try:
+        from set_orch.fleet import question_relay as qr
+
+        hook_input = _question_input(payload, cwd)
+        if hook_input is None or not hook_input["session_id"]:
+            return None
+        if qr.mode() == qr.MODE_OFF:
+            return None
+        _relay_log()
+        # A closed session kills this hook in the wait; unwinding removes the waiting record.
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, _exit_cleanly)
+        out = qr.relay(hook_input)
+        if out is None:
+            # Never parked: the pull-in tells an answered question from an open one by a Claude
+            # Code result, which no `agy` transcript holds, so it would type into a later turn.
+            qr.unpark(hook_input["session_id"])
+            return None
+        answers = out["hookSpecificOutput"]["updatedInput"]["answers"]
+        lines = [f'- "{question}" -> {text}' for question, text in answers.items()]
+        return {"decision": "deny", "reason": (
+            "This is not an error: the question was answered through the question relay, so no picker was "
+            "shown. Take these answers as the user's and go on; do not ask again.\n" + "\n".join(lines))}
+    except Exception as exc:  # noqa: BLE001 — a failure of the relay leaves the picker
+        print(f"set-hook-agy-session: question relay failed ({type(exc).__name__})", file=sys.stderr)
+        return None
+
+
+#: Children of `agy` younger than it by this much are commands it started; the MCP servers come up
+#: with it (measured 2026-12-28 on ten live sessions: within one second).
+_STARTUP_S = 30.0
+
+
+def _background_tasks(payload: Dict[str, Any], pid: Optional[int], proc_root: str) -> list:
+    """The running commands of this session, in the shape the wait detector filters.
+
+    `fullyIdle: false` says that something runs, not what. A session that keeps the inbox watch
+    (`sac wait`) is never fully idle, so the flag alone would silence the detector there for good.
+    When no such command is found, the flag stands: the work may be inside the process.
+    """
+    if payload.get("fullyIdle") is not False:
+        return []
+    tasks = []
+    try:
+        def stat(p: str) -> list:
+            return Path(proc_root, p, "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+
+        born = int(stat(str(pid))[19])
+        hz = os.sysconf("SC_CLK_TCK")
+        for entry in os.listdir(proc_root) if pid else []:
+            if not entry.isdigit():
+                continue
+            try:
+                fields = stat(entry)
+                if int(fields[1]) != pid or (int(fields[19]) - born) / hz < _STARTUP_S:
+                    continue
+                argv = Path(proc_root, entry, "cmdline").read_bytes().replace(b"\0", b" ")
+            except (OSError, IndexError, ValueError):
+                continue
+            tasks.append({"type": "shell", "command": argv.decode("utf-8", "replace").strip()})
+    except (OSError, IndexError, ValueError):
+        pass
+    return tasks or [{"type": "agy"}]
+
+
+def _detect_wait(payload: Dict[str, Any], *, cwd: Optional[str], pid: Optional[int] = None,
+                 proc_root: str = "/proc") -> Optional[Dict[str, str]]:
+    """Continue a turn that ends waiting on the user in prose; None lets it end."""
+    try:
+        from set_orch.fleet import question_relay as qr
+        from set_orch.fleet import wait_detect
+
+        if qr.mode() == qr.MODE_OFF:
+            return None
+        _relay_log()
+        out = wait_detect.decide({
+            "session_id": str(payload.get("conversationId") or ""), "cwd": cwd or "",
+            "transcript_path": payload.get("transcriptPath") or "",
+            "stop_hook_active": bool(payload.get("continuationActive")),
+            "last_assistant_message": _last_agy_assistant_message(payload.get("transcriptPath")),
+            "background_tasks": _background_tasks(payload, pid, proc_root),
+        })
+        if not out:
+            return None
+        return {"decision": "continue", "reason": str(out["reason"]).replace("AskUserQuestion", "ask_question")}
+    except Exception as exc:  # noqa: BLE001 — a turn always may end
+        print(f"set-hook-agy-session: wait detection failed ({type(exc).__name__})", file=sys.stderr)
+        return None
+
+
 def _maybe_launch_agy_relay(
     payload: Dict[str, Any],
     *,
@@ -353,8 +489,13 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
     record: Optional[Dict[str, Any]] = None
     should_check_sac_stop = False
 
+    held = event == "PreToolUse" and (payload.get("toolCall") or {}).get("name") == "ask_question" \
+        and not (pid is not None and _is_oneshot_pid(pid, proc_root))
+
     if pid is not None:
         status, waiting_for = _derive_status(payload)
+        if held:
+            status, waiting_for = "busy", None  # nobody is needed until the relay lets go
         if not cwd:
             try:
                 cwd = os.readlink(f"{proc_root}/{pid}/cwd")
@@ -467,6 +608,9 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
                 )
             except Exception as exc:  # noqa: BLE001 — bus stop check must not crash the hook
                 print(f"set-hook-agy-session: sac stop failed ({type(exc).__name__})", file=sys.stderr)
+        if not stop_decision and str(payload.get("terminationReason") or "") in ("", "NO_TOOL_CALL") \
+                and not (pid is not None and _is_oneshot_pid(pid, proc_root)):
+            stop_decision = _detect_wait(payload, cwd=cwd, pid=pid, proc_root=proc_root)
         if stop_decision:
             return stop_decision
         if pid is not None and should_check_sac_stop and record is not None:
@@ -484,6 +628,16 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
         # This hook is not wired on PreToolUse by default, but if scoped to a safe
         # prompt tool (e.g. `ask_question`), return an explicit allow rather than
         # silently denying.
+        answer = _answer_question(payload, cwd=cwd) if held else None
+        if answer:
+            return answer
+        if held and pid is not None and record is not None:
+            record.update(status="waiting", waitingFor="ask_question", statusUpdatedAt=int(time.time() * 1000))
+            record["updatedAt"] = record["statusUpdatedAt"]
+            try:
+                _write_record(record_dir, pid, record)
+            except OSError:
+                pass
         return {"decision": "allow"}
     if event == "SessionStart":
         try:
@@ -546,7 +700,8 @@ def main() -> int:
     try:
         result = handle(payload)
     except Exception:
-        result = {}
+        # `{}` refuses the call on PreToolUse; a failure here must leave the picker.
+        result = {"decision": "allow"} if payload.get("hookEventName") == "PreToolUse" else {}
 
     print(json.dumps(result))
     return 0

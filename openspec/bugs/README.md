@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-441 — the `agy` status line test fails on the docker run host and passes on the native one
+- **state:** open.
+- **reported:** 2026-12-28 by this session, while testing `local-auto-mode`.
+- **measured:** `test_b429_agy_statusline_creates_idle_record_for_resumed_session` failed in four of four runs on the docker host (`rec_file.is_file()` is false) and passed in the full file on the native host, with the same `bin/set-agy-statusline`. `jq` and `ps` are present on both. The cause is not known.
+- **fail direction:** noise: a red run that says nothing about the change under test.
+- **fixed when:** the test passes on both hosts, or names the missing tool and skips.
+
 ### B-440 — `agy_ecosystem.py` caps bridged always-on rules at 36 KB total / 12 KB per file, truncating large family rules
 - **state:** closed (2026-12-28, this commit). Raised `MAX_RULES_CHARS` to `120_000` and `MAX_SINGLE_RULE_CHARS` to `60_000` in `lib/set_orch/fleet/agy_ecosystem.py`, and added UTF-8 byte-bounded line splitting (`_split_oversized_section`) in `collect_claude_messages()` so every emitted `SessionStart` `systemMessage` step stays within `MAX_SYSTEM_MESSAGE_CHARS` (30,000 bytes) even when a single rule exceeds 30 KB or uses multi-byte UTF-8. Held by `test_b440_large_always_on_rules_survive_and_chunk_under_system_message_cap` in `tests/unit/test_agy_harness.py` (43 passed on `itldev1`; Sonnet `set-verdict code-reviewer` GO).
 - **reported:** 2026-12-25 by a peer project's desk, over the bus.

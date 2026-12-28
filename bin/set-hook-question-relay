@@ -49,7 +49,7 @@ def main() -> int:
         from set_orch.fleet import question_relay as qr
 
         # The common case is "off": answer it before touching the log file.
-        if not qr.readiness()["enabled"]:
+        if qr.mode() == qr.MODE_OFF:
             # Parked, so a later switch-on pulls it in (fleet-relay-backfill); no log setup
             # here — the off path stays as cheap as it was, and park() never raises.
             qr.park(hook_input)

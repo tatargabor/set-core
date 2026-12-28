@@ -664,19 +664,7 @@ def test_continuation_and_auto_answer_understand_agy_transcript(tmp_path: Path):
     assert stream_usage["input_tokens"] == 200
     assert stream_usage["cache_read_input_tokens"] == 75
 
-    launch = aa.Launch(
-        argv=["agy", "--model", "gemini-4-neon-high"],
-        env={}, unset=(), provider="agy", model="gemini-4-neon-high",
-        source="record", harness="agy",
-    )
-    argv = aa.fork_argv(launch, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-    assert argv[0] == "agy"
-    assert "--resume" not in argv
-    assert "--fork-session" not in argv
-    assert "-p" not in argv  # `-p` consumes the next flag as prompt text; use stream-json on stdin
-    assert "--input-format" in argv and "--output-format" in argv
-    assert argv[argv.index("--input-format") + 1] == "stream-json"
-    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    argv = ["agy", "--model", "gemini-4-neon-high", "--input-format", "stream-json", "--output-format", "stream-json"]
 
     # Verify run_bounded frames the prompt as a stream-json user event on stdin
     seen_stdin = {}

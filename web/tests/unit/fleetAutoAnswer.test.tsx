@@ -71,6 +71,24 @@ describe('the words', () => {
     expect(autoTitle(null, 'HTTP 500')).toContain('unreadable')
     expect(autoTitle(parseAutoAnswerState(STATE))).toContain('1 proposal(s) will be written')
   })
+  it('with the remote relay off it is on, and says that nothing is posted — whatever the relay is wired to', () => {
+    for (const wired of [true, false]) {
+      const s = parseAutoAnswerState({ ...STATE, wired, mode: 'local', pending: [] })
+      expect(autoMode(s)).toBe('local')
+      expect(autoTitle(s)).toContain('nothing is sent to the chat channel')
+    }
+    expect(autoMode(parseAutoAnswerState({ ...STATE, mode: 'relay' }))).toBe('on')
+    expect(autoMode(parseAutoAnswerState({ ...STATE, enabled: false, mode: 'off' }))).toBe('off')
+  })
+  it.each([[false, 'expired'], [true, 'active']])('says whether an away time still holds (%s)', async (active, shown) => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(url.includes('decisions')
+      ? { decisions: [] } : { ...STATE, mode: 'local', away: { until: '2026-12-05T08:00:00', active } }))))
+    const { container } = render(<FleetAutoAnswer />)
+    await waitFor(() => expect(container.querySelector('[data-fleet-auto-toggle="local"]')).toBeTruthy())
+    fireEvent.click(container.querySelector('[data-fleet-auto-toggle]')!)
+    expect(container.querySelector(`[data-fleet-auto-away="${shown}"]`)).toBeTruthy()
+    expect(container.querySelector('[data-fleet-auto-local]')).toBeTruthy()
+  })
   it('tiers, outcomes, matches and countdowns', () => {
     expect(tierLabel('likely', 0.8)).toBe('likely 0.80')
     expect(tierLabel('decided', 0.9)).toBe('decided')

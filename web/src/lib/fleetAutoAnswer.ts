@@ -49,6 +49,10 @@ export interface AutoAnswerState {
   window_s: number
   likely_min: number
   pending: PendingProposal[]
+  /** The remote relay is off, so questions are decided on this machine only (local-auto-mode). */
+  local: boolean
+  /** `auto_answer.away_until`, and whether it is still ahead; null when none is set. */
+  away: { until: string; active: boolean } | null
   /** Agents left alone while the switch is on: `label:<terminal>` or `session:<id>`. */
   off_agents: string[]
 }
@@ -79,6 +83,12 @@ function refs(v: unknown): AutoReference[] {
 }
 
 /** The route's answer, or null when it is not the shape this control renders. */
+function away(d: unknown): AutoAnswerState['away'] {
+  const o = d && typeof d === 'object' ? d as Record<string, unknown> : null
+  const until = o && str(o.until)
+  return until ? { until, active: o.active === true } : null
+}
+
 export function parseAutoAnswerState(d: unknown): AutoAnswerState | null {
   if (!d || typeof d !== 'object') return null
   const o = d as Record<string, unknown>
@@ -97,6 +107,8 @@ export function parseAutoAnswerState(d: unknown): AutoAnswerState | null {
   return {
     enabled: o.enabled,
     wired: o.wired === true,
+    local: o.mode === 'local',
+    away: away(o.away),
     forward: o.forward === true,
     relay_command: str(o.relay_command) ?? '',
     window_s: num(o.window_s) ?? 60,
@@ -124,12 +136,14 @@ export function parseDecisions(d: unknown): DecisionRecord[] | null {
   })
 }
 
-export type AutoMode = 'unread' | 'off' | 'on' | 'on-not-wired'
+export type AutoMode = 'unread' | 'off' | 'on' | 'local' | 'on-not-wired'
 
 /** `on-not-wired` is real: the switch is on but the relay's outbound is not the decider. */
 export function autoMode(state: AutoAnswerState | null): AutoMode {
   if (!state) return 'unread'
   if (!state.enabled) return 'off'
+  // The remote relay is off: the decider is started directly, whatever the relay is wired to.
+  if (state.local) return 'local'
   return state.wired ? 'on' : 'on-not-wired'
 }
 
@@ -139,7 +153,11 @@ export function autoTitle(state: AutoAnswerState | null, error: string | null = 
     case 'unread':
       return error ? `Automatic answers unreadable: ${error}` : 'Automatic answers: reading…'
     case 'off':
-      return 'Automatic answers off — every relayed question waits for you. Click for the panel.'
+      return 'Automatic answers off — every question waits for you. Click for the panel.'
+    case 'local':
+      return n > 0
+        ? `Automatic answers ON, on this machine only — ${n} answer(s) will be written unless you cancel. Click for the panel.`
+        : 'Automatic answers ON, on this machine only: routine questions and permissions are decided here, the rest wait in their terminals, and nothing is sent to the chat channel. Click for the panel.'
     case 'on-not-wired':
       return 'Automatic answers ON, but the question relay does not run set-auto-answer — nothing is decided. Click for how to wire it.'
     case 'on':

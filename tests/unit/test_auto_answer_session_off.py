@@ -26,6 +26,10 @@ def cfg(tmp_path, monkeypatch):
         monkeypatch.delenv(aa.local_config.env_key(key), raising=False)
     aa.local_config.set_value(aa.KEY_ENABLED, True)
     aa.local_config.set_value(aa.KEY_FORWARD, "bridge be --json -")
+    # The relay is on: without it nothing is ever forwarded (local-auto-mode).
+    for key, value in ((qr.KEY_ENABLED, True), (qr.KEY_TARGET, "command"), (qr.KEY_COMMAND, "set-auto-answer"),
+                       (qr.KEY_AUDIENCE, "DEV")):
+        aa.local_config.set_value(key, value)
     return tmp_path
 
 
