@@ -13,8 +13,8 @@
   Three critical findings, all in the go-ahead: irreversible steps, topics with a prefix or an unlisted form, and a choice
   between two ways to go on passed. Three warnings: an approval asked with other options than "yes", an outward question
   beside a settled one, and a wrong label on the words of a lead's session. All fixed, each input is a test.
-- [x] 1.10 Three verifications failed; what they found is fixed or taken out [REQ: a-partly-settled-question-is-pushed-back-to-the-agent-once, a-delegation-only-answer-is-proposed-never-written]
+- [x] 1.10 Four verifications failed; what they found is fixed or taken out [REQ: a-partly-settled-question-is-pushed-back-to-the-agent-once, a-delegation-only-answer-is-proposed-never-written]
 
   Taken out: the go-ahead (above). Fixed, each input a test: approvals of outward steps that a negation or another wording
   hid from the push-back, quotes shown without what reverses them, a malformed reply that stopped the worker, the lost
-  outward flag of an abstention, main requirements the push-back contradicted, and "anything else?" beside another request.
+  outward flag of an abstention, a question the owner had seen already, main requirements the push-back contradicted, and "anything else?" beside another request.

@@ -6,6 +6,7 @@ decision, the clock and "has the owner spoken since" are given.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import time
@@ -139,6 +140,7 @@ def test_no_push_back_for_an_approval_of_an_outward_step(tmp_path):
 
 @pytest.mark.parametrize("text, options, refused", [
     ("Where do we keep the client secret?", ("System keychain entry", "The settings file"), False),
+    ("Where do we keep the client secret?", (), False), ("What comes first?", ("Ask me before you publish", "Wait"), True),
     ("The old files were deleted already. Which log level stays?", ("Info", "Debug"), True),
     ("No tests fail, deploy it now?", ("Yes", "No"), True), ("Nincs hiba, élesítsem most?", ("Most", "Később"), True),
     ("Is it fine to have it published today?", ("Fine", "Later"), True), ("Ready to go live?", ("Ready", "Later"), True),
@@ -184,8 +186,26 @@ def test_no_push_back_for_a_marked_question_a_permission_or_one_on_the_channel(t
     assert run(tmp_path, [q(text="[no-auto] A or B?")], open_call())[0] == {"Q1": "excluded"}
     out, got, _ = run(tmp_path, [q()], open_call(), kind="permission")
     assert out == {"Q1": "no-decision"} and got["Q1"] is None
-    out, got, _ = run(tmp_path, [q()], open_call(), extra={aw.ENV_NO_FORWARD: "1"})
-    assert out == {"Q1": "no-decision"} and got["Q1"] is None
+    for flag in (aw.ENV_NO_FORWARD, aw.ENV_SHOWN):
+        out, got, _ = run(tmp_path, [q()], open_call(), extra={flag: "1"})
+        assert out == {"Q1": "no-decision"} and got["Q1"] is None
+
+
+def test_a_pulled_in_call_says_that_the_owner_saw_it(tmp_path, monkeypatch):
+    from set_orch.fleet import relay_backfill as rb
+    seen = []
+    monkeypatch.setattr(rb.qr, "readiness", lambda get: {"enabled": True, "ready": True, "target": "command"})
+    w = rb.World(get=lambda *a, **k: "x", base=tmp_path, run=lambda c, p, env=None, **k: seen.append(env) or 0)
+    call = rb.OpenQuestion(session_id=SID, cwd=str(tmp_path), project="p", transcript="", tool_use_id="t1",
+                           tool_input={"questions": [{"question": "A or B?", "options": [{"label": "A"}]}]}, label=None)
+    assert rb.hand_over(call, w) and seen[0][aw.ENV_SHOWN] == "1"
+    # and the variable reaches the detached worker
+    monkeypatch.setenv(aw.ENV_SHOWN, seen[0][aw.ENV_SHOWN])
+    monkeypatch.setattr(aw.sys, "stdin", io.StringIO("{}"))
+    monkeypatch.setattr(aw.qr, "state_dir", lambda: tmp_path)
+    got = []
+    monkeypatch.setattr(aw, "work", lambda payload, relay_vars: got.append(relay_vars))
+    assert aw.main(["--worker"]) == 0 and got[0][aw.ENV_SHOWN] == "1"
 
 
 def test_an_answer_the_owner_gave_meanwhile_stays(tmp_path):
@@ -249,6 +269,14 @@ def test_a_narrowing_is_read_from_an_abstention_only():
         assert aa.parse_narrow(raw, [q()], kind) == {}
 
 
+def test_a_path_that_no_file_can_have_does_not_stop_the_worker():
+    for path in ("a\0b", "a\ud800b"):
+        raw = reply(references=[{"kind": "file", "path": path, "quote": RULE}])
+        assert aa.parse_narrow(raw, [q()], aa.KIND_ASK) == {}
+        assert aa.parse_decision(reply(choice="Keychain", tier="found", references=[{"kind": "file", "path": path, "quote": RULE}]),
+                                 [q()], aa.KIND_ASK)[1] == {"Q1": "tier found without a reference"}
+
+
 def test_the_outward_flag_of_a_plain_abstention_is_kept(tmp_path):
     raw = reply(narrow=False, outward=True)
     flagged = aa.parse_narrow(raw, [q()], aa.KIND_ASK)["Q1"]
@@ -268,17 +296,19 @@ def test_decide_checks_a_narrowings_sources(tmp_path, quote, checked):
     assert d.narrow["Q1"].references[0].checked is checked and bool(aa.narrow_sources(d.narrow["Q1"])) is checked
 
 
-LONG = "word " * 300
+LONG = "word " * 400
 
 
 @pytest.mark.parametrize("text, quote, shown", [
-    ("Rules\n\nDo not, e.g. store tokens\nin a file.\n\nEnd", "store tokens in a file", "Do not, e.g. store tokens in a file."),
-    ("Never do these:\n- mail it\n- post it now", "post it now", "Never do these: - mail it - post it now"),
-    (f"Never do these:\n- {LONG}\n- post it\n  now\n- {LONG}", "post it now", "Never do these: … - post it now"),
-    (f"{LONG}\nstore tokens in a file", "store tokens in a file", ""),
-    (f"Never:\n- {LONG} post it now", "post it now", ""),
+    ("Rules\n\nDo not, e.g. store tokens\nin a file.\n\nEnd", "store tokens in a file", "Rules Do not, e.g. store tokens in a file. …"),
+    ("Never do these:\n\n- mail it\n- post it now", "post it now", "Never do these: - mail it - post it now"),
+    ("- Allowed: a\n- Never:\n  - post it now", "post it now", "- Allowed: a - Never: - post it now"),
+    ("# Notes\nx\n## Rejected\n### Option A\n\nPost it now.\n## Next", "Post it now", "# Notes ## Rejected ### Option A Post it now. …"),
+    (f"## Old\n{LONG}\n## New\npost it now", "post it now", "## New post it now"),
+    (f"## Rejected\n{LONG}\n\nNever, e.g.\npost it now", "post it now", "## Rejected … Never, e.g. post it now"),
+    (f"- Never:\n- {LONG}\n- post it now", "post it now", ""),
     ("Something else", "post it now", "")])
-def test_a_quote_is_shown_with_its_passage_or_not_at_all(text, quote, shown):
+def test_a_quote_is_shown_with_what_it_stands_under_or_not_at_all(text, quote, shown):
     assert aa.passage_of(text, quote) == shown
 
 
@@ -289,7 +319,7 @@ def test_a_cut_quote_cannot_reverse_what_the_agent_reads(tmp_path):
     a = aa.Answer("Q1", "", "", 0.0, False, refs())
     aa.check_references(a, ["please never, e.g. send it to them all"], str(tmp_path))
     _, got, _ = run(tmp_path, [q()], aa.Decision({}, {"Q1": "abstained"}, "fork", narrow={"Q1": a}))
-    assert "“Do not, e.g. store tokens in a file.”" in got["Q1"]["valasz"]
+    assert "“Rules. Do not, e.g. store tokens in a file.”" in got["Q1"]["valasz"]
     assert "“please never, e.g. send it to them all”" in got["Q1"]["valasz"]
     # the owner's long turn cannot be shown whole, so it is no source
     b = aa.Answer("Q1", "", "", 0.0, False, refs()[1:])
@@ -310,7 +340,7 @@ def test_the_outward_list_follows_what_the_machine_allows():
 
 def test_the_prompt_says_a_draft_is_not_outward_and_sending_is():
     text = " ".join(aa.build_prompt("ask", [q()], [], []).split())
-    assert "local draft or preview that reaches nobody" in text and "sending, issuing, publishing or deploying it is" in text
+    assert "local draft or preview that reaches nobody" in text and "the outward act itself is" in text
     assert "@OUTWARD@" not in text
 
 

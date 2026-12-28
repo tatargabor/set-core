@@ -44,6 +44,8 @@ Getter = Callable[..., Any]
 POLL_S = 1.0
 #: Decide a question already posted, without posting it again (fleet-relay-backfill D5).
 ENV_NO_FORWARD = "SET_RELAY_NO_FORWARD"
+#: The call was open in front of the owner before this run (a pull-in): it is not pushed back.
+ENV_SHOWN = "SET_RELAY_ALREADY_SHOWN"
 PENDING_RETENTION_S = qr.ANSWER_RETENTION_S
 RECORD_WAIT_S = 15.0          # how long to wait for the relay's waiting record to appear
 EXCERPT_CHARS = 140
@@ -744,7 +746,7 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
     allowed = [q.key for q in questions if outcome[q.key] == aa.OUTCOME_ALLOWED]
     narrow: Dict[str, str] = {}
     if (kind == aa.KIND_ASK and not never_reason and len(allowed) < len(questions)
-            and relay_vars.get(ENV_NO_FORWARD) != "1"):
+            and "1" not in (relay_vars.get(ENV_NO_FORWARD), relay_vars.get(ENV_SHOWN))):
         narrow = _narrow_texts(questions, decision, allowed, cwd, w.get)
     if allowed and len(allowed) < len(questions):
         # All or nothing (measured live 2026-11-24): a two-question call had Q1 written and
@@ -1051,7 +1053,7 @@ def main(argv: List[str]) -> int:
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     payload = sys.stdin.read()
     if "--worker" in argv:
-        relay_vars = {k: os.environ.get(k, "") for k in (qr.ENV_KIND, qr.ENV_SESSION, qr.ENV_CWD, ENV_NO_FORWARD)}
+        relay_vars = {k: os.environ.get(k, "") for k in (qr.ENV_KIND, qr.ENV_SESSION, qr.ENV_CWD, ENV_NO_FORWARD, ENV_SHOWN)}
         try:
             work(payload, relay_vars)
         except Exception:

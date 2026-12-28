@@ -496,6 +496,11 @@ def _entries_by_key(raw: str, questions: Sequence[Question]) -> Optional[Dict[st
     return by_key
 
 
+def _usable_path(path: str) -> bool:
+    """A NUL or a lone surrogate in a path makes the file calls raise, and that stopped the worker."""
+    return "\0" not in path and path.isprintable()
+
+
 def _references_of(entry: Dict[str, Any]) -> List[Reference]:
     refs = []
     given = entry.get("references")
@@ -506,7 +511,7 @@ def _references_of(entry: Dict[str, Any]) -> List[Reference]:
         quote = str(r.get("quote") or r.get("excerpt") or "")
         if rkind == "operator" and quote.strip():
             refs.append(Reference(kind="operator", quote=quote))
-        elif rkind in ("file", "decision") and quote.strip() and _text(r.get("path")):
+        elif rkind in ("file", "decision") and quote.strip() and _text(r.get("path")) and _usable_path(_text(r["path"])):
             refs.append(Reference(kind="file", quote=quote, path=_text(r.get("path")),
                                   decision=rkind == "decision" or bool(r.get("decision"))))
     return refs
@@ -931,7 +936,7 @@ def narrow_refusal(question: Question, outward: bool, never: Iterable[str] = (),
         return "outward step: flagged by the model"
     if _is_owner_decision(question.text):
         return "owner decision required"
-    leave = (not question.options or bool(_ASKS_LEAVE.search(fold(question.text)))
+    leave = (bool(_ASKS_LEAVE.search(fold(question.text)))
              or any(_CONSENT.match(_bare(o)) for o in question.options))
     hits = [h for h in outward_hits([question.text], never)
             if h not in allowed and (leave or h not in ("credential", "never_patterns"))]
@@ -939,8 +944,8 @@ def narrow_refusal(question: Question, outward: bool, never: Iterable[str] = (),
         hits.append("outside the project")
     if hits:
         return "outward step: " + ", ".join(hits)
-    alone = Question(question.key, "", [])
-    return next((why for o in question.options if (why := exclusion(KIND_ASK, alone, o, False, never, allowed))), None)
+    hits = [h for h in outward_hits(question.options, never) if h not in allowed]
+    return "outward step: " + ", ".join(hits) if hits else None
 
 
 _NARROW_LEAD = "Not the owner's answer: the owner was not asked."
@@ -1281,7 +1286,7 @@ Mark "outward": true when the answer would @OUTWARD@ — whatever the answer is.
 to another agent of this machine over the agent bus (sac, set-fleet-ask) is coordination between \
 the operator's own agents, not outward. Preparing a local draft or preview that reaches nobody, and \
 reading or checking something, is not outward either, even when it is about a letter, an invoice, a \
-price or a contract; sending, issuing, publishing or deploying it is.
+price or a contract; the outward act itself is.
 
 When you abstain on a question of KIND ask, look once more at your sources: when they already settle \
 a part of it, or contradict an option or a premise of it, add "narrow": true and the references that \
@@ -2019,38 +2024,39 @@ def decision_log_path() -> Path:
     return Path(root) / "set-core" / "auto-answer" / "decisions.jsonl"
 
 
-CONTEXT_CHARS = 1200
-_LIST_ITEM = re.compile(r"\s*(?:[-*+]|\d+[.)]|\|)\s")
+CONTEXT_CHARS = 1500
+_HEADING = re.compile(r"(#{1,6})\s+\S")
 
 
 def passage_of(text: str, quote: str) -> str:
-    """The paragraph of `text` that holds the quote, or "" when it is too long to show.
+    """What `text` says up to the quote and around it, or "" when that is too long to show.
 
-    "Store tokens in a file" can be cut out of "do not, e.g., store tokens in a file", so no sentence
-    is guessed: the unit is what blank lines divide. A long list gives the items the quote stands in,
-    under the line that opens the list."""
+    "Store tokens in a file" can be cut out of "do not, e.g., store tokens in a file", and stand in a
+    list under "Never do these:" or in a section called "Rejected". So it is the headings the quote
+    stands under and everything from the last of them to the end of its paragraph. When that is too
+    long, the headings and the paragraph, with a mark where text between them was left out."""
     found = locate_quote(text, quote, around=0)
     if found is None:
         return ""
     lines = text.splitlines()
-    first, last = found.line - 1, found.end - 1
-    top, bottom = first, last
-    while top > 0 and lines[top - 1].strip():
-        top -= 1
-    while bottom + 1 < len(lines) and lines[bottom + 1].strip():
-        bottom += 1
-    whole = normalise(" ".join(lines[top:bottom + 1]))
-    if len(whole) <= CONTEXT_CHARS:
-        return whole
-    while first > top and not _LIST_ITEM.match(lines[first]):
-        first -= 1
-    while last < bottom and not _LIST_ITEM.match(lines[last + 1]):
-        last += 1
-    if not _LIST_ITEM.match(lines[first]):
-        return ""
-    item = normalise(" ".join(lines[first:last + 1]))
-    opening = normalise(lines[top]) + " … " if top < first else ""
-    return opening + item if len(opening + item) <= CONTEXT_CHARS else ""
+    first, end = found.line - 1, found.end
+    while end < len(lines) and lines[end].strip() and not _HEADING.match(lines[end]):
+        end += 1
+    above, start, level = [], 0, 7
+    for i in range(first, -1, -1):
+        m = _HEADING.match(lines[i])
+        if m and len(m.group(1)) < level:
+            level, start = len(m.group(1)), start if above else i + 1
+            above.insert(0, lines[i])
+    paragraph = first
+    while paragraph > start and lines[paragraph - 1].strip():
+        paragraph -= 1
+    after = " …" if any(l.strip() for l in lines[end:]) else ""
+    for begin, mark in ((start, ""), (paragraph, "…")):
+        whole = normalise(" ".join([*above, mark, *lines[begin:end]])) + after
+        if len(whole) <= CONTEXT_CHARS:
+            return whole
+    return ""
 
 
 def _resolve(path: str, cwd: str) -> Path:
@@ -2090,7 +2096,8 @@ def check_references(answer: Answer, turns: Sequence[str], cwd: str,
             ref.checked, ref.reason = False, "unreadable"
             continue
         ref.checked = quote in body
-        ref.context = passage_of(raw, ref.quote) if ref.checked else ""
+        # Only a document has headings; elsewhere a line that starts with `#` is a comment.
+        ref.context = passage_of(raw, ref.quote) if ref.checked and target.suffix.lower() in (".md", ".txt", "") else ""
         ref.reason = "" if ref.checked else "excerpt not in the file"
         if ref.checked and dating:
             ref.dated, ref.dated_by = date_excerpt(target, ref.quote)
@@ -2263,12 +2270,14 @@ def mark_delegation(answer: "Answer", standing: Sequence[Tuple[str, str]], cwd: 
 
 
 #: The one question a delegation alone may still answer (owner, 2026-12-01: the exception to
-#: "a delegation-only answer is proposed, never written") — matching DELEGATION's own wording.
-_ENDER = re.compile(r"anything else|van m[eé]g (?:valami|m[aá]s|teend)|egy[eé]b teend", re.I)
-#: A choice that ends the thread, and the words that may stand beside it (folded). Measured 2026-12-28:
-#: "Shall I make it public, or is there anything else?" let "Yes, make it public" through.
-_ENDS = re.compile(r"nothing|that's|done|finished|ennyi|nincs|kesz|vege|lezarhatod|lezarhato")
-_BESIDE_END = re.compile(r"no|all|it|for|now|today|the|thread|session|thanks|thank|you|recommended|nem|koszonom|koszi|mara|most|ajanlott|javasolt")
+#: "a delegation-only answer is proposed, never written") — matching DELEGATION's own wording. The whole
+#: asking sentence and the whole choice, folded: measured 2026-12-28, a pattern anywhere in the text let
+#: a yes to "shall I make it public, or is there anything else?" through.
+_ENDER = re.compile(r"(?:(?:is there )?anything else(?: to do| left| for me| you need| you want)?"
+                    r"|(?:kell |van(?:-e)? )(?:meg )?(?:valami|mas|barmi|teendo|egyeb teendo)|egyeb teendo)\s?\?")
+_ENDS = re.compile(r"(?:(?:(?:no|nem) )?(?:nothing(?: else)?|that'?s all|that is all|ennyi(?: volt)?|nincs(?: mas| tobb)?)"
+                   r"|done|finished|no|nem|kesz|vege|lezarhato|lezarhatod)"
+                   r"(?: for now| for today| mara| most)?(?: (?:thanks|thank you|koszonom|koszi))?(?: recommended| ajanlott| javasolt)?")
 DELEGATION_ONLY = "rests only on the standing delegation"
 
 
@@ -2277,9 +2286,9 @@ def delegation_only(answer: "Answer", question: "Question") -> Optional[str]:
     ok = [r for r in answer.references if r.checked]
     if not ok or not all(r.delegation for r in ok):
         return None
-    words = re.findall(r"[\w']+", fold(answer.choice))
-    if (_ENDER.search(question.text or "") and any(_ENDS.fullmatch(w) for w in words)
-            and all(_ENDS.fullmatch(w) or _BESIDE_END.fullmatch(w) for w in words)):
+    asked = [x.strip() for x in re.split(r"(?<=[.!?])\s+|\n+", fold(question.text)) if x.strip().endswith("?")]
+    choice = " ".join(re.findall(r"[\w']+", fold(answer.choice)))
+    if asked and all(_ENDER.fullmatch(x) for x in asked) and _ENDS.fullmatch(choice):
         return None
     return DELEGATION_ONLY
 

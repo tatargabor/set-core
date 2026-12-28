@@ -147,7 +147,7 @@ def test_the_hand_over_matches_what_the_hook_would_have_made(tmp_path):
     assert rec["id"] == cid and rec["pid"] == 777 and rec["backfill"] and rec["label"] == "proj-1"
     cmd, env_payload, env = ran[0]
     assert cmd == "set-auto-answer" and env_payload["questions"][0]["id"] == cid
-    assert env == qr.relay_env(qr.KIND_ASK, SID, "/w/proj")
+    assert env == {**qr.relay_env(qr.KIND_ASK, SID, "/w/proj"), rb.ENV_SHOWN: "1"}
     assert qr.waiting_record(SID, w.base)["id"] == cid
 
 

@@ -1162,6 +1162,13 @@ def test_delegation_only_excludes_unless_the_question_is_an_ender_or_another_sou
     for choice in ("Yes, make it public", "Nem, küldd el a levelet", "No, rewrite the module", "Today", "All", "Most"):  # a question that also asks for something else
         ender.choice = choice
         assert aa.delegation_only(ender, q(text="Shall I go on, or is there anything else?")) == aa.DELEGATION_ONLY
+        assert aa.delegation_only(ender, q(text="Done. Is there anything else?")) == aa.DELEGATION_ONLY
+    for text, choice, written in (("Done. Anything else?", "No, that's all (Recommended)", True), ("Van még teendő?", "Nincs más", True),
+                                  ("Van még más kifogásod ellene?", "Nincs", False), ("Kész. Van még valami?", "Nem kész", False),
+                                  ("Is there anything else the client may not see?", "Nothing", False),
+                                  ("Shall I make it public? Anything else?", "No", False), ("Anything else", "No", False)):
+        ender.choice = choice
+        assert (aa.delegation_only(ender, q(text=text)) is None) is written, (text, choice)
     taught = aa.Reference("file", "Mindig mehet", path=".claude/rules/auto-answer-taught.md", checked=True)
     assert aa.delegation_only(answer_with(d, taught), q(text="Keep going?")) is None
     failed = aa.Reference("operator", "go on", checked=False)

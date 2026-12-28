@@ -39,6 +39,8 @@ Getter = Callable[..., Any]
 
 #: The worker's decide-only switch, passed beside the relay's three variables (D5).
 ENV_NO_FORWARD = "SET_RELAY_NO_FORWARD"
+#: Same value as `auto_answer_worker.ENV_SHOWN`: a pulled-in call stood open in a terminal already.
+ENV_SHOWN = "SET_RELAY_ALREADY_SHOWN"
 POLL_S = 1.0
 #: The carrier's last-resort cap; its real end is the question closing (see `carry`).
 CARRY_MAX_S = 24 * 3600.0
@@ -276,7 +278,7 @@ def hand_over(q: OpenQuestion, w: World, carrier_pid: Optional[int] = None) -> O
                                  f"{q.project} · {q.sid}", answer_dir)
     try:
         code = qr._hand(w.run, qr._text(w.get(qr.KEY_COMMAND)), json.dumps(envelope, ensure_ascii=False),
-                        qr.relay_env(qr.KIND_ASK, q.session_id, q.cwd))
+                        {**qr.relay_env(qr.KIND_ASK, q.session_id, q.cwd), ENV_SHOWN: "1"})
     except Exception as exc:
         logger.warning("relay backfill [%s]: outbound could not run (%s); left in the terminal", q.sid,
                        type(exc).__name__)

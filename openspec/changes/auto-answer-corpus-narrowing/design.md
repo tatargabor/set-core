@@ -25,10 +25,13 @@
   push-back, and beside a settled one it is returned as "needs the owner's own word". A credential named as the
   subject of a question that asks for no leave does not count: that is how settled security questions get back.
 - **D5. Before the owner sees it.** No post and no window: nothing is written in the owner's name. A question already on
-  the owner's channel is not pushed back, because the owner was interrupted already.
-- **D6. A source is shown whole or not at all.** "Store tokens in a file" can be cut out of "do not, e.g., store tokens in a
-  file". No sentence is guessed: the paragraph is shown (in a long list the item, under the line that opens the list), or
-  the owner's whole message. What does not fit is no source.
+  the owner's channel, or pulled in from a terminal, is not pushed back: the owner has seen it.
+- **D6. A source is shown with what it stands under, or not at all.** "Store tokens in a file" can be cut out of "do not,
+  e.g., store tokens in a file", or stand in a list under "Never do these:" or in a section called "Rejected". So the text
+  starts at the headings above the quote and runs to the end of its paragraph. Past 1500 characters it is the headings and
+  the paragraph, with a mark where text was left out; the agent is told to read the source either way. An owner's message
+  or a paragraph that does not fit is no source, and neither is a file that is no document (code, YAML). Of 274 file quotes
+  in the decision log 176 can be shown; without the marked form it was 108.
 
 ## Not built: a go-ahead on the standing delegation alone
 

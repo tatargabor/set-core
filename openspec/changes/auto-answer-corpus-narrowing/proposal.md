@@ -35,5 +35,6 @@ A verified answer is also thrown away when another question of the same call nee
 
 ## Impact
 
-- Layer 1: `lib/set_orch/fleet/auto_answer.py`, `auto_answer_worker.py`, `wait_detect.py`. No API or web change.
+- Layer 1: `lib/set_orch/fleet/auto_answer.py`, `auto_answer_worker.py`, `wait_detect.py`,
+  `relay_backfill.py`. Web: the decision log's label for the new outcome.
 - Every deterministic outward guard, the never lists and `[no-auto]` stay as they are.
