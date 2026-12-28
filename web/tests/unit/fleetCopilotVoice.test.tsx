@@ -158,4 +158,44 @@ describe('VoiceInput Soniox multi-sentence accumulation', () => {
     expect(s3.finalText).toBe('Első mondat. Második mondat. Harmadik mondat.')
     expect(s3.preview).toBe('Első mondat. Második mondat. Harmadik mondat.')
   })
+
+  it('plays rising start and falling stop chimes via Web Audio without throwing when unavailable', async () => {
+    const { playVoiceBeep } =
+      await vi.importActual<typeof import('../../src/components/VoiceInput')>('../../src/components/VoiceInput')
+    expect(() => playVoiceBeep('start')).not.toThrow()
+    expect(() => playVoiceBeep('stop')).not.toThrow()
+
+    const played: number[] = []
+    class FakeAudioCtx {
+      state = 'running'
+      currentTime = 0
+      destination = {}
+      resume = vi.fn().mockResolvedValue(undefined)
+      close = vi.fn().mockResolvedValue(undefined)
+      createOscillator() {
+        return {
+          type: 'sine',
+          frequency: { setValueAtTime: (hz: number) => played.push(hz) },
+          connect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+          onended: null as null | (() => void),
+        }
+      }
+      createGain() {
+        return {
+          gain: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() },
+          connect: vi.fn(),
+        }
+      }
+    }
+    vi.stubGlobal('AudioContext', FakeAudioCtx)
+    try {
+      playVoiceBeep('start')
+      playVoiceBeep('stop')
+      expect(played).toEqual([660, 880, 880, 587])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

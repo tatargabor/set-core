@@ -17,13 +17,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..threads.links import about_projects, fold
 from . import drafts
-from .state import attended_seconds
-from .takeover import OPERATOR_PRESENT_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -96,19 +96,249 @@ def snapshot(work: Mapping[str, Any], now: float) -> List[Dict[str, Any]]:
     return out
 
 
-def at_free_prompt(row: Mapping[str, Any]) -> bool:
-    """Whether a line typed into this agent's terminal starts a turn, and does nothing else.
-
-    Not while it works, not while a question or a permission is open there (the text would choose an
-    answer), and not where somebody typed a moment ago (it would run into their half-written line).
-    """
-    human = attended_seconds(dict(row))
+def _framework_terminal_base(row: Mapping[str, Any]) -> bool:
+    """Common safety preconditions for framework-held PTY delivery: owned terminal, no open dialog, no draft."""
     return (row.get("population") == "started-here" and bool(row.get("terminal_label"))
-            and row.get("state") == "quiet" and row.get("runtime_status") in ("idle", "shell")
+            and row.get("state") != "asking"
+            and row.get("runtime_status") != "waiting"
             # `prompt` is an open dialog, or a finished turn that says NEED INPUT: that one waits for a line.
             and (row.get("attention") != "prompt" or row.get("handover") == "need_input")
-            and not drafts.stands(str(row["terminal_label"]))
-            and not (human is not None and human < OPERATOR_PRESENT_SECONDS))
+            and not drafts.stands(str(row["terminal_label"])))
+
+
+def at_free_prompt(row: Mapping[str, Any]) -> bool:
+    """Whether a line typed into this agent's terminal starts a turn immediately, and does nothing else.
+
+    Not while it works, not while a question or permission dialog is open, and not while an unsent
+    half-written line stands in the dashboard terminal (`drafts.stands`). Explicit sends from the
+    header `tell` box are not blocked by `last_human_input_seconds` (which only tracks submitted
+    transcript turns).
+    """
+    return (_framework_terminal_base(row)
+            and row.get("state") == "quiet"
+            and row.get("runtime_status") in ("idle", "shell"))
+
+
+def can_hold_for_terminal(row: Mapping[str, Any]) -> bool:
+    """Whether a busy framework-held agent without a bus seat can hold a message on the server.
+
+    We NEVER type into a working terminal (a dialog could open before Enter and be answered
+    fail-open). Instead the server queues the line and types it only once `at_free_prompt(row)`
+    becomes true for the same `(pid, session_id, terminal_label)`.
+    """
+    return (_framework_terminal_base(row)
+            and (row.get("state") == "working" or row.get("runtime_status") == "busy"))
+
+
+#: Maximum time a server-queued `tell` message waits for a busy agent to reach a free prompt.
+QUEUE_TTL_S = 1800.0
+QUEUE_POLL_S = 1.5
+QUEUE_SETTLE_S = 10.0
+QUEUE_MAX_PER_AGENT = 20
+
+_TERMINAL_LOCKS_GUARD = threading.Lock()
+_TERMINAL_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def terminal_lock(label: str) -> threading.Lock:
+    """Serialize `owner_type` writes to one framework-held terminal so two senders cannot merge lines."""
+    with _TERMINAL_LOCKS_GUARD:
+        lock = _TERMINAL_LOCKS.get(label)
+        if lock is None:
+            lock = threading.Lock()
+            _TERMINAL_LOCKS[label] = lock
+        return lock
+
+
+@dataclass
+class QueuedTell:
+    pid: int
+    session_id: Optional[str]
+    terminal_label: str
+    text: str
+    queued_at: float
+
+
+class TerminalQueue:
+    """In-memory server queue delivering held `tell` lines once an agent stands at a free prompt."""
+
+    def __init__(self, *, ttl_s: float = QUEUE_TTL_S, poll_s: float = QUEUE_POLL_S,
+                 settle_s: float = QUEUE_SETTLE_S) -> None:
+        self._lock = threading.Lock()
+        self._items: List[QueuedTell] = []
+        self._ttl_s = ttl_s
+        self._poll_s = poll_s
+        self._settle_s = settle_s
+        self._cooldown_until: Dict[int, float] = {}
+        self._events: List[Dict[str, Any]] = []
+        self._thread: Optional[threading.Thread] = None
+
+    def enqueue(self, pid: int, session_id: Optional[str], terminal_label: str, text: str,
+                *, now: Optional[float] = None,
+                list_rows: Optional[Callable[[], Sequence[Mapping[str, Any]]]] = None,
+                list_rows_fresh: Optional[Callable[[], Sequence[Mapping[str, Any]]]] = None,
+                type_line: Optional[Callable[[str, str], None]] = None) -> int:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            own = [i for i in self._items if i.pid == pid]
+            if len(own) >= QUEUE_MAX_PER_AGENT:
+                raise RuntimeError("too many queued messages for this agent")
+            self._items.append(QueuedTell(pid=pid, session_id=session_id, terminal_label=terminal_label,
+                                          text=text, queued_at=ts))
+            pos = len(own) + 1
+            if list_rows is not None and type_line is not None and (self._thread is None or not self._thread.is_alive()):
+                fresh_fn = list_rows_fresh or list_rows
+                self._thread = threading.Thread(
+                    target=self._run_loop, args=(list_rows, fresh_fn, type_line),
+                    name="fleet-capture-queue", daemon=True,
+                )
+                self._thread.start()
+        return pos
+
+    def mark_delivered(self, pid: int, *, now: Optional[float] = None) -> None:
+        """Start the settle cooldown after a direct send so a rapid follow-up queues instead of racing."""
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            self._cooldown_until[pid] = ts + self._settle_s
+
+    def in_cooldown(self, pid: int, *, now: Optional[float] = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            return ts < self._cooldown_until.get(pid, 0.0)
+
+    def pending_count(self, pid: Optional[int] = None) -> int:
+        with self._lock:
+            return len(self._items) if pid is None else sum(1 for i in self._items if i.pid == pid)
+
+    def recent_events(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._events)
+
+    def _record_event(self, kind: str, label: str, pid: int, reason: str, ts: float) -> None:
+        self._events.append({"kind": kind, "terminal_label": label, "pid": pid, "reason": reason, "at": ts})
+        if len(self._events) > 50:
+            del self._events[:-50]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._cooldown_until.clear()
+            self._events.clear()
+
+    def step(self, list_rows: Callable[[], Sequence[Mapping[str, Any]]],
+             type_line: Callable[[str, str], None],
+             *, list_rows_fresh: Optional[Callable[[], Sequence[Mapping[str, Any]]]] = None,
+             now: Optional[float] = None) -> List[str]:
+        """Deliver at most one ready message per agent; hold on unknown owner; drop moved or expired items."""
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            if not self._items:
+                return []
+            snapshot_items = list(self._items)
+        try:
+            rows = list_rows()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("fleet capture queue: listing failed (%s); retrying", type(exc).__name__)
+            return []
+        by_pid = {r.get("pid"): r for r in rows if r.get("pid") is not None}
+        actions: List[str] = []
+        handled_pids: set[int] = set()
+        to_remove: List[QueuedTell] = []
+        fresh_fn = list_rows_fresh or list_rows
+
+        for item in snapshot_items:
+            if item.pid in handled_pids:
+                continue
+            row = by_pid.get(item.pid)
+            if ts - item.queued_at > self._ttl_s:
+                logger.warning("fleet capture queue: dropping expired queued message for %s", item.terminal_label)
+                to_remove.append(item)
+                actions.append(f"expired:{item.terminal_label}")
+                with self._lock:
+                    self._record_event("expired", item.terminal_label, item.pid, "queue TTL expired", ts)
+                continue
+            # When the fleet owner is temporarily unreachable, `population` is `"unknown"` and
+            # `terminal_label` is omitted — keep waiting instead of silently dropping the message.
+            if row is not None and row.get("population") == "unknown":
+                continue
+            if (row is None or row.get("session_id") != item.session_id
+                    or row.get("terminal_label") != item.terminal_label):
+                logger.warning("fleet capture queue: dropping queued message for %s (session ended or changed)",
+                               item.terminal_label)
+                to_remove.append(item)
+                actions.append(f"dropped:{item.terminal_label}")
+                with self._lock:
+                    self._record_event("dropped", item.terminal_label, item.pid, "session ended or changed", ts)
+                continue
+            # If the agent has become busy after a prior delivery, clear its settle cooldown early.
+            if row.get("state") == "working" or row.get("runtime_status") == "busy":
+                with self._lock:
+                    self._cooldown_until.pop(item.pid, None)
+                continue
+            with self._lock:
+                until = self._cooldown_until.get(item.pid, 0.0)
+            if ts < until:
+                continue
+            if at_free_prompt(row):
+                handled_pids.add(item.pid)
+                with terminal_lock(item.terminal_label):
+                    # Re-verify with a fresh read right before typing so a dialog or draft cannot race in.
+                    try:
+                        fresh_rows = fresh_fn()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("fleet capture queue: fresh check failed (%s); retrying", type(exc).__name__)
+                        continue
+                    fresh_row = next((r for r in fresh_rows if r.get("pid") == item.pid), None)
+                    if fresh_row is not None and fresh_row.get("population") == "unknown":
+                        continue
+                    if (fresh_row is None or fresh_row.get("session_id") != item.session_id
+                            or fresh_row.get("terminal_label") != item.terminal_label):
+                        logger.warning("fleet capture queue: dropping queued message for %s (changed before type)",
+                                       item.terminal_label)
+                        to_remove.append(item)
+                        actions.append(f"dropped:{item.terminal_label}")
+                        with self._lock:
+                            self._record_event("dropped", item.terminal_label, item.pid, "session changed", ts)
+                        continue
+                    if not at_free_prompt(fresh_row):
+                        continue
+                    try:
+                        type_line(item.terminal_label, item.text)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("fleet capture queue: typing into %s failed (%s); dropping to avoid double-send",
+                                       item.terminal_label, type(exc).__name__)
+                        to_remove.append(item)
+                        actions.append(f"failed:{item.terminal_label}")
+                        with self._lock:
+                            self._record_event("failed", item.terminal_label, item.pid, type(exc).__name__, ts)
+                        continue
+                logger.info("fleet capture queue: delivered queued message (%d chars) to %s",
+                            len(item.text), item.terminal_label)
+                to_remove.append(item)
+                actions.append(f"delivered:{item.terminal_label}")
+                with self._lock:
+                    self._cooldown_until[item.pid] = ts + self._settle_s
+                    self._record_event("delivered", item.terminal_label, item.pid, "typed at free prompt", ts)
+        if to_remove:
+            with self._lock:
+                for item in to_remove:
+                    if item in self._items:
+                        self._items.remove(item)
+        return actions
+
+    def _run_loop(self, list_rows: Callable[[], Sequence[Mapping[str, Any]]],
+                  list_rows_fresh: Callable[[], Sequence[Mapping[str, Any]]],
+                  type_line: Callable[[str, str], None]) -> None:
+        while True:
+            time.sleep(self._poll_s)
+            self.step(list_rows, type_line, list_rows_fresh=list_rows_fresh)
+            with self._lock:
+                if not self._items:
+                    self._thread = None
+                    return
+
+
+terminal_queue = TerminalQueue()
 
 
 #: At the start of a line the terminal reads these as a command, a shell line, a file or a note.

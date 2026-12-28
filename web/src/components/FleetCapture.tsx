@@ -29,34 +29,64 @@ export default function FleetCapture() {
   const sendButton = useRef<HTMLButtonElement | null>(null)
   /** The text the shown parts belong to. A reply for an older text is dropped. */
   const asked = useRef('')
+  /** Latest text synchronously accessible to VoiceInput callbacks across renders. */
+  const textRef = useRef('')
+  textRef.current = text
+  /** Focus the send button only on explicit keyboard/button sort, never on dictation auto-sort (W1). */
+  const focusSend = useRef(false)
 
   useEffect(() => { if (open) box.current?.focus() }, [open])
-  // On a new answer only: an edit of a part must not put the next keystroke on the send button.
-  useEffect(() => { if (found && found.parts.length > 0) sendButton.current?.focus() }, [found])
+  // On a new explicit answer only: an edit of a part or an async dictation auto-sort must not put
+  // the next keystroke on the send button.
+  useEffect(() => {
+    if (found && found.parts.length > 0 && focusSend.current) {
+      focusSend.current = false
+      sendButton.current?.focus()
+    }
+  }, [found])
 
-  const write = (next: string | ((prev: string) => string)) => { asked.current = ''; setText(next); setFound(null); setRows([]); setFailure(null) }
+  const write = (next: string) => {
+    asked.current = ''
+    textRef.current = next
+    setText(next)
+    if (!sending.current) setBusy(false)
+    setFound(null)
+    setRows([])
+    setFailure(null)
+  }
   /** The recorder keeps the callback it was started with, so nothing here may rest on this render. */
   const sending = useRef(false)
   const late = useRef('')
-  const add = (said: string) => {
-    setHeard('')
-    if (sending.current) late.current = `${late.current} ${said}`.trim()
-    else write(prev => prev ? `${prev} ${said}` : said)
-  }
-  // Closing ends the recording without its last words: what was heard so far is kept.
-  const close = () => { if (heard.trim()) add(heard.trim()); setAutoDictate(false); setOpen(false) }
-  const openWithMic = () => { setAutoDictate(true); setOpen(true) }
-  const sort = async () => {
-    const body = text.trim()
-    if (!body || busy) return
+  const sort = async (override?: string, shouldFocusSend = true) => {
+    const body = (override ?? textRef.current).trim()
+    if (!body || sending.current) return
+    focusSend.current = shouldFocusSend
     asked.current = body; setBusy(true); setFailure(null)
     const answer = await sortText(body)
-    setBusy(false)
     if (asked.current !== body) return
+    setBusy(false)
     if (typeof answer === 'string') { setFailure(answer); return }
     setFound(answer)
     setRows(answer.parts.map(p => ({ text: p.text, project: p.project ?? '' })))
   }
+  const add = (said: string, autoSort = true) => {
+    setHeard('')
+    if (sending.current) {
+      late.current = `${late.current} ${said}`.trim()
+      return
+    }
+    const next = textRef.current ? `${textRef.current} ${said}` : said
+    write(next)
+    if (autoSort && next.trim()) void sort(next, false)
+  }
+  // Closing ends the recording without its last words: what was heard so far is kept without sorting.
+  const close = () => {
+    if (heard.trim()) add(heard.trim(), false)
+    else if (!sending.current) { asked.current = ''; setBusy(false) }
+    setAutoDictate(false)
+    setOpen(false)
+  }
+  const openWithMic = () => { setAutoDictate(true); setOpen(true) }
   const project = (name: string) => found?.projects.find(p => p.name === name)
   const open_ = rows.filter(r => !r.sent || r.sent.state === 'refused')
   const ready = open_.length > 0 && open_.every(r => r.text.trim() && whereTo(project(r.project)))
@@ -72,11 +102,13 @@ export default function FleetCapture() {
       setRows(next)
     }
     setBusy(false); sending.current = false; asked.current = ''
-    setText([...next.filter(r => r.sent?.state !== 'sent').map(r => r.text.trim()), found?.left_out, late.current].filter(Boolean).join('\n'))
-    // What was said meanwhile belongs to no part: it is sorted anew with what is left.
+    const remaining = [...next.filter(r => r.sent?.state !== 'sent' && r.sent?.state !== 'queued').map(r => r.text.trim()), found?.left_out, late.current].filter(Boolean).join('\n')
+    textRef.current = remaining
+    setText(remaining)
+    // Speech captured while sending stays in the box for the user to check target or send anew.
     if (late.current) {
       setFound(null); setRows([])
-      setFailure(next.filter(r => r.sent && r.sent.state !== 'sent').map(r => `${r.project}: ${r.sent!.says}`).join('\n') || null)
+      setFailure(next.filter(r => r.sent && r.sent.state !== 'sent' && r.sent.state !== 'queued').map(r => `${r.project}: ${r.sent!.says}`).join('\n') || null)
     }
     late.current = ''
     box.current?.focus()
@@ -131,9 +163,16 @@ export default function FleetCapture() {
                 ? <textarea rows={2} value={r.text} disabled={busy || !open_.includes(r)} onChange={e => edit(i, { text: e.target.value })} aria-label="text for this project"
                             className="mt-1 w-full resize-y rounded border border-surface-line bg-surface-page px-2 py-1 text-fg-normal" />
                 : null}
-              {r.sent && <div role="status" className={`mt-1 ${{ sent: 'text-emerald-300', unsure: 'text-amber-300', refused: 'text-red-400' }[r.sent.state]}`}>{r.sent.state === 'refused' && 'not sent: '}{r.sent.says}</div>}
+              {r.sent && <div role="status" className={`mt-1 ${{ sent: 'text-emerald-300', queued: 'text-sky-300', unsure: 'text-amber-300', refused: 'text-red-400' }[r.sent.state]}`}>{r.sent.state === 'refused' && 'not sent: '}{r.sent.says}</div>}
             </div>
           ))}
+          {rows.length === 0 && !found?.answer && text.trim() && (
+            <button type="button" disabled={busy} onClick={() => void sort()} data-fleet-capture-sort
+                    title="Evaluate which project and agent this goes to (Enter)"
+                    className="mt-2 rounded border border-sky-400/60 bg-sky-400/10 px-3 py-1 text-sm text-sky-300 hover:bg-sky-400/20 disabled:opacity-40">
+              {busy ? 'checking…' : 'check target'}
+            </button>
+          )}
           {open_.length > 0 && (
             <button ref={sendButton} type="button" disabled={!ready || busy} onClick={() => void send()} data-fleet-capture-send
                     className="mt-2 rounded border border-sky-400/60 bg-sky-400/10 px-3 py-1 text-sm text-sky-300 hover:bg-sky-400/20 disabled:opacity-40">

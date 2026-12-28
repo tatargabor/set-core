@@ -4,9 +4,10 @@
     POST /api/fleet/capture/send   — the owner's text to one running agent.
 
 A lead at a free prompt gets the text in its terminal, as if the owner had typed it there: it is the
-owner's word then. Over the bus it is another agent's request, which an agent with a mandate may
-decline, and an agent without a seat never gets it (measured 2026-12-28: 8 of 14 had none). The bus
-is the way while the agent works. Starting an agent is the existing start route.
+owner's word then. While it works, an enrolled agent gets it over the bus; a framework-held agent
+without a bus seat holds it in a server-side queue and types it once it returns to a free prompt
+(never typing into a busy terminal where a dialog could open). Starting an agent is the existing
+start route.
 """
 
 from __future__ import annotations
@@ -14,16 +15,17 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 
 from .. import local_config
-from ..fleet import capture, takeover
+from ..fleet import capture, drafts, takeover
 from ..project_registry import load_projects
 from ..threads.links import link_settings
 from ..fleet.owner_client import OwnerClientError
 from . import fleet as fleet_api
 from .fleet_work_view import _rows, fleet_work_view
+from .media import require_same_origin
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -34,7 +36,7 @@ class CaptureBody(BaseModel):
     text: str
 
 
-@router.post("/api/fleet/capture")
+@router.post("/api/fleet/capture", dependencies=[Depends(require_same_origin)])
 def fleet_capture(body: CaptureBody) -> Dict[str, Any]:
     if not body.text.strip():
         raise HTTPException(status_code=400, detail="there is no text")
@@ -56,7 +58,44 @@ def _refuse(reason: str) -> HTTPException:
     return HTTPException(status_code=409, detail={"error": "not-sent", "reason": reason})
 
 
-@router.post("/api/fleet/capture/send")
+def _type_into_terminal(row: Dict[str, Any], text: str) -> Dict[str, Any]:
+    if text.startswith(capture.COMMAND_MARKS):
+        raise _refuse(f"a text that starts with {text[0]} is a command in its terminal")
+    label = str(row["terminal_label"])
+    with capture.terminal_lock(label):
+        try:
+            takeover.owner_type(label, text)
+        except OwnerClientError as exc:
+            # The text and the Enter are two writes, and either can be the one that failed.
+            logger.warning("fleet capture: typing into %s failed (%s)", label, type(exc).__name__)
+            raise HTTPException(status_code=503, detail={
+                "error": "typing-failed", "reason": "the text may stand in its terminal without having been sent"})
+    logger.info("fleet capture: typed %d characters into %s", len(text), label)
+    if isinstance(row.get("pid"), int):
+        capture.terminal_queue.mark_delivered(row["pid"])
+    return {"outcome": "typed", "accepted": True, "delivered_to_agent": True, "settled": True}
+
+
+def _enqueue_for_terminal(row: Dict[str, Any], body: SendBody, text: str) -> Dict[str, Any]:
+    if text.startswith(capture.COMMAND_MARKS):
+        raise _refuse(f"a text that starts with {text[0]} is a command in its terminal")
+    try:
+        pos = capture.terminal_queue.enqueue(
+            body.pid,
+            row.get("session_id"),
+            str(row["terminal_label"]),
+            text,
+            list_rows=lambda: _rows(fleet_api.fleet_agents_route(include_oneshot=False, fresh=False)),
+            list_rows_fresh=lambda: _rows(fleet_api.fleet_agents_route(include_oneshot=False, fresh=True)),
+            type_line=takeover.owner_type,
+        )
+    except RuntimeError as exc:
+        raise _refuse(str(exc))
+    logger.info("fleet capture: queued %d characters for %s (position %d)", len(text), row["terminal_label"], pos)
+    return {"outcome": "queued", "accepted": True, "delivered_to_agent": False, "settled": False}
+
+
+@router.post("/api/fleet/capture/send", dependencies=[Depends(require_same_origin)])
 def fleet_capture_send(body: SendBody) -> Dict[str, Any]:
     text = body.text.strip()
     if not text:
@@ -67,18 +106,19 @@ def fleet_capture_send(body: SendBody) -> Dict[str, Any]:
         raise _refuse("it is not running any more")
     if row.get("session_id") != body.session_id:
         raise _refuse("it has started a new session since")
+    # Preserve FIFO order and post-send settle window: never let a rapid direct send overtake queued
+    # messages or race into an agent that just began a turn before its status flips to busy.
     if capture.at_free_prompt(row):
-        if text.startswith(capture.COMMAND_MARKS):
-            raise _refuse(f"a text that starts with {text[0]} is a command in its terminal")
-        try:
-            takeover.owner_type(row["terminal_label"], text)
-        except OwnerClientError as exc:
-            # The text and the Enter are two writes, and either can be the one that failed.
-            logger.warning("fleet capture: typing into %s failed (%s)", row["terminal_label"], type(exc).__name__)
-            raise HTTPException(status_code=503, detail={
-                "error": "typing-failed", "reason": "the text may stand in its terminal without having been sent"})
-        logger.info("fleet capture: typed %d characters into %s", len(text), row["terminal_label"])
-        return {"outcome": "typed", "accepted": True, "delivered_to_agent": True, "settled": True}
-    if not row.get("instructable"):
-        raise _refuse("it is busy, or a question or a half-written line is open there, and it has no address on the bus. Open its terminal.")
-    return fleet_api.fleet_instruct_agent(body.pid, fleet_api.InstructBody(text=text))
+        if capture.terminal_queue.pending_count(body.pid) > 0 or capture.terminal_queue.in_cooldown(body.pid):
+            return _enqueue_for_terminal(row, body, text)
+        return _type_into_terminal(row, text)
+    if row.get("instructable"):
+        return fleet_api.fleet_instruct_agent(body.pid, fleet_api.InstructBody(text=text))
+    if capture.can_hold_for_terminal(row):
+        return _enqueue_for_terminal(row, body, text)
+    if row.get("terminal_label") and drafts.stands(str(row["terminal_label"])):
+        raise _refuse("a half-written line stands in its terminal — clear or send it first")
+    if row.get("state") == "asking" or row.get("runtime_status") == "waiting" or (
+            row.get("attention") == "prompt" and row.get("handover") != "need_input"):
+        raise _refuse("a question or permission dialog is open there — answer it or open its terminal")
+    raise _refuse("it cannot be reached in its terminal and has no address on the bus. Open its terminal.")

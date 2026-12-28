@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-447 — `/api/fleet/capture` and `/api/fleet/capture/send` accepted cross-origin browser requests without `require_same_origin`
+- **state:** closed (2026-12-28, this commit). Both `POST /api/fleet/capture` and `POST /api/fleet/capture/send` in `lib/set_orch/api/fleet_capture.py` now call `require_same_origin(request)` (HTTP 403 on foreign `Origin`), matching `/api/soniox-key` and `/api/fleet/**/copilot/**`.
+- **reported:** 2026-12-28 by Sonnet `code-reviewer` during review of the `fleet-capture` update.
+- **measured:** `lib/set_orch/server.py` configures permissive CORS (`*`), and `lib/set_orch/api/fleet_capture.py` accepted `POST /api/fleet/capture/send` without checking the browser `Origin` header, allowing any cross-origin page able to reach localhost to inject text into framework-held terminals.
+- **fail direction:** fail-open security boundary (cross-origin terminal injection / CSRF).
+- **fixed when:** cross-origin `Origin` headers receive HTTP 403 on both `/api/fleet/capture` and `/api/fleet/capture/send`, held by `test_capture_routes_reject_foreign_origin` in `tests/unit/test_fleet_capture.py`.
+
 ### B-446 — `check_references` promoted `claimed_tier="likely"` guesses to `decided`/`found`, bypassing `likely_min`
 - **state:** closed (2026-12-28, this commit). `check_references` in `lib/set_orch/fleet/auto_answer.py` now caps the evidence-derived tier by `answer.claimed_tier` (`_TIER_RANK`), so reference verification can only confirm or demote a claimed tier and never promote a `likely` inference (or `found` citation) above what the model judged.
 - **reported:** 2026-12-28 by this session during live auto-answer monitoring.

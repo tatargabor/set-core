@@ -41,6 +41,47 @@ export function accumulateSonioxResult(
   }
 }
 
+/**
+ * Play a short tactile chime when browser dictation starts (rising two-tone) or
+ * stops (falling two-tone), matching `/ds` and `/dd` feedback. Fails silently
+ * whenever Web Audio is unavailable or blocked.
+ */
+export function playVoiceBeep(kind: 'start' | 'stop'): void {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {})
+    }
+    const now = ctx.currentTime
+    const freqs = kind === 'start' ? [660, 880] : [880, 587]
+    const noteDur = 0.075
+    const gap = 0.015
+    freqs.forEach((hz, idx) => {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(hz, now + idx * (noteDur + gap))
+      const startAt = now + idx * (noteDur + gap)
+      const endAt = startAt + noteDur
+      gain.gain.setValueAtTime(0.0001, startAt)
+      gain.gain.exponentialRampToValueAtTime(0.12, startAt + 0.01)
+      gain.gain.exponentialRampToValueAtTime(0.0001, endAt)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start(startAt)
+      osc.stop(endAt + 0.01)
+      if (idx === freqs.length - 1) {
+        osc.onended = () => { void ctx.close().catch(() => {}) }
+      }
+    })
+    window.setTimeout(() => { void ctx.close().catch(() => {}) }, 500)
+  } catch {
+    /* ignore audio failures in headless or restricted browsers */
+  }
+}
+
 export default function VoiceInput({
   onTranscript, onPartial, disabled, autoStart, compact = false, showUnavailable = false,
 }: Props) {
@@ -64,12 +105,13 @@ export default function VoiceInput({
     localStorage.setItem('set-voice-lang', language)
   }, [language])
 
-  const stopRecording = useCallback(() => {
+  const stopRecording = useCallback((playTone = true) => {
     if (timerRef.current) {
       clearInterval(timerRef.current)
       timerRef.current = null
     }
 
+    const hadClient = Boolean(clientRef.current)
     if (clientRef.current) {
       try {
         clientRef.current.stop()
@@ -78,6 +120,9 @@ export default function VoiceInput({
       }
     }
 
+    if (playTone && hadClient) {
+      playVoiceBeep('stop')
+    }
     setRecording(false)
     // onFinished callback handles transcript delivery
   }, [])
@@ -125,7 +170,7 @@ export default function VoiceInput({
           console.error('Soniox error:', status, message)
           deliver()
           setError('Transcription error')
-          stopRecording()
+          stopRecording(false)
         },
       })
 
@@ -134,6 +179,7 @@ export default function VoiceInput({
         languageHints: [language],
       })
 
+      playVoiceBeep('start')
       setRecording(true)
       setDuration(0)
 
@@ -229,11 +275,11 @@ export default function VoiceInput({
         <option value="en">EN</option>
       </select>
 
-      {/* Mic button */}
+      {/* Mic button — never disable stopping an active recording (W6) */}
       <button
         type="button"
         onClick={toggleRecording}
-        disabled={disabled}
+        disabled={disabled && !recording}
         title={recording ? 'Stop recording' : 'Start voice input'}
         aria-label={recording ? 'Stop recording' : 'Start voice input'}
         className={`flex items-center justify-center rounded-lg transition-all ${

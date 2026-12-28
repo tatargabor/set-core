@@ -45,6 +45,11 @@ export const OUTCOMES: Record<string, OutcomeMeaning> = {
     note: 'the agent stood at a free prompt and has it as your own words',
     tone: 'delivered',
   },
+  queued: {
+    label: 'queued for when free',
+    note: 'held in memory on the server (up to 30 min; cleared on server restart or if the session ends) and typed once at a free prompt',
+    tone: 'pending',
+  },
   'arrives-now': {
     label: 'arrives now',
     note: 'a waiter under that session can start a turn with it',

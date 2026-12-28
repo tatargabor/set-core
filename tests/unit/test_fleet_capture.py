@@ -104,30 +104,137 @@ FREE = {"pid": 7, "session_id": "s", "population": "started-here", "terminal_lab
 @pytest.fixture
 def send(monkeypatch):
     from set_orch.api import fleet_capture as api
+    capture.terminal_queue.clear()
     done = []
     monkeypatch.setattr(api.takeover, "owner_type", lambda label, line: done.append(("typed", label, line)))
     monkeypatch.setattr(api.fleet_api, "fleet_instruct_agent", lambda pid, body: done.append(("bus", pid, body.text)) or {"outcome": "x"})
+    # Avoid spawning background polling threads during synchronous unit tests.
+    real_enqueue = capture.terminal_queue.enqueue
+
+    def sync_enqueue(pid, sid, label, text, **kw):
+        kw.pop("list_rows", None)
+        kw.pop("list_rows_fresh", None)
+        kw.pop("type_line", None)
+        pos = real_enqueue(pid, sid, label, text, **kw)
+        done.append(("queued", label, text))
+        return pos
+    monkeypatch.setattr(capture.terminal_queue, "enqueue", sync_enqueue)
 
     def run(text="do X", session="s", **over):
         monkeypatch.setattr(api.fleet_api, "fleet_agents_route", lambda **k: {"projects": [{"agents": [{**FREE, **over}]}]})
         try:
-            api.fleet_capture_send(api.SendBody(pid=7, session_id=session, text=text))
+            res = api.fleet_capture_send(api.SendBody(pid=7, session_id=session, text=text))
         except api.HTTPException as exc:
             return done, exc.detail["reason"]
-        return done, None
-    return run
+        return done, None if res.get("outcome") != "queued" else "outcome:queued"
+    yield run
+    capture.terminal_queue.clear()
 
 
 def test_a_lead_at_a_free_prompt_gets_the_owners_words_in_its_terminal(send):
     assert send(instructable=False) == ([("typed", "a-1", "do X")], None)
 
 
-@pytest.mark.parametrize("over", [{"state": "working"}, {"state": "asking"}, {"attention": "prompt"}, {"runtime_status": None},
-                                  {"last_human_input_seconds": 5.0}, {"terminal_label": None}, {"population": "elsewhere"}])
+def test_a_recently_used_lead_still_accepts_an_explicit_operator_tell(send):
+    """An explicit send from `tell` is not blocked by `last_human_input_seconds` when no draft stands."""
+    assert send(last_human_input_seconds=5.0, instructable=False) == ([("typed", "a-1", "do X")], None)
+
+
+def test_a_working_lead_uses_bus_when_instructable_and_server_queues_otherwise(send):
+    """A busy enrolled agent uses the bus; a busy framework-held agent without a bus seat is held on the server
+    (never typed while working!) and delivered once at_free_prompt becomes true."""
+    assert send(state="working", runtime_status="busy", attention="working", instructable=True) == ([("bus", 7, "do X")], None)
+    done, tag = send(state="working", runtime_status="busy", attention="working", instructable=False)
+    assert tag == "outcome:queued" and done[-1] == ("queued", "a-1", "do X")
+    done2, tag2 = send(state="quiet", runtime_status="busy", attention="working", instructable=False)
+    assert tag2 == "outcome:queued" and done2[-1] == ("queued", "a-1", "do X")
+    # Command prefixes are still refused before queuing.
+    _, cmd_err = send(text="/clear", state="working", runtime_status="busy", attention="working", instructable=False)
+    assert "is a command" in cmd_err
+
+
+def test_working_agent_with_dialog_or_draft_is_never_queued_or_typed(send):
+    for over in (
+        {"state": "working", "runtime_status": "waiting"},
+        {"state": "working", "attention": "prompt"},
+        {"state": "asking", "runtime_status": "busy"},
+    ):
+        _, reason = send(**over, instructable=False)
+        assert "dialog" in reason.lower()
+    drafts.feed("a-1", b"partial")
+    try:
+        _, reason = send(state="working", runtime_status="busy", attention="working", instructable=False)
+        assert "half-written line" in reason
+    finally:
+        drafts.feed("a-1", b"\r")
+
+
+def test_terminal_queue_delivers_only_at_free_prompt_and_drops_on_session_change():
+    q = capture.TerminalQueue(ttl_s=60.0, settle_s=10.0)
+    typed = []
+    q.enqueue(7, "s1", "a-1", "first", now=10.0)
+    q.enqueue(7, "s1", "a-1", "second", now=11.0)
+    # Busy -> stays queued, never typed
+    busy = {**FREE, "session_id": "s1", "state": "working", "runtime_status": "busy", "attention": "working"}
+    assert q.step(lambda: [busy], lambda l, t: typed.append((l, t)), now=15.0) == []
+    assert typed == [] and q.pending_count(7) == 2
+    # Transient owner-unreachable poll (`population == "unknown"`, `terminal_label == None`) -> preserved, NOT dropped!
+    unknown_owner = {**FREE, "session_id": "s1", "population": "unknown", "terminal_label": None}
+    assert q.step(lambda: [unknown_owner], lambda l, t: typed.append((l, t)), now=16.0) == []
+    assert q.pending_count(7) == 2
+    # Free prompt -> delivers ONLY the first message this tick (FIFO, max 1 per agent per tick)
+    free = {**FREE, "session_id": "s1"}
+    assert q.step(lambda: [free], lambda l, t: typed.append((l, t)), now=20.0) == ["delivered:a-1"]
+    assert typed == [("a-1", "first")] and q.pending_count(7) == 1
+    # Within settle cooldown while still reading idle -> waits instead of hammering a busy terminal
+    assert q.step(lambda: [free], lambda l, t: typed.append((l, t)), now=22.0) == []
+    assert q.pending_count(7) == 1
+    # Fresh check spots a dialog right before typing -> holds cleanly
+    dialog = {**FREE, "session_id": "s1", "attention": "prompt"}
+    assert q.step(lambda: [free], lambda l, t: typed.append((l, t)), list_rows_fresh=lambda: [dialog], now=35.0) == []
+    assert q.pending_count(7) == 1
+    # Session changed before second could deliver -> dropped cleanly and recorded in recent_events
+    moved = {**FREE, "session_id": "s2"}
+    assert q.step(lambda: [moved], lambda l, t: typed.append((l, t)), now=36.0) == ["dropped:a-1"]
+    assert q.pending_count(7) == 0 and any(e["kind"] == "dropped" for e in q.recent_events())
+
+
+def test_direct_send_enqueues_behind_pending_items_to_preserve_fifo(send):
+    _, tag1 = send(text="first", state="working", runtime_status="busy", attention="working", instructable=False)
+    assert tag1 == "outcome:queued"
+    # Even if the agent looks idle a beat later, a second send queues behind `first` instead of overtaking it.
+    done, tag2 = send(text="second", instructable=False)
+    assert tag2 == "outcome:queued" and done[-2:] == [("queued", "a-1", "first"), ("queued", "a-1", "second")]
+
+
+def test_terminal_queue_drops_expired_entries():
+    q = capture.TerminalQueue(ttl_s=30.0)
+    typed = []
+    q.enqueue(7, "s1", "a-1", "stale", now=0.0)
+    busy = {**FREE, "session_id": "s1", "state": "working", "runtime_status": "busy"}
+    assert q.step(lambda: [busy], lambda l, t: typed.append((l, t)), now=31.0) == ["expired:a-1"]
+    assert typed == [] and q.pending_count() == 0
+
+
+def test_capture_routes_reject_foreign_origin():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from set_orch.api import fleet_capture as api
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+    r1 = client.post("/api/fleet/capture", json={"text": "hi"}, headers={"Origin": "https://evil.example"})
+    r2 = client.post("/api/fleet/capture/send", json={"pid": 7, "session_id": "s", "text": "hi"},
+                     headers={"Origin": "https://evil.example"})
+    assert r1.status_code == 403 and r2.status_code == 403
+
+
+@pytest.mark.parametrize("over", [{"state": "asking"}, {"attention": "prompt"}, {"runtime_status": "waiting"},
+                                  {"runtime_status": None}, {"terminal_label": None}, {"population": "elsewhere"}])
 def test_nothing_is_typed_where_it_could_answer_a_question_or_run_into_a_line(send, over):
     assert send(**over) == ([("bus", 7, "do X")], None)
     done, reason = send(**over, instructable=False)
-    assert len(done) == 1 and "Open its terminal" in reason
+    assert len(done) == 1 and "terminal" in reason.lower()
 
 
 def test_a_finished_turn_that_asks_for_a_line_gets_one(send):
@@ -138,6 +245,8 @@ def test_nothing_is_typed_behind_a_half_written_line(send):
     drafts.feed("a-1", b"do not pu")
     try:
         assert send() == ([("bus", 7, "do X")], None)
+        _, reason = send(instructable=False)
+        assert "half-written line" in reason
     finally:
         drafts.feed("a-1", b"\r")
     assert send()[0][-1][0] == "typed"

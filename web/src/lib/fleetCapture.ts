@@ -6,10 +6,11 @@ export interface CaptureProject { name: string; root: string | null; to: Capture
 export interface CapturePart { text: string; project: string | null }
 export interface CaptureAnswer { parts: CapturePart[]; answer: string | null; note: string | null; left_out?: string | null; projects: CaptureProject[] }
 /**
- * What became of a part. `unsure` is everything between the two: the bus took it and no agent has it
- * yet, or no answer came back. It is not success, and it is not offered for sending again.
+ * What became of a part. `queued` is held on the server for a busy framework-held terminal and typed
+ * once it stands at a free prompt (cleared from the box so it is not queued twice). `unsure` is
+ * everything between sent and refused: not confirmed delivered, and not offered for sending again.
  */
-export interface Sent { state: 'sent' | 'unsure' | 'refused'; says: string }
+export interface Sent { state: 'sent' | 'queued' | 'unsure' | 'refused'; says: string }
 
 async function post(url: string, body: unknown): Promise<{ ok: boolean; unsure: boolean; body: any }> {
   try {
@@ -44,6 +45,7 @@ export async function sendPart(text: string, p: CaptureProject, now = new Date()
     const meaning = meaningOf(String(r.body?.outcome))
     const name = p.to.label ?? p.to.title
     if (r.body?.accepted === false && r.body.outcome !== 'unknown') return { state: 'refused', says: meaning.note }
+    if (r.body?.outcome === 'queued') return { state: 'queued', says: `${meaning.label}: ${name} — ${meaning.note}` }
     return meaning.tone === 'delivered' ? { state: 'sent', says: `${meaning.label}: ${name}` }
       : { state: 'unsure', says: `${meaning.label}: ${name}. ${meaning.note}` }
   }

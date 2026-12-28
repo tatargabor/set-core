@@ -66,13 +66,23 @@ it('sends nothing while the project is open or cannot be reached', async () => {
   fireEvent.change(screen.getByLabelText('project'), { target: { value: 'alpha' } }); expect(send().disabled).toBe(false)
 })
 
-it('puts dictation into the box without sending it, and an edit takes the shown parts away', async () => {
+it('auto-evaluates dictation immediately without sending or autofocusing send, and editing brings back check-target', async () => {
   const calls = serve(two); open()
-  voice.say!('do X'); await waitFor(() => expect(box().value).toBe('do X')); expect(calls).toHaveLength(0)
-  fireEvent.keyDown(box(), { key: 'Enter' })
+  voice.say!('do X')
+  await waitFor(() => expect(box().value).toBe('do X'))
   await waitFor(() => expect(send()).not.toBeNull())
+  expect(document.body.textContent).toContain('to alpha-1')
+  // Dictation routes automatically for review, never sends on its own and never steals focus onto send (W1).
+  expect(document.activeElement).not.toBe(send())
+  expect(calls.map(c => c.url)).toEqual(['/api/fleet/capture'])
   fireEvent.change(box(), { target: { value: 'do X now' } })
   expect(send()).toBeNull()
+  const sortBtn = document.querySelector<HTMLButtonElement>('[data-fleet-capture-sort]')!
+  expect(sortBtn).not.toBeNull()
+  fireEvent.click(sortBtn)
+  await waitFor(() => expect(send()).not.toBeNull())
+  expect(document.activeElement).toBe(send())
+  expect(calls.map(c => c.url)).toEqual(['/api/fleet/capture', '/api/fleet/capture'])
 })
 
 it('answers a question in place, and keeps the text when it is closed', async () => {
@@ -89,7 +99,17 @@ it('does not call it sent while no agent has it, or when no answer came', async 
   const calls = serve({ parts: [{ text: 'do X', project: 'alpha' }] }, [], 'held'); open(); type('do X')
   await waitFor(() => expect(send()).not.toBeNull()); fireEvent.click(send())
   await waitFor(() => expect(document.querySelector('[data-fleet-capture-part] [role="status"]')!.className).toContain('amber'))
-  expect(box().value).toBe('do X'); expect(send()).toBeNull(); expect(calls).toHaveLength(2)
+  expect(box().value).toBe('do X'); expect(send()).toBeNull()
+  // Do not show check-target over an unconfirmed send warning (S3).
+  expect(document.querySelector('[data-fleet-capture-sort]')).toBeNull()
+  expect(calls).toHaveLength(2)
+})
+
+it('shows server-queued delivery honestly and clears the box so it cannot be queued twice', async () => {
+  const calls = serve({ parts: [{ text: 'do X', project: 'alpha' }] }, [], 'queued'); open(); type('do X')
+  await waitFor(() => expect(send()).not.toBeNull()); fireEvent.click(send())
+  await waitFor(() => expect(document.querySelector('[data-fleet-capture-part] [role="status"]')!.textContent).toContain('queued for when free'))
+  expect(box().value).toBe(''); expect(send()).toBeNull(); expect(calls).toHaveLength(2)
 })
 
 it('sends two parts of one project as one text, and keeps in the box what is in no part', async () => {
