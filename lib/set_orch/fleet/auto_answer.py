@@ -2115,9 +2115,9 @@ def check_references(answer: Answer, turns: Sequence[str], cwd: str,
             ref.checked, ref.reason = False, "unreadable"
             continue
         ref.checked = quote in body
-        # Documents only: in code a `#` line is a comment, and what stands around a quote in a script or
-        # an `.env` can be a secret.
-        document = target.suffix.lower() in (".md", ".txt") or target.name.lower() == "readme"
+        # Documents only: in code a `#` line is a comment, and what stands around a quote in a script,
+        # an `.env` or a `.txt` can be a secret.
+        document = target.suffix.lower() == ".md" or target.name.lower() == "readme"
         ref.context = passage_of(raw, ref.quote) if ref.checked and document else ""
         ref.reason = "" if ref.checked else "excerpt not in the file"
         if ref.checked and dating:

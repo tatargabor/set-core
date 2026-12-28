@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-443 — a source shown in a push-back can lose the line that reverses it in two rare Markdown shapes
+- **state:** open.
+- **reported:** 2026-12-28 by the closing verification of `auto-answer-corpus-narrowing`.
+- **measured:** `passage_of` / `_headings` in `lib/set_orch/fleet/auto_answer.py`. (1) `- Never do this:`, a wrapped second line, then `---` with no blank line: the wrapped line is read as an underlined heading and the passage starts there. (2) A heading indented by two spaces, or one after a line that opens and closes triple backticks itself, is not seen. No underlined heading in this repository's documents has shape (1).
+- **fail direction:** wrong context for the agent; it is told to read the source, and nothing is approved by it.
+- **fixed when:** both inputs give a passage with "Never do this" and the indented heading in it, or none, held by `test_a_quote_is_shown_with_what_it_stands_under_or_not_at_all`.
+
 ### B-442 — the automatic wakes type into a terminal without asking whether a line stands half-written there
 - **state:** open
 - **reported:** 2026-12-28, a review of the header's one-line input, which had the same defect.

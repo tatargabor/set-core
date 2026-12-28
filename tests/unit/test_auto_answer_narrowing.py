@@ -319,7 +319,7 @@ def test_the_leads_reading_keeps_the_outward_flags_of_the_first(tmp_path, monkey
         said.outward = False
 
 
-@pytest.mark.parametrize("name, shown", [("d.md", True), ("README", True), (".env", False), ("Makefile", False), ("run.sh", False)])
+@pytest.mark.parametrize("name, shown", [("d.md", True), ("README", True), (".env", False), ("Makefile", False), ("run.sh", False), ("keys.txt", False)])
 def test_only_a_document_is_a_source_to_show(tmp_path, name, shown):
     (tmp_path / name).write_text("KEY=value\n" + RULE)
     a = aa.check_references(aa.Answer("Q1", "", "", 0.0, False, [aa.Reference("file", RULE, name)]), [], str(tmp_path))
