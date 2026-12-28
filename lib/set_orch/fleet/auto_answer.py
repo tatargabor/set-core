@@ -907,7 +907,7 @@ def exclusion(kind: str, question: Question, choice: str, model_outward: bool,
 
 #: Outward acts the exclusion families do not name. Read by the push-back only.
 _OUTWARD_TOO = re.compile(
-    r"(?<!\w)(?:releas|announc|transfer|roll\w* (?:it |this |that )?out\b|(?:go|goes|going) live|issu(?:es?|ed|ing)\b|sign(?:s|ing)? |submit|order(?:s|ing)? (?:it|the|an?)\b|rent"
+    r"(?<!\w)(?:releas|announc|transfer|roll\w* (?:it |this |that )?out\b|(?:go|goes|going) live|issu(?:e|es|ing) (?:it|the|an?)\b|issued\b|sign(?:s|ed|ing)?\b|submit|order(?:s|ing)? (?:it|the|an?)\b|rent"
     r"|(?:make|making|go|goes|going|turn\w*|open\w*)\b[^.?!]{0,60}\bpublic\b"
     r"|nyilvanoss?a|bejelent|kiad|kiallit|allits\w* ki|alair|irja\w* ala|bead|bekuld|kime(?:het|gy|nj)|kitesz|kitegy|berel|rendel|utal|postaz)")
 #: A question that asks for leave to do something, whatever its options are called.
@@ -965,7 +965,7 @@ def narrow_text(choice: str, sources: Sequence[str], owners: bool = False) -> st
         body = (f"Checked sources already settle or contradict part of this: {shown}. Read them yourself, drop what they "
                 "settle, and ask only what is still open.")
     elif owners:
-        body = "This one is not for a source to settle. Ask it again on its own."
+        body = "No source settles this one. Ask it again on its own."
     else:
         body = ("This one is still open. Look in the project's knowledge base and the earlier decisions first, then ask "
                 "it again on its own if they do not settle it.")
@@ -1319,7 +1319,7 @@ def prompt_head(allowed: Sequence[str] = ()) -> str:
     """The head with this machine's outward acts: one the operator allows is not in the list, so the
     prompt never asks for a flag on it and withdraws that some lines later."""
     acts = [words for family, words in OUTWARD_ACTS.items() if family not in allowed]
-    listed = ", ".join(acts[:-1]) + (", or " if len(acts) > 1 else "") + acts[-1] if acts else "act outside this machine"
+    listed = ", ".join(acts[:-1]) + (", or " if len(acts) > 1 else "") + acts[-1] if acts else "do anything outward that is not named below as allowed"
     return PROMPT_HEAD.replace("@OUTWARD@", listed)
 
 
@@ -2039,6 +2039,8 @@ def _headings(lines: Sequence[str]) -> Dict[int, int]:
         elif not fence:
             m = _HEADING.match(line)
             under = re.fullmatch(r"\s*(=+|-{2,})\s*", lines[i + 1]) if i + 1 < len(lines) and line.strip() else None
+            if under and re.match(r"\s*(?:[-*+>|]|\d+[.)])", line):
+                under = None  # a divider below a list, a quotation or a table
             if m or under:
                 out[i] = len(m.group(1)) if m else 1 if "=" in under.group(1) else 2
     return out
@@ -2113,8 +2115,10 @@ def check_references(answer: Answer, turns: Sequence[str], cwd: str,
             ref.checked, ref.reason = False, "unreadable"
             continue
         ref.checked = quote in body
-        # Only a document has headings; elsewhere a line that starts with `#` is a comment.
-        ref.context = passage_of(raw, ref.quote) if ref.checked and target.suffix.lower() in (".md", ".txt", "") else ""
+        # Documents only: in code a `#` line is a comment, and what stands around a quote in a script or
+        # an `.env` can be a secret.
+        document = target.suffix.lower() in (".md", ".txt") or target.name.lower() == "readme"
+        ref.context = passage_of(raw, ref.quote) if ref.checked and document else ""
         ref.reason = "" if ref.checked else "excerpt not in the file"
         if ref.checked and dating:
             ref.dated, ref.dated_by = date_excerpt(target, ref.quote)
@@ -2298,7 +2302,7 @@ _ENDS = re.compile(r"(?:(?:(?:no|nem) )?(?:nothing(?: else)?|that'?s all|that is
 #: What may stand beside it: a short report. Any other sentence can be a request without a question
 #: mark ("Please confirm that you rotated the key. Anything else?").
 _REPORT_WORDS = re.compile(r"(?:i|the|my|this|it|that|all|everything|work|task|tasks|change|job|tests|pass|passed|green|is|are|am|was|were"
-                           r"|have|has|been|done|finished|completed?|ready|and|a|az|ez|minden|munka|feladat|valtozas|tesztek|teszt|zold"
+                           r"|have|has|been|done|finished|completed?|ready|and|a|az|ez|minden|munka|feladat|valtozas|tesztek|teszt|zold|zoldek"
                            r"|kesz|vagyok|van|elkeszult|megvan|lefutott|lefutottak|atment|atmentek|vegeztem|es)")
 DELEGATION_ONLY = "rests only on the standing delegation"
 

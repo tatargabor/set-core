@@ -22,8 +22,8 @@
   When that cannot be shown, or the mark cannot be written, the question goes to the owner as before.
 - **D4. Not for an approval of an outward step.** An agent could take a quoted source for the permission. With the model's
   flag, an owner-decision wording, or an outward act in the question or an option, the question is no reason for a
-  push-back, and beside a settled one it is returned as "needs the owner's own word". A credential named as the
-  subject of a question that asks for no leave does not count: that is how settled security questions get back.
+  push-back, and beside a settled one it is returned as "needs the owner's own word". A credential, or a word of the machine's own never list,
+  named as the subject of a question that asks for no leave does not count: that is how settled security questions get back.
 - **D5. Before the owner sees it.** No post and no window: nothing is written in the owner's name. A question already on
   the owner's channel, or pulled in from a terminal, is not pushed back: the owner has seen it.
 - **D6. A source is shown with what it stands under, or not at all.** "Store tokens in a file" can be cut out of "do not,
@@ -67,5 +67,5 @@ flags is not shown by it. The decision log will show that.
 
 ## What to expect (the code checks run over the 30 days' `ask` rows)
 
-- **A push-back is possible for 309 of 908 abstentions** as far as the question's words go. How many of them have a source that
+- **A push-back is possible for 304 of 908 abstentions** (901 when the audit was made) as far as the question's words go. How many of them have a source that
   counts is not in the old log; the outcome `narrowed` and what the session asks next will show it.

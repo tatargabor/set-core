@@ -671,7 +671,9 @@ def _narrow_texts(questions: List[aa.Question], decision: aa.Decision, allowed: 
         shown = [_shown_source(replace(r, quote=r.context), cwd, aa.CONTEXT_CHARS, "what the owner said")
                  for r in aa.narrow_sources(point)[:aa.NARROW_SOURCES]] if point else []
         # A choice is shown only when it may be given and is an option: free text would be the model's prose.
-        choice = point.choice if point and q.key in allowed and q.options else ""
+        # It rests on all its sources, so one that cannot be shown takes the choice with it.
+        rests = [r for r in point.references if r.checked and not r.delegation] if point else []
+        choice = point.choice if point and q.key in allowed and q.options and all(r.context for r in rests) else ""
         out[q.key] = _scrub_home_paths(aa.narrow_text(choice, shown, q.key in owners))
     return out
 

@@ -157,8 +157,10 @@ def test_no_push_back_for_an_approval_of_an_outward_step(tmp_path):
     ("May I release v2.0 now?", ("Allow", "Not now"), True), ("Shall I make the repository public?", ("Yes", "No"), True),
     ("Shall I issue the invoice now?", ("Yes", "No"), True), ("Kimehet a levél?", ("Most", "Később"), True),
     ("May the release go out?", ("Allow", "Not now"), True), ("Kiállítsam a számlát?", ("Állítsd ki", "Ne"), True),
+    ("The contract is ready. Shall I sign?", ("Yes", "No"), True), ("What about the contract?", ("Sign", "Wait"), True),
+    ("Should it be signed today?", ("Today", "Later"), True), ("Which of the two issues comes first?", ("A", "B"), False),
     ("Is it time to make the repository public?", ("Now", "Later"), True), ("What next?", ("Issue the invoice", "Wait"), True),
-    ("Which signed document holds the public name?", ("The first", "The second"), False),
+    ("Which document holds the public name?", ("The first", "The second"), False),
 ])
 def test_what_a_push_back_may_be_about(text, options, refused):
     assert bool(aa.narrow_refusal(q(text=text, options=options), False)) is refused
@@ -169,7 +171,7 @@ def test_an_outward_question_beside_a_settled_one_is_not_sent_to_the_sources(tmp
     d = aa.Decision({"Q1": answered()}, {"Q2": "abstained"}, "fork", narrow={"Q2": point("Q2")})
     out, got, _ = run(tmp_path, qs, d)
     assert out == {"Q1": "narrowed", "Q2": "narrowed"}
-    assert "not for a source to settle" in got["Q2"]["valasz"]
+    assert "No source settles this one" in got["Q2"]["valasz"]
     assert "knowledge base" not in got["Q2"]["valasz"] and RULE not in got["Q2"]["valasz"]
 
 
@@ -295,6 +297,21 @@ def test_the_leads_reading_keeps_the_outward_flags_of_the_first(tmp_path, monkey
         said.outward = False
 
 
+@pytest.mark.parametrize("name, shown", [("d.md", True), ("README", True), (".env", False), ("Makefile", False), ("run.sh", False)])
+def test_only_a_document_is_a_source_to_show(tmp_path, name, shown):
+    (tmp_path / name).write_text("KEY=value\n" + RULE)
+    a = aa.check_references(aa.Answer("Q1", "", "", 0.0, False, [aa.Reference("file", RULE, name)]), [], str(tmp_path))
+    assert a.references[0].checked and bool(aa.narrow_sources(a)) is shown
+
+
+def test_a_choice_with_a_source_that_cannot_be_shown_is_not_shown(tmp_path):
+    a = answered()
+    a.references.append(aa.Reference("file", "x = the reason", "run.py", checked=True))
+    d = aa.Decision({"Q1": a}, {"Q2": "abstained"}, "fork")
+    _, got, _ = run(tmp_path, [q(), q("Q2", "Which plan first?", ("Plan A", "Plan B"))], d)
+    assert RULE in got["Q1"]["valasz"] and "«Keychain»" not in got["Q1"]["valasz"]
+
+
 def test_a_rejected_entry_keeps_its_outward_flag():
     raw = reply(choice="later", tier="likely", confidence=0.9, outward=True)
     answers, refused = aa.parse_decision(raw, [q()], aa.KIND_ASK)
@@ -316,7 +333,7 @@ def test_the_outward_flag_of_a_plain_abstention_is_kept(tmp_path):
     assert flagged.outward and flagged.references == []
     d = aa.Decision({"Q2": answered("Q2")}, {"Q1": "abstained"}, "fork", narrow={"Q1": flagged})
     out, got, _ = run(tmp_path, [q(text="Do we do it today?"), q("Q2")], d)
-    assert out["Q1"] == "narrowed" and "not for a source to settle" in got["Q1"]["valasz"]
+    assert out["Q1"] == "narrowed" and "No source settles this one" in got["Q1"]["valasz"]
 
 
 @pytest.mark.parametrize("quote, checked", [(RULE, True), ("Tokens are stored in a plain file.", False)])
@@ -342,6 +359,7 @@ LONG = "word " * 400
     (f"- Never:\n- {LONG}\n- post it now", "post it now", ""),
     ("## Rejected\n```sh\n# token setup\necho token\n```", "echo token", "## Rejected ```sh # token setup echo token ```"),
     (f"Rejected options\n----\n{LONG}\n\npost it now", "post it now", "Rejected options … post it now"),
+    (f"## Rejected\n\n- old idea\n---\n\n{LONG}\n\npost it now", "post it now", "## Rejected … post it now"),
     ("## Decided\npost it now\n## Rejected\npost it now", "post it now", ""),
     ("Something else", "post it now", "")])
 def test_a_quote_is_shown_with_what_it_stands_under_or_not_at_all(text, quote, shown):
