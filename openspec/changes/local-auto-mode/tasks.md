@@ -2,7 +2,7 @@
 
 ## 1. Core (Layer 1)
 
-- [x] 1.1 `question_relay.mode()`, `still_on(target)`; the question hold in local mode: built-in decider as outbound, off-list check, 90 s limit, no pull-in after the limit [REQ: one-mode-decides-what-the-carriers-do]
+- [x] 1.1 `question_relay.mode()`, `still_on(target)`; the question hold in local mode: built-in decider as outbound, off-list check, 150 s limit, no pull-in after the limit [REQ: one-mode-decides-what-the-carriers-do]
 - [x] 1.2 The worker's local getter: no forward, window at most 10 s, decision bound at most 45 s [REQ: a-question-in-local-mode-is-decided-here-or-returned-to-the-terminal]
 - [x] 1.3 `permission()` / `hand_over_one()` / `wait_one()` in local mode [REQ: a-permission-prompt-in-local-mode-gets-the-verdict-pass]
 - [x] 1.4 `wait_detect.decide()`: mode, off list, local instruction [REQ: the-detector-acts-only-while-the-relay-or-auto-mode-is-on]

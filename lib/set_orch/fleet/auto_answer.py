@@ -1425,6 +1425,9 @@ def build_prompt(kind: str, questions: Sequence[Question], kb_hits: Sequence[Dic
 # the fork, its fallback, and its end (tasks 2.5, 3.4b)
 # --------------------------------------------------------------------------- #
 
+#: How much of what the person typed goes into a decision about an `agy` session, newest kept.
+AGY_OPERATOR_CHARS = 16_000
+
 # Keep `disableAllHooks` without `--setting-sources ""` so the fork retains the
 # session's `permissions.deny` and project/user rules, and restrict tools to
 # `Read` alone so the fork cannot invoke `Grep` or `Glob` to walk the disk (B-424).
@@ -2189,6 +2192,17 @@ def decide(envelope: Dict[str, Any], *, kind: str, session_id: str, cwd: str, as
                               allowed=allow_families(get), standing=standing_decisions(get),
                               taught=taught)
         if is_agy:
+            # The person's own lines first, however long ago: they are what an answer may quote, and the
+            # recent turns alone lose them (measured 2026-12-28: 836 characters of a long session, without
+            # the one line that settled the question).
+            said = [t for t, _ in operator_turns_dated(path, asked_at, written(session_id))]
+            kept: List[str] = []
+            for text in reversed(said):
+                if sum(map(len, kept)) + len(text) > AGY_OPERATOR_CHARS:
+                    break
+                kept.insert(0, text)
+            if kept:
+                prompt += "\n\nWhat the operator typed in this session, oldest first:\n" + "\n---\n".join(kept)
             recent = _agy_recent_context(path)
             if recent:
                 prompt += "\n\nRecent conversation turns from this session:\n" + recent

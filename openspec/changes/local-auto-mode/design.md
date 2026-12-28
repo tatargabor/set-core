@@ -31,7 +31,7 @@ path "no forward command and no automatic answer: release" then does the rest, u
   its picker instead, because the pull-in cannot tell whether an `agy` question is still open.
 - A cancelled proposal releases the question, because nobody else was asked.
 
-The hook's own limit in local mode is 90 s. On the relay a dead worker costs nothing, because the
+The hook's own limit in local mode is 150 s: two decisions (`worker-lead-consultation`), the window and the lookups. On the relay a dead worker costs nothing, because the
 question is on the channel; at the desk it would hide the question for 55 minutes.
 
 ## D3. A switch turned off while a question waits
@@ -81,4 +81,4 @@ says the same: an answer others act on without checking is not made by a session
 
 - A wrong automatic answer at the desk is less visible than on a phone. The transcript carries the
   `[via auto-answer — reason]` mark, and the panel lists the decision.
-- A hidden picker for up to 90 s. Enter in a fleet terminal and "to terminal" in the panel release it.
+- A hidden picker for up to 150 s. Enter in a fleet terminal and "to terminal" in the panel release it.

@@ -353,7 +353,7 @@ def arrange(
         kill = memory_kills.last_since(kills, row.get("unit"), row.get("process_started_at"))
         nodes[row["pid"]] = {
             "pid": row["pid"], "label": row.get("terminal_label"), "name": row.get("name"),
-            "project": row.get("project"), "session_id": row.get("session_id"),
+            "project": row.get("project"), "session_id": row.get("session_id"), "cwd": row.get("cwd"),
             "title": title, "title_source": source, "work": (card or {}).get("work"),
             "goal": mandate.get("goal"), "done_when": mandate.get("done_when"),
             "desk": is_desk(row), "state": state,

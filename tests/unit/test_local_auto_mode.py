@@ -105,10 +105,10 @@ def test_an_agent_on_the_off_list_gets_its_picker_at_once(tmp_path):
     assert out is None and ran == [] and clock.t == 1000.0
 
 
-def test_a_dead_worker_gives_the_question_back_within_90_seconds_and_pulls_nothing_in(tmp_path):
+def test_a_dead_worker_gives_the_question_back_within_150_seconds_and_pulls_nothing_in(tmp_path):
     pulled = []
     out, _, clock = ask(tmp_path, Config(AUTO), repull=pulled.append)
-    assert out is None and pulled == [] and clock.t - 1000.0 <= 90 + qr.POLL_S
+    assert out is None and pulled == [] and clock.t - 1000.0 <= 150 + qr.POLL_S
 
 
 def test_the_relay_switched_off_while_waiting_releases_although_auto_mode_is_on(tmp_path):
@@ -155,7 +155,7 @@ def work(base, get, decision, during=lambda: None, on_sleep=lambda: None):
 
     outcome = aw.work(json.dumps(env), {qr.ENV_KIND: "ask", qr.ENV_SESSION: SID, qr.ENV_CWD: str(base)}, aw.World(
         get=get, decide=decide, run=lambda *a, **k: forwarded.append(a) or 0, wall=clock, sleep=sleep,
-        log=base / "log.jsonl"))
+        log=base / "log.jsonl", lead_of=lambda s: None))
     return outcome["Q1"], forwarded, clock.t - 1000.0, bounds
 
 
@@ -381,6 +381,22 @@ def test_the_decision_for_an_agy_session_starts_no_agy_and_may_only_read(tmp_pat
     assert argv[:3] == ["claude", "--model", "sonnet"] and argv[argv.index("--tools") + 1] == "Read"
     assert "--resume" not in argv and (kw["env"], kw["unset"]) == ({}, ()) and "blue" in prompt
     assert decision.launch.startswith("anthropic/sonnet")
+
+
+def test_an_early_line_of_the_person_reaches_the_decision_about_a_long_agy_session(tmp_path):
+    log = tmp_path / "transcript.jsonl"
+    entry = lambda i, kind, text: json.dumps({  # noqa: E731
+        "step_index": i, "source": "USER_EXPLICIT" if kind == "USER_INPUT" else "MODEL", "type": kind, "status": "DONE",
+        "created_at": "2026-12-10T09:00:00Z", "content": text})
+    log.write_text("\n".join([entry(0, "USER_INPUT", "<USER_REQUEST>always the blue one</USER_REQUEST>"),
+                              *[entry(i, "PLANNER_RESPONSE", f"step {i}") for i in range(1, 60)]]) + "\n")
+    launch = aa.Launch(argv=["agy"], env={}, unset=(), provider="agy", model="m", source="record", harness="agy")
+    prompts = []
+    aa.decide({"questions": [{"id": "r", "key": "Q1", "question": "Colour?", "optionsList": ["Red", "Blue"]}]}, kind="ask",
+              session_id="conv-1", cwd=str(tmp_path), asked_at=2e9, get=Config(AUTO), kb=lambda q, c: ([], ""),
+              launch_of=lambda s, t: launch, transcript=lambda s: log, written=lambda s: [],
+              runner=lambda argv, prompt, **kw: prompts.append(prompt) or (None, "stub"))
+    assert "typed in this session, oldest first:\nalways the blue one" in prompts[0]
 
 
 def test_a_crash_in_the_agy_hook_shows_the_picker(agy, monkeypatch, capsys):

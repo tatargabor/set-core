@@ -35,6 +35,8 @@ REPO = Path(__file__).resolve().parents[2]
 def live_hook(monkeypatch):
     """The waiting record names this test's pid; the relay would read it as an orphan."""
     monkeypatch.setattr(qr, "_hook_alive", lambda pid: True)
+    # Who started an agent is asked of the running dashboard: `test_auto_answer_lead.py` covers it.
+    monkeypatch.setattr(aw, "lead_of", lambda session_id: None)
 
 
 def cfg(**over):

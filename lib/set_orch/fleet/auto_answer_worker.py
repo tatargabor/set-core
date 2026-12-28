@@ -470,6 +470,7 @@ class World:
     wall: Callable[[], float] = time.time
     sleep: Callable[[float], None] = time.sleep
     log: Optional[Path] = None
+    lead_of: Callable[[str], Optional[Dict[str, str]]] = lambda session_id: lead_of(session_id)
 
 
 #: The `by` an answer file carries when the decider wrote it (B-246).
@@ -535,6 +536,76 @@ def _read_one(path: Path) -> Optional[str]:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+def lead_of(session_id: str) -> Optional[Dict[str, str]]:
+    """The live agent that started this one: `{session_id, label, cwd}`, or None.
+
+    A desk's "starter" is only who woke it last, so a desk has none. Read from the work view, which
+    already resolves a recorded requester to the agent that runs now.
+    """
+    from .ask_cli import _http
+    status, body = _http("GET", "/api/fleet/work", None, 10.0)
+    if status != 200 or not isinstance(body, dict):
+        logger.info("auto answer: the asker's lead could not be read (status %s)", status)
+        return None
+    agents = {a.get("pid"): a for g in body.get("groups") or [] for a in g.get("agents") or []}
+    own = next((a for a in agents.values() if a.get("session_id") == session_id), None)
+    if own is None or own.get("desk"):
+        return None
+    lead = agents.get((own.get("started_by") or {}).get("pid"))
+    if lead is None or not lead.get("session_id") or lead is own:
+        return None
+    return {"session_id": str(lead["session_id"]), "label": str(lead.get("label") or lead.get("name") or ""),
+            "cwd": str(lead.get("cwd") or "")}
+
+
+def _ask_the_lead(w: "World", decision: aa.Decision, envelope: Dict[str, Any], session_id: str, cwd: str,
+                  asked_at: float, label: str) -> aa.Decision:
+    """A second reading of the same question, from the conversation of the agent that gave the work.
+
+    The person told the lead what the worker was never told. The lead itself is not interrupted: the
+    reading is a fork of its session. It may only repeat the person: an answer counts when it quotes
+    a line the person typed there, and nothing else the lead knows or believes is carried over. A lead
+    in another project is not read, because that project's rules and words do not belong here.
+    Whatever goes wrong leaves the first decision.
+    """
+    try:
+        lead = w.lead_of(session_id)
+        if lead is None or not lead["cwd"]:
+            return decision  # a session can only be forked from its own directory
+        if not _same_project(cwd, lead["cwd"]):
+            logger.info("auto answer [%s]: its lead works in another project; not read", label)
+            return decision
+        if aa.agent_off(lead["session_id"], w.get):
+            logger.info("auto answer [%s]: its lead is switched off for automatic answers; not read", label)
+            return decision
+        second = w.decide(envelope, kind=aa.KIND_ASK, session_id=lead["session_id"], cwd=lead["cwd"],
+                          asked_at=asked_at, get=w.get)
+    except Exception as exc:
+        logger.warning("auto answer [%s]: the lead could not be consulted (%s)", label, type(exc).__name__)
+        return decision
+    answers = {}
+    for key, answer in second.answers.items():
+        said = [r for r in answer.references if r.kind == "operator" and r.checked]
+        if said:
+            answer.references = said
+            answer.note = f"from the conversation of its lead, {lead['label']}. {answer.note or ''}".strip()
+            answers[key] = answer
+    logger.info("auto answer [%s]: read from its lead's conversation — %d answered, %d of them in the person's words",
+                label, len(second.answers), len(answers))
+    if second.method != "fork" or not answers:
+        decision.notes.append("the lead's conversation does not settle it either")
+        return decision
+    second.answers = answers
+    second.notes = [*decision.notes, f"read from the lead ({lead['label']})", *second.notes]
+    return second
+
+
+def _same_project(one: str, other: str) -> bool:
+    """Two directories of one repository, worktrees included. Unknown is no."""
+    a, b = ({p.resolve() for p in aa._project_roots(d)} for d in (one, other))
+    return bool(a & b)
+
+
 def _record_live(base: Path, session_id: str, cid: str) -> bool:
     record = qr.waiting_record(session_id, base)
     return bool(record and record.get("id") == cid and not record.get("release_requested")
@@ -567,6 +638,10 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
         decision = aa.Decision({}, {}, "none", [never_reason])
     else:
         decision = w.decide(envelope, kind=kind, session_id=session_id, cwd=cwd, asked_at=asked_at, get=w.get)
+        # Not when the person answered during the first reading: the hook's record is gone then.
+        if (kind == aa.KIND_ASK and not decision.answers
+                and (relay_vars.get(ENV_NO_FORWARD) == "1" or _record_live(base, session_id, cid))):
+            decision = _ask_the_lead(w, decision, envelope, session_id, cwd, asked_at, label)
     latency = round(time.monotonic() - t0, 1)
 
     never = aa.never_patterns(w.get)

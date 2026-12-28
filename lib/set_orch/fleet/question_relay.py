@@ -66,10 +66,10 @@ KEY_AUTO = "auto_answer.enabled"
 #: decided here or left to the terminal, and nothing is sent out; `off` = nothing happens.
 MODE_RELAY, MODE_LOCAL, MODE_OFF = "relay", "local", "off"
 TARGET_LOCAL = "local"
-#: How long the question hook may hide the picker in local mode: the decision's bound (45 s), the
-#: veto window (10 s) and the worker's start. On the relay a dead worker costs nothing, because
+#: How long the question hook may hide the picker in local mode: two decisions of 45 s (the asker's
+#: conversation, then its lead's), the veto window (10 s), the lookups and the worker's start. On the relay a dead worker costs nothing, because
 #: the question is on the channel; here it would hide the question for 55 minutes.
-LOCAL_TIMEOUT_S = 90.0
+LOCAL_TIMEOUT_S = 150.0
 
 #: What each target cannot work without. The framework supplies none of these.
 REQUIRED = {
