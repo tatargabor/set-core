@@ -7,6 +7,7 @@
  *
  * The text stays until an agent has it, also when the panel is closed. What was sent leaves the box, so
  * that sorting again cannot send it twice; what was refused, not delivered or in no part stays in it.
+ * Parts explicitly dismissed with × are dropped on the next send.
  */
 import { useEffect, useRef, useState } from 'react'
 import { Mic, PenLine, X } from 'lucide-react'
@@ -14,7 +15,7 @@ import { Mic, PenLine, X } from 'lucide-react'
 import VoiceInput from './VoiceInput'
 import { sendPart, sortText, whereTo, type CaptureAnswer, type Sent } from '../lib/fleetCapture'
 
-type Row = { text: string; project: string; sent?: Sent }
+type Row = { id: number; text: string; project: string; showText: boolean; sent?: Sent }
 
 export default function FleetCapture() {
   const [open, setOpen] = useState(false)
@@ -26,7 +27,9 @@ export default function FleetCapture() {
   const [rows, setRows] = useState<Row[]>([])
   const [failure, setFailure] = useState<string | null>(null)
   const box = useRef<HTMLTextAreaElement | null>(null)
+  const panel = useRef<HTMLDivElement | null>(null)
   const sendButton = useRef<HTMLButtonElement | null>(null)
+  const nextRowId = useRef(1)
   /** The text the shown parts belong to. A reply for an older text is dropped. */
   const asked = useRef('')
   /** Latest text synchronously accessible to VoiceInput callbacks across renders. */
@@ -34,16 +37,30 @@ export default function FleetCapture() {
   textRef.current = text
   /** Focus the send button only on explicit keyboard/button sort, never on dictation auto-sort (W1). */
   const focusSend = useRef(false)
+  const wasBusy = useRef(false)
 
   useEffect(() => { if (open) box.current?.focus() }, [open])
-  // On a new explicit answer only: an edit of a part or an async dictation auto-sort must not put
-  // the next keystroke on the send button.
+  // On a new explicit answer only (and never when an inline fleet answer is shown above the parts):
+  // an edit of a part or an async dictation auto-sort must not put the next keystroke on send.
   useEffect(() => {
-    if (found && found.parts.length > 0 && focusSend.current) {
+    if (found && found.parts.length > 0 && !found.answer && focusSend.current) {
       focusSend.current = false
       sendButton.current?.focus()
     }
   }, [found])
+  // Declared after the [found] effect so send auto-focus wins; restores focus to the now-enabled
+  // textarea once a sort or send finishes without moving focus away from an explicit dismiss.
+  useEffect(() => {
+    if (busy) {
+      wasBusy.current = true
+      return
+    }
+    if (!wasBusy.current) return
+    wasBusy.current = false
+    if (!open) return
+    const at = document.activeElement
+    if (at === panel.current || at === document.body) box.current?.focus()
+  }, [busy, open])
 
   const write = (next: string) => {
     asked.current = ''
@@ -61,13 +78,19 @@ export default function FleetCapture() {
     const body = (override ?? textRef.current).trim()
     if (!body || sending.current) return
     focusSend.current = shouldFocusSend
+    panel.current?.focus()
     asked.current = body; setBusy(true); setFailure(null)
     const answer = await sortText(body)
     if (asked.current !== body) return
     setBusy(false)
     if (typeof answer === 'string') { setFailure(answer); return }
     setFound(answer)
-    setRows(answer.parts.map(p => ({ text: p.text, project: p.project ?? '' })))
+    setRows(answer.parts.map(p => ({
+      id: nextRowId.current++,
+      text: p.text,
+      project: p.project ?? '',
+      showText: answer.parts.length > 1 || p.text.trim() !== body,
+    })))
   }
   const add = (said: string, autoSort = true) => {
     setHeard('')
@@ -92,6 +115,7 @@ export default function FleetCapture() {
   const ready = open_.length > 0 && open_.every(r => r.text.trim() && whereTo(project(r.project)))
   const send = async () => {
     if (!ready || busy) return
+    panel.current?.focus()
     setBusy(true); sending.current = true
     // Parts of one project go as one text: two would start two agents where none runs.
     let next = rows
@@ -111,9 +135,12 @@ export default function FleetCapture() {
       setFailure(next.filter(r => r.sent && r.sent.state !== 'sent' && r.sent.state !== 'queued').map(r => `${r.project}: ${r.sent!.says}`).join('\n') || null)
     }
     late.current = ''
-    box.current?.focus()
   }
-  const edit = (i: number, change: Partial<Row>) => setRows(rows.map((r, n) => n === i ? { ...r, ...change, sent: undefined } : r))
+  const edit = (id: number, change: Partial<Row>) => setRows(rows.map(r => r.id === id ? { ...r, ...change, sent: undefined } : r))
+  const remove = (id: number) => {
+    setRows(rows.filter(r => r.id !== id))
+    panel.current?.focus()
+  }
 
   return (
     <>
@@ -133,52 +160,79 @@ export default function FleetCapture() {
         </button>
       </span>
       {open && (
-        <div role="dialog" aria-label="Tell or ask the fleet" data-fleet-capture-panel
+        <div ref={panel} tabIndex={-1} role="dialog" aria-label="Tell or ask the fleet" data-fleet-capture-panel
              onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close() } }}
-             className="fixed z-40 top-12 left-1/2 -translate-x-1/2 w-[min(640px,calc(100vw-2rem))] max-h-[75vh] overflow-y-auto rounded border border-surface-edge bg-surface-panel p-3 text-xs shadow-xl">
-          <div className="flex items-start gap-2">
+             className="fixed z-40 top-12 left-1/2 -translate-x-1/2 w-[min(640px,calc(100vw-2rem))] max-h-[85vh] flex flex-col rounded border border-surface-edge bg-surface-panel p-3 text-xs shadow-xl focus:outline-none">
+          <div className="flex items-start gap-2 shrink-0">
             <textarea ref={box} rows={3} value={text} disabled={busy} onChange={e => write(e.target.value)}
                       onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void sort() } }}
                       placeholder="Tell or ask anything, for one project or several" aria-label="what to tell or ask"
-                      className="min-w-0 flex-1 resize-y rounded border border-surface-edge bg-surface-page px-2 py-1 text-sm text-fg-normal placeholder:text-fg-ghost focus:outline-none focus:border-sky-400/60" />
+                      className="min-w-0 flex-1 max-h-[30vh] resize-y rounded border border-surface-edge bg-surface-page px-2 py-1 text-sm text-fg-normal placeholder:text-fg-ghost focus:outline-none focus:border-sky-400/60" />
             <VoiceInput disabled={busy} autoStart={autoDictate} showUnavailable onPartial={setHeard} onTranscript={add} />
             <button type="button" onClick={close} aria-label="Close" className="text-fg-muted hover:text-fg-strong"><X size={14} /></button>
           </div>
-          {heard.trim() && <div className="mt-1 italic text-fg-ghost">hearing: {heard}</div>}
-          {busy && rows.length === 0 && <div className="mt-2 text-fg-muted" role="status">looking for whose it is…</div>}
-          {failure && <div className="mt-2 whitespace-pre-wrap text-red-400" role="alert">{failure}</div>}
-          {found?.note && <div className="mt-2 text-amber-300">{found.note}</div>}
-          {found?.left_out && <div className="mt-2 text-amber-300" data-fleet-capture-left>in no part, stays in the box: {found.left_out}</div>}
-          {found?.answer && <div className="mt-2 whitespace-pre-wrap text-sm text-fg-strong" data-fleet-capture-answer>{found.answer}</div>}
-          {rows.map((r, i) => (
-            <div key={i} data-fleet-capture-part={r.project} className="mt-2 rounded border border-surface-line p-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <select value={r.project} disabled={busy || !open_.includes(r)} onChange={e => edit(i, { project: e.target.value })} aria-label="project"
-                        className={`max-w-full rounded border bg-surface-raised px-1 py-0.5 ${r.project ? 'border-surface-edge text-fg-strong' : 'border-amber-400/60 text-amber-300'}`}>
-                  <option value="">which project?</option>
-                  {found?.projects.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
-                </select>
-                <span className="min-w-0 truncate text-fg-muted">{r.project && (whereTo(project(r.project)) ?? 'no agent runs there and its folder is not known')}</span>
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {heard.trim() && <div className="mt-1 italic text-fg-ghost">hearing: {heard}</div>}
+            {busy && rows.length === 0 && <div className="mt-2 text-fg-muted" role="status">looking for whose it is…</div>}
+            {failure && <div className="mt-2 whitespace-pre-wrap text-red-400" role="alert">{failure}</div>}
+            {found?.note && <div className="mt-2 text-amber-300">{found.note}</div>}
+            {found?.answer && (
+              <div className="mt-2 max-h-[30vh] overflow-y-auto whitespace-pre-wrap text-sm text-fg-strong" data-fleet-capture-answer>
+                {found.answer}
               </div>
-              {rows.length > 1
-                ? <textarea rows={2} value={r.text} disabled={busy || !open_.includes(r)} onChange={e => edit(i, { text: e.target.value })} aria-label="text for this project"
-                            className="mt-1 w-full resize-y rounded border border-surface-line bg-surface-page px-2 py-1 text-fg-normal" />
-                : null}
-              {r.sent && <div role="status" className={`mt-1 ${{ sent: 'text-emerald-300', queued: 'text-sky-300', unsure: 'text-amber-300', refused: 'text-red-400' }[r.sent.state]}`}>{r.sent.state === 'refused' && 'not sent: '}{r.sent.says}</div>}
+            )}
+            {found?.left_out && (
+              <div className="mt-2 text-amber-300" data-fleet-capture-left>
+                {found.answer
+                  ? `not sent to a project, stays in the box: ${found.left_out}`
+                  : `in no part, stays in the box: ${found.left_out}`}
+              </div>
+            )}
+            {rows.map((r, i) => (
+              <div key={r.id} data-fleet-capture-part={r.project} className="mt-2 rounded border border-surface-line p-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                    <select value={r.project} disabled={busy || !open_.includes(r)} onChange={e => edit(r.id, { project: e.target.value })} aria-label="project"
+                            className={`max-w-full rounded border bg-surface-raised px-1 py-0.5 ${r.project ? 'border-surface-edge text-fg-strong' : 'border-amber-400/60 text-amber-300'}`}>
+                      <option value="">which project?</option>
+                      {found?.projects.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                    </select>
+                    <span className="min-w-0 truncate text-fg-muted">{r.project && (whereTo(project(r.project)) ?? 'no agent runs there and its folder is not known')}</span>
+                  </div>
+                  {!busy && open_.includes(r) && (
+                    <button type="button" onClick={() => remove(r.id)}
+                            aria-label={`Remove part ${i + 1}${r.project ? ` (${r.project})` : ''}`}
+                            title="Remove this part (will not be sent)"
+                            data-fleet-capture-remove={i}
+                            className="shrink-0 p-1 text-fg-muted hover:text-fg-strong">
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+                {r.showText
+                  ? <textarea rows={2} value={r.text} disabled={busy || !open_.includes(r)} onChange={e => edit(r.id, { text: e.target.value })} aria-label="text for this project"
+                              className="mt-1 w-full resize-y rounded border border-surface-line bg-surface-page px-2 py-1 text-fg-normal" />
+                  : null}
+                {r.sent && <div role="status" className={`mt-1 ${{ sent: 'text-emerald-300', queued: 'text-sky-300', unsure: 'text-amber-300', refused: 'text-red-400' }[r.sent.state]}`}>{r.sent.state === 'refused' && 'not sent: '}{r.sent.says}</div>}
+              </div>
+            ))}
+          </div>
+          {open_.length === 0 && !rows.some(r => r.sent?.state === 'unsure') && !(rows.length === 0 && found?.answer && (found.parts?.length ?? 0) === 0) && text.trim() && (
+            <div className="shrink-0 pt-2">
+              <button type="button" disabled={busy} onClick={() => void sort()} data-fleet-capture-sort
+                      title="Evaluate which project and agent this goes to (Enter)"
+                      className="rounded border border-sky-400/60 bg-sky-400/10 px-3 py-1 text-sm text-sky-300 hover:bg-sky-400/20 disabled:opacity-40">
+                {busy ? 'checking…' : 'check target'}
+              </button>
             </div>
-          ))}
-          {rows.length === 0 && !found?.answer && text.trim() && (
-            <button type="button" disabled={busy} onClick={() => void sort()} data-fleet-capture-sort
-                    title="Evaluate which project and agent this goes to (Enter)"
-                    className="mt-2 rounded border border-sky-400/60 bg-sky-400/10 px-3 py-1 text-sm text-sky-300 hover:bg-sky-400/20 disabled:opacity-40">
-              {busy ? 'checking…' : 'check target'}
-            </button>
           )}
           {open_.length > 0 && (
-            <button ref={sendButton} type="button" disabled={!ready || busy} onClick={() => void send()} data-fleet-capture-send
-                    className="mt-2 rounded border border-sky-400/60 bg-sky-400/10 px-3 py-1 text-sm text-sky-300 hover:bg-sky-400/20 disabled:opacity-40">
-              {busy ? 'sending…' : open_.length > 1 ? `send ${open_.length}` : 'send'}
-            </button>
+            <div className="shrink-0 pt-2">
+              <button ref={sendButton} type="button" disabled={!ready || busy} onClick={() => void send()} data-fleet-capture-send
+                      className="rounded border border-sky-400/60 bg-sky-400/10 px-3 py-1 text-sm text-sky-300 hover:bg-sky-400/20 disabled:opacity-40">
+                {busy ? 'sending…' : open_.length > 1 ? `send ${open_.length}` : 'send'}
+              </button>
+            </div>
           )}
         </div>
       )}

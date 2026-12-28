@@ -153,3 +153,60 @@ it('does not call a started agent the end of it until the agent has begun', asyn
   begun = true
   expect((await sendPart('do Y', PROJECTS[1], new Date(), 0)).state).toBe('sent')
 })
+
+it('shows the single part textarea alongside an answered question, keeps left_out amber, latches showText, restores focus after sort, and restores dialog focus on dismiss', async () => {
+  serve({
+    answer: 'Two finished.',
+    left_out: 'What finished?',
+    parts: [{ text: 'fix alpha', project: 'alpha' }],
+  })
+  open(); type('What finished? fix alpha')
+  await waitFor(() => expect(send()).not.toBeNull())
+  // Does not autofocus send when an answer is shown; focus stays inside the panel on the textarea.
+  expect(document.activeElement).toBe(box())
+  const left = document.querySelector('[data-fleet-capture-left]')!
+  expect(left.textContent).toContain('not sent to a project, stays in the box: What finished?')
+  expect(left.className).toContain('text-amber-300')
+  const partText = screen.getByLabelText('text for this project') as HTMLTextAreaElement
+  expect(partText.value).toBe('fix alpha')
+  // Latched showText: editing the single part to match the main box keeps the textarea mounted & focused.
+  partText.focus()
+  fireEvent.change(partText, { target: { value: 'What finished? fix alpha' } })
+  expect(screen.getByLabelText('text for this project')).toBe(partText)
+  expect(document.activeElement).toBe(partText)
+  fireEvent.click(document.querySelector<HTMLButtonElement>('[data-fleet-capture-remove="0"]')!)
+  expect(document.querySelector('[data-fleet-capture-part]')).toBeNull()
+  expect(send()).toBeNull()
+  expect(document.querySelector('[data-fleet-capture-sort]')).not.toBeNull()
+  // Focus returns to the dialog so Escape still closes it (finding 1).
+  const panel = document.querySelector<HTMLElement>('[data-fleet-capture-panel]')!
+  expect(document.activeElement).toBe(panel)
+  fireEvent.keyDown(panel, { key: 'Escape' })
+  expect(document.querySelector('[data-fleet-capture-panel]')).toBeNull()
+})
+
+it('dismisses one of two parts cleanly before sending, keeps focus in the panel after send, and restores check target after dismissing a refused part', async () => {
+  const calls = serve(two, ['/api/fleet/capture/send'])
+  open(); type('do X, do Y')
+  await waitFor(() => expect(send()).not.toBeNull())
+  // Dismiss first part -> sends only the second part.
+  fireEvent.click(document.querySelector<HTMLButtonElement>('[data-fleet-capture-remove="0"]')!)
+  expect(document.activeElement).toBe(document.querySelector('[data-fleet-capture-panel]'))
+  fireEvent.click(send())
+  await waitFor(() => expect(box().value).toBe(''))
+  expect(calls.slice(1).map(c => c.url)).toEqual(['/api/fleet/agents'])
+  // Focus is restored to the enabled box after a successful send so Escape keeps working.
+  await waitFor(() => expect(document.activeElement).toBe(box()))
+
+  // Refused part dismissed after partial send -> check target returns for the remaining text (finding 3).
+  const calls2 = serve(two, ['/api/fleet/capture/send'])
+  type('do X, do Y')
+  await waitFor(() => expect(send()).not.toBeNull())
+  fireEvent.click(send())
+  await waitFor(() => expect(document.body.textContent).toContain('not sent: no seat'))
+  fireEvent.click(document.querySelector<HTMLButtonElement>('[data-fleet-capture-remove="0"]')!)
+  expect(send()).toBeNull()
+  expect(box().value).toBe('do X')
+  expect(document.querySelector('[data-fleet-capture-sort]')).not.toBeNull()
+  expect(calls2.map(c => c.url)).toEqual(['/api/fleet/capture', '/api/fleet/capture/send', '/api/fleet/agents'])
+})
