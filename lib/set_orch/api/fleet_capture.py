@@ -126,7 +126,10 @@ def fleet_capture_send(body: SendBody) -> Dict[str, Any]:
         return fleet_api.fleet_instruct_agent(body.pid, fleet_api.InstructBody(text=text))
     if capture.can_hold_for_terminal(row):
         return _enqueue_for_terminal(row, body, text)
-    if row.get("terminal_label") and drafts.stands(str(row["terminal_label"])):
+    if row.get("terminal_label") and drafts.stands(
+        str(row["terminal_label"]),
+        last_prompt_submitted_at=row.get("last_prompt_submitted_at"),
+    ):
         raise _refuse("a half-written line stands in its terminal — clear or send it first")
     if row.get("state") == "asking" or row.get("runtime_status") == "waiting" or (
             row.get("attention") == "prompt" and row.get("handover") != "need_input"):

@@ -8,7 +8,7 @@ it, because a dictated project name is misheard often enough.
 A line that opens with a project's name and a colon, and names no other, goes there without a model.
 A name found anywhere else decides nothing: an alias is often an ordinary word, and the second
 project of a dictated line is often misheard (measured 2026-12-28: "meeting" took a two-project line
-to a third one). So anything else is one bounded call that reads names, titles and states only: no file, no log, no line an agent wrote.
+to a third one). So anything else is one bounded call that reads names, labels, titles and states only: no file, no log, no line an agent wrote.
 The model may cut the owner's text and may not write any: a part that is not in the text is refused.
 """
 
@@ -110,16 +110,17 @@ def _framework_terminal_base(row: Mapping[str, Any]) -> bool:
             and row.get("runtime_status") != "waiting"
             # `prompt` is an open dialog, or a finished turn that says NEED INPUT: that one waits for a line.
             and (row.get("attention") != "prompt" or row.get("handover") == "need_input")
-            and not drafts.stands(str(row["terminal_label"])))
+            and not drafts.stands(str(row["terminal_label"]), last_prompt_submitted_at=row.get("last_prompt_submitted_at")))
 
 
 def at_free_prompt(row: Mapping[str, Any]) -> bool:
     """Whether a line typed into this agent's terminal starts a turn immediately, and does nothing else.
 
     Not while it works, not while a question or permission dialog is open, and not while an unsent
-    half-written line stands in the dashboard terminal (`drafts.stands`). Explicit sends from the
-    header `tell` box are not blocked by `last_human_input_seconds` (which only tracks submitted
-    transcript turns).
+    half-written line stands in the dashboard terminal (`drafts.stands`, which clears stale drafts
+    only when `last_prompt_submitted_at` proves the input box was submitted afterward). Explicit
+    sends from the header `tell` box are not blocked by `last_human_input_seconds` (which only
+    tracks submitted transcript turns).
     """
     return (_framework_terminal_base(row)
             and row.get("state") == "quiet"
@@ -348,7 +349,7 @@ COMMAND_MARKS = ("/", "!", "#", "@")
 
 
 #: Matches an explicit coordinator label suffix (`*-koordinator`, `*-coordinator`, `*-coord`, optional digits), accent-folded.
-_COORD_LABEL_RE = re.compile(r"(?:^|[-_\s])(?:koordinator|coordinator|coord)(?:[-_\s]?\d+)*$")
+_COORD_LABEL_RE = re.compile(r"(?:^|[-_\s])(?:koordinator|coordinator|coord)(?:[-_\s]?\d)*$")
 
 
 def _agent_rank(agent: Mapping[str, Any], project: str, lead_pid: Any, idx: int) -> Tuple[int, int, int, int]:
@@ -417,10 +418,6 @@ def _pick_target(targets: Sequence[Dict[str, Any]], project: Optional[str],
             logger.debug("fleet capture: model agent %r not found in project %r; falling back to %s",
                          agent_label, project, targets[0].get("label"))
     return targets[0]
-
-
-def _target(project: Optional[str], work: Mapping[str, Any], agent_label: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    return _pick_target(_targets(project, work), project, agent_label)
 
 
 def _named_agents_in(rest: str, targets: Sequence[Mapping[str, Any]]) -> List[str]:

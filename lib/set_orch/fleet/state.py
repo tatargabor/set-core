@@ -434,6 +434,10 @@ class AgentState:
     #: from a person* — still not neglect, and the surface must not render it
     #: as a long silence.
     last_human_input_age: Optional[float] = None
+    #: Absolute epoch when the terminal's prompt input line was last submitted
+    #: in the transcript tail, or None. Narrower than `last_human_input_age`:
+    #: excludes `AskUserQuestion`/tool results and Esc interrupt markers.
+    last_prompt_submitted_at: Optional[float] = None
     #: Seconds since this transcript began, or None. See `attended_seconds`.
     session_age: Optional[float] = None
     #: The hand-over the agent declared at the end of its finished turn —
@@ -826,6 +830,77 @@ def _human_entry_epoch(line: str) -> Optional[float]:
             return None
         return _epoch(entry.get("timestamp"))
     return _human_question_answer_epoch(entry, blocks)
+
+
+#: Claude Code user entries that do NOT come from submitting the terminal prompt box.
+_NON_PROMPT_PREFIXES = (
+    "[Request interrupted by user",
+    "<local-command-stdout>",
+    "<local-command-caveat>",
+)
+
+
+def _prompt_submitted_epoch(line: str) -> Optional[float]:
+    """Epoch of one transcript line if it proves the terminal's prompt input line was submitted.
+
+    Narrower than `_human_entry_epoch`: excludes `AskUserQuestion`/tool results (which can be
+    answered from Discord or the dashboard without touching the input box) and Esc interrupt
+    markers (`[Request interrupted by user...]`, which may leave a typed draft standing).
+    """
+    line = line.strip()
+    if not line or not line.startswith("{"):
+        return None
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("type") == "USER_INPUT":
+        if entry.get("source") != "USER_EXPLICIT":
+            return None
+        said = _agy_user_text(entry.get("content"))
+        if not said or said.startswith(_NON_PROMPT_PREFIXES):
+            return None
+        return _epoch(entry.get("created_at"))
+    if entry.get("type") != "user" or entry.get("isSidechain"):
+        return None
+    if entry.get("isMeta") or entry.get("isCompactSummary"):
+        return None
+    origin = entry.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+        return None
+    if entry.get("promptSource") not in (None, "typed", "suggestion_accepted"):
+        return None
+    if entry.get("toolUseResult") is not None:
+        return None
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+    if not isinstance(blocks, list):
+        return None
+    texts = [
+        b["text"] for b in blocks
+        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        and b["text"].strip()
+    ]
+    if not texts:
+        return None
+    joined = "\n".join(texts).strip()
+    if joined.startswith(_NON_PROMPT_PREFIXES):
+        return None
+    return _epoch(entry.get("timestamp"))
+
+
+def _newest_prompt_submitted_epoch(lines: List[str]) -> Optional[float]:
+    """The epoch of the newest submitted-prompt entry in `lines`, or None."""
+    for line in reversed(lines):
+        epoch = _prompt_submitted_epoch(line)
+        if epoch is not None:
+            return epoch
+    return None
 
 
 def _newest_human_epoch(lines: List[str]) -> Optional[float]:
@@ -1547,9 +1622,12 @@ def read_state(
         # A question or a permission prompt is the middle of a turn, and has marks of its own.
         if spoke == "agent" and state.state not in (WORKING, ASKING) and state.attention != ATTENTION_WORKING:
             state.said_at = _epoch(said)
+        if prompt_submitted_at is not None:
+            state.last_prompt_submitted_at = prompt_submitted_at
         return state
 
     spoke = said = None
+    prompt_submitted_at: Optional[float] = None
     if session_log is None:
         return measured(
             AgentState(state=UNKNOWN, reason="no session log is bound to this agent")
@@ -1582,6 +1660,7 @@ def read_state(
     _, spoke, said = _last_said(lines, people_only=True)
     # The tail first; beyond it only when the tail held no person, and from the
     # cache whenever the file has only grown.
+    prompt_submitted_at = _newest_prompt_submitted_epoch(lines)
     human_epoch = _deep_human_epoch(session_log, _newest_human_epoch(lines))
     human_age = None if human_epoch is None else max(0.0, reference - human_epoch)
 

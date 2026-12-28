@@ -441,10 +441,18 @@ class Waiter:
     session: Optional[str]
     cwd: Optional[str] = None
     rooms: tuple = ()
+    sessions: tuple = ()
+    harness: Optional[str] = None
+
+    @property
+    def all_sessions(self) -> tuple:
+        if self.sessions:
+            return self.sessions
+        return (self.session,) if self.session else ()
 
     @property
     def session_known(self) -> bool:
-        return bool(self.session)
+        return bool(self.all_sessions)
 
 
 def _is_waiter_argv(argv: Sequence[str]) -> bool:
@@ -472,6 +480,42 @@ def _is_waiter_argv(argv: Sequence[str]) -> bool:
 #: The variable a waiter's own session identity is carried in. Named once
 #: because two functions read it and a typo in either is a silent "unknown".
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
+#: Antigravity (`agy`) session identity variable.
+AGY_SESSION_ENV = "ANTIGRAVITY_CONVERSATION_ID"
+#: Checked so both Claude Code and Antigravity (`agy`) waiters resolve to their session(s).
+SESSION_ENVS = (SESSION_ENV, AGY_SESSION_ENV)
+#: Comma-separated room list used by `sac wait` when rooms are passed via environment rather than argv.
+ROOM_ENV = "SET_AGENT_ROOM"
+
+
+def _waiter_sessions(pid: int, *, root: Optional[str] = None) -> tuple[Optional[str], tuple[str, ...], Optional[str]]:
+    """Return `(primary_session, all_sessions, harness)` from a waiter's environment.
+
+    An `agy` session launched from a Claude shell can inherit `CLAUDE_CODE_SESSION_ID` alongside
+    its own `ANTIGRAVITY_CONVERSATION_ID`. Putting `ANTIGRAVITY_CONVERSATION_ID` first when present
+    and retaining all distinct ids prevents an inherited parent id from making a live waiter look
+    orphaned once the parent exits.
+    """
+    claude_sid = procsource.env_value(pid, SESSION_ENV, root=root)
+    agy_sid = procsource.env_value(pid, AGY_SESSION_ENV, root=root)
+    ordered: List[str] = []
+    if agy_sid:
+        ordered.append(agy_sid)
+    if claude_sid and claude_sid not in ordered:
+        ordered.append(claude_sid)
+    primary = ordered[0] if ordered else None
+    harness = "agy" if agy_sid else ("claude" if claude_sid else None)
+    return primary, tuple(ordered), harness
+
+
+def _waiter_rooms(pid: int, argv: Sequence[str], *, root: Optional[str] = None) -> tuple[str, ...]:
+    arg_rooms = tuple(a for a in argv[3:] if not a.startswith("-"))
+    if arg_rooms:
+        return arg_rooms
+    raw = procsource.env_value(pid, ROOM_ENV, root=root)
+    if not raw:
+        return ()
+    return tuple(r.strip() for r in raw.split(",") if r.strip())
 
 
 def live_waiters(proc_root: Optional[str] = None) -> Optional[List[Waiter]]:
@@ -504,15 +548,19 @@ def live_waiters(proc_root: Optional[str] = None) -> Optional[List[Waiter]]:
     matched = {pid: argv for pid, argv in argvs.items() if _is_waiter_argv(argv)}
     cwds = procsource.cwds(sorted(matched), root=proc_root)
 
-    found = [
-        Waiter(
-            pid=pid,
-            session=procsource.env_value(pid, SESSION_ENV, root=proc_root),
-            cwd=cwds.get(pid),
-            rooms=tuple(a for a in argv[3:] if not a.startswith("-")),
+    found = []
+    for pid, argv in sorted(matched.items()):
+        primary, sessions, harness = _waiter_sessions(pid, root=proc_root)
+        found.append(
+            Waiter(
+                pid=pid,
+                session=primary,
+                cwd=cwds.get(pid),
+                rooms=_waiter_rooms(pid, argv, root=proc_root),
+                sessions=sessions,
+                harness=harness,
+            )
         )
-        for pid, argv in sorted(matched.items())
-    ]
     logger.debug("fleet instruct: %d waiter processes", len(found))
     return found
 
@@ -528,12 +576,15 @@ def waiters_for_session(
     """
     if not session_id or not waiters:
         return []
-    return [w for w in waiters if w.session == str(session_id)]
+    target = str(session_id)
+    return [w for w in waiters if w.session == target]
 
 
 def orphaned_waiters(
     waiters: Optional[Iterable[Waiter]],
     live_sessions: Optional[Iterable[str]],
+    *,
+    agy_unbound_live: bool = False,
 ) -> List[Waiter]:
     """Waiters whose session is known to have exited. Every doubt resolves to alive.
 
@@ -544,12 +595,20 @@ def orphaned_waiters(
     instruction, and the agent it belonged to then merely looks quiet.
 
     A waiter whose own session id cannot be read is treated the same way — an
-    undeterminable session is alive.
+    undeterminable session is alive. Likewise, an `agy` waiter is treated as
+    alive whenever `agy_unbound_live` is True (a live `agy` process has no
+    recorded conversation id), and a waiter carrying multiple session ids in its
+    environment is orphaned only when NONE of them is live.
     """
     if waiters is None or live_sessions is None:
         return []
     alive = {str(s) for s in live_sessions}
-    return [w for w in waiters if w.session_known and w.session not in alive]
+    return [
+        w for w in waiters
+        if w.session_known
+        and not (w.harness == "agy" and agy_unbound_live)
+        and not any(s in alive for s in w.all_sessions)
+    ]
 
 
 def remove_waiter(
@@ -558,6 +617,7 @@ def remove_waiter(
     live_sessions: Optional[Iterable[str]],
     proc_root: str = "/proc",
     kill: Optional[Callable[[int, int], None]] = None,
+    agy_unbound_live: Optional[bool] = None,
 ) -> Dict[str, object]:
     """Stop ONE named waiter, having confirmed that one is what it is.
 
@@ -579,11 +639,19 @@ def remove_waiter(
     if live_sessions is None:
         return {"removed": False, "pid": pid,
                 "reason": "session liveness could not be determined, so it is treated as alive"}
-    session = procsource.env_value(pid, SESSION_ENV, root=proc_root)
-    if not session:
+    session, sessions, harness = _waiter_sessions(pid, root=proc_root)
+    if not sessions:
         return {"removed": False, "pid": pid,
                 "reason": "this waiter's session cannot be determined, so it is treated as alive"}
-    if session in {str(s) for s in live_sessions}:
+    if harness == "agy":
+        if agy_unbound_live is None:
+            from . import discovery
+            agy_unbound_live = discovery.unbound_agy_live(proc_root=proc_root)
+        if agy_unbound_live:
+            return {"removed": False, "pid": pid, "session": session,
+                    "reason": "an Antigravity process has no known conversation id, so this waiter is treated as alive"}
+    alive = {str(s) for s in live_sessions}
+    if any(s in alive for s in sessions):
         return {"removed": False, "pid": pid, "session": session,
                 "reason": "its session is alive"}
     send = kill or os.kill

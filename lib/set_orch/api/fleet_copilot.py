@@ -95,7 +95,7 @@ def _ensure_terminal_ready(
                 **({"text": text} if text else {}),
             },
         )
-    if drafts.stands(label):
+    if drafts.stands(label, last_prompt_submitted_at=row.get("last_prompt_submitted_at")):
         raise HTTPException(
             status_code=409,
             detail={

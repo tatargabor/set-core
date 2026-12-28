@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import local_config
+from . import drafts
 from . import engagement as engagement_mod
 from .desk import DeskRefused, takeover_may_start
 from .state import attended_seconds
@@ -321,6 +322,7 @@ def owner_interrupt(label: str, line: str, *, client: Any = None,
         client.write(label, " ".join(line.split()).encode("utf-8"))
         sleep(SUBMIT_PAUSE_SECONDS)
         client.write(label, b"\r")
+        drafts.clear(label)
 
 
 # -- waking the asker when its request is answered (fleet-reply-wake) -------------------
@@ -446,6 +448,7 @@ def owner_type(label: str, line: str, *, client: Any = None,
         client.write(label, " ".join(line.split()).encode("utf-8"))
         sleep(SUBMIT_PAUSE_SECONDS)
         client.write(label, b"\r")
+        drafts.clear(label)
 
 
 def wake_askers(engagements: engagement_mod.EngagementStore, rows: List[Dict[str, Any]], *,

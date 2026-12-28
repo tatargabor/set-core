@@ -267,7 +267,7 @@ def _listing(tmp_path, **agent_over):
 
 def test_api_dictate_stop_types_into_pty_and_skips_when_empty(tmp_path, monkeypatch):
     monkeypatch.setattr(api_fc.fleet_api, "fleet_agents_route", lambda **kw: _listing(tmp_path))
-    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l: False)
+    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l, **_kw: False)
     typed = []
     monkeypatch.setattr(api_fc.takeover, "owner_type", lambda label, line: typed.append((label, line)))
 
@@ -290,7 +290,7 @@ def test_api_dictate_stop_refuses_dialog_draft_and_command_prefix_and_preserves_
 
     # Open permission/question dialog -> 409 preserving transcript
     monkeypatch.setattr(api_fc.fleet_api, "fleet_agents_route", lambda **kw: _listing(tmp_path, attention="prompt"))
-    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l: False)
+    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l, **_kw: False)
     with pytest.raises(HTTPException) as exc1:
         api_fc.fleet_agent_dictate_stop("demo-1", _req(), api_fc.DictateStopBody(submit=True))
     assert exc1.value.status_code == 409
@@ -299,7 +299,7 @@ def test_api_dictate_stop_refuses_dialog_draft_and_command_prefix_and_preserves_
 
     # Half-written draft -> 409 preserving transcript
     monkeypatch.setattr(api_fc.fleet_api, "fleet_agents_route", lambda **kw: _listing(tmp_path, attention="input"))
-    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l: True)
+    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l, **_kw: True)
     with pytest.raises(HTTPException) as exc2:
         api_fc.fleet_agent_dictate_stop("demo-1", _req(), api_fc.DictateStopBody(submit=True))
     assert exc2.value.status_code == 409
@@ -307,7 +307,7 @@ def test_api_dictate_stop_refuses_dialog_draft_and_command_prefix_and_preserves_
     assert exc2.value.detail["text"] == "Keep going"
 
     # Command prefix (! / # @) -> 409 preserving transcript
-    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l: False)
+    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l, **_kw: False)
     monkeypatch.setattr(api_fc.cb, "stop_dictation", lambda cwd, sid: {"ok": True, "text": "!rm -rf /tmp/x", "empty": False})
     with pytest.raises(HTTPException) as exc3:
         api_fc.fleet_agent_dictate_stop("demo-1", _req(), api_fc.DictateStopBody(submit=True))
@@ -327,7 +327,7 @@ def test_api_dictate_stop_refuses_dialog_draft_and_command_prefix_and_preserves_
 
 def test_api_meeting_start_and_stop_check_dialog_and_type_commands(tmp_path, monkeypatch):
     monkeypatch.setattr(api_fc.fleet_api, "fleet_agents_route", lambda **kw: _listing(tmp_path))
-    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l: False)
+    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l, **_kw: False)
     typed = []
     monkeypatch.setattr(api_fc.takeover, "owner_type", lambda label, line: typed.append((label, line)))
 
@@ -376,7 +376,7 @@ def test_api_dictate_stop_rechecks_state_after_stop_and_preserves_text(tmp_path,
     real_stop = cb.stop_dictation
     typed = []
     monkeypatch.setattr(api_fc.takeover, "owner_type", lambda label, line: typed.append((label, line)))
-    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l: False)
+    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l, **_kw: False)
     monkeypatch.setattr(api_fc.cb, "stop_dictation", lambda cwd, sid: {"ok": True, "text": "Important instruction", "empty": False})
 
     # 1. Free before stop, permission dialog opens during stop -> 409 with text

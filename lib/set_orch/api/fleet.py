@@ -49,6 +49,7 @@ from ..fleet import discover_agents, discover_projects, read_state
 from ..fleet.awaiting import awaiting_for
 from ..fleet.discovery import (
     discover_agent, live_session_ids, parent_seat, read_messaging_projects,
+    unbound_agy_live,
     resolve_project,
 )
 from ..fleet import scopes as fleet_scopes
@@ -597,6 +598,7 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
         # go*. `null` means the bounded tail held no human entry — NOT "never",
         # and the surface must not render it as neglect.
         "last_human_input_seconds": state.last_human_input_age,
+        "last_prompt_submitted_at": getattr(state, "last_prompt_submitted_at", None),
         # How long this transcript has existed: what a reader falls back on when it holds
         # no person at all, which is every session just after a `/clear`.
         "session_age_seconds": getattr(state, "session_age", None),
@@ -2670,6 +2672,7 @@ def fleet_agent_state(pid: int) -> Dict[str, Any]:
         "background_running": state.background_running,
         "subagent_movement_seconds": state.subagent_movement_age,
         "last_human_input_seconds": state.last_human_input_age,
+        "last_prompt_submitted_at": getattr(state, "last_prompt_submitted_at", None),
         "handover": state.handover,
         # Repeated from the listing on purpose: a caller polling this endpoint
         # alone would otherwise have no way to learn that a quiet agent may be
@@ -3032,7 +3035,8 @@ def fleet_waiters() -> Dict[str, Any]:
                 "waiters": [], "orphaned": [], "orphaned_count": 0}
 
     live = live_session_ids()
-    orphans = {w.pid for w in fleet_instruct.orphaned_waiters(waiters, live)}
+    agy_unbound = unbound_agy_live()
+    orphans = {w.pid for w in fleet_instruct.orphaned_waiters(waiters, live, agy_unbound_live=agy_unbound)}
     rows = []
     for w in waiters:
         if not w.session_known:
@@ -3070,7 +3074,9 @@ def fleet_remove_waiter(pid: int) -> Dict[str, Any]:
     Every refusal is a 409 carrying its reason, because "its session is alive" is
     information for the reader, not an error to swallow.
     """
-    result = fleet_instruct.remove_waiter(pid, live_sessions=live_session_ids())
+    result = fleet_instruct.remove_waiter(
+        pid, live_sessions=live_session_ids(), agy_unbound_live=unbound_agy_live(),
+    )
     if not result.get("removed"):
         raise HTTPException(status_code=409, detail=result)
     return result

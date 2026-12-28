@@ -361,6 +361,80 @@ def test_nothing_is_typed_behind_a_half_written_line(send):
     assert send()[0][-1][0] == "typed"
 
 
+def test_stale_draft_clears_after_newer_submitted_prompt_while_live_draft_persists(send, tmp_path):
+    """A half-written line from before a submitted prompt (e.g. relay continuation) clears via absolute
+    `last_prompt_submitted_at`, whereas an unsent draft typed after the last prompt stays protected
+    even on a stale cached row or after an Esc interrupt or `AskUserQuestion` answer."""
+    from set_orch.fleet import state as fleet_state
+
+    drafts.clear("a-1")
+    try:
+        # C1: submit at t=0, draft typed at t=1.0 -> even checked hours later with a cached row, NOT cleared!
+        drafts.feed("a-1", b"still typing", now=1.0)
+        # Focus/mouse control reports must NOT refresh `_updated_at` (S1).
+        drafts.feed("a-1", b"\x1b[I\x1b[<35;10;5M", now=100.0)
+        assert drafts.stands("a-1", last_prompt_submitted_at=0.0) is True
+        # Within 2s slack -> still kept
+        assert drafts.stands("a-1", last_prompt_submitted_at=2.5) is True
+        # Strictly newer submitted prompt (> 2s after draft at t=1.0, despite focus report at t=100.0) -> cleared!
+        assert drafts.stands("a-1", last_prompt_submitted_at=5.0) is False
+        assert drafts.stands("a-1") is False
+
+        # C2: verify state.read_state() excludes Esc interrupts, AskUserQuestion answers, and queued prompts
+        log = tmp_path / "claude.jsonl"
+        entries = [
+            {"type": "user", "timestamp": "2026-12-28T20:00:00Z", "promptSource": "typed", "message": {"content": "initial prompt"}},
+            {"type": "assistant", "timestamp": "2026-12-28T20:00:05Z", "message": {"content": [{"type": "text", "text": "ok"}]}},
+            {"type": "user", "timestamp": "2026-12-28T20:05:00Z", "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}},
+            {"type": "user", "timestamp": "2026-12-28T20:06:00Z",
+             "toolUseResult": {"questions": [{"question": "Go?"}], "answers": {"Go?": "Yes"}},
+             "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": 'User has answered your questions: "Go?"="Yes"'}]}},
+            {"type": "user", "timestamp": "2026-12-28T20:07:00Z", "promptSource": "queued",
+             "origin": {"kind": "human"}, "message": {"content": "queued earlier while working"}},
+        ]
+        log.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+        st = fleet_state.read_state(str(log))
+        t_initial = fleet_state._epoch("2026-12-28T20:00:00Z")
+        assert st.last_prompt_submitted_at == t_initial
+        # Draft typed at 20:01:00 stays protected despite 20:05 Esc, 20:06 AskUserQuestion, and 20:07 queued dequeue!
+        drafts.feed("a-1", b"unsent draft", now=t_initial + 60.0)
+        assert drafts.stands("a-1", last_prompt_submitted_at=st.last_prompt_submitted_at) is True
+
+        # Now an agy USER_EXPLICIT submission arrives at 20:10:00 -> advances last_prompt_submitted_at and clears draft!
+        agy_log = tmp_path / "agy.jsonl"
+        agy_log.write_text(json.dumps({
+            "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T20:10:00Z",
+            "content": "<USER_REQUEST>submitted turn</USER_REQUEST>",
+        }) + "\n", encoding="utf-8")
+        st_agy = fleet_state.read_state(str(agy_log))
+        assert st_agy.last_prompt_submitted_at == fleet_state._epoch("2026-12-28T20:10:00Z")
+        assert send(last_prompt_submitted_at=st_agy.last_prompt_submitted_at, instructable=False) == ([("typed", "a-1", "do X")], None)
+    finally:
+        drafts.clear("a-1")
+
+
+def test_owner_type_and_owner_interrupt_clear_tracked_draft():
+    from set_orch.fleet import takeover
+
+    class FakeClient:
+        def __init__(self):
+            self.writes = []
+
+        def write(self, label, data):
+            self.writes.append((label, data))
+
+    for fn in (takeover.owner_type, takeover.owner_interrupt):
+        drafts.feed("t-clear", b"partial")
+        assert drafts.stands("t-clear") is True
+        try:
+            client = FakeClient()
+            fn("t-clear", "hello", client=client, sleep=lambda _: None)
+            assert drafts.stands("t-clear") is False
+            assert client.writes[-1] == ("t-clear", b"\r")
+        finally:
+            drafts.clear("t-clear")
+
+
 @pytest.mark.parametrize("keys,stands", [
     ([b"ab", b"\r"], False), ([b"ab"], True), ([b"ab\n"], True), ([b"a", b"\x1b[D", b"\x7f"], True), ([b"a", b"\x01", b"\r", b"b", b"\x7f"], False), ([b"ab", b"\x7f\x7f"], False), ([b"ab", b"\x03"], False), ([b"\x1b[A", b"\x1b[I", b"\x1b[<35;10;5M"], False),
     ([b"\x1b[200~two\rlines\x1b[201~"], True), (["é".encode(), b"\x7f"], False), ([b"\r", b"next"], True), ([b"\x1bOB"], False), ([b"\x1b]11;rgb:28/2c/34\x1b\\", b"\x1bP1$r0m\x1b\\", b"\x1b[?1;2c"], False)])

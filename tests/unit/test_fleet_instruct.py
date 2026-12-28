@@ -355,6 +355,64 @@ def test_one_session_may_own_several_waiters(tmp_path):
     assert len(instruct.waiters_for_session("egy", waiters)) == 4
 
 
+def test_antigravity_waiter_resolves_session_and_env_rooms_and_protects_unbound_or_inherited(tmp_path):
+    """Antigravity (`agy`) sessions pass `ANTIGRAVITY_CONVERSATION_ID` and `SET_AGENT_ROOM` via env,
+    may inherit a dead parent `CLAUDE_CODE_SESSION_ID`, and must be treated as alive while any live
+    `agy` process has no recorded session id."""
+    from set_orch.fleet import discovery
+
+    # W4: agy waiter inheriting a dead Claude parent session id stays alive when its own agy id is live.
+    _proc(
+        tmp_path, 500, [NODE, SACJS, "wait", "--once"],
+        {
+            "CLAUDE_CODE_SESSION_ID": "claude-parent-dead",
+            "ANTIGRAVITY_CONVERSATION_ID": "agy-conv-1",
+            "SET_AGENT_ROOM": "dm-a--b,dm-c--b",
+        },
+    )
+    waiters = instruct.live_waiters(proc_root=str(tmp_path))
+    matched = instruct.waiters_for_session("agy-conv-1", waiters)
+    assert len(matched) == 1
+    assert matched[0].pid == 500
+    assert matched[0].session == "agy-conv-1"
+    assert matched[0].harness == "agy"
+    assert matched[0].rooms == ("dm-a--b", "dm-c--b")
+    # Inherited parent Claude session id must NOT count as a waiter for the parent (W: safe under-count).
+    assert instruct.waiters_for_session("claude-parent-dead", waiters) == []
+    assert instruct.orphaned_waiters(waiters, live_sessions=["agy-conv-1"]) == []
+    killed = []
+    res = instruct.remove_waiter(
+        500, live_sessions=["agy-conv-1"], proc_root=str(tmp_path), kill=lambda p, s: killed.append(p),
+        agy_unbound_live=False,
+    )
+    assert res["removed"] is False and killed == [] and "alive" in res["reason"]
+
+    # Utility `agy mcp` process without a session record does NOT block orphan detection (S2)...
+    agy_util = tmp_path / "599"
+    agy_util.mkdir()
+    (agy_util / "comm").write_text("agy\n", encoding="utf-8")
+    (agy_util / "cmdline").write_bytes(b"/usr/bin/agy\0mcp\0")
+    empty_records = tmp_path / "records"
+    empty_records.mkdir()
+    assert discovery.unbound_agy_live(proc_root=str(tmp_path), record_dir=empty_records) is False
+
+    # ...whereas a real interactive `agy` process without a session record DOES protect agy waiters (W3).
+    agy_proc = tmp_path / "600"
+    agy_proc.mkdir()
+    (agy_proc / "comm").write_text("agy\n", encoding="utf-8")
+    (agy_proc / "cmdline").write_bytes(b"/usr/bin/agy\0")
+    assert discovery.unbound_agy_live(proc_root=str(tmp_path), record_dir=empty_records) is True
+    assert instruct.orphaned_waiters(waiters, live_sessions=[], agy_unbound_live=True) == []
+    res_unbound = instruct.remove_waiter(
+        500, live_sessions=[], proc_root=str(tmp_path), kill=lambda p, s: killed.append(p),
+        agy_unbound_live=True,
+    )
+    assert res_unbound["removed"] is False and killed == [] and "Antigravity" in res_unbound["reason"]
+
+    # When no unbound `agy` process exists and neither session id is live, the orphan IS detected.
+    assert [w.pid for w in instruct.orphaned_waiters(waiters, live_sessions=[], agy_unbound_live=False)] == [500]
+
+
 def test_removal_refuses_a_live_session(tmp_path):
     _proc(tmp_path, 100, [NODE, SACJS, "wait"], {"CLAUDE_CODE_SESSION_ID": "elo"})
     killed = []

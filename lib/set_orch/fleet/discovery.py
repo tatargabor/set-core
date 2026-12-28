@@ -762,6 +762,38 @@ def live_session_ids(
     return bound
 
 
+def unbound_agy_live(
+    proc_root: str = "/proc",
+    record_dir: Path = SESSION_RECORD_DIR,
+) -> bool:
+    """True when any live `agy` process has no recorded session id, or liveness cannot be read.
+
+    Fail-closed companion to `live_session_ids()`: if an `agy` process is running without a
+    session record naming its conversation id, that id is absent from `live_session_ids()`, so
+    an `agy` waiter carrying `ANTIGRAVITY_CONVERSATION_ID` must be treated as alive rather than
+    orphaned.
+    """
+    pids = procsource.live_pids(frozenset({"agy"}), root=proc_root)
+    if pids is None:
+        return True
+    if not pids:
+        return False
+    try:
+        records = _load_session_records(record_dir)
+    except OSError as exc:
+        logger.warning("fleet discovery: cannot read the session records: %s", exc)
+        return True
+    argvs = procsource.argvs(sorted(pids), root=proc_root) or {}
+    for pid in pids:
+        argv = argvs.get(pid) or []
+        if len(argv) > 1 and argv[1] in AGY_SUBCOMMANDS:
+            continue
+        rec = records.get(pid)
+        if not (rec and rec.get("sessionId")):
+            return True
+    return False
+
+
 def _resume_targets(pids: Sequence[int], proc_root: str = "/proc") -> set:
     """The session ids these processes were started to resume (`--resume X`,
     `--resume=X`, `-r X`, `--session-id X`). Unreadable arguments add nothing."""
