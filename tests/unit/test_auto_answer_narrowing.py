@@ -152,6 +152,7 @@ def test_no_push_back_for_an_approval_of_an_outward_step(tmp_path):
     ("May I send the letter to the client now?", ("Allow", "Not now"), True),
     ("We send the letter to the client.", ("Now", "Later"), True),
     ("Can I use the client secret for this?", ("Allow", "Not now"), True),
+    ("Használjam a jelszót a futáshoz?", ("Használd", "Hagyd ki"), True),
     ("Elküldhetem a levelet?", ("Most", "Később"), True),
     ("May I release v2.0 now?", ("Allow", "Not now"), True), ("Shall I make the repository public?", ("Yes", "No"), True),
     ("Shall I issue the invoice now?", ("Yes", "No"), True), ("Kimehet a levél?", ("Most", "Később"), True),
@@ -269,6 +270,38 @@ def test_a_narrowing_is_read_from_an_abstention_only():
         assert aa.parse_narrow(raw, [q()], kind) == {}
 
 
+def test_a_settled_security_question_goes_back_with_its_source_but_without_the_choice(tmp_path):
+    """The choice is excluded (a credential word, a short option), and the source still settles it."""
+    text = "Where do we keep the client secret?"
+    d = aa.Decision({"Q1": answered(choice="Keychain")}, {}, "fork")
+    out, got, posted = run(tmp_path, [q(text=text, options=("Keychain", "A file"))], d)
+    assert out == {"Q1": "narrowed"} and posted == []
+    assert RULE in got["Q1"]["valasz"] and "«Keychain»" not in got["Q1"]["valasz"]
+
+
+def test_the_leads_reading_keeps_the_outward_flags_of_the_first(tmp_path, monkeypatch):
+    monkeypatch.setattr(aw, "_same_project", lambda a, b: True)
+    monkeypatch.setattr(aa, "agent_off", lambda sid, get: None)
+    said = answered(kind="operator", quote="start it tonight")
+    guess = aa.Answer("Q1", "Yes", "likely", 0.5, True)
+    guess.tier = "likely"
+    for lead_key, others in (("Q1", {}), ("Q2", {"Q1"})):
+        said.key = lead_key
+        w = aw.World(decide=lambda *a, **k: aa.Decision({lead_key: said}, {}, "fork"),
+                     lead_of=lambda sid: {"session_id": "s2", "label": "lead", "cwd": str(tmp_path)})
+        d = aw._ask_the_lead(w, aa.Decision({"Q1": guess}, {}, "fork"), {}, SID, str(tmp_path), 0.0, "x")
+        assert d.answers[lead_key] is said
+        assert said.outward if lead_key == "Q1" else (d.narrow["Q1"].outward and not said.outward)
+        said.outward = False
+
+
+def test_a_rejected_entry_keeps_its_outward_flag():
+    raw = reply(choice="later", tier="likely", confidence=0.9, outward=True)
+    answers, refused = aa.parse_decision(raw, [q()], aa.KIND_ASK)
+    assert not answers and aa.parse_narrow(raw, [q()], aa.KIND_ASK, answers)["Q1"].outward
+    assert aa.parse_narrow(raw, [q()], aa.KIND_ASK, {"Q1": 1}) == {}
+
+
 def test_a_path_that_no_file_can_have_does_not_stop_the_worker():
     for path in ("a\0b", "a\ud800b"):
         raw = reply(references=[{"kind": "file", "path": path, "quote": RULE}])
@@ -307,6 +340,9 @@ LONG = "word " * 400
     (f"## Old\n{LONG}\n## New\npost it now", "post it now", "## New post it now"),
     (f"## Rejected\n{LONG}\n\nNever, e.g.\npost it now", "post it now", "## Rejected … Never, e.g. post it now"),
     (f"- Never:\n- {LONG}\n- post it now", "post it now", ""),
+    ("## Rejected\n```sh\n# token setup\necho token\n```", "echo token", "## Rejected ```sh # token setup echo token ```"),
+    (f"Rejected options\n----\n{LONG}\n\npost it now", "post it now", "Rejected options … post it now"),
+    ("## Decided\npost it now\n## Rejected\npost it now", "post it now", ""),
     ("Something else", "post it now", "")])
 def test_a_quote_is_shown_with_what_it_stands_under_or_not_at_all(text, quote, shown):
     assert aa.passage_of(text, quote) == shown

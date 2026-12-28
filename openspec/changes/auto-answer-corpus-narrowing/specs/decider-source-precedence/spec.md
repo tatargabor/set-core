@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: A delegation-only answer is proposed, never written
-An answer whose checked references are all level 6 SHALL be excluded from automatic writing with the reason "rests only on the standing delegation", and SHALL still be shown as a proposal the operator can send with one click. The exception SHALL be a question that only asks whether there is anything else to do after finished work (each of its asking sentences is that question and nothing more), when the chosen option does nothing but end the thread.
+An answer whose checked references are all level 6 SHALL be excluded from automatic writing with the reason "rests only on the standing delegation", and SHALL still be shown as a proposal the operator can send with one click. The exception SHALL be a question that only asks whether there is anything else to do after finished work (the rest of its text is at most a short report of finished work), when the chosen option does nothing but end the thread.
 
 #### Scenario: A continuation backed only by the delegation
 - **WHEN** the decider chooses "keep going toward the original goal" citing only the standing delegation

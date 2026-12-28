@@ -517,16 +517,16 @@ def _references_of(entry: Dict[str, Any]) -> List[Reference]:
     return refs
 
 
-def parse_narrow(raw: str, questions: Sequence[Question], kind: str) -> Dict[str, Answer]:
-    """The abstentions that name sources settling or contradicting part of their question, and those
-    flagged as outward, whose flag decides what a push-back says about them."""
+def parse_narrow(raw: str, questions: Sequence[Question], kind: str, answered: Iterable[str] = ()) -> Dict[str, Answer]:
+    """The abstentions that name sources settling or contradicting part of their question, and every
+    entry without a valid answer that is flagged as outward: the flag decides what a push-back says."""
     by_key = _entries_by_key(raw, questions) if kind == KIND_ASK else None
     out: Dict[str, Answer] = {}
     for q in questions:
         e = (by_key or {}).get(q.key)
-        if e is None or _text(e.get("choice")):
+        if e is None or q.key in answered:
             continue
-        refs = _references_of(e) if _truthy(e.get("narrow")) else []
+        refs = _references_of(e) if _truthy(e.get("narrow")) and not _text(e.get("choice")) else []
         if refs or _truthy(e.get("outward")):
             out[q.key] = Answer(key=q.key, choice="", claimed_tier="", confidence=0.0,
                                 outward=_truthy(e.get("outward")), references=refs, note=_text(e.get("reason"))[:300])
@@ -912,7 +912,7 @@ _OUTWARD_TOO = re.compile(
     r"|nyilvanoss?a|bejelent|kiad|kiallit|allits\w* ki|alair|irja\w* ala|bead|bekuld|kime(?:het|gy|nj)|kitesz|kitegy|berel|rendel|utal|postaz)")
 #: A question that asks for leave to do something, whatever its options are called.
 _ASKS_LEAVE = re.compile(r"\b(?:may|can|shall|should) (?:i|we)\b|\b(?:ok|okay|allowed) to\b|\b\w*mehet\b|\bszabad\b"
-                         r"|\w(?:hatok|hetek|hatom|hetem|hatjuk|hetjuk)\b")
+                         r"|\w(?:hatok|hetek|hatom|hetem|hatjuk|hetjuk|[jsz]am|[jsz]em|[jsz]ak|[jsz]ek|[jsz]uk)\b")
 NARROW_SOURCES = 3
 
 
@@ -2028,25 +2028,42 @@ CONTEXT_CHARS = 1500
 _HEADING = re.compile(r"(#{1,6})\s+\S")
 
 
+def _headings(lines: Sequence[str]) -> Dict[int, int]:
+    """Line index → level, for `#` headings outside a fence and for underlined ones."""
+    out: Dict[int, int] = {}
+    fence = ""
+    for i, line in enumerate(lines):
+        mark = re.match(r"\s*(```|~~~)", line)
+        if mark and (not fence or fence == mark.group(1)):
+            fence = "" if fence else mark.group(1)
+        elif not fence:
+            m = _HEADING.match(line)
+            under = re.fullmatch(r"\s*(=+|-{2,})\s*", lines[i + 1]) if i + 1 < len(lines) and line.strip() else None
+            if m or under:
+                out[i] = len(m.group(1)) if m else 1 if "=" in under.group(1) else 2
+    return out
+
+
 def passage_of(text: str, quote: str) -> str:
     """What `text` says up to the quote and around it, or "" when that is too long to show.
 
     "Store tokens in a file" can be cut out of "do not, e.g., store tokens in a file", and stand in a
     list under "Never do these:" or in a section called "Rejected". So it is the headings the quote
     stands under and everything from the last of them to the end of its paragraph. When that is too
-    long, the headings and the paragraph, with a mark where text between them was left out."""
+    long, the headings and the paragraph, with a mark where text between them was left out. A quote
+    that stands in the text twice has no one place, so nothing is shown."""
     found = locate_quote(text, quote, around=0)
-    if found is None:
+    if found is None or normalise(text).count(normalise(quote)) > 1:
         return ""
     lines = text.splitlines()
+    headings = _headings(lines)
     first, end = found.line - 1, found.end
-    while end < len(lines) and lines[end].strip() and not _HEADING.match(lines[end]):
+    while end < len(lines) and lines[end].strip() and end not in headings:
         end += 1
     above, start, level = [], 0, 7
     for i in range(first, -1, -1):
-        m = _HEADING.match(lines[i])
-        if m and len(m.group(1)) < level:
-            level, start = len(m.group(1)), start if above else i + 1
+        if headings.get(i, 7) < level:
+            level, start = headings[i], start if above else i + 1
             above.insert(0, lines[i])
     paragraph = first
     while paragraph > start and lines[paragraph - 1].strip():
@@ -2278,6 +2295,11 @@ _ENDER = re.compile(r"(?:(?:is there )?anything else(?: to do| left| for me| you
 _ENDS = re.compile(r"(?:(?:(?:no|nem) )?(?:nothing(?: else)?|that'?s all|that is all|ennyi(?: volt)?|nincs(?: mas| tobb)?)"
                    r"|done|finished|no|nem|kesz|vege|lezarhato|lezarhatod)"
                    r"(?: for now| for today| mara| most)?(?: (?:thanks|thank you|koszonom|koszi))?(?: recommended| ajanlott| javasolt)?")
+#: What may stand beside it: a short report. Any other sentence can be a request without a question
+#: mark ("Please confirm that you rotated the key. Anything else?").
+_REPORT_WORDS = re.compile(r"(?:i|the|my|this|it|that|all|everything|work|task|tasks|change|job|tests|pass|passed|green|is|are|am|was|were"
+                           r"|have|has|been|done|finished|completed?|ready|and|a|az|ez|minden|munka|feladat|valtozas|tesztek|teszt|zold"
+                           r"|kesz|vagyok|van|elkeszult|megvan|lefutott|lefutottak|atment|atmentek|vegeztem|es)")
 DELEGATION_ONLY = "rests only on the standing delegation"
 
 
@@ -2286,9 +2308,11 @@ def delegation_only(answer: "Answer", question: "Question") -> Optional[str]:
     ok = [r for r in answer.references if r.checked]
     if not ok or not all(r.delegation for r in ok):
         return None
-    asked = [x.strip() for x in re.split(r"(?<=[.!?])\s+|\n+", fold(question.text)) if x.strip().endswith("?")]
+    parts = [x.strip() for x in re.split(r"(?<=[.!?])\s+|\n+", fold(question.text)) if x.strip()]
+    asked = [x for x in parts if _ENDER.fullmatch(x)]
+    rest = [w for x in parts if x not in asked for w in re.findall(r"[^\s.,;:!]+", x)]
     choice = " ".join(re.findall(r"[\w']+", fold(answer.choice)))
-    if asked and all(_ENDER.fullmatch(x) for x in asked) and _ENDS.fullmatch(choice):
+    if asked and all(_REPORT_WORDS.fullmatch(w) for w in rest) and _ENDS.fullmatch(choice):
         return None
     return DELEGATION_ONLY
 
@@ -2421,7 +2445,7 @@ def decide(envelope: Dict[str, Any], *, kind: str, session_id: str, cwd: str, as
                         launch=launch.describe() if launch else "")
     text, usage = result_text(out)
     answers, refused = parse_decision(text, questions, kind)
-    narrow = parse_narrow(text, questions, kind)
+    narrow = parse_narrow(text, questions, kind, answers)
     dated = operator_turns_dated(path, asked_at, written(session_id)) if method == "fork" else []
     turns, times = [t for t, _ in dated], [ts for _, ts in dated]
     standing = standing_decisions(get)

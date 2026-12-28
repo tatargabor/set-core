@@ -1166,7 +1166,10 @@ def test_delegation_only_excludes_unless_the_question_is_an_ender_or_another_sou
     for text, choice, written in (("Done. Anything else?", "No, that's all (Recommended)", True), ("Van még teendő?", "Nincs más", True),
                                   ("Van még más kifogásod ellene?", "Nincs", False), ("Kész. Van még valami?", "Nem kész", False),
                                   ("Is there anything else the client may not see?", "Nothing", False),
-                                  ("Shall I make it public? Anything else?", "No", False), ("Anything else", "No", False)):
+                                  ("Shall I make it public? Anything else?", "No", False),
+                                  ("Please confirm you have rotated the key. Anything else?", "Done", False),
+                                  ("Futtasd le a szerveren, és szólj. Van még valami?", "Kész", False),
+                                  ("Should I delete it?)\nAnything else?", "Done", False), ("The work is done, all tests pass. Anything else?", "Done", True), ("Anything else", "No", False)):
         ender.choice = choice
         assert (aa.delegation_only(ender, q(text=text)) is None) is written, (text, choice)
     taught = aa.Reference("file", "Mindig mehet", path=".claude/rules/auto-answer-taught.md", checked=True)

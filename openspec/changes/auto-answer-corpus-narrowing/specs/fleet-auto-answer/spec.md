@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A partly settled question is pushed back to the agent once
-When the decider may not answer every question of an `ask` call, and checked sources other than the standing delegation settle or contradict a point of it, the decider SHALL return the call to the asking agent instead of sending it to the owner. The returned text SHALL show up to three such sources for each question, each as its path and the passage the quote stands in (the headings above it and everything from the last of them to the end of its paragraph; when that is long, the headings and the paragraph with a mark where text was left out), or as the owner's whole message; a source whose paragraph or message is too long to show SHALL NOT count, and for a question of the call whose allowed choice rests on such a source, that choice. It SHALL say that the owner was not asked, that the agent has to check the sources itself, that only what remains open is to be asked, one clear question at a time, and that nothing is approved by it. It SHALL carry the automatic answer's mark, SHALL never count as the owner's words, and SHALL NOT contain prose of the model.
+When the decider may not answer every question of an `ask` call, and checked sources other than the standing delegation settle or contradict a point of it, the decider SHALL return the call to the asking agent instead of sending it to the owner. The returned text SHALL show up to three such sources for each question, each as its path and the passage the quote stands in (the headings above it and everything from the last of them to the end of its paragraph; when that is long, the headings and the paragraph with a mark where text was left out), or as the owner's whole message; a source whose paragraph or message is too long to show, whose quote stands in it more than once, or that is no document (code, data) SHALL NOT count, and for a question of the call whose allowed choice rests on such a source, that choice. It SHALL say that the owner was not asked, that the agent has to check the sources itself, that only what remains open is to be asked, one clear question at a time, and that nothing is approved by it. It SHALL carry the automatic answer's mark, SHALL never count as the owner's words, and SHALL NOT contain prose of the model.
 
 A session SHALL get at most one push-back until the owner has typed or answered something in it since (the record of it is kept for seven days). When that cannot be shown, or the push-back cannot be recorded first, there SHALL be none. There SHALL also be none for a permission prompt, a continuation, a question marked never to be answered automatically, or a question that is already on the owner's channel or stood open in a terminal before. A question SHALL NOT be a reason for a push-back when the model flags it as outward, when its text says the decision is the owner's, or when the check for outward words finds one in it or in one of its options (the families of the exclusion and further acts such as releasing, issuing or signing), negated or not; this holds for an answered question of the call as well. A credential, or a word of the machine's own never list, SHALL count in the question only when the question asks for leave or an option consents: it is often just the subject. Such a question in a call that is pushed back for another one SHALL be returned with the statement that no source settles it and that it is to be asked again on its own. Without a push-back the call SHALL go on as before. The decision log SHALL record it with the outcome `narrowed`.
 
@@ -147,3 +147,18 @@ nothing worth doing SHALL NOT be deferred, and in local mode no call SHALL be: i
 #### Scenario: a finished turn whose goal still has work
 - **WHEN** the owner is away and a continuation's answer rests only on the standing delegation
 - **THEN** after the wait the session is woken with the re-check-your-goal instruction
+
+### Requirement: An automatic answer is proposed before it is written, and a human answer wins
+When the decider has an allowed choice — tier `decided` or `found`, or tier `likely` with a confidence at or above `auto_answer.likely_min` — and the call is not pushed back to the agent, it SHALL forward the question with the proposed answer, its tier, its source and the time it will be written, and SHALL write the answer only after `auto_answer.window_s` seconds, and only if no answer for that question exists by then and the proposal was not cancelled. In local mode the proposal is shown on the dashboard only and the wait SHALL be at most 10 seconds. The decider SHALL never overwrite an answer that is already present.
+
+#### Scenario: Nobody answers within the window
+- **WHEN** an allowed choice is proposed and no human answer arrives within the window
+- **THEN** the decider writes the answer to the relay's answer store and the agent continues with it
+
+#### Scenario: The operator answers first
+- **WHEN** the operator answers during the window
+- **THEN** the decider writes nothing, and the agent receives the operator's answer
+
+#### Scenario: A likely choice below the bar
+- **WHEN** the tier is `likely` and the confidence is below `auto_answer.likely_min`
+- **THEN** the question is forwarded with the recommendation and nothing is written

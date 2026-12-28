@@ -19,7 +19,7 @@
   and that it approves nothing. The `[via auto-answer]` mark keeps it from being read back as the owner's word.
 - **D3. Once, until the owner speaks.** The guard is a mark per session, written before the push-back. A second one needs
   a turn of the owner newer than the mark. The re-asked call has a new id and often new words, so neither can be the key.
-  No mark, no transcript, no readable time: no push-back, and the question goes to the owner as before.
+  When that cannot be shown, or the mark cannot be written, the question goes to the owner as before.
 - **D4. Not for an approval of an outward step.** An agent could take a quoted source for the permission. With the model's
   flag, an owner-decision wording, or an outward act in the question or an option, the question is no reason for a
   push-back, and beside a settled one it is returned as "needs the owner's own word". A credential named as the
@@ -31,7 +31,7 @@
   starts at the headings above the quote and runs to the end of its paragraph. Past 1500 characters it is the headings and
   the paragraph, with a mark where text was left out; the agent is told to read the source either way. An owner's message
   or a paragraph that does not fit is no source, and neither is a file that is no document (code, YAML). Of 274 file quotes
-  in the decision log 176 can be shown; without the marked form it was 108.
+  in the decision log 175 can be shown; without the marked form it was 108.
 
 ## Not built: a go-ahead on the standing delegation alone
 
@@ -67,5 +67,5 @@ flags is not shown by it. The decision log will show that.
 
 ## What to expect (the code checks run over the 30 days' `ask` rows)
 
-- **A push-back is possible for 351 of 908 abstentions** as far as the question's words go. How many of them have a source that
+- **A push-back is possible for 309 of 908 abstentions** as far as the question's words go. How many of them have a source that
   counts is not in the old log; the outcome `narrowed` and what the session asks next will show it.

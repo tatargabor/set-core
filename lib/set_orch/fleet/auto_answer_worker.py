@@ -602,8 +602,12 @@ def _ask_the_lead(w: "World", decision: aa.Decision, envelope: Dict[str, Any], s
     if second.method != "fork" or not answers:
         decision.notes.append("the lead's conversation does not settle it either")
         return decision
+    # The first reading's outward flags hold for the second one too, and so do the sources it named.
+    flagged = {k for k, a in [*decision.answers.items(), *decision.narrow.items()] if a.outward}
+    for key in flagged & set(answers):
+        answers[key].outward = True
     second.answers = answers
-    second.narrow = decision.narrow  # the sources of the worker's own conversation and project
+    second.narrow = {**{k: a for k, a in decision.answers.items() if k in flagged and k not in answers}, **decision.narrow}
     second.notes = [*decision.notes, f"read from the lead ({lead['label']})", *second.notes]
     return second
 
@@ -655,8 +659,8 @@ def _narrow_texts(questions: List[aa.Question], decision: aa.Decision, allowed: 
         if aa.narrow_refusal(q, bool(read and read.outward), aa.never_patterns(get), aa.allow_families(get)):
             owners.add(q.key)
             continue
-        # A choice is shown only when it is one of the options: free text would be the model's prose.
-        point = decision.answers.get(q.key) if q.key in allowed and q.options else decision.narrow.get(q.key)
+        # An answer that may not be given still names its sources ("where do we keep the secret?").
+        point = read
         if point is not None and aa.narrow_sources(point):
             points[q.key] = point
     if not points:
@@ -666,7 +670,9 @@ def _narrow_texts(questions: List[aa.Question], decision: aa.Decision, allowed: 
         point = points.get(q.key)
         shown = [_shown_source(replace(r, quote=r.context), cwd, aa.CONTEXT_CHARS, "what the owner said")
                  for r in aa.narrow_sources(point)[:aa.NARROW_SOURCES]] if point else []
-        out[q.key] = _scrub_home_paths(aa.narrow_text(point.choice if point else "", shown, q.key in owners))
+        # A choice is shown only when it may be given and is an option: free text would be the model's prose.
+        choice = point.choice if point and q.key in allowed and q.options else ""
+        out[q.key] = _scrub_home_paths(aa.narrow_text(choice, shown, q.key in owners))
     return out
 
 
