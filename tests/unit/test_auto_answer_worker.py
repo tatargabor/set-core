@@ -407,8 +407,9 @@ def test_an_excluded_proposal_sent_by_the_operator_is_logged_as_their_answer(tmp
 def test_a_call_is_answered_whole_or_not_at_all(tmp_path):
     """Measured live 2026-11-24: Q1 allowed and written, Q2 abstained — the relay waits for
     every key, so the agent stayed blocked 27 min, and the written Q1 would have pre-empted
-    the operator's own Q1 answer. Now nothing is written unless every question is allowed."""
-    d = aa.Decision({"Q1": answer()}, {"Q2": "abstained"}, "fork", [], {}, "anthropic/x")
+    the operator's own Q1 answer. Now nothing is written unless every question is allowed.
+    Q1 has no source here: with one, the call goes back to the agent (`test_auto_answer_narrowing.py`)."""
+    d = aa.Decision({"Q1": answer(tier="likely", refs=[])}, {"Q2": "abstained"}, "fork", [], {}, "anthropic/x")
     r = Relay(tmp_path, d)
     out = r.work(payload=json.dumps(envelope(tmp_path, keys=("Q1", "Q2"))))
     assert out == {"Q1": "held", "Q2": "no-decision"}

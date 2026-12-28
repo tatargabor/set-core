@@ -58,6 +58,7 @@ OUT_RELEASED = "released"         # the question ended with no answer this worke
 OUT_FORWARD_FAILED = "forward-failed"
 OUT_CLOSED = "closed"             # a finished turn with nothing worth doing: left idle, not posted
 OUT_HELD = "held"                 # allowed, but another question of the same call is not
+OUT_NARROWED = "narrowed"         # pushed back to the agent with sources; the owner was not asked
 OUT_DEFERRED = "deferred"         # owner away: parked for them, the agent works on something else
 OUT_OFF = "off"                   # the decider did not read it: the auto-answer is off (B-323)
 
@@ -129,7 +130,7 @@ def cancel(cid: str, base: Optional[Path] = None) -> bool:
 def prune_pending(base: Path, now: float) -> int:
     folder = pending_dir(base)
     removed = 0
-    for path in folder.glob("*.json") if folder.is_dir() else []:
+    for path in [*folder.glob("*.json"), *folder.glob("narrowed/*")] if folder.is_dir() else []:
         try:
             if now - path.stat().st_mtime > PENDING_RETENTION_S:
                 path.unlink()
@@ -318,16 +319,18 @@ def _shown_path(path: str, cwd: str) -> str:
     return path
 
 
+def _shown_source(r: aa.Reference, cwd: str, chars: int, operator: str) -> str:
+    quote = aa.normalise(r.quote)
+    quote = quote if len(quote) <= chars else quote[:chars - 1] + "…"
+    return f"{operator if r.kind == 'operator' else _shown_path(r.path, cwd)}: “{quote}”"
+
+
 def source_line(answer: aa.Answer, cwd: str) -> str:
     checked = [r for r in answer.references if r.checked]
     if not checked:
         return "no checked source"
-    r = checked[0]
-    quote = aa.normalise(r.quote)
-    quote = quote if len(quote) <= EXCERPT_CHARS else quote[:EXCERPT_CHARS - 1] + "…"
-    where = "your words" if r.kind == "operator" else _shown_path(r.path, cwd)
     more = f" (+{len(checked) - 1} more)" if len(checked) > 1 else ""
-    return f"{where}: “{quote}”{more}"
+    return _shown_source(checked[0], cwd, EXCERPT_CHARS, "your words") + more
 
 
 def proposal_text(answer: aa.Answer, cwd: str, *, write_at: Optional[float], reason: str = "") -> str:
@@ -471,6 +474,7 @@ class World:
     sleep: Callable[[float], None] = time.sleep
     log: Optional[Path] = None
     lead_of: Callable[[str], Optional[Dict[str, str]]] = lambda session_id: lead_of(session_id)
+    spoke_since: Callable[[str, float, float], bool] = lambda sid, since, now: spoke_since(sid, since, now)
 
 
 #: The `by` an answer file carries when the decider wrote it (B-246).
@@ -597,6 +601,7 @@ def _ask_the_lead(w: "World", decision: aa.Decision, envelope: Dict[str, Any], s
         decision.notes.append("the lead's conversation does not settle it either")
         return decision
     second.answers = answers
+    second.narrow = decision.narrow  # the sources of the worker's own conversation and project
     second.notes = [*decision.notes, f"read from the lead ({lead['label']})", *second.notes]
     return second
 
@@ -605,6 +610,62 @@ def _same_project(one: str, other: str) -> bool:
     """Two directories of one repository, worktrees included. Unknown is no."""
     a, b = ({p.resolve() for p in aa._project_roots(d)} for d in (one, other))
     return bool(a & b)
+
+
+def spoke_since(session_id: str, since: float, now: float) -> bool:
+    """Whether the owner typed or answered anything in the session after `since`. Unknown is no."""
+    turns = aa.operator_turns_dated(aa.transcript_of(session_id), now, aa.own_written_answers(session_id))
+    return any(at > since for _, at in turns)
+
+
+def _may_narrow(w: "World", base: Path, session_id: str, label: str) -> bool:
+    """Take the session's one push-back, or refuse it (design D3).
+
+    A second one needs the owner's word since the first. The re-asked call has a new id and often new
+    words, so the mark is the session's. It is written first: a push-back that cannot be remembered
+    could repeat for ever."""
+    sid = qr._safe_id(session_id)
+    if not sid:
+        return False
+    mark = pending_dir(base) / "narrowed" / sid
+    now = w.wall()
+    try:
+        if mark.exists() and not w.spoke_since(session_id, float(mark.read_text(encoding="utf-8")), now):
+            logger.info("auto answer [%s]: pushed back once already and the owner has not spoken since", label)
+            return False
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.write_text(str(now), encoding="utf-8")
+        return True
+    except (OSError, ValueError) as exc:
+        logger.warning("auto answer [%s]: the push-back could not be recorded (%s); none is made", label,
+                       type(exc).__name__)
+        return False
+
+
+def _narrow_texts(questions: List[aa.Question], decision: aa.Decision, allowed: List[str], cwd: str,
+                  get: Getter) -> Dict[str, str]:
+    """The push-back per question, or {} when no question has a source to show."""
+    points: Dict[str, aa.Answer] = {}
+    owners = set()
+    for q in questions:
+        read = decision.answers.get(q.key) or decision.narrow.get(q.key)
+        if q.key not in allowed and aa.narrow_refusal(q, bool(read and read.outward), aa.never_patterns(get),
+                                                      aa.allow_families(get)):
+            owners.add(q.key)
+            continue
+        # A choice is shown only when it is one of the options: free text would be the model's prose.
+        point = decision.answers.get(q.key) if q.key in allowed and q.options else decision.narrow.get(q.key)
+        if point is not None and aa.narrow_sources(point):
+            points[q.key] = point
+    if not points:
+        return {}
+    out = {}
+    for q in questions:
+        point = points.get(q.key)
+        shown = [_shown_source(r, cwd, aa.NARROW_QUOTE_CHARS, "what the owner said")
+                 for r in aa.narrow_sources(point)[:aa.NARROW_SOURCES]] if point else []
+        out[q.key] = _scrub_home_paths(aa.narrow_text(point.choice if point else "", shown, q.key in owners))
+    return out
 
 
 def _record_live(base: Path, session_id: str, cid: str) -> bool:
@@ -676,11 +737,15 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
         a.taught = any(aa.is_taught_reference(r, cwd, taught_files) for r in a.references)
         excl = (aa.exclusion(kind, q, a.choice, a.outward, never, aa.allow_families(w.get), taught=a.taught)
                 # decider-source-precedence: the standing delegation alone proposes, never writes.
-                or aa.delegation_only(a, q))
+                or aa.delegation_only(a, q, kind, never, aa.allow_families(w.get)))
         outcome[q.key] = aa.allow(a.tier, a.confidence, excl, bar)
         reasons[q.key] = excl or ("" if outcome[q.key] == aa.OUTCOME_ALLOWED else
                                   f"likely {a.confidence:.2f} below {bar:.2f}")
     allowed = [q.key for q in questions if outcome[q.key] == aa.OUTCOME_ALLOWED]
+    narrow: Dict[str, str] = {}
+    if (kind == aa.KIND_ASK and not never_reason and len(allowed) < len(questions)
+            and relay_vars.get(ENV_NO_FORWARD) != "1"):
+        narrow = _narrow_texts(questions, decision, allowed, cwd, w.get)
     if allowed and len(allowed) < len(questions):
         # All or nothing (measured live 2026-11-24): a two-question call had Q1 written and
         # Q2 abstained. The relay waits for EVERY key, so the agent stayed blocked for 27 min,
@@ -718,6 +783,19 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
         } for q in questions],
     }
     _private_write(pending_path(base, cid), pending)
+
+    # auto-answer-corpus-narrowing: back to the agent with the sources, before the owner sees it.
+    if (narrow and _wait_for_record(base, session_id, cid, w) and _record_live(base, session_id, cid)
+            and not handed_over() and _may_narrow(w, base, session_id, label)):
+        human: Dict[str, str] = {}
+        for q in questions:
+            if _write_answer(answer_dir, cid, q.key, narrow[q.key], reason="not the owner's answer"):
+                outcome[q.key] = OUT_NARROWED
+            else:
+                human[q.key] = _read_one(qr.answer_file(answer_dir, cid, q.key)) or ""
+                outcome[q.key] = OUT_OVERTAKEN
+        logger.info("auto answer [%s]: pushed back to the agent with sources; the owner was not asked", label)
+        return _close(w, pending, decision, outcome, reasons, human, latency, base, cid)
 
     # Forward the question, with the proposal or the recommendation attached (D4).
     shown = json.loads(payload)
@@ -780,7 +858,7 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
                 ", ".join(f"{k}={v}" for k, v in outcome.items()))
 
     # Watch: until the window ends (allowed keys), then until the question ends (the log).
-    human: Dict[str, str] = {}
+    human = {}
     written: Dict[str, str] = {}
     if not _wait_for_record(base, session_id, cid, w):
         logger.warning("auto answer [%s]: the relay recorded no waiting state; nothing written", label)
@@ -876,14 +954,15 @@ def _close(w: World, pending: Dict[str, Any], decision: aa.Decision, outcome: Di
     for q in pending["questions"]:
         key = q["key"]
         a = decision.answers.get(key)
+        point = a or decision.narrow.get(key)
         records.append({
             "ts": now, "id": cid, "key": key, "session": pending["session_id"], "kind": pending["kind"],
             "project": pending["project"], "agent": pending["source"],
             "question": q["question"], "options": q["options"],
             "choice": a.choice if a else None, "tier": a.tier if a else None,
             "claimed_tier": a.claimed_tier if a else None, "confidence": a.confidence if a else None,
-            "references": [r.as_record() for r in a.references] if a else [],
-            "note": a.note if a else "",
+            "references": [r.as_record() for r in point.references] if point else [],
+            "note": point.note if point else "",
             "taught": bool(a and a.taught),
             "outcome": outcome.get(key), "reason": reasons.get(key, ""),
             "human_answer": human.get(key), "method": decision.method, "notes": decision.notes,
@@ -897,7 +976,7 @@ def _close(w: World, pending: Dict[str, Any], decision: aa.Decision, outcome: Di
     # unanswered question on the relay for up to 24 h. Removing the record then made the board
     # say "the decider has no record of this call" and hide the question's text while it still
     # waited. Keep it while this call is still waiting; prune_pending removes it after retention.
-    answered = bool(human) or any(v in (OUT_WRITTEN, OUT_OVERTAKEN, OUT_DEFERRED) for v in outcome.values())
+    answered = bool(human) or any(v in (OUT_WRITTEN, OUT_OVERTAKEN, OUT_DEFERRED, OUT_NARROWED) for v in outcome.values())
     if not answered and _record_live(base, pending["session_id"], cid):
         logger.info("auto answer [%s]: watch over, the question still waits on the relay; verdict kept",
                     qr._safe_id(cid)[-12:])

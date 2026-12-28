@@ -76,13 +76,20 @@ If the message both waits on its own work AND asks the user something it needs, 
 MESSAGE:
 """
 
+#: What a re-ask may still ask (auto-answer-corpus-narrowing), in both modes.
+ONLY_WHAT_IS_OPEN = (
+    " Before you ask, look in the project's knowledge base (`set-kb search`), its recorded decisions and any "
+    "signed document: leave out what they already settle, and name where you looked. Ask one decision per "
+    "question, never a bundle of settled points and open ones."
+)
+
 REASON = (
     "The user is away from this terminal: the question relay is on, so they answer from a chat "
     "channel on their phone. You ended your turn waiting on them. Ask it again now with the "
     "AskUserQuestion tool. Put into the question the context they need to answer without seeing "
     "this terminal (the steps, what to check, what you will do next), and offer short options "
     "that fit — for manual steps, for example 'Done' and 'There was a problem'. They can also "
-    "answer in free text."
+    "answer in free text." + ONLY_WHAT_IS_OPEN
 )
 
 #: The same instruction while the relay is off (change local-auto-mode): the owner may be sitting
@@ -92,7 +99,7 @@ LOCAL_REASON = (
     "tool: a routine choice may then be answered automatically, and anything else reaches the user "
     "as a clear question. Put the context needed to answer into the question itself, offer short "
     "options that fit, and mark the one you recommend. If you can decide it yourself under the "
-    "project's rules, decide it and go on instead of asking."
+    "project's rules, decide it and go on instead of asking." + ONLY_WHAT_IS_OPEN
 )
 
 Classifier = Callable[[str], Optional[str]]

@@ -1,0 +1,17 @@
+# Tasks: auto-answer-corpus-narrowing
+
+- [x] 1.1 Re-measure the audit's rows after `d1fe1f0d`, `01cf3ac6` and `000fb70e` (design.md) [REQ: a-partly-settled-question-is-pushed-back-to-the-agent-once]
+- [x] 1.2 `auto_answer.py`: narrowing in the prompt and the parser, `narrow_refusal`, `narrow_text` [REQ: a-partly-settled-question-is-pushed-back-to-the-agent-once]
+- [x] 1.3 `auto_answer_worker.py`: the push-back with its once-until-the-owner-speaks mark, the log outcome [REQ: a-partly-settled-question-is-pushed-back-to-the-agent-once]
+- [x] 1.4 Outward acts in the prompt follow `allow_families`; drafts and checks are not outward [REQ: the-model-is-told-what-is-outward-on-this-machine]
+- [x] 1.5 The go-ahead exception in `delegation_only` [REQ: a-delegation-only-answer-is-proposed-never-written]
+- [x] 1.6 The re-ask instruction in `wait_detect.py` [REQ: the-re-ask-asks-only-what-is-still-open]
+- [x] 1.7 Unit tests for every scenario, and the auto-answer row of `docs/reference/capabilities.md`
+- [x] 1.8 Replay: the old and the new prompt on the same questions, real model [REQ: the-model-is-told-what-is-outward-on-this-machine]
+- [x] 1.9 A `sonnet` review of the diff, findings fixed
+
+  Three critical findings, all in the go-ahead: irreversible steps, topics with a prefix or an unlisted form, and a choice
+  between two ways to go on passed. Three warnings: an approval asked with other options than "yes", an outward question
+  beside a settled one, and a wrong label on the words of a lead's session. All six fixed, each input is a test. Of the
+  two suggestions, the seven days of the mark are in the spec; a quote is not widened to its sentence, because the text
+  tells the agent to read the source.

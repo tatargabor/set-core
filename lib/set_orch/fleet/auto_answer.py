@@ -414,6 +414,7 @@ class Answer:
     tier: str = ""                # derived by check_references
     note: str = ""                # the model's one-line reason, if it gave one
     taught: bool = False          # backed by a checked quote from the project's taught rules
+    proceed: bool = False         # the model calls it a plain go-ahead for in-project work
 
 
 @dataclass
@@ -478,6 +479,53 @@ def _choice_text(value: Any, q: Question) -> Optional[str]:
     return choice or None
 
 
+def _entries_by_key(raw: str, questions: Sequence[Question]) -> Optional[Dict[str, Dict[str, Any]]]:
+    """The reply's first entry per question key, or None when the reply holds no JSON object."""
+    data = _json_object(raw)
+    if data is None:
+        return None
+    entries = data.get("answers")
+    if not isinstance(entries, list):
+        entries = [data] if len(questions) == 1 else []
+    by_key: Dict[str, Dict[str, Any]] = {}
+    for e in entries:
+        if isinstance(e, dict):
+            key = _text(e.get("key")) or (questions[0].key if len(questions) == 1 else "")
+            if key and key not in by_key:
+                by_key[key] = e
+    return by_key
+
+
+def _references_of(entry: Dict[str, Any]) -> List[Reference]:
+    refs = []
+    for r in entry.get("references") or []:
+        if not isinstance(r, dict):
+            continue
+        rkind = _text(r.get("kind")).lower()
+        quote = str(r.get("quote") or r.get("excerpt") or "")
+        if rkind == "operator" and quote.strip():
+            refs.append(Reference(kind="operator", quote=quote))
+        elif rkind in ("file", "decision") and quote.strip() and _text(r.get("path")):
+            refs.append(Reference(kind="file", quote=quote, path=_text(r.get("path")),
+                                  decision=rkind == "decision" or bool(r.get("decision"))))
+    return refs
+
+
+def parse_narrow(raw: str, questions: Sequence[Question], kind: str) -> Dict[str, Answer]:
+    """The abstentions that name sources settling or contradicting part of their question."""
+    by_key = _entries_by_key(raw, questions) if kind == KIND_ASK else None
+    out: Dict[str, Answer] = {}
+    for q in questions:
+        e = (by_key or {}).get(q.key)
+        if e is None or _text(e.get("choice")) or not _truthy(e.get("narrow")):
+            continue
+        refs = _references_of(e)
+        if refs:
+            out[q.key] = Answer(key=q.key, choice="", claimed_tier="", confidence=0.0,
+                                outward=_truthy(e.get("outward")), references=refs, note=_text(e.get("reason"))[:300])
+    return out
+
+
 def parse_decision(raw: str, questions: Sequence[Question], kind: str) -> Tuple[Dict[str, Answer], Dict[str, str]]:
     """The model's reply → one Answer per question it validly answered, and a reason per refusal.
 
@@ -489,18 +537,9 @@ def parse_decision(raw: str, questions: Sequence[Question], kind: str) -> Tuple[
     """
     answers: Dict[str, Answer] = {}
     refused: Dict[str, str] = {}
-    data = _json_object(raw)
-    if data is None:
+    by_key = _entries_by_key(raw, questions)
+    if by_key is None:
         return {}, {q.key: "no JSON object in the reply" for q in questions}
-    entries = data.get("answers")
-    if not isinstance(entries, list):
-        entries = [data] if len(questions) == 1 else []
-    by_key: Dict[str, Dict[str, Any]] = {}
-    for e in entries:
-        if isinstance(e, dict):
-            key = _text(e.get("key")) or (questions[0].key if len(questions) == 1 else "")
-            if key and key not in by_key:
-                by_key[key] = e
     for q in questions:
         e = by_key.get(q.key)
         if e is None:
@@ -519,17 +558,7 @@ def parse_decision(raw: str, questions: Sequence[Question], kind: str) -> Tuple[
         if tier not in TIERS:
             refused[q.key] = "missing or unknown tier"
             continue
-        refs = []
-        for r in e.get("references") or []:
-            if not isinstance(r, dict):
-                continue
-            rkind = _text(r.get("kind")).lower()
-            quote = str(r.get("quote") or r.get("excerpt") or "")
-            if rkind == "operator" and quote.strip():
-                refs.append(Reference(kind="operator", quote=quote))
-            elif rkind in ("file", "decision") and quote.strip() and _text(r.get("path")):
-                refs.append(Reference(kind="file", quote=quote, path=_text(r.get("path")),
-                                      decision=rkind == "decision" or bool(r.get("decision"))))
+        refs = _references_of(e)
         if tier in (TIER_DECIDED, TIER_FOUND) and not refs:
             refused[q.key] = f"tier {tier} without a reference"
             continue
@@ -547,7 +576,7 @@ def parse_decision(raw: str, questions: Sequence[Question], kind: str) -> Tuple[
             continue
         answers[q.key] = Answer(key=q.key, choice=choice, claimed_tier=tier,
                                 confidence=conf if conf is not None else 0.0,
-                                outward=_truthy(e.get("outward")),
+                                outward=_truthy(e.get("outward")), proceed=_truthy(e.get("proceed")),
                                 references=refs, note=_text(e.get("reason"))[:300])
     return answers, refused
 
@@ -866,6 +895,69 @@ def exclusion(kind: str, question: Question, choice: str, model_outward: bool,
 
 
 # --------------------------------------------------------------------------- #
+# the push-back (auto-answer-corpus-narrowing)
+# --------------------------------------------------------------------------- #
+
+#: A question that asks for leave to do something, whatever its options are called.
+_ASKS_LEAVE = re.compile(r"\b(?:may|can|shall|should) (?:i|we)\b|\b(?:ok|okay|allowed) to\b|\bmehet\b|\bszabad\b"
+                         r"|\w(?:hatok|hetek|hatom|hetem|hatjuk|hetjuk)\b")
+NARROW_SOURCES = 3
+NARROW_QUOTE_CHARS = 240
+
+
+def narrow_sources(answer: Answer) -> List[Reference]:
+    """What a push-back may show: checked references that are not the standing delegation."""
+    return [r for r in answer.references if r.checked and not r.delegation]
+
+
+def narrow_refusal(question: Question, outward: bool, never: Iterable[str] = (),
+                   allowed: Iterable[str] = ()) -> Optional[str]:
+    """Why this question is no reason for a push-back, or None (design D4).
+
+    An agent that asks to be allowed an outward step could read a quoted source as the permission. So
+    the question and each option are read for outward acts. A credential or a machine's own never word is
+    often just the subject ("where do we keep the client secret?"), so in the question those two count
+    only when it asks for leave or an option consents."""
+    never, allowed = list(never), list(allowed)
+    if outward:
+        return "outward step: flagged by the model"
+    if _is_owner_decision(question.text):
+        return "owner decision required"
+    leave = (not question.options or bool(_ASKS_LEAVE.search(fold(question.text)))
+             or any(_CONSENT.match(_bare(o)) for o in question.options))
+    hits = _families(question.text, never, lambda t, m: not (_negated(t, m) or _completed(t, m) or _in_report(t, m)))
+    hits = [h for h in hits if h not in allowed and (leave or h not in ("credential", "never_patterns"))]
+    if hits:
+        return "outward step: " + ", ".join(hits)
+    alone = Question(question.key, "", [])
+    return next((why for o in question.options if (why := exclusion(KIND_ASK, alone, o, False, never, allowed))), None)
+
+
+_NARROW_LEAD = "Not the owner's answer: the owner was not asked."
+_NARROW_TAIL = ("Ask one clear question at a time. This approves nothing: a step that publishes, deploys, sends, pays, "
+                "deletes or uses a credential, and a choice of strategy, price or look, still needs the owner's own word.")
+
+
+def narrow_text(choice: str, sources: Sequence[str], owners: bool = False) -> str:
+    """The push-back for one question. One line and no straight double quote: the readers of a
+    question dialog's result split the answers on them, and a piece without the automatic
+    answer's mark would count as the owner's words. `owners`: the question is one no source may settle."""
+    shown = "; ".join(sources)
+    if choice:
+        body = (f"A checked source seems to settle this as «{choice}»: {shown}. Read it yourself. If it settles the "
+                "question, go on with that; if not, ask again and say what it leaves open.")
+    elif sources:
+        body = (f"Checked sources already settle or contradict part of this: {shown}. Read them yourself, drop what they "
+                "settle, and ask only what is still open.")
+    elif owners:
+        body = "This one needs the owner's own word, whatever any source says. Ask it again on its own."
+    else:
+        body = ("This one is still open. Look in the project's knowledge base and the earlier decisions first, then ask "
+                "it again on its own if they do not settle it.")
+    return normalise(f"{_NARROW_LEAD} {body} {_NARROW_TAIL}".replace('"', "'"))
+
+
+# --------------------------------------------------------------------------- #
 # the allow rule (task 2.4)
 # --------------------------------------------------------------------------- #
 
@@ -1175,10 +1267,16 @@ Abstain (choice null) when nothing the operator said or wrote supports an answer
 operator would most likely reply with something other than the offered options (redirect, add a \
 condition, ask back). Abstaining is a good answer; a wrong confident answer is a bad one.
 
-Mark "outward": true when the answer would publish, push, deploy, touch production, send a \
-message or email to a PERSON, delete, pay, or use a credential — whatever the answer is. A request \
+Mark "outward": true when the answer would @OUTWARD@ — whatever the answer is. A request \
 to another agent of this machine over the agent bus (sac, set-fleet-ask) is coordination between \
-the operator's own agents, not outward.
+the operator's own agents, not outward. Preparing a local draft or preview that reaches nobody, and \
+reading or checking something, is not outward either, even when it is about a letter, an invoice, a \
+price or a contract; sending, issuing, publishing or deploying it is.
+
+When you abstain on a question of KIND ask, look once more at your sources: when they already settle \
+a part of it, or contradict an option or a premise of it, add "narrow": true and the references that \
+show it. The agent is then sent back to read them and to ask only what is still open. A source that \
+is merely about the same subject is no reason, and neither is the standing delegation.
 
 References are checked mechanically and verbatim. An "operator" reference must quote the \
 operator's own words from this conversation exactly; a "file" reference must give the path and \
@@ -1191,9 +1289,23 @@ written in the project's information (cite it); "likely" — inferred, with a co
 
 Reply with ONE JSON object and nothing else:
 {"answers": [{"key": "Q1", "choice": "<one option verbatim, or null>", "tier": "decided|found|likely", \
-"confidence": 0.0-1.0, "outward": false, "reason": "<one line>", \
+"confidence": 0.0-1.0, "outward": false, "narrow": false, "reason": "<one line>", \
 "references": [{"kind": "operator", "quote": "..."}, {"kind": "file|decision", "path": "...", "quote": "..."}]}]}
 """
+
+
+#: What each exclusion family is called in the prompt's list of outward acts.
+OUTWARD_ACTS = {"publish": "publish", "push": "push", "deploy": "deploy", "production": "touch production",
+                "send": "send a message or email to a PERSON", "delete": "delete", "pay": "pay",
+                "credential": "use a credential"}
+
+
+def prompt_head(allowed: Sequence[str] = ()) -> str:
+    """The head with this machine's outward acts: one the operator allows is not in the list, so the
+    prompt never asks for a flag on it and withdraws that some lines later."""
+    acts = [words for family, words in OUTWARD_ACTS.items() if family not in allowed]
+    listed = ", ".join(acts[:-1]) + (", or " if len(acts) > 1 else "") + acts[-1] if acts else "act outside this machine"
+    return PROMPT_HEAD.replace("@OUTWARD@", listed)
 
 
 #: The policy when the operator has DELEGATED (owner, 2026-11-24: *„mukodnie kellene auto"*,
@@ -1210,6 +1322,10 @@ public, money, people), or when the options conflict with something the operator
 A question that only asks whether there is more to do after the agent reported its work finished
 ("anything else?", „van még valami?") is covered by the delegation: choose the option that ends
 the thread ("that's all", „ennyi"), tier "decided", citing the standing decision.
+When a question of KIND ask only wants the go-ahead for in-project work that is already planned or
+agreed (implement, build, test, fix, commit), add "proceed": true. Never for a choice of strategy,
+priorities, prices, wording or looks, for anything about people, clients, rights or security, for a
+step that a rule says to ask about, or for a question that offers different ways to go on.
 For a finished turn (KIND continuation) whose suggestions are not worth doing now — the thread is
 complete, or the suggestions only re-check finished work — answer {"key": ..., "choice": null,
 "done": true, "reason": "..."}: the session is left idle and nobody is woken.
@@ -1362,8 +1478,8 @@ PRECEDENCE of the sources, highest first — cite the HIGHEST level that settles
   6. the standing delegation — it says the operator lets work move forward, never WHICH option.
 Within one level the newer statement wins over the older one. When a newer source on a LOWER level
 contradicts a higher one, abstain and name the conflict in your reason. An answer that rests only on
-level 6 is shown to the operator as a proposal and is not written automatically — so search the
-levels above it (Read the files listed below) before you settle for it.
+level 6 is shown to the operator as a proposal and is not written automatically, a plain go-ahead
+("proceed") aside — so search the levels above it (Read the files listed below) before you settle for it.
 """
 
 
@@ -1386,7 +1502,7 @@ def build_prompt(kind: str, questions: Sequence[Question], kb_hits: Sequence[Dic
                  locations: Sequence[str], conversation: bool = True,
                  allowed: Sequence[str] = (), standing: Sequence[Tuple[str, str]] = (),
                  taught: Sequence[Tuple[str, str]] = ()) -> str:
-    parts = [PROMPT_HEAD, PRECEDENCE]
+    parts = [prompt_head(allowed), PRECEDENCE]
     for path, text in taught:
         parts.append(f"\nTAUGHT RULES of the operator for this project, path {path}:\n<<<\n{text}\n>>>\n")
     if taught:
@@ -2102,18 +2218,66 @@ def mark_delegation(answer: "Answer", standing: Sequence[Tuple[str, str]], cwd: 
         ref.delegation = bool(q) and any(real == p and q in t for p, t in sections)
 
 
-#: The one question a delegation alone may still answer (owner, 2026-12-01: the exception to
+#: A question a delegation alone may still answer, beside `plain_go_ahead` (owner, 2026-12-01: the exception to
 #: "a delegation-only answer is proposed, never written") — matching DELEGATION's own wording.
 _ENDER = re.compile(r"anything else|van m[eé]g (?:valami|m[aá]s|teend)|egy[eé]b teend", re.I)
 DELEGATION_ONLY = "rests only on the standing delegation"
 
 
-def delegation_only(answer: "Answer", question: "Question") -> Optional[str]:
+#: A choice that is itself a go-ahead for work in the project (folded text).
+_PROCEED_CHOICE = re.compile(
+    r"^(?:yes|go|go ahead|proceed|continue|carry on|start|run|implement|build|test|fix|commit|apply"
+    r"|igen|mehet|folytas\w*|folytat\w*|indul\w*|indit\w*|futtas\w*|csinald|epitsd|javits\w*|commitol\w*)\b")
+#: The other options of a plain go-ahead: it offers no second way to go on.
+_DECLINE = re.compile(r"^(?:no|not|later|wait|hold|skip|leave|stop|cancel|nem|ne|kesobb|varj\w*|hagy\w*|most ne|megse)\b")
+#: What the delegation alone never decides (owner, 2026-12-28: strategy, prices, taste and outward steps
+#: stay with him). Word starts, on folded text, a prefix allowed ("redesign", "bearazom"). A hit only
+#: ever sends the question to the owner, so a word too many is cheap and a missing one is not.
+_RESERVED_TOPIC = re.compile(
+    r"(?<!\w)(?:re|be|at|meg|ki|le|fel|el|ujra)?(?:"
+    # direction and money
+    r"strateg|roadmap|priorit|direction|positioning|pric(?:e|ing)|discount|budget|costs?\b|fees?\b|quot(?:e|ation)|offer|paid"
+    r"|utemterv|irany|ar(?:a|at|ak|akat|on|ra|rol|ral|ban|aval)?\b|ar(?:az|emel|valt|csokk|szint|tabla|lista|kepz|ajanl)"
+    r"|kedvezm|koltseg|dij|ajanlat|forint|euros?\b|dollar"
+    # contracts, people, rights, security
+    r"|contract|legal|law\b|licen[cs]|gdpr|privacy|personal|people|persons?\b|teams?\b|employee|staff|client|customer|partner"
+    r"|supplier|colleague|users?\b|security|permission|access|rights?\b|role|only you|you (?:need|have) to|risk|gates?\b|guard"
+    r"|szerzod|jog|licenc|szemely|ember|csapat|munkatars|ugyfel|vevo|beszallit|kolleg|felhasznalo"
+    r"|biztonsag|enged|hozzafer|szerep|csak te|neked kell|kockazat"
+    # looks and wording
+    r"|design|look(?:s|ing)?\b|layout|colou?r|logo|brand|covers?\b|titles?\b|wording|copy\b|text|visual|screenshot|screen|theme"
+    r"|kinezet|dizajn|arculat|szin|borito|cim|szoveg|kepernyo|megjelen"
+    # live data, what cannot be taken back, and going round a check
+    r"|live\b|migrat|database|irrevers|undo|restart|remov|discard|drop|clean|prune|overwrit|revert|rebas|reset|merg|squash"
+    r"|amend|rewrit|disabl|skip|bypass|ignor|turn\w* off|without|no-verify|forc|stop|kill|shut|backup"
+    r"|adatbazis|visszavon|visszafordit|visszaallit|indit\w* ujra|tavolit|ulir|allit\w* le|leallit|dob|takarit|kapcsol"
+    r"|hagy|kerul|tilt|nelkul|osszevon|mentes)"
+    r"|[$€£]|\d\s?(?:ft|huf|eur|usd)\b")
+
+
+def plain_go_ahead(answer: "Answer", question: "Question", kind: str, never: Iterable[str] = (),
+                   allowed: Iterable[str] = ()) -> bool:
+    """Whether this is a go-ahead for in-project work that the delegation alone may give (owner,
+    2026-12-28). The model has to say so and the text has to agree: every other option declines, and
+    the question is always read for outward words, not only when the choice is a bare consent."""
+    others = [o for o in question.options if o != answer.choice]
+    if kind != KIND_ASK or not answer.proceed or question.multi or not others:
+        return False
+    if not all(_DECLINE.match(_bare(o)) for o in others):
+        return False
+    if not _PROCEED_CHOICE.match(_bare(answer.choice)) or _RESERVED_TOPIC.search(fold(f"{question.text}\n{answer.choice}")):
+        return False
+    never, allowed = list(never), list(allowed)
+    return not any(exclusion(kind, question, choice, answer.outward, never, allowed) for choice in (answer.choice, "yes"))
+
+
+def delegation_only(answer: "Answer", question: "Question", kind: str = "", never: Iterable[str] = (),
+                    allowed: Iterable[str] = ()) -> Optional[str]:
     """The exclusion reason when every checked reference is the standing delegation, else None."""
     ok = [r for r in answer.references if r.checked]
     if not ok or not all(r.delegation for r in ok):
         return None
-    if _ENDER.search(question.text or ""):
+    if _ENDER.search(question.text or "") or plain_go_ahead(answer, question, kind, never, allowed):
         return None
     return DELEGATION_ONLY
 
@@ -2176,6 +2340,8 @@ class Decision:
     notes: List[str] = field(default_factory=list)
     usage: Dict[str, Any] = field(default_factory=dict)
     launch: str = ""
+    #: Questions without an answer whose sources settle or contradict a part of them.
+    narrow: Dict[str, Answer] = field(default_factory=dict)
 
 
 def decide(envelope: Dict[str, Any], *, kind: str, session_id: str, cwd: str, asked_at: float,
@@ -2244,12 +2410,13 @@ def decide(envelope: Dict[str, Any], *, kind: str, session_id: str, cwd: str, as
                         launch=launch.describe() if launch else "")
     text, usage = result_text(out)
     answers, refused = parse_decision(text, questions, kind)
+    narrow = parse_narrow(text, questions, kind)
     dated = operator_turns_dated(path, asked_at, written(session_id)) if method == "fork" else []
     turns, times = [t for t, _ in dated], [ts for _, ts in dated]
     standing = standing_decisions(get)
-    for a in answers.values():
+    for a in [*answers.values(), *narrow.values()]:
         check_references(a, turns, cwd, times, dating=True)
         mark_delegation(a, standing, cwd)
     logger.info("auto answer [%s]: %s — %d answered, %d refused (%s)", (session_id or "?")[:8], method,
                 len(answers), len(refused), "; ".join(sorted(set(refused.values()))) or "-")
-    return Decision(answers, refused, method, notes, usage, launch.describe() if launch else "")
+    return Decision(answers, refused, method, notes, usage, launch.describe() if launch else "", narrow)
