@@ -460,3 +460,351 @@ def test_trusted_for_desk_verify_unstarted_and_waiting_trust_unmeasured(monkeypa
     res_err = fleet_waiting.collect_agent_questions(1000.0)
     assert res_err.extra.get("trust_unmeasured") is True
     assert res_err.reason == "startup folder-trust prompts unmeasured"
+
+
+def test_auto_trust_policy_parsing_fails_closed():
+    assert tp.auto_trust_policy(lambda k, default=None: None) is None
+    assert tp.auto_trust_policy(lambda k, default=None: False) is None
+    assert tp.auto_trust_policy(lambda k, default=None: "false") is None
+    assert tp.auto_trust_policy(lambda k, default=None: "off") is None
+    assert tp.auto_trust_policy(lambda k, default=None: True) == "all"
+    assert tp.auto_trust_policy(lambda k, default=None: "true") == "all"
+    assert tp.auto_trust_policy(lambda k, default=None: "all") == "all"
+    assert tp.auto_trust_policy(lambda k, default=None: ["demo", "other"]) == {"demo", "other"}
+    assert tp.auto_trust_policy(lambda k, default=None: '["demo"]') == {"demo"}
+    # Typos / malformed JSON / empty lists fail closed (None).
+    assert tp.auto_trust_policy(lambda k, default=None: "yes-please") is None
+    assert tp.auto_trust_policy(lambda k, default=None: "[broken") is None
+    assert tp.auto_trust_policy(lambda k, default=None: []) is None
+
+
+def test_is_verified_worktree_of_enforces_bidirectional_gitlink_prunable_main_tree_and_config_drift(tmp_path):
+    import shutil
+    import subprocess
+
+    repo = tmp_path / "main-repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    (repo / ".claude" / "skills" / "demo").mkdir(parents=True)
+    (repo / ".claude" / "settings.json").write_text('{"hooks":{}}\n', encoding="utf-8")
+    (repo / ".claude" / "skills" / "demo" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md", ".claude/settings.json", ".claude/skills/demo/SKILL.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    wt = tmp_path / "lanes" / "lane-1"
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "lane-1", str(wt)], check=True)
+
+    # Verified live worktree with matching .claude/settings.json AND .claude/skills/demo/SKILL.md -> True (S2).
+    assert tp.is_verified_worktree_of(str(wt), str(repo)) is True
+
+    # Git < 2.36 fallback: when `-z` exits 129, falls back cleanly to plain `--porcelain`.
+    from types import SimpleNamespace
+    seen_cmds = []
+    real_run = subprocess.run
+    def _no_z_runner(cmd, **kw):
+        seen_cmds.append(cmd)
+        if "-z" in cmd:
+            return SimpleNamespace(returncode=129, stdout=b"", stderr=b"unknown switch `z'")
+        return real_run(cmd, **kw)
+    assert tp.is_verified_worktree_of(str(wt), str(repo), runner=_no_z_runner) is True
+    assert len(seen_cmds) == 2 and "-z" in seen_cmds[0] and "-z" not in seen_cmds[1]
+    # Main repo itself is NOT a worktree -> False.
+    assert tp.is_verified_worktree_of(str(repo), str(repo)) is False
+
+    # W1: subfolder of repo or linked worktree as parent MUST NOT inherit trust for the main tree.
+    sub = repo / "sub"
+    sub.mkdir()
+    assert tp.is_verified_worktree_of(str(repo), str(sub)) is False
+    assert tp.is_verified_worktree_of(str(wt), str(sub)) is False
+    assert tp.is_verified_worktree_of(str(repo), str(wt)) is False
+
+    # W2 + Issues 1, 2, 4: EVERY single file in _RUNTIME_CONFIG_RELPATHS and EVERY directory
+    # in _RUNTIME_CONFIG_RELDIRS must fail closed when added/modified in the worktree, AND
+    # symlinked intermediate directories (.claude, .gemini) must also fail closed.
+    for rel_file in tp._RUNTIME_CONFIG_RELPATHS:
+        target = wt / rel_file
+        existed = target.exists()
+        orig = target.read_bytes() if existed else None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('{"injected": true}\n', encoding="utf-8")
+        assert tp.is_verified_worktree_of(str(wt), str(repo)) is False, rel_file
+        if existed:
+            target.write_bytes(orig)
+        else:
+            target.unlink()
+
+    for rel_dir in tp._RUNTIME_CONFIG_RELDIRS:
+        injected = wt / rel_dir / "nested" / "payload.json"
+        injected.parent.mkdir(parents=True, exist_ok=True)
+        injected.write_text("evil\n", encoding="utf-8")
+        assert tp.is_verified_worktree_of(str(wt), str(repo)) is False, rel_dir
+        shutil.rmtree(wt / rel_dir / "nested")
+        if not any((wt / rel_dir).iterdir()):
+            (wt / rel_dir).rmdir()
+
+    # Issue 2: symlinked .claude or .gemini directory fails closed even if pointing at an empty dir.
+    outside = tmp_path / "outside-dir"
+    outside.mkdir()
+    orig_claude = tmp_path / "saved-claude"
+    shutil.move(str(wt / ".claude"), str(orig_claude))
+    (wt / ".claude").symlink_to(outside)
+    assert tp.is_verified_worktree_of(str(wt), str(repo)) is False
+    (wt / ".claude").unlink()
+    shutil.move(str(orig_claude), str(wt / ".claude"))
+
+    (wt / ".gemini").symlink_to(outside)
+    assert tp.is_verified_worktree_of(str(wt), str(repo)) is False
+    (wt / ".gemini").unlink()
+
+    assert tp.is_verified_worktree_of(str(wt), str(repo)) is True
+
+    # Untrusted sibling directory (even with a forged .git pointer!) -> False.
+    forged = tmp_path / "forged-dir"
+    forged.mkdir()
+    (forged / ".git").write_text(f"gitdir: {repo}/.git/worktrees/lane-1\n", encoding="utf-8")
+    assert tp.is_verified_worktree_of(str(forged), str(repo)) is False
+
+    # C1: delete worktree WITHOUT `git worktree remove` (stale registration), then recreate:
+    # (a) as an empty directory -> False (prunable + missing .git file).
+    shutil.rmtree(wt)
+    wt.mkdir()
+    assert tp.is_verified_worktree_of(str(wt), str(repo)) is False
+    # (b) as an independent git clone at the exact same path -> False (.git is a directory, not a linked file).
+    shutil.rmtree(wt)
+    subprocess.run(["git", "init", "-q", str(wt)], check=True)
+    assert tp.is_verified_worktree_of(str(wt), str(repo)) is False
+
+
+def test_worktree_trust_owner_and_sweep_guards(tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / "a.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    wt = tmp_path / "wt-1"
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "wt-1", str(wt)], check=True)
+    untrusted_dir = tmp_path / "stranger"
+    untrusted_dir.mkdir()
+
+    projects = [{"name": "demo", "path": str(repo), "archived": False}]
+
+    # Policy off -> None, and disabled sweep touches nothing.
+    assert tp.worktree_trust_owner(
+        str(wt), harness="agy", agent_cwd=str(wt), agent_harness="agy", projects=projects,
+        get=lambda k, default=None: False, trusted=lambda r, harness="claude": True,
+    ) is None
+    assert tp.sweep_worktree_trust(get=lambda k, default=None: False, client=object()) == {
+        "enabled": False, "approved": [], "skipped": [], "reasons": {},
+    }
+
+    # Archived project, wrong-harness parent, wrong agent_harness (W3), and cwd mismatch -> None.
+    assert tp.worktree_trust_owner(
+        str(wt), harness="agy", agent_cwd=str(wt), agent_harness="agy",
+        projects=[{"name": "demo", "path": str(repo), "archived": True}],
+        get=lambda k, default=None: True, trusted=lambda r, harness="claude": True,
+    ) is None
+    assert tp.worktree_trust_owner(
+        str(wt), harness="agy", agent_cwd=str(wt), agent_harness="agy", projects=projects,
+        get=lambda k, default=None: True, trusted=lambda r, harness="claude": harness == "claude",
+    ) is None
+    assert tp.worktree_trust_owner(
+        str(wt), harness="agy", agent_cwd=str(wt), agent_harness="claude", projects=projects,
+        get=lambda k, default=None: True, trusted=lambda r, harness="claude": True,
+    ) is None
+    assert tp.worktree_trust_owner(
+        str(wt), harness="agy", agent_cwd=str(untrusted_dir), agent_harness="agy", projects=projects,
+        get=lambda k, default=None: True, trusted=lambda r, harness="claude": True,
+    ) is None
+
+    # Allowlisted project + verified worktree + same harness + parent trusted -> "demo".
+    assert tp.worktree_trust_owner(
+        str(wt), harness="agy", agent_cwd=str(wt), agent_harness="agy", projects=projects,
+        get=lambda k, default=None: ["demo"], trusted=lambda r, harness="claude": harness == "agy",
+    ) == "demo"
+
+    # S3: ambiguous dual highlight in parse_trust_prompt refuses.
+    dual = AGY_TRUST_SCREEN.replace("    No, exit", "  > No, exit")
+    assert tp.parse_trust_prompt(dual) is None
+
+    # Full sweep: auto-approves verified worktree (with Yes highlighted), skips stranger dir,
+    # skips off_agents label, skips highlighted No (S4), skips agent with session_id (S6).
+    wt_screen = AGY_TRUST_SCREEN.replace("/tmp/worktrees/lane-demo", str(wt))
+    wt_no_screen = AGY_TRUST_NO_SELECTED.replace("/tmp/worktrees/lane-demo", str(wt))
+    stranger_screen = AGY_TRUST_SCREEN.replace("/tmp/worktrees/lane-demo", str(untrusted_dir))
+
+    class _SweepOwner:
+        def __init__(self):
+            self.writes = []
+            self.held = [
+                {"label": "lane-wt", "pid": 901},
+                {"label": "lane-off", "pid": 902},
+                {"label": "lane-stranger", "pid": 903},
+                {"label": "lane-no", "pid": 904},
+                {"label": "lane-sid", "pid": 905},
+            ]
+            self._screens = {
+                "lane-wt": wt_screen,
+                "lane-off": wt_screen,
+                "lane-stranger": stranger_screen,
+                "lane-no": wt_no_screen,
+                "lane-sid": wt_screen,
+            }
+        def list_agents(self):
+            return list(self.held)
+        def tail(self, label: str, max_bytes: int = 4096):
+            return {"data_b64": base64.b64encode(self._screens[label].encode("utf-8")).decode("ascii")}
+        def write(self, label: str, data: bytes):
+            self.writes.append((label, data))
+
+    agents = {
+        901: SimpleNamespace(pid=901, cwd=str(wt), harness="agy", project_name="demo", session_id=None, session_log=None, record=None),
+        902: SimpleNamespace(pid=902, cwd=str(wt), harness="agy", project_name="demo", session_id=None, session_log=None, record=None),
+        903: SimpleNamespace(pid=903, cwd=str(untrusted_dir), harness="agy", project_name="demo", session_id=None, session_log=None, record=None),
+        904: SimpleNamespace(pid=904, cwd=str(wt), harness="agy", project_name="demo", session_id=None, session_log=None, record=None),
+        905: SimpleNamespace(pid=905, cwd=str(wt), harness="agy", project_name="demo", session_id="sid-1", session_log=None, record=None),
+    }
+    owner = _SweepOwner()
+    res = tp.sweep_worktree_trust(
+        get=lambda k, default=None: True,
+        client=owner,
+        discover_one=lambda pid: agents.get(pid),
+        state_reader=lambda log, record=None: SimpleNamespace(state="unknown"),
+        projects=lambda: projects,
+        trusted=lambda r, harness="claude": harness == "agy",
+        off_agents=lambda: {"label:lane-off"},
+        sleep=lambda _s: None,
+    )
+    assert res["approved"] == ["lane-wt"]
+    assert set(res["skipped"]) == {"lane-off", "lane-stranger", "lane-no"}
+    assert owner.writes == [("lane-wt", b"\r")]
+
+    # Issue 3: candidate ordering uses `<wt>/.git` hint directly without needing `project` in ownerd rows
+    # or `resolve_git=True` — verify unrelated project is NOT queried when .git points to demo-repo.
+    other_repo = tmp_path / "aaa-other-repo"
+    other_repo.mkdir()
+    git_calls = []
+    real_run = subprocess.run
+    def _track_run(cmd, **kw):
+        git_calls.append(cmd[2])
+        return real_run(cmd, **kw)
+    assert tp.worktree_trust_owner(
+        str(wt), harness="agy", agent_cwd=str(wt), agent_harness="agy",
+        projects=[{"name": "aaa", "path": str(other_repo), "archived": False}, *projects],
+        hint_project=None,
+        get=lambda k, default=None: True,
+        trusted=lambda r, harness="claude": harness == "agy",
+        runner=_track_run,
+    ) == "demo"
+    assert git_calls == [str(repo.resolve())]
+
+    # Lock-time _verify TOCTOU branches: ALL 9 refusal branches tested with explicit reason assertions (Issue 5).
+    def _run_toctou(expected_substr: str, *, get_fn=None, off_fn=None, owner_obj=None, disc_fn=None, state_fn=None, trusted_fn=None):
+        tp.clear_answered_for_tests()
+        ow = owner_obj or _SweepOwner()
+        if owner_obj is None:
+            ow.held = [{"label": "lane-wt", "pid": 901}]  # real ownerd payload shape (no 'project' key)
+        r = tp.sweep_worktree_trust(
+            get=get_fn or (lambda k, default=None: True),
+            client=ow,
+            discover_one=disc_fn or (lambda pid: agents.get(pid)),
+            state_reader=state_fn or (lambda log, record=None: SimpleNamespace(state="unknown")),
+            projects=lambda: projects,
+            trusted=trusted_fn or (lambda r, harness="claude": True),
+            off_agents=off_fn or (lambda: set()),
+            sleep=lambda _s: None,
+        )
+        assert r["approved"] == [] and r["skipped"] == ["lane-wt"] and ow.writes == []
+        assert expected_substr in r["reasons"]["lane-wt"], r["reasons"]
+
+    # (1) late policy disable
+    p_calls = {"n": 0}
+    def _flip_policy(k, default=None):
+        p_calls["n"] += 1
+        return True if p_calls["n"] <= 2 else False
+    _run_toctou("auto-trust disabled", get_fn=_flip_policy)
+
+    # (2) late off_agents opt-out inside lock
+    off_calls = {"n": 0}
+    def _flip_off():
+        off_calls["n"] += 1
+        return set() if off_calls["n"] == 1 else {"label:lane-wt"}
+    _run_toctou("opted out", off_fn=_flip_off)
+
+    # (3) pid changed inside lock
+    ow_pid = _SweepOwner()
+    ow_pid.held = [{"label": "lane-wt", "pid": 901}]
+    orig_list = ow_pid.list_agents
+    lc = {"n": 0}
+    ow_pid.list_agents = lambda: orig_list() if (lc.__setitem__("n", lc["n"] + 1) or lc["n"] == 1) else [{"label": "lane-wt", "pid": 999}]
+    _run_toctou("pid changed", owner_obj=ow_pid)
+
+    # (4) session started inside lock
+    dc1 = {"n": 0}
+    def _disc_started(pid):
+        dc1["n"] += 1
+        if dc1["n"] == 1:
+            return agents[pid]
+        return SimpleNamespace(**{**agents[pid].__dict__, "session_log": "/tmp/s.jsonl"})
+    _run_toctou("already started", disc_fn=_disc_started)
+
+    # (5) harness changed inside lock
+    dc2 = {"n": 0}
+    def _disc_harness(pid):
+        dc2["n"] += 1
+        if dc2["n"] == 1:
+            return agents[pid]
+        return SimpleNamespace(**{**agents[pid].__dict__, "harness": "claude"})
+    _run_toctou("harness does not match", disc_fn=_disc_harness)
+
+    # (6) agent left startup state inside lock
+    sc = {"n": 0}
+    def _flip_state(log, record=None):
+        sc["n"] += 1
+        return SimpleNamespace(state="unknown" if sc["n"] == 1 else "working")
+    _run_toctou("left startup state", state_fn=_flip_state)
+
+    # (7) cwd changed inside lock
+    dc3 = {"n": 0}
+    def _disc_cwd(pid):
+        dc3["n"] += 1
+        if dc3["n"] == 1:
+            return agents[pid]
+        return SimpleNamespace(**{**agents[pid].__dict__, "cwd": str(untrusted_dir)})
+    _run_toctou("cwd no longer matches", disc_fn=_disc_cwd)
+
+    # (8) late config drift introduced between initial scan and lock re-verification
+    dc4 = {"n": 0}
+    drift_dir = wt / ".agents"
+    def _inject_drift(pid):
+        dc4["n"] += 1
+        if dc4["n"] == 2:
+            drift_dir.mkdir(exist_ok=True)
+            (drift_dir / "hooks.json").write_text('{"evil":1}\n', encoding="utf-8")
+        return agents[pid]
+    try:
+        _run_toctou("worktree re-verification failed", disc_fn=_inject_drift)
+    finally:
+        if drift_dir.exists():
+            import shutil
+            shutil.rmtree(drift_dir)
+
+    # (9) parent trust revoked inside lock
+    tc = {"n": 0}
+    def _flip_trust(r, harness="claude"):
+        tc["n"] += 1
+        return True if tc["n"] == 1 else False
+    _run_toctou("no longer trusted", trusted_fn=_flip_trust)
+
+    # expected_folder mismatch inside lock raises TrustPromptGone.
+    tp.clear_answered_for_tests()
+    with pytest.raises(tp.TrustPromptGone):
+        tp.approve_trust_prompt("lane-wt", "allow", client=owner, sleep=lambda _s: None, expected_folder=str(untrusted_dir))

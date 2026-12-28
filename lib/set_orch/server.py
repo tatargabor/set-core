@@ -142,6 +142,17 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[SET] Parked-worker wake startup failed: {e}", flush=True)
 
+    # Opt-in worktree trust inheritance (B-451): when enabled via `fleet.auto_trust_worktrees`,
+    # auto-approves startup folder-trust prompts ONLY for git-verified worktrees of registered
+    # projects whose main tree is already trusted by the same runtime.
+    worktree_trust = None
+    try:
+        import asyncio
+        from .fleet.trust_prompt import worktree_trust_loop
+        worktree_trust = asyncio.create_task(worktree_trust_loop())
+    except Exception as e:
+        print(f"[SET] Worktree trust sweep startup failed: {e}", flush=True)
+
     yield
 
     # Shutdown: desk sweep → Discord → service → sessions → watchers
@@ -151,6 +162,8 @@ async def lifespan(app: FastAPI):
         takeover_watch.cancel()
     if parked_wake is not None:
         parked_wake.cancel()
+    if worktree_trust is not None:
+        worktree_trust.cancel()
     if discord_bot:
         try:
             await discord_bot.stop()
