@@ -137,7 +137,7 @@ def test_nothing_is_typed_behind_a_half_written_line(send):
 
 
 @pytest.mark.parametrize("keys,stands", [
-    ([b"ab", b"\r"], False), ([b"ab"], True), ([b"ab", b"\x7f\x7f"], False), ([b"ab", b"\x03"], False), ([b"\x1b[A", b"\x1b[I", b"\x1b[<35;10;5M"], False),
+    ([b"ab", b"\r"], False), ([b"ab"], True), ([b"ab\n"], True), ([b"a", b"\x1b[D", b"\x7f"], True), ([b"a", b"\x01", b"\r", b"b", b"\x7f"], False), ([b"ab", b"\x7f\x7f"], False), ([b"ab", b"\x03"], False), ([b"\x1b[A", b"\x1b[I", b"\x1b[<35;10;5M"], False),
     ([b"\x1b[200~two\rlines\x1b[201~"], True), (["é".encode(), b"\x7f"], False), ([b"\r", b"next"], True), ([b"\x1bOB"], False), ([b"\x1b]11;rgb:28/2c/34\x1b\\", b"\x1bP1$r0m\x1b\\", b"\x1b[?1;2c"], False)])
 def test_what_stands_half_written(keys, stands):
     for key in keys:
@@ -146,6 +146,36 @@ def test_what_stands_half_written(keys, stands):
         assert drafts.stands("t") is stands
     finally:
         drafts.feed("t", b"\r")
+
+
+def test_what_is_typed_in_a_dashboard_terminal_is_counted(monkeypatch):
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from set_orch.api import fleet as api
+    written = []
+
+    class Stream:
+        def __init__(self, label): pass
+        async def open(self): return {"replayed_bytes": 0}
+        async def write(self, data): written.append((data, drafts.stands("t-ws")))
+        async def close(self): pass
+
+        async def frames(self):
+            await asyncio.sleep(30)
+            yield b"", False
+    monkeypatch.setattr(api, "OwnerStream", Stream)
+    app = FastAPI()
+    app.include_router(api.router)
+    try:
+        with TestClient(app).websocket_connect("/ws/fleet/agents/t-ws/terminal") as ws:
+            ws.receive_json()
+            ws.send_bytes(b"half a li")
+            ws.send_text("{}")
+        assert written == [(b"half a li", True)] and drafts.stands("t-ws")
+    finally:
+        drafts.feed("t-ws", b"\r")
 
 
 def test_a_terminal_that_could_not_be_written_is_not_called_unsent(send, monkeypatch):

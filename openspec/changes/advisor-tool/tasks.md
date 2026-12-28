@@ -7,3 +7,4 @@
 
   2026-12-28: a design question about the work column, two files named. Answered in 39 s. Its main claim was
   checked in the code and holds: `arrange` already orders the groups by name, and `place()` reorders them.
+  Asked again with `--restricted`: one input the key counter of `drafts.py` got wrong, which was right and is fixed.

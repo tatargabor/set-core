@@ -150,3 +150,14 @@ def agent(pid, session, starter=None, **over):
 def test_who_the_lead_is(monkeypatch, answer, expected):
     monkeypatch.setattr(ask_cli, "_http", lambda *a: answer)
     assert aw.lead_of(WORKER) == expected
+
+
+def test_a_compaction_s_summary_is_not_what_the_person_said(tmp_path):
+    """Measured 2026-12-28: in 10 of 12 transcripts the summary, which the model writes, counted as a typed turn."""
+    log = tmp_path / "t.jsonl"
+    turn = {"type": "user", "timestamp": "2026-12-01T10:00:00Z", "message": {"role": "user", "content": "take A"}}
+    summary = {**turn, "isCompactSummary": True, "message": {"role": "user", "content": "The person probably wants B"}}
+    log.write_text(json.dumps(turn) + "\n" + json.dumps(summary) + "\n")
+    assert aa.operator_turns(log, 2e9) == ["take A"]
+    from set_orch.fleet import state
+    assert state._human_entry_epoch(json.dumps(turn)) and state._human_entry_epoch(json.dumps(summary)) is None

@@ -12,7 +12,7 @@ The fleet header SHALL offer one input for text that is typed or dictated. On En
 - **THEN** the part is shown without one, and it can be sent once the owner has chosen
 
 ### Requirement: The text stays the owner's
-A part SHALL be a piece of the owner's text, unchanged. When the sorting model returns anything else, or fails, the whole text SHALL be shown as one part without a project. Words of the text that are in no part SHALL be named before sending and SHALL stay in the input. The model SHALL get the names of the projects and the titles, states and ages of the agents, and SHALL NOT get text that agents wrote.
+A part SHALL be a piece of the owner's text, unchanged. When the sorting model returns anything else, or fails, the whole text SHALL be shown as one part without a project. Words of the text that are in no part, joining words aside, SHALL be named before sending and SHALL stay in the input. The model SHALL get the names of the projects and the titles, states and ages of the agents, and SHALL NOT get what agents said, their logs or their files.
 
 #### Scenario: A reworded order
 - **WHEN** the model returns a part that is not in the text
@@ -23,7 +23,7 @@ A part SHALL be a piece of the owner's text, unchanged. When the sorting model r
 - **THEN** the line is not sent to B on the strength of that word
 
 ### Requirement: A part reaches the project's lead
-A confirmed part SHALL go to the lead of its project. A lead that stands at a free prompt in a terminal of the framework SHALL get it typed there, as the owner's own words; else it SHALL go over the bus. Nothing SHALL be typed where the agent works, a question or a permission is open, a line stands half-written, or somebody typed within the last two minutes. A part SHALL NOT go to a session other than the one that was shown. Where no agent of the project runs, a coordinating agent SHALL be started in its folder with the part as its goal. The screen SHALL say for each part what became of it. Only a part an agent has SHALL count as sent; one that was refused, or that no agent has yet, SHALL stay in the input with the reason, and sending again SHALL NOT repeat the parts that were sent.
+A confirmed part SHALL go to the lead of its project. A lead that stands at a free prompt in a terminal of the framework SHALL get it typed there, as the owner's own words; else it SHALL go over the bus. Nothing SHALL be typed where the agent works, a question or a permission is open, a line typed in the dashboard is known to stand half-written, or somebody typed within the last two minutes. A part SHALL NOT go to a session other than the one that was shown. Where no agent of the project runs, a coordinating agent SHALL be started in its folder with the part as its goal. The screen SHALL say for each part what became of it. Only a part an agent has SHALL count as sent; one that was refused, or that no agent has yet, SHALL stay in the input with the reason, and sending again SHALL NOT repeat the parts that were sent.
 
 #### Scenario: The lead has a question open
 - **WHEN** a part is for a lead that shows a list of answers in its terminal

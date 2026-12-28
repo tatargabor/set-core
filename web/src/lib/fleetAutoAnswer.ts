@@ -162,8 +162,8 @@ export function autoTitle(state: AutoAnswerState | null, error: string | null = 
       return 'Automatic answers ON, but the question relay does not run set-auto-answer — nothing is decided. Click for how to wire it.'
     case 'on':
       return n > 0
-        ? `Automatic answers ON — ${n} proposal(s) will be written unless you answer or cancel. Click for the panel.`
-        : 'Automatic answers ON — proposals are written after the window unless you answer first. Click for the panel.'
+        ? `Automatic answers ON, with the chat channel — ${n} proposal(s) will be written unless you answer or cancel. Click for the panel.`
+        : 'Automatic answers ON, with the chat channel — proposals are written after the window unless you answer first. Click for the panel.'
   }
 }
 

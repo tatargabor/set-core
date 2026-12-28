@@ -5,7 +5,7 @@
 
 #### Scenario: A question with a file and a diff
 - **WHEN** an agent runs `set-advisor "<question>" a.py --diff`
-- **THEN** the advisor gets the question, the path and the uncommitted diff, and the advice is printed
+- **THEN** the advisor gets the question, the path and the uncommitted changes to tracked files, and the advice is printed
 
 #### Scenario: Asked from a session on another provider
 - **WHEN** the `hard` route names a provider other than Anthropic

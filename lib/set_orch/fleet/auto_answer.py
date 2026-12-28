@@ -1774,7 +1774,8 @@ def operator_turns_dated(path: Optional[Path], before: float,
                 entry = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(entry, dict) or entry.get("isMeta"):
+            # A compaction's summary stands in the log as a user turn, and the model wrote it.
+            if not isinstance(entry, dict) or entry.get("isMeta") or entry.get("isCompactSummary"):
                 continue
             if entry.get("type") == "USER_INPUT":
                 if entry.get("source") != "USER_EXPLICIT":

@@ -202,6 +202,16 @@ def test_a_switch_during_the_decision_never_posts_the_question(tmp_path, live, s
     assert forwarded == []
 
 
+@pytest.mark.parametrize("decision,when", [
+    (lambda: aa.Decision({}, {"Q1": "abstained"}, "fork", []), "during"),
+    (lambda: decided(), "during"), (lambda: decided(), "on_sleep")])
+def test_a_question_the_relay_took_over_is_neither_released_nor_answered_by_the_old_worker(tmp_path, live, decision, when):
+    get = Config({**RELAY, **FORWARD, qr.KEY_ENABLED: "false"})
+    outcome, forwarded, _, _ = work(tmp_path, get, decision(), **{when: lambda: get.update({qr.KEY_ENABLED: "true"})})
+    assert outcome == aw.OUT_RELEASED and forwarded == []
+    assert not qr.release_path(SID, tmp_path).exists() and not list((tmp_path / "answers").glob("*.json"))
+
+
 def test_a_cancelled_local_answer_gives_the_picker_back_at_once(tmp_path, live):
     outcome, _, took, _ = work(tmp_path, Config(FORWARD), decided(),
                                on_sleep=lambda: aw.cancel("relay-1bf7b969-0123456789ab", tmp_path))

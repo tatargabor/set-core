@@ -630,6 +630,18 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
     asked_at = w.wall()
     prune_pending(base, asked_at)
 
+    was_local = qr.mode(w.get) == qr.MODE_LOCAL
+
+    def handed_over() -> bool:
+        """The relay was switched on since: the pull-in took this call over, with a worker of its own.
+
+        Its record carries the same id, so writing or releasing here would act on ITS question.
+        """
+        if not was_local or qr.mode(w.get) != qr.MODE_RELAY:
+            return False
+        logger.info("auto answer [%s]: the relay was switched on meanwhile; left to the relay", label)
+        return True
+
     t0 = time.monotonic()
     # The project's never rule outranks everything the decider could find, a taught rule
     # included, so it is checked before the decider runs (relay-project-never-marker D1).
@@ -645,6 +657,8 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
                 and (relay_vars.get(ENV_NO_FORWARD) == "1" or _record_live(base, session_id, cid))):
             decision = _ask_the_lead(w, decision, envelope, session_id, cwd, asked_at, label)
     latency = round(time.monotonic() - t0, 1)
+    if handed_over():
+        return {q.key: OUT_RELEASED for q in questions}
 
     never = aa.never_patterns(w.get)
     bar = aa.likely_min(w.get)
@@ -775,6 +789,8 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
         return _close(w, pending, decision, outcome, reasons, human, latency, base, cid)
     deadline = qr.timeout_s(w.get) + forwarded_at + 60
     while True:
+        if handed_over():
+            return {q.key: OUT_WRITTEN if q.key in written else OUT_RELEASED for q in questions}
         for q in questions:
             if q.key not in human and q.key not in written:
                 text = _read_one(qr.answer_file(answer_dir, cid, q.key))

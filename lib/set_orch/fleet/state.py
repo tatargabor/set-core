@@ -801,7 +801,8 @@ def _human_entry_epoch(line: str) -> Optional[float]:
     # on this, never closed an agent that kept a watch (B-205). The runtime states
     # who produced a turn in `origin.kind`; where it does, only `human` is a person.
     # Where it does not (an older runtime), the text rule below still decides.
-    if entry.get("isMeta"):
+    # A compaction's summary carries neither mark, and the model wrote it.
+    if entry.get("isMeta") or entry.get("isCompactSummary"):
         return None
     origin = entry.get("origin")
     if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
