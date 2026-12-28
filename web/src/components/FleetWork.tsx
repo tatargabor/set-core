@@ -4,33 +4,44 @@ import { History, Pencil } from 'lucide-react'
 import { age } from '../lib/fleetAge'
 import { hasNewText, useSeen } from '../lib/fleetSeen'
 import {
-  agentsIn, closedWhy, filterGroups, place, runsText, starterNote, stateOf, talliesOf, treesOf, WORK_STATES,
-  type ClosedAgent, type Placed, type TreeNode, type WorkAgent, type WorkGroup, type WorkPayload,
+  agentsIn, alarms, closedWhy, projectEntries, runsText, starterNote, stateOf, talliesOf, treesOf, WORK_STATES,
+  type ClosedAgent, type ProjectEntry, type TreeNode, type WorkAgent, type WorkPayload,
 } from '../lib/fleetWorkView'
 
 /**
  * The fleet by the work it does — the project column's `work` mode, and the same answer drawn as
  * connections. What each row says is decided on the server; see `lib/fleetWorkView.ts`.
  *
- * Two rules of this screen are kept here. Nothing that needs the person is folded: it is listed
- * on top AND stays in its group. And nothing closes on one click: the finished ones are named
- * first, and the server reads each of them again before it stops it.
+ * One project is one entry, always in the same place: its lead (the session the person talks to
+ * about it) and, folded under it, everybody else who works there. The entries used to be ordered by
+ * urgency, the quiet ones left for a fold at the end, and what needed the person stood in two lists;
+ * the owner found it chaotic (2026-12-28), because nothing was where it had been a minute ago.
  *
- * One agent is its title and, under it, the name the tabs and the tree call it by. Nineteen agents
- * first took 1900 px, then one small line each (2026-12-24), and on those lines the owner could not
- * find the agent he was looking at: *"meg sem találtam rajta"*. A title alone is a second name that
- * nothing else on the screen uses. What the two lines leave out is under them when the agent is
- * picked, and on the tooltip. Quiet agents are folded at the bottom, and the fold says what in it
- * wants a look. The agent open beside the list is marked, and is never inside a closed fold.
+ * What the calm may not cost: an agent that needs the person, or that had a process killed, is never
+ * inside a closed fold, its question is readable without a click, and the count on top jumps to it.
+ * The fold's own line says how many are in it and in which state. Nothing closes on one click: the
+ * finished ones are named first, and the server reads each of them again before it stops it.
+ *
+ * Every agent carries the name the tabs and the tree call it by. Without it the owner could not find
+ * the agent he was looking at (2026-12-24): *"meg sem találtam rajta"*. The model and the effort are
+ * in the details and on the tooltip, except where the model is not the one it was started on.
  */
 
 const POLL_MS = 5_000
 export const CLOSED_HOURS = 48
 const CLOSED_KEY = 'fleet-work-closed'
-const QUIET_KEY = 'fleet-work-quiet'
+const OPEN_KEY = 'fleet-work-open'
 
 const remembered = (key: string) => { try { return window.localStorage.getItem(key) === '1' } catch { return false } }
 const remember = (key: string, on: boolean) => { try { window.localStorage.setItem(key, on ? '1' : '0') } catch { /* this page only */ } }
+
+/** The projects whose fold the reader left open. */
+const openProjects = (): string[] => {
+  try { const v = JSON.parse(window.localStorage.getItem(OPEN_KEY) ?? '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
+}
+const rememberOpen = (name: string, on: boolean) => {
+  try { window.localStorage.setItem(OPEN_KEY, JSON.stringify([...openProjects().filter(n => n !== name), ...(on ? [name] : [])])) } catch { /* this page only */ }
+}
 
 async function post(url: string, body?: unknown) {
   const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -87,10 +98,10 @@ const Mark = ({ state }: { state: WorkAgent['state'] }) =>
  * Its two parts are flex items of the line they stand in (`contents`): where the line is too short,
  * the kind is cut first, then the name beside it, and the model last.
  */
-function Runs({ runs, className = '' }: { runs: ReturnType<typeof runsText>; className?: string }) {
+function Runs({ runs }: { runs: ReturnType<typeof runsText> }) {
   return runs && (
     <span data-fleet-work-runs={runs.differs ? 'differs' : 'same'} title={runs.full}
-          className={`contents ${runs.differs ? 'text-amber-400' : 'text-fg-faint'} ${className}`}>
+          className={`contents ${runs.differs ? 'text-amber-400' : 'text-fg-faint'}`}>
       {runs.kind && <span className="min-w-[2ch] shrink-[100] truncate">{runs.kind}</span>}
       <span className="shrink-0 whitespace-pre">{runs.kind ? ' · ' : ''}{runs.model}</span>
     </span>
@@ -155,31 +166,36 @@ interface RowContext {
   /** The row whose details are open. */
   picked: number | null
   works: string[]
+  /** The pointer is over the list: what is shown stays shown. */
+  over: boolean
   onPick: (agent: WorkAgent) => void
   onChanged: () => void
 }
 
 /**
- * One agent: title and time, then its name. `where` names its group when it stands outside it; `asks` is the list on top
- * of what needs the person, whose question is the point and stays readable without a click.
+ * One agent: title and time, then its name. `project` makes it a project's lead: the first line is
+ * the project, and the title goes beside the name.
  */
-function AgentRow({ agent, where, asks, focused, picked, works, onPick, onChanged }: RowContext & {
-  agent: WorkAgent; where?: string; asks?: boolean
+function AgentRow({ agent, project, parentShown = true, focused, picked, works, onPick, onChanged }: RowContext & {
+  agent: WorkAgent; project?: string; parentShown?: boolean
 }) {
-  const [editing, setEditingState] = useState(() => !asks && drafts.has(agent.pid))
+  const [editing, setEditingState] = useState(() => drafts.has(agent.pid))
   const setEditing = (on: boolean) => { if (!on) drafts.delete(agent.pid); setEditingState(on) }
   const s = stateOf(agent.state)
-  const open = !asks && (picked === agent.pid || editing)
-  const note = starterNote(agent)
+  const open = picked === agent.pid || editing
+  const note = starterNote(agent, parentShown)
   const since = age(agent.needed_seconds ?? agent.last_movement_seconds)
   const here = focused === agent.pid
   const runs = runsText(agent.runs)
-  const under = [agent.label ?? agent.name, where].filter((w, i, all) => w && w !== agent.title && all.indexOf(w) === i)
+  const name = agent.label ?? agent.name
+  // A lead whose title is only its name, or every desk's one title, has nothing to add to the project.
+  const says = project !== undefined && agent.title_source !== 'label' ? agent.title : null
+  const under = [name, says].filter(w => w && w !== (project ?? agent.title))
   return (
     <div data-fleet-work-agent={agent.pid} data-fleet-work-state={agent.state} data-fleet-work-here={here || undefined}
-         style={{ paddingLeft: asks || where !== undefined ? 0 : Math.min(agent.depth, 4) * 14 }}>
-      <button type="button" onClick={() => onPick(agent)} aria-expanded={asks ? undefined : open}
-              title={[agent.title, [agent.label ?? agent.name, s.word].filter(Boolean).join(' · ') + (agent.line && `: ${agent.line}`), note,
+         style={{ paddingLeft: project !== undefined ? 0 : 10 + Math.min(agent.depth, 4) * 12 }}>
+      <button type="button" onClick={() => onPick(agent)} aria-expanded={open}
+              title={[project, agent.title, [agent.label ?? agent.name, s.word].filter(Boolean).join(' · ') + (agent.line && `: ${agent.line}`), note,
                 runs && `Runs as: ${runs.full}`, agent.goal && `Goal: ${agent.goal}`, agent.done_when && `Done when: ${agent.done_when}`].filter(Boolean).join('\n\n')}
               aria-current={here || undefined}
               className={`block w-full rounded border-l-2 px-2 py-0.5 text-left ${here ? 'border-l-sky-400 bg-sky-400/10'
@@ -187,10 +203,9 @@ function AgentRow({ agent, where, asks, focused, picked, works, onPick, onChange
         <span className="flex items-center gap-2">
           <Mark state={agent.state} />
           <span className="sr-only">{s.word}</span>
-          <span className={`min-w-0 truncate text-sm ${agent.state === 'quiet' && !here ? 'text-fg-muted' : 'text-fg-loud'}`}>{agent.title}</span>
+          <span className={`min-w-0 truncate ${project !== undefined ? 'text-sm font-semibold' : 'text-xs'} ${agent.state === 'quiet' && !here ? 'text-fg-muted' : 'text-fg-loud'}`}>{project ?? agent.title}</span>
           {hasNewText(agent) && <NewText />}
-          {/* Without a second line it goes here, so that no row grows by one. */}
-          {under.length === 0 && <span className="flex min-w-0 text-xs"><Runs runs={runs} /></span>}
+          {runs?.differs && <span className="flex min-w-0 text-xs"><Runs runs={runs} /></span>}
           <span className={`ml-auto shrink-0 whitespace-nowrap text-xs tabular-nums ${agent.state === 'over' || agent.brief && agent.state === 'work' ? 'text-orange-400' : 'text-fg-faint'}`}
                 data-fleet-work-brief>
             {agent.brief ?? (agent.state === 'over' ? s.word : since)}
@@ -198,12 +213,11 @@ function AgentRow({ agent, where, asks, focused, picked, works, onPick, onChange
         </span>
         {under.length > 0 && (
           <span className="flex pl-4 text-xs text-fg-faint">
-            <span data-fleet-work-name className={`truncate ${under.join(' · ').length > 8 ? 'min-w-[8ch]' : 'min-w-0'}`}>{under.join(' · ')}</span>
-            {runs && <><span aria-hidden className="shrink-0 whitespace-pre"> · </span><Runs runs={runs} /></>}
+            <span data-fleet-work-name className="min-w-0 truncate">{under.join(' · ')}</span>
           </span>
         )}
       </button>
-      {asks && agent.line && <div className="line-clamp-2 break-words pl-6 pr-2 text-xs text-fg-muted">{agent.line}</div>}
+      {agent.state === 'need' && agent.line && <div data-fleet-work-asks className="line-clamp-2 break-words pl-6 pr-2 text-xs text-amber-200">{agent.line}</div>}
       {/* An alarm is never left to the details. */}
       {agent.memory_kill_at != null && <div className="break-words pl-6 pr-2 text-xs text-red-400" data-fleet-work-memory-kill>
         the system killed a process of it {age(Date.now() / 1000 - agent.memory_kill_at)} ago, memory ran out
@@ -212,10 +226,11 @@ function AgentRow({ agent, where, asks, focused, picked, works, onPick, onChange
         <div data-fleet-work-details className="flex items-start gap-1 rounded-b bg-surface-raised pb-1 pl-6 pr-1 text-xs">
           <div className="min-w-0 flex-1">
             <div className="break-words text-fg-muted">
-              <span className={s.text}>{s.word}</span>{agent.line && <>: {agent.line}</>}
+              <span className={s.text}>{s.word}</span>{agent.line && agent.state !== 'need' && <>: {agent.line}</>}
             </div>
+            {runs && <div className="flex min-w-0"><Runs runs={runs} /></div>}
             <div className="break-words text-fg-faint">
-              {agent.needed_seconds != null ? `waiting for you for ${since}` : `last did something ${since} ago`}{note && <> · {note}</>}
+              {agent.needed_seconds != null ? `waiting for you for ${since}` : `last did something ${since} ago`}{note && <> · {note}</>}{agent.work && <> · part of {agent.work}</>}
             </div>
           </div>
           {agent.label && (
@@ -310,35 +325,40 @@ function CloseFinished({ agents, onChanged }: { agents: WorkAgent[]; onChanged: 
   )
 }
 
-function GroupCard({ group, folded, row }: { group: WorkGroup; folded: Placed['done']; row: RowContext }) {
-  const [unfolded, setUnfolded] = useState(false)
-  const line = (a: WorkAgent) => <AgentRow key={a.pid} agent={a} {...row} />
-  const done = group.agents.filter(a => folded.has(a.pid) && !drafts.has(a.pid))
-  const rest = group.agents.filter(a => !done.includes(a))
+/** One project: its lead, and everybody else under one line. */
+function ProjectCard({ entry, force, row }: { entry: ProjectEntry; force: boolean; row: RowContext }) {
+  const { name, lead, others, closed } = entry
+  const [wanted, setWanted] = useState(() => openProjects().includes(name))
+  // What the pointer may be on its way to. A poll takes nothing away while it is over the list.
+  const shown = useRef<Set<number>>(new Set())
+  // A name that is searched for must be found wherever it is.
+  const open = wanted || force || lead === null
+  const visible = others.filter(a => open || alarms(a) || a.pid === row.focused || drafts.has(a.pid)
+    || (row.over && shown.current.has(a.pid)))
+  shown.current = new Set([...(lead ? [lead.pid] : []), ...visible.map(a => a.pid)])
   return (
-    <section data-fleet-work-group={group.name} className="rounded border border-surface-line bg-surface-panel">
-      <h3 className="flex items-center gap-2 border-b border-surface-line px-2 py-0.5 text-xs">
-        <span className="min-w-0 flex-1 truncate font-semibold text-fg-loud" title={group.name}>{group.name}</span>
-        {talliesOf(group.agents).map(t => (
-          <span key={t.key} data-fleet-work-tally={t.key} title={`${t.count} ${t.word}`}
-                className="inline-flex shrink-0 items-center gap-1 tabular-nums text-fg-muted">
-            <span aria-hidden className={`inline-block h-2 w-2 ${t.mark}`} />{t.count}<span className="sr-only"> {t.word}</span>
-          </span>
-        ))}
-      </h3>
-      <div className="py-0.5">
-        {rest.map(line)}
-        {done.length > 0 && (
-          <button type="button" aria-expanded={unfolded} onClick={() => setUnfolded(v => !v)} data-fleet-work-done-fold
-                  className="flex w-full items-center gap-2 px-2 py-0.5 text-left text-xs text-green-400 hover:bg-surface-raised/60">
-            <span aria-hidden className={`inline-block h-2 w-2 ${stateOf('done').mark}`} />
-            {done.length} finished {unfolded ? '▾' : '▸'} <FoldFlags agents={done} />
-          </button>
-        )}
-        {/* The open one stays under the fold's line, so a click on it moves nothing. */}
-        {(unfolded ? done : done.filter(a => a.pid === row.focused)).map(line)}
-        {group.closed.map(c => <ClosedRow key={c.id} item={c} onChanged={row.onChanged} />)}
-      </div>
+    <section data-fleet-work-project={name} className="rounded border border-surface-line bg-surface-panel py-0.5">
+      {lead ? <AgentRow key={lead.pid} agent={lead} project={name} {...row} />
+        : <h3 className="truncate px-2 py-0.5 text-sm font-semibold text-fg-muted" title={name}>{name}</h3>}
+      {others.length > 0 && (
+        <button type="button" aria-expanded={open} data-fleet-work-fold={others.length}
+                onClick={() => {
+                  // Forced open by a search or for want of a lead: a click would change only what is remembered.
+                  if (force || lead === null) return
+                  shown.current = new Set(); rememberOpen(name, !wanted); setWanted(!wanted) }}
+                className="flex w-full items-center gap-2 px-2 py-0.5 pl-6 text-left text-xs text-fg-muted hover:bg-surface-raised/60">
+          <span aria-hidden>{open ? '▾' : '▸'}</span>{others.length} more
+          {talliesOf(others).map(t => (
+            <span key={t.key} data-fleet-work-tally={t.key} title={`${t.count} ${t.word}`} className="inline-flex shrink-0 items-center gap-1 tabular-nums">
+              <span aria-hidden className={`inline-block h-2 w-2 ${t.mark}`} />{t.count}<span className="sr-only"> {t.word}</span>
+            </span>
+          ))}
+          <FoldFlags agents={others.filter(a => !visible.includes(a))} />
+        </button>
+      )}
+      {visible.map(a => <AgentRow key={a.pid} agent={a} {...row}
+        parentShown={a.parent_pid === lead?.pid || visible.some(v => v.pid === a.parent_pid)} />)}
+      {closed.map(c => <ClosedRow key={c.id} item={c} onChanged={row.onChanged} />)}
     </section>
   )
 }
@@ -355,25 +375,6 @@ function FoldFlags({ agents }: { agents: WorkAgent[] }) {
   </>
 }
 
-/** The quiet ones, folded. The fold's own line says what in it wants a look. */
-function QuietFold({ quiet, force, row }: { quiet: Placed['quiet']; force: boolean; row: RowContext }) {
-  const [wanted, setWanted] = useState(() => remembered(QUIET_KEY))
-  if (quiet.length === 0) return null
-  // A name that is searched for must be found wherever it is, and typing in progress stays visible.
-  const open = wanted || force || quiet.some(q => drafts.has(q.agent.pid))
-  const shown = open ? quiet : quiet.filter(q => q.agent.pid === row.focused)
-  return (
-    <section data-fleet-work-quiet={quiet.length}>
-      <button type="button" aria-expanded={open} onClick={() => { remember(QUIET_KEY, !open); setWanted(!open) }} data-fleet-work-quiet-fold
-              className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-xs text-fg-muted hover:bg-surface-raised/60">
-        <span aria-hidden>{open ? '▾' : '▸'}</span> {quiet.length} quiet
-        <FoldFlags agents={quiet.map(q => q.agent)} />
-      </button>
-      {shown.map(q => <AgentRow key={q.agent.pid} agent={q.agent} where={q.where} {...row} />)}
-    </section>
-  )
-}
-
 /** The `work` mode of the project column. */
 export function WorkColumn({ query, focusedPid = null, onOpen }: {
   query: string; focusedPid?: number | null; onOpen: (project: string, pid: number) => void
@@ -383,10 +384,8 @@ export function WorkColumn({ query, focusedPid = null, onOpen }: {
   // The row clicked last, until something else is picked on the page. 0 = closed by a second click.
   const [clicked, setClicked] = useState<number | null>(null)
   useEffect(() => { setClicked(null) }, [focusedPid])
-  // While the pointer is over the list nothing changes its place: a poll must not put another
-  // agent under a click that is on its way.
   const [over, setOver] = useState(false)
-  const held = useRef<Placed | null>(null)
+  const jumped = useRef<number | null>(null)
   // The agent just opened is brought into view, once: a poll must not pull the list back from where
   // the reader has scrolled it. One that is not listed yet is waited for.
   const list = useRef<HTMLDivElement | null>(null)
@@ -397,24 +396,39 @@ export function WorkColumn({ query, focusedPid = null, onOpen }: {
     const rows = list.current?.querySelectorAll<HTMLElement>('[data-fleet-work-here]')
     if (!rows?.length) return
     shownFor.current = focusedPid
-    rows[rows.length - 1].scrollIntoView?.({ block: 'nearest' })
+    rows[0].scrollIntoView?.({ block: 'nearest' })
   })
   if (!data) return <div data-fleet-work="reading">{error ? <WorkNotices data={null} error={error} />
     : <div className="px-2 py-1.5 text-xs text-fg-muted">reading what runs…</div>}</div>
-  const placed = place(filterGroups(data.groups, query), hasNewText, over ? held.current : null)
-  held.current = placed
+  const entries = projectEntries(data, query)
   const need = agentsIn(data.groups, 'need')
+  /** To the next agent that needs the person, in the order of the list; round again at the end. */
+  const jump = () => {
+    const rows = [...(list.current?.querySelectorAll<HTMLElement>('[data-fleet-work-state="need"]') ?? [])]
+    const next = rows[(rows.findIndex(r => Number(r.dataset.fleetWorkAgent) === jumped.current) + 1) % rows.length]
+    if (!next) return
+    jumped.current = Number(next.dataset.fleetWorkAgent)
+    next.scrollIntoView?.({ block: 'center' })
+    next.querySelector('button')?.focus({ preventScroll: true })
+  }
   const picked = clicked ?? focusedPid
   const row: RowContext = {
-    focused: focusedPid, picked, works: data.groups.filter(g => g.kind === 'work').map(g => g.name), onChanged: reload,
+    focused: focusedPid, picked, works: data.groups.filter(g => g.kind === 'work').map(g => g.name), onChanged: reload, over,
     onPick: a => { setClicked(picked === a.pid ? 0 : a.pid); onOpen(a.project, a.pid) },
   }
   return (
     <div ref={list} data-fleet-work="read" className="space-y-1"
          onPointerEnter={e => { if (e.pointerType === 'mouse') setOver(true) }} onPointerLeave={() => setOver(false)}>
       <WorkNotices data={data} error={error} />
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2 pt-1 text-xs">
-        {WORK_STATES.filter(s => data.counts[s.key] > 0).map(s => (
+      <div className="sticky -top-1 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 bg-surface-page px-2 py-1 text-xs">
+        {need.length > 0 && (
+          <button type="button" data-fleet-work-jump={need.length} onClick={jump} title="Go to the next agent that needs you"
+                  className="inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-400/10 px-1.5 text-amber-300 hover:bg-amber-400/20">
+            <span aria-hidden className={`inline-block h-2 w-2 ${stateOf('need').mark}`} />
+            <span className="tabular-nums font-semibold">{need.length}</span> {need.length === 1 ? 'needs' : 'need'} you
+          </button>
+        )}
+        {WORK_STATES.filter(s => s.key !== 'need' && data.counts[s.key] > 0).map(s => (
           <span key={s.key} data-fleet-work-count={s.key} className="inline-flex items-center gap-1 text-fg-muted">
             <span aria-hidden className={`inline-block h-2 w-2 ${s.mark}`} />
             <span className="tabular-nums text-fg-strong">{data.counts[s.key]}</span> {s.word}
@@ -423,18 +437,8 @@ export function WorkColumn({ query, focusedPid = null, onOpen }: {
         <ClosedToggle on={showClosed} count={data.closed_count} onClick={toggleClosed} />
       </div>
       <CloseFinished agents={agentsIn(data.groups, 'done')} onChanged={reload} />
-      {need.length > 0 && (
-        <section data-fleet-work-need className="rounded border border-amber-400/40 bg-surface-panel">
-          <h3 className="border-b border-surface-line px-2 py-0.5 text-xs font-semibold text-amber-400">Needs you</h3>
-          <div className="py-0.5">{need.map(a => <AgentRow key={a.pid} agent={a} asks {...row} />)}</div>
-        </section>
-      )}
-      {placed.groups.map(g => (g.agents.length === 1 && g.closed.length === 0
-        // A frame around one agent says nothing its own line does not.
-        ? <AgentRow key={g.agents[0].pid} agent={g.agents[0]} where={g.name} {...row} />
-        : <GroupCard key={`${g.kind}:${g.name}`} group={g} folded={placed.done} row={row} />))}
-      <QuietFold quiet={placed.quiet} force={query.trim() !== ''} row={row} />
-      {placed.groups.length === 0 && placed.quiet.length === 0 && <div className="px-2 py-1.5 text-xs text-fg-muted">
+      {entries.map(e => <ProjectCard key={e.name} entry={e} force={query.trim() !== ''} row={row} />)}
+      {entries.length === 0 && <div className="px-2 py-1.5 text-xs text-fg-muted">
         {query.trim() ? `Nothing here matches “${query}”.` : 'No agent is running.'}</div>}
     </div>
   )

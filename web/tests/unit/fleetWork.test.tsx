@@ -12,7 +12,7 @@ import FleetMap from '../../src/components/FleetMap'
 import { WorkColumn, WorkConnections } from '../../src/components/FleetWork'
 import { openerSummary, type MapPayload } from '../../src/lib/fleetMap'
 import { markSeen, resetSeen, startSeen } from '../../src/lib/fleetSeen'
-import { closedWhy, filterGroups, place, starterNote, treesOf, type WorkAgent, type WorkGroup, type WorkPayload } from '../../src/lib/fleetWorkView'
+import { closedWhy, projectEntries, starterNote, treesOf, type WorkAgent, type WorkGroup, type WorkPayload } from '../../src/lib/fleetWorkView'
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); window.localStorage.clear(); resetSeen() })
 
@@ -71,41 +71,53 @@ async function column(props: Partial<Parameters<typeof WorkColumn>[0]> = {}) {
 }
 
 describe('the work column', () => {
-  it('lists what needs the person on top and keeps it in its group', async () => {
+  it('shows a project once: its lead, who needs the person, and one line for the rest', async () => {
     serve(); const onOpen = await column()
-    expect($('[data-fleet-work-need]')!.textContent).toContain('Which domain')
-    expect($('[data-fleet-work-group="Release 53"] [data-fleet-work-agent="4"]')).not.toBeNull()
-    fireEvent.click($('[data-fleet-work-need] [data-fleet-work-agent="4"] button')!)
+    expect($$('[data-fleet-work-agent]').map(e => e.dataset.fleetWorkAgent)).toEqual(['1', '4'])
+    expect($('[data-fleet-work-agent="1"]')!.textContent).toMatch(/Release 53.*l1 · Lead/)
+    // The question is readable without a click, and it stands in one place only.
+    expect($('[data-fleet-work-agent="4"] [data-fleet-work-asks]')!.textContent).toBe('which one?')
+    expect(document.body.textContent!.split('which one?').length).toBe(2)
+    const fold = $('[data-fleet-work-fold]')!
+    expect(fold.textContent).toContain('3 more')
+    expect([...fold.querySelectorAll<HTMLElement>('[data-fleet-work-tally]')].map(t => t.dataset.fleetWorkTally)).toEqual(['need', 'over', 'done'])
+    fireEvent.click($('[data-fleet-work-agent="4"] button')!)
     expect(onOpen).toHaveBeenCalledWith('q', 4)
   })
 
-  it('says why, folds the finished, and unfolds them', async () => {
+  it('unfolds the rest, remembers it, and says more about the one that is picked', async () => {
     serve(); await column()
+    fireEvent.click($('[data-fleet-work-fold]')!)
     expect($('[data-fleet-work-agent="3"]')!.textContent).not.toContain('c3662004')
     fireEvent.click($('[data-fleet-work-agent="3"] button')!)
     expect($('[data-fleet-work-agent="3"] [data-fleet-work-details]')!.textContent).toContain('wait is over: c3662004 is released in s51')
     fireEvent.click($('[data-fleet-work-agent="3"] button')!)
     expect($('[data-fleet-work-details]')).toBeNull()
-    expect($('[data-fleet-work-agent="2"]')).toBeNull()
-    fireEvent.click($('[data-fleet-work-done-fold]')!)
-    fireEvent.click($('[data-fleet-work-agent="2"] button')!)
-    expect($('[data-fleet-work-agent="2"]')!.textContent).toContain('the tab is on main')
+    cleanup(); await column()
+    expect($$('[data-fleet-work-agent]')).toHaveLength(4)
+    fireEvent.click($('[data-fleet-work-fold]')!)
+    expect($$('[data-fleet-work-agent]')).toHaveLength(2)
   })
 
-  it('says that the system killed a process of a running agent', async () => {
+  it('never folds an agent the system killed a process of', async () => {
     const agents = [agent(1, 'Lead', { state: 'work', memory_kill_at: Date.now() / 1000 - 180 }), agent(2, 'Other'),
       agent(5, 'Asleep', { memory_kill_at: Date.now() / 1000 - 60 })]
     serve({ work: payload({ groups: [{ ...GROUP, agents }] }) }); await column()
-    expect($('[data-fleet-work-quiet-fold]')!.textContent).toContain('1 with a process killed')
-    fireEvent.click($('[data-fleet-work-quiet-fold]')!)
-    expect($('[data-fleet-work-agent="1"] [data-fleet-work-memory-kill]')!.textContent).toContain('memory ran out')
-    expect($('[data-fleet-work-agent="2"] [data-fleet-work-memory-kill]')).toBeNull()
+    for (const pid of [1, 5]) expect($(`[data-fleet-work-agent="${pid}"] [data-fleet-work-memory-kill]`)!.textContent).toContain('memory ran out')
+    expect($('[data-fleet-work-agent="2"]')).toBeNull()
   })
 
-  it('does not fold a finished agent whose worker still runs', async () => {
-    const agents = [agent(1, 'Lead', { state: 'done' }), agent(2, 'Worker', { state: 'work', depth: 1, parent_pid: 1 })]
-    serve({ work: payload({ groups: [{ ...GROUP, agents }] }) }); await column()
-    expect($('[data-fleet-work-agent="1"]')).not.toBeNull()
+  it('jumps from the count to each agent that needs the person, and round again', async () => {
+    const seen: string[] = []
+    window.HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) { seen.push(this.dataset.fleetWorkAgent!) }
+    const need = { state: 'need' as const, line: '?' }
+    serve({ work: payload({ groups: [own('a', agent(1, 'A')), own('b', agent(2, 'B', need)), own('c', agent(3, 'C'), agent(4, 'D', need))] }) })
+    await column()
+    const jump = $('[data-fleet-work-jump]')!
+    expect(jump.textContent).toContain('2 need you')
+    for (let i = 0; i < 3; i++) fireEvent.click(jump)
+    expect(seen).toEqual(['2', '4', '2'])
+    expect(document.activeElement).toBe($('[data-fleet-work-agent="2"] button'))
   })
 
   it('closes nothing before the names were shown, and says what was kept', async () => {
@@ -142,12 +154,13 @@ describe('the work column', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     try {
       serve(); await column()
+      fireEvent.click($('[data-fleet-work-fold]')!)
       fireEvent.click($('[data-fleet-work-agent="3"] button')!)
       fireEvent.click($('[aria-label="edit the title and work of l3"]')!)
       fireEvent.change($('[aria-label="title"]')!, { target: { value: 'half a tit' } })
       serve({ work: payload({ groups: [{ ...GROUP, name: 'Elsewhere', agents: [agent(3, 'Rights', { state: 'done' }), agent(1, 'Lead', { state: 'work' })] }] }) })
       await vi.advanceTimersByTimeAsync(6000)
-      await found('[data-fleet-work-group="Elsewhere"]')
+      await found('[data-fleet-work-project="Elsewhere"]')
       expect(($('[aria-label="title"]') as HTMLInputElement).value).toBe('half a tit')
       fireEvent.click(button('cancel'))
       await waitFor(() => expect($('[data-fleet-work-card]')).toBeNull())
@@ -179,20 +192,32 @@ describe('the work column', () => {
 
   const own = (name: string, ...agents: WorkAgent[]): WorkGroup => ({ kind: 'project', name, agents, closed: [] })
 
-  it('draws an agent that stands alone without a frame, and counts a group by state', async () => {
-    serve({ work: payload({ groups: [own('alone', agent(7, 'Solo', { state: 'wait', brief: 'until 15:28' })), GROUP] }) }); await column()
-    expect($('[data-fleet-work-group="alone"]')).toBeNull()
-    expect($('[data-fleet-work-agent="7"]')!.textContent).toMatch(/Solo.*until 15:28.*l7 · alone/)
-    expect($$('[data-fleet-work-group="Release 53"] [data-fleet-work-tally]').map(t => t.dataset.fleetWorkTally)).toEqual(['need', 'work', 'over', 'done'])
+  it('keeps a lead shown when another takes its place under the pointer, and a search changes no fold', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const at = (...agents: WorkAgent[]) => payload({ groups: [own('p', ...agents)] })
+      serve({ work: at(agent(1, 'Desk')) })
+      const { rerender } = render(<WorkColumn query="" onOpen={() => {}} />)
+      fireEvent.pointerEnter(await found('[data-fleet-work="read"]'), { pointerType: 'mouse' })
+      serve({ work: at(agent(2, 'New lead'), agent(1, 'Desk')) })
+      await vi.advanceTimersByTimeAsync(6000)
+      await found('[data-fleet-work-agent="2"]')
+      expect($('[data-fleet-work-agent="1"]')).not.toBeNull()
+      fireEvent.pointerLeave($('[data-fleet-work="read"]')!)
+      expect($('[data-fleet-work-agent="1"]')).toBeNull()
+      rerender(<WorkColumn query="desk" onOpen={() => {}} />)
+      fireEvent.click($('[data-fleet-work-fold]')!)
+      rerender(<WorkColumn query="" onOpen={() => {}} />)
+      expect($('[data-fleet-work-agent="1"]')).toBeNull()
+    } finally { vi.useRealTimers() }
   })
 
-  it('folds the quiet ones, says which spoke since, and finds a folded one by name', async () => {
+  it('says on the fold which spoke since, and finds a folded one by name', async () => {
     startSeen([{ pid: 1, said_at: 100 }])
-    const groups = [own('p', agent(8, 'Old news', { said_at: 90 }), agent(9, 'Report', { said_at: 200 })), GROUP]
-    serve({ work: payload({ groups }) })
+    serve({ work: payload({ groups: [own('p', agent(1, 'Lead'), agent(8, 'Old news', { said_at: 90 }), agent(9, 'Report', { said_at: 200 }))] }) })
     const { rerender } = render(<WorkColumn query="" onOpen={() => {}} />)
-    const fold = await found('[data-fleet-work-quiet-fold]')
-    expect(fold.textContent).toContain('2 quiet'); expect(fold.textContent).toContain('1 with new text')
+    const fold = await found('[data-fleet-work-fold]')
+    expect(fold.textContent).toContain('2 more'); expect(fold.textContent).toContain('1 with new text')
     expect($('[data-fleet-work-agent="9"]')).toBeNull()
     rerender(<WorkColumn query="report" onOpen={() => {}} />)
     expect($('[data-fleet-work-agent="9"] [data-fleet-new-text]')).not.toBeNull()
@@ -203,14 +228,13 @@ describe('the work column', () => {
   it('names every agent as the tabs do, and marks the open one even in a closed fold', async () => {
     const seen = vi.fn()
     window.HTMLElement.prototype.scrollIntoView = seen
-    serve({ work: payload({ groups: [own('p', agent(8, 'Asleep'), agent(9, 'Also asleep')), GROUP] }) })
+    serve({ work: payload({ groups: [own('p', agent(7, 'Lead'), agent(8, 'Asleep'), agent(9, 'Also asleep', { label: null, name: 'no-terminal' })), GROUP] }) })
     const { rerender } = render(<WorkColumn query="" focusedPid={9} onOpen={() => {}} />)
     await found('[data-fleet-work="read"]')
-    expect($('[data-fleet-work-agent="3"] [data-fleet-work-name]')!.textContent).toBe('l3')
-    expect($$('[data-fleet-work-quiet] [data-fleet-work-agent]').map(e => e.dataset.fleetWorkAgent)).toEqual(['9'])
+    expect($$('[data-fleet-work-project="p"] [data-fleet-work-agent]').map(e => e.dataset.fleetWorkAgent)).toEqual(['7', '9'])
+    expect($('[data-fleet-work-agent="9"] [data-fleet-work-name]')!.textContent).toBe('no-terminal')
     expect($('[data-fleet-work-agent="9"] button')!.getAttribute('aria-current')).toBe('true')
     expect(seen).toHaveBeenCalledTimes(1)
-    // A finished one is folded inside its group in the same way.
     rerender(<WorkColumn query="" focusedPid={2} onOpen={() => {}} />)
     expect($('[data-fleet-work-agent="2"]')!.dataset.fleetWorkHere).toBe('true')
     expect($('[data-fleet-work-agent="9"]')).toBeNull()
@@ -222,37 +246,22 @@ describe('the work column', () => {
     expect(seen).toHaveBeenCalledTimes(3)
   })
 
-  it('keeps a finished agent where it was clicked, and flags what its fold hides', async () => {
-    const agents = [agent(1, 'Lead', { state: 'work' }), agent(2, 'One', { state: 'done', label: null, name: 'no-terminal' }),
-      agent(5, 'Two', { state: 'done', memory_kill_at: Date.now() / 1000 - 60 })]
-    serve({ work: payload({ groups: [{ ...GROUP, agents }] }) })
-    const { rerender } = render(<WorkColumn query="" onOpen={() => {}} />)
-    const fold = await found('[data-fleet-work-done-fold]')
-    expect(fold.textContent).toContain('1 with a process killed')
-    fireEvent.click(fold)
-    const order = () => $$('[data-fleet-work-group] [data-fleet-work-agent], [data-fleet-work-done-fold]').map(e => e.dataset.fleetWorkAgent ?? 'fold')
-    expect(order()).toEqual(['1', 'fold', '2', '5'])
-    rerender(<WorkColumn query="" focusedPid={5} onOpen={() => {}} />)
-    expect(order()).toEqual(['1', 'fold', '2', '5'])
-    // An agent without a terminal of its own is still named.
-    expect($('[data-fleet-work-agent="2"] [data-fleet-work-name]')!.textContent).toBe('no-terminal')
-  })
-
-  it('moves nothing while the pointer is over the list', async () => {
+  it('keeps every project in its place whatever its agents do, and takes nothing away under the pointer', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     try {
-      const at = (a: 'work' | 'wait' | 'quiet', b: 'work' | 'wait') => payload({ groups: [
-        own('a', agent(1, 'A', { state: a })), own('b', agent(2, 'B', { state: b }))] })
+      const at = (a: WorkAgent['state'], c: WorkAgent['state']) => payload({ groups: [
+        own('a', agent(1, 'A', { state: a })), own('b', agent(2, 'B'), agent(3, 'C', { state: c }))] })
       const shown = () => $$('[data-fleet-work-agent]').map(e => e.dataset.fleetWorkAgent)
-      serve({ work: at('work', 'wait') }); await column()
+      serve({ work: at('quiet', 'need') }); await column()
+      expect(shown()).toEqual(['1', '2', '3'])
       const list = $('[data-fleet-work="read"]')!
       fireEvent.pointerEnter(list, { pointerType: 'mouse' })
-      serve({ work: at('quiet', 'work') })
+      serve({ work: at('done', 'work') })
       await vi.advanceTimersByTimeAsync(6000)
-      await waitFor(() => expect($('[data-fleet-work-agent="1"]')!.dataset.fleetWorkState).toBe('quiet'))
-      expect(shown()).toEqual(['1', '2'])
+      await waitFor(() => expect($('[data-fleet-work-agent="3"]')!.dataset.fleetWorkState).toBe('work'))
+      expect(shown()).toEqual(['1', '2', '3'])
       fireEvent.pointerLeave(list)
-      expect(shown()).toEqual(['2'])
+      expect(shown()).toEqual(['1', '2'])
     } finally { vi.useRealTimers() }
   })
 
@@ -270,42 +279,27 @@ describe('the work column', () => {
 })
 
 describe('what the screen decides', () => {
-  it('filters by title, label, project or the whole work', () => {
-    const pids = (q: string) => filterGroups([GROUP], q).flatMap(g => g.agents.map(a => a.pid))
-    expect(pids('backup')).toEqual([2])
-    expect(pids('L3')).toEqual([3])
+  it('filters by title, name or project, and keeps a whole project by its own name', () => {
+    const pids = (q: string) => projectEntries({ groups: [GROUP] }, q).flatMap(e => [e.lead, ...e.others].flatMap(a => a?.pid ?? []))
+    // 4 needs the person, and is never filtered away.
+    expect(pids('backup')).toEqual([2, 4])
+    expect(pids('L3')).toEqual([3, 4])
     expect(pids('release')).toEqual([1, 2, 3, 4])
-    expect(pids('nothing')).toEqual([])
+    expect(pids('nothing')).toEqual([4])
   })
 
-  it('puts what is pressing first and keeps a quiet agent somebody works under', () => {
-    const g = (name: string, ...agents: WorkAgent[]): WorkGroup => ({ kind: 'project', name, agents, closed: [] })
-    const placed = place([
-      g('waits', agent(1, 'w', { state: 'wait' })), g('sleeps', agent(2, 'q')),
-      g('works', agent(3, 'lead'), agent(4, 'x', { state: 'work', depth: 1, parent_pid: 3 }), agent(5, 'y', { depth: 1, parent_pid: 3 })),
-      g('asks', agent(6, 'n', { state: 'need' })), g('over', agent(7, 'o', { state: 'over' })),
-    ], () => false)
-    expect(placed.groups.map(x => [x.name, x.agents.map(a => a.pid)])).toEqual(
-      [['asks', [6]], ['over', [7]], ['works', [3, 4]], ['waits', [1]]])
-    expect(placed.quiet.map(q => [q.agent.pid, q.where])).toEqual([[2, 'sleeps'], [5, 'works']])
-  })
-
-  it('folds a finished agent only once the pointer has left', () => {
-    const g = (state: 'work' | 'done'): WorkGroup[] => [{ kind: 'project', name: 'p', closed: [], agents: [agent(1, 'a', { state }), agent(2, 'b', { state: 'work' })] }]
-    const held = place(g('work'), () => false)
-    expect([...place(g('done'), () => false, held).done]).toEqual([])
-    expect([...place(g('done'), () => false).done]).toEqual([1])
-  })
-
-  it('takes an agent out of the fold the moment it needs the person, even under the pointer', () => {
-    const g = (state: 'quiet' | 'need'): WorkGroup[] => [{ kind: 'project', name: 'p', closed: [], agents: [agent(1, 'a', { state })] }]
-    const held = place(g('quiet'), () => false)
-    expect(place(g('need'), () => false, held).quiet).toEqual([])
+  it('takes the projects, their order and their lead from the server, and puts a closed agent in its project', () => {
+    const groups = [{ ...GROUP, closed: [CLOSED, { ...CLOSED, id: 'c-1', project: 'Pa' }] }]
+    const projects = [{ name: 'p', lead_pid: 3, agents: [{ pid: 3, depth: 0 }, { pid: 1, depth: 0 }, { pid: 2, depth: 1 }, { pid: 77, depth: 0 }] },
+      { name: 'q', lead_pid: 4, agents: [{ pid: 4, depth: 0 }] }]
+    expect(projectEntries({ groups, projects }).map(e => [e.name, e.lead?.pid, e.others.map(a => [a.pid, a.depth]), e.closed.length]))
+      .toEqual([['p', 3, [[1, 0], [2, 1]], 1], ['Pa', undefined, [], 1], ['q', 4, [], 0]])
   })
 
   it('names the starter only where the place in the list does not', () => {
     expect(starterNote(agent(1, 'x'))).toBeNull()
     expect(starterNote(agent(1, 'x', { started_by: by('a'), parent_pid: 7 }))).toBeNull()
+    expect(starterNote(agent(1, 'x', { started_by: by('a'), parent_pid: 7 }), false)).toBe('started by a')
     expect(starterNote(agent(1, 'x', { started_by: by('a', 'ended') }))).toBe('started by a, which has ended')
     expect(starterNote(agent(1, 'x', { started_by: by('a'), desk: true }))).toBe('last woken by a')
   })
@@ -372,25 +366,33 @@ describe('what each runs as', () => {
   const work = payload({ groups: [{ ...GROUP, agents }] })
   const text = (at: string) => $(`${at} [data-fleet-work-runs]`)!.textContent
 
-  it.each([['column', 'data-fleet-work-agent'], ['connections', 'data-fleet-work-node']])(
-    'says kind, model and effort in the %s, and marks a switched model', async (where, key) => {
-      serve({ work })
-      render(where === 'column' ? <WorkColumn query="" onOpen={() => {}} /> : <WorkConnections />)
-      await found(`[${key}="1"]`)
-      expect(text(`[${key}="1"]`)).toBe('coordinate · neon · high')
-      expect(text(`[${key}="2"]`)).toBe('hard · sonnet → opus · high')
-      expect(text(`[${key}="3"]`)).toBe('opus')
-      const marked = $(`[${key}="2"] [data-fleet-work-runs]`)!
-      expect(marked.className).toContain('text-amber-400')
-      expect(marked.title).toBe('Started on anthropic/sonnet, runs on claude-opus-5-6')
-      expect($(`[${key}="1"] [data-fleet-work-runs]`)!.className).not.toContain('amber')
-    })
+  it('says kind, model and effort in the connections, and marks a switched model', async () => {
+    serve({ work })
+    render(<WorkConnections />)
+    await found('[data-fleet-work-node="1"]')
+    expect(text('[data-fleet-work-node="1"]')).toBe('coordinate · neon · high')
+    expect(text('[data-fleet-work-node="2"]')).toBe('hard · sonnet → opus · high')
+    expect(text('[data-fleet-work-node="3"]')).toBe('opus')
+    const marked = $('[data-fleet-work-node="2"] [data-fleet-work-runs]')!
+    expect(marked.className).toContain('text-amber-400')
+    expect(marked.title).toBe('Started on anthropic/sonnet, runs on claude-opus-5-6')
+    expect($('[data-fleet-work-node="1"] [data-fleet-work-runs]')!.className).not.toContain('amber')
+  })
+
+  it('keeps the model off a resting row of the column, except where it was switched', async () => {
+    serve({ work }); await column()
+    fireEvent.click($('[data-fleet-work-fold]')!)
+    expect($('[data-fleet-work-agent="1"] [data-fleet-work-runs]')).toBeNull()
+    expect(text('[data-fleet-work-agent="2"]')).toBe('hard · sonnet → opus · high')
+    fireEvent.click($('[data-fleet-work-agent="1"] button')!)
+    expect(text('[data-fleet-work-agent="1"] [data-fleet-work-details]')).toBe('coordinate · neon · high')
+  })
 
   it('tells two releases of one family apart, and says it on a fold', async () => {
     const switched = runs({ kind: 'hard', model: 'claude-opus-5-5', running_model: 'claude-opus-5-6', differs: true })
     serve({ work: payload({ groups: [{ ...GROUP, agents: [agent(1, 'Lead', { state: 'work' }), agent(5, 'Asleep', { runs: switched })] }] }) })
     await column()
-    const fold = $('[data-fleet-work-quiet-fold]')!
+    const fold = $('[data-fleet-work-fold]')!
     expect(fold.textContent).toContain('1 on another model')
     fireEvent.click(fold)
     expect(text('[data-fleet-work-agent="5"]')).toBe('hard · opus-5-5 → opus-5-6')

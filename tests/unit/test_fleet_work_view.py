@@ -69,6 +69,50 @@ def test_two_records_naming_each_other_lose_nobody():
     assert sorted(x["label"] for g in a["groups"] for x in g["agents"]) == ["a", "b", "c"]
 
 
+# -- one entry per project ------------------------------------------------------------- #
+
+def projects(*rows, **kw):
+    return [(p["name"], p["lead_pid"], [(a["pid"], a["depth"]) for a in p["agents"]]) for p in arrange(*rows, **kw)["projects"]]
+
+
+DESK = {"mandate": {"kind": "desk", "project": "p"}}
+
+
+def test_the_lead_is_the_session_nobody_started_then_the_desk_then_the_first():
+    desk, worker = row(1, "p-desk", **DESK, started_by=by(9)), row(3, "w", started_by=by(2))
+    hand = row(2, "mine", process_started_at=50)
+    assert projects(desk, hand, worker) == [("p", 2, [(2, 0), (3, 1), (1, 0)])]
+    assert projects(desk, row(4, "left", started_by=by(77, state="ended"))) == [("p", 1, [(1, 0), (4, 0)])]
+    assert projects(row(4, "left", started_by=by(77, state="ended"))) == [("p", 4, [(4, 0)])]
+
+
+def test_of_several_hand_started_sessions_the_coordinating_one_leads_then_the_oldest():
+    old, new = row(9, "old", process_started_at=10), row(2, "new", process_started_at=20)
+    assert projects(new, old)[0][1] == 9
+    steering = row(5, "steer", process_started_at=30, provider={"recorded": True, "kind": "coordinate"})
+    assert projects(new, old, steering)[0][1] == 5
+
+
+def test_the_lead_and_the_order_do_not_follow_the_states():
+    rows = [row(1, "a", project="b", process_started_at=1), row(2, "b", project="A", process_started_at=2),
+            row(3, "c", project="b", process_started_at=3)]
+    before = projects(*rows)
+    assert [p[0] for p in before] == ["A", "b"]
+    for state in ("asking", "working", "quiet"):
+        assert projects(*[{**r, "state": state, "attention": None, "last_movement_seconds": 1} for r in rows]) == before
+
+
+def test_a_declared_work_does_not_take_an_agent_out_of_its_project():
+    held = {"c-1": {"id": "c-1", "work": "Release 53", "unit": unit_name("w"), "sessions": []}}
+    answer = arrange(row(1, "lead"), row(2, "w", started_by=by(1), project="q"), cards=held)
+    assert [g["name"] for g in answer["groups"]] == ["Release 53", "p"]
+    assert [(p["name"], [a["pid"] for a in p["agents"]]) for p in answer["projects"]] == [("p", [1, 2])]
+
+
+def test_every_agent_is_in_exactly_one_project_even_when_two_name_each_other():
+    assert projects(row(1, "a", started_by=by(2)), row(2, "b", started_by=by(1))) == [("p", 1, [(1, 0), (2, 1)])]
+
+
 def test_a_checkout_that_is_gone_stays_with_its_project():
     a = arrange(row(1, "lead"), row(2, "w", project="p (deleted)"),
                 row(3, "v", project="wt-x (deleted)", mandate={"kind": "work", "project": "p"}))

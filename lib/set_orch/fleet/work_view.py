@@ -397,6 +397,8 @@ def arrange(
     for pid in sorted(nodes):  # two records naming each other: neither is a root, both are shown
         place(pid, 0, None)
 
+    projects = _projects(rows, starter, is_desk)
+
     closed = _closed(closes or [], by_label, rows, cards, closed_since) if closed_since is not None else []
     latest = {c["label"]: c for c in closed}
     for item in closed:
@@ -404,7 +406,59 @@ def arrange(
 
     order = sorted(groups.values(), key=lambda g: (not g["agents"], g["kind"] != "work", g["name"].lower()))
     counts = {state: sum(1 for n in nodes.values() if n["state"] == state) for state in STATES}
-    return {"groups": order, "counts": counts, "agents": len(nodes), "closed_count": len(closed)}
+    return {"groups": order, "projects": projects, "counts": counts, "agents": len(nodes), "closed_count": len(closed)}
+
+
+def _projects(rows: List[Mapping[str, Any]], starter: Callable[[Mapping[str, Any]], Optional[Mapping[str, Any]]],
+              is_desk: Callable[[Mapping[str, Any]], bool]) -> List[Dict[str, Any]]:
+    """The same agents as one entry per project, by name: `{name, lead_pid, agents: [{pid, depth}]}`.
+
+    An agent belongs to the project of the topmost agent of its start chain, whatever work its card
+    names: a declared work is a label here, not a second place to look for a project's agents. The
+    lead is who the person talks to about the project: a session nobody started (the coordinating
+    one first, then the oldest), else the desk, else the first agent. The choice reads nothing that
+    changes while a session lives, so the entry keeps its lead from one poll to the next.
+    """
+    above = {row["pid"]: starter(row) for row in rows}
+
+    def top(row: Mapping[str, Any]) -> Mapping[str, Any]:
+        seen = {row["pid"]}
+        while (up := above.get(row["pid"])) is not None and up["pid"] not in seen:
+            seen.add(up["pid"])
+            row = up
+        return row
+
+    def rank(row: Mapping[str, Any]) -> tuple:
+        started = row.get("process_started_at")
+        by_hand = not is_desk(row) and not row.get("started_by")
+        return (0 if by_hand else 1 if is_desk(row) else 2,
+                (row.get("provider") or {}).get("kind") != "coordinate",
+                started if isinstance(started, (int, float)) else float("inf"), row["pid"])
+
+    members: Dict[str, List[Mapping[str, Any]]] = {}
+    for row in rows:
+        members.setdefault(_project_of(top(row)), []).append(row)
+    out = []
+    for name, own in sorted(members.items(), key=lambda item: item[0].lower()):
+        pids = {row["pid"] for row in own}
+        under: Dict[Optional[int], List[Mapping[str, Any]]] = {}
+        for row in own:
+            up = above[row["pid"]]
+            under.setdefault(up["pid"] if up is not None and up["pid"] in pids else None, []).append(row)
+        lead = min(under.get(None) or own, key=rank)
+        placed: Dict[int, int] = {}
+
+        def place(row: Mapping[str, Any], depth: int) -> None:
+            if row["pid"] not in placed:
+                placed[row["pid"]] = depth
+                for child in sorted(under.get(row["pid"], []), key=lambda r: r["pid"]):
+                    place(child, depth + 1)
+
+        for row in [lead, *sorted(under.get(None, []), key=rank), *sorted(own, key=rank)]:
+            place(row, 0)
+        out.append({"name": name, "lead_pid": lead["pid"],
+                    "agents": [{"pid": pid, "depth": depth} for pid, depth in placed.items()]})
+    return out
 
 
 def _closed(closes: Iterable[Mapping[str, Any]], by_label: Mapping[str, Any],

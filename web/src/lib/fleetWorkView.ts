@@ -66,10 +66,15 @@ export interface ClosedAgent {
   times: number
 }
 
+/** One project: its lead and its agents in the order they are drawn, by pid. */
+export interface WorkProject { name: string; lead_pid: number; agents: { pid: number; depth: number }[] }
+
 export interface WorkGroup { kind: 'work' | 'project'; name: string; agents: WorkAgent[]; closed: ClosedAgent[] }
 
 export interface WorkPayload {
   groups: WorkGroup[]
+  /** The same agents, one entry per project; absent on an older server. */
+  projects?: WorkProject[]
   counts: Record<WorkState, number>
   agents: number
   closed_count: number
@@ -127,10 +132,10 @@ export function closedWhy(c: Pick<ClosedAgent, 'reason' | 'cause' | 'times'>): s
   return c.times > 1 ? `${why}, ${c.times} times` : why
 }
 
-/** Who started it, when that is worth a word: not when the row already sits under its starter. */
-export function starterNote(a: Pick<WorkAgent, 'started_by' | 'parent_pid' | 'desk'>): string | null {
+/** Who started it, when that is worth a word: not when the row sits under its starter and both are shown. */
+export function starterNote(a: Pick<WorkAgent, 'started_by' | 'parent_pid' | 'desk'>, parentShown = true): string | null {
   const s = a.started_by
-  if (!s || a.parent_pid !== null) return null
+  if (!s || (a.parent_pid !== null && parentShown)) return null
   if (a.desk) return `last woken by ${s.label ?? s.ref}`
   if (s.state === 'live') return `started by ${s.label ?? s.ref}`
   return s.state === 'ended' ? `started by ${s.label ?? s.ref}, which has ended` : `started by ${s.ref}`
@@ -138,77 +143,45 @@ export function starterNote(a: Pick<WorkAgent, 'started_by' | 'parent_pid' | 'de
 
 const hit = (q: string, ...words: (string | null)[]) => words.some(w => (w ?? '').toLowerCase().includes(q))
 
-/** The groups a name filter leaves. A match on the group's own name keeps all of it. */
-export function filterGroups(groups: readonly WorkGroup[], query: string): WorkGroup[] {
-  const q = query.trim().toLowerCase()
-  if (!q) return [...groups]
-  return groups.map(g => (hit(q, g.name) ? g : {
-    ...g,
-    agents: g.agents.filter(a => hit(q, a.title, a.label, a.project)),
-    closed: g.closed.filter(c => hit(q, c.title, c.label, c.project)),
-  })).filter(g => g.agents.length > 0 || g.closed.length > 0)
-}
-
 export const agentsIn = (groups: readonly WorkGroup[], state: WorkState): WorkAgent[] =>
   groups.flatMap(g => g.agents.filter(a => a.state === state))
 
-/** How soon a state wants the reader. A closed wait nobody acted on comes before running work. */
-const RANK: Record<WorkState, number> = { need: 0, over: 1, work: 2, wait: 3, done: 4, quiet: 5 }
-
-export interface Placed {
-  /** Groups with something in them besides quiet agents, the most pressing first. */
-  groups: WorkGroup[]
-  /** Quiet agents nobody works under, taken out of their groups. `where` = the group's name. */
-  quiet: { agent: WorkAgent; where: string }[]
-  /** Finished agents that are folded inside their group. */
-  done: ReadonlySet<number>
-}
-
-const keyOf = (g: WorkGroup) => `${g.kind}:${g.name}`
+/** One project on the column: who leads it, everybody else in it, and what was closed there. */
+export interface ProjectEntry { name: string; lead: WorkAgent | null; others: WorkAgent[]; closed: ClosedAgent[] }
 
 /**
- * Where everything goes. `held` is an earlier answer: what was placed in it keeps its place, so
- * nothing moves under the pointer while the reader is over the list.
+ * The projects in the server's order, which is by name and never by state: a project is found where
+ * it was a minute ago. A name filter keeps a whole project when its own name matches.
  */
-export function place(groups: readonly WorkGroup[], isNew: (a: WorkAgent) => boolean, held: Placed | null = null): Placed {
-  const wasQuiet = new Set(held?.quiet.map(q => q.agent.pid))
-  const wasShown = new Set(held?.groups.flatMap(g => g.agents.map(a => a.pid)))
-  const quiet: Placed['quiet'] = []
-  const kept = groups.map(g => {
-    // From the leaves up: an agent stays while anybody under it stays, or its workers would hang
-    // under nothing.
-    const stays = new Set<number>()
-    for (const a of [...g.agents].reverse()) {
-      const folds = a.state !== 'need' && (wasQuiet.has(a.pid) || (a.state === 'quiet' && !wasShown.has(a.pid)))
-      if (!folds || stays.has(a.pid)) { stays.add(a.pid); if (a.parent_pid !== null) stays.add(a.parent_pid) }
+export function projectEntries(data: Pick<WorkPayload, 'groups' | 'projects'>, query = ''): ProjectEntry[] {
+  const agents = new Map(data.groups.flatMap(g => g.agents.map(a => [a.pid, a])))
+  const q = query.trim().toLowerCase()
+  // An older server sends no projects. Its groups are shown then: an empty list would read as "nothing runs".
+  const projects = data.projects ?? data.groups.filter(g => g.agents.length > 0)
+    .map((g): WorkProject => ({ name: g.name, lead_pid: g.agents[0].pid, agents: g.agents }))
+  const entries = projects.map((p): ProjectEntry => {
+    const all = p.agents.flatMap(({ pid, depth }) => { const a = agents.get(pid); return a ? [{ ...a, depth }] : [] })
+      // Who needs the person is shown whatever is searched for, or the count on top would point at nothing.
+      .filter(a => !q || a.state === 'need' || hit(q, p.name, a.title, a.label, a.project, a.work))
+    const lead = all.find(a => a.pid === p.lead_pid) ?? null
+    return { name: p.name, lead, others: all.filter(a => a !== lead), closed: [] }
+  })
+  for (const c of data.groups.flatMap(g => g.closed)) {
+    if (q && !hit(q, c.project, c.title, c.label)) continue
+    let entry = entries.find(e => e.name === c.project)
+    if (!entry) {
+      // In its place by name, so that a project does not move when its last agent closes.
+      entry = { name: c.project, lead: null, others: [], closed: [] }
+      const at = entries.findIndex(e => e.name.toLowerCase() > c.project.toLowerCase())
+      entries.splice(at < 0 ? entries.length : at, 0, entry)
     }
-    for (const a of g.agents) if (!stays.has(a.pid)) quiet.push({ agent: a, where: g.name })
-    return { ...g, agents: g.agents.filter(a => stays.has(a.pid)) }
-  }).filter(g => g.agents.length > 0 || g.closed.length > 0)
-
-  // A finished agent that still has somebody running under it stays in place, or its workers would
-  // hang under nothing.
-  const done = new Set(kept.flatMap(g => {
-    const busyAbove = new Set(g.agents.filter(a => a.state !== 'done').map(a => a.parent_pid))
-    return g.agents.filter(a => a.state === 'done' && !busyAbove.has(a.pid)
-      && !(wasShown.has(a.pid) && !held?.done.has(a.pid))).map(a => a.pid)
-  }))
-
-  const rank = (g: WorkGroup) => Math.min(9, ...g.agents.map(a => RANK[a.state]))
-  const before = new Map(held?.groups.map((g, i) => [keyOf(g), i]))
-  const quietBefore = new Map(held?.quiet.map((q, i) => [q.agent.pid, i]))
-  const late = Number.MAX_SAFE_INTEGER
-  return {
-    done,
-    groups: kept.map((g, i) => ({ g, i })).sort((a, b) =>
-      (held ? (before.get(keyOf(a.g)) ?? late) - (before.get(keyOf(b.g)) ?? late) : 0)
-      || rank(a.g) - rank(b.g) || a.i - b.i).map(x => x.g),
-    quiet: quiet.sort((a, b) =>
-      (held ? (quietBefore.get(a.agent.pid) ?? late) - (quietBefore.get(b.agent.pid) ?? late) : 0)
-      || Number(isNew(b.agent)) - Number(isNew(a.agent))
-      || (a.agent.last_movement_seconds ?? late) - (b.agent.last_movement_seconds ?? late)),
+    entry.closed.push(c)
   }
+  return entries.filter(e => e.lead || e.others.length > 0 || e.closed.length > 0)
 }
+
+/** What is never left inside a fold: a person is needed, or a process was killed for memory. */
+export const alarms = (a: WorkAgent) => a.state === 'need' || a.memory_kill_at != null
 
 /** How many of a group are in each state, in the order of the tally. */
 export const talliesOf = (agents: readonly WorkAgent[]) =>

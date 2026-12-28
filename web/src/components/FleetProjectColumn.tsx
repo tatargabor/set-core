@@ -1522,7 +1522,7 @@ export default function FleetProjectColumn({
                     ? 'Your groups, in your order.'
                     : m === 'live'
                       ? 'Only the projects holding a live agent session, in your order. It changes nothing — no project moves.'
-                      : 'Every running agent under the work it belongs to: who started it, what it does, what it waits for, and what has finished.'}
+                      : 'One line per project that has a running agent, always in the same place: who leads it, how many work under it, and who needs you.'}
                   className={`px-2 py-1 transition-colors ${
                     on ? 'bg-surface-raised text-fg-loud' : 'text-fg-faint hover:text-fg-normal'
                   } ${m !== 'arrangement' ? 'border-l border-surface-line' : ''}`}
