@@ -20,6 +20,7 @@ import {
   isPasteRequest,
   mouseIsTakenByAgent,
   parseControl,
+  reconnectDelayMs,
   terminalLinkTarget,
   terminalUrl,
 } from '../lib/fleetTerminal'
@@ -268,8 +269,8 @@ interface TerminalLike {
 type Phase =
   | { kind: 'connecting' }
   | { kind: 'attached'; ack: AttachedEvent }
+  | { kind: 'reconnecting'; attempt: number; reason: string }
   | { kind: 'refused'; reason: string }
-  | { kind: 'closed'; reason: string }
 
 /**
  * Automatic answers off for THIS terminal only (fleet-auto-answer-session-off). Asked for by
@@ -690,6 +691,8 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
   const termRef = useRef<TerminalLike | null>(null)
   /** The copy act itself, installed by the effect once the emulator exists. */
   const copyRef = useRef<(() => void) | null>(null)
+  /** Immediate reconnect trigger installed by the socket effect (B-450). */
+  const reconnectRef = useRef<(() => void) | null>(null)
   const pasteNoticeTimer = useRef<number | undefined>(undefined)
   /** The notice's own timer, so a second copy does not inherit the first's. */
   const copyNoticeTimer = useRef<number | undefined>(undefined)
@@ -1016,15 +1019,21 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
       }
       refit()
 
-      const ws = new WebSocket(terminalUrl(label))
-      ws.binaryType = 'arraybuffer'
-      socket = ws
       const encoder = new TextEncoder()
+      const STABLE_ATTACH_MS = 5000
+      const INPUT_RECONNECT_THROTTLE_MS = 1000
+      let reconnectTimer: number | undefined
+      let settleTimer: number | undefined
+      let stableTimer: number | undefined
+      let reconnectAttempt = 0
+      let lastInputReconnectAt = 0
+      let hadAttached = false
+      let terminalRefused = false
 
       /** The pty's size, sent once the replay has landed and on every resize. */
       const sendSize = () => {
-        if (ws.readyState !== WebSocket.OPEN) return
-        ws.send(JSON.stringify({ resize: { rows: term.rows, cols: term.cols } }))
+        if (!socket || socket.readyState !== WebSocket.OPEN) return
+        socket.send(JSON.stringify({ resize: { rows: term.rows, cols: term.cols } }))
       }
 
       /**
@@ -1064,122 +1073,215 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
        * skipped costs the defect back, silently, looking like a terminal.
        */
       const nudge = () => {
-        if (ws.readyState !== WebSocket.OPEN) return
+        if (!socket || socket.readyState !== WebSocket.OPEN) return
         if (term.rows < 2) return
-        ws.send(JSON.stringify({ resize: { rows: term.rows - 1, cols: term.cols } }))
+        socket.send(JSON.stringify({ resize: { rows: term.rows - 1, cols: term.cols } }))
       }
 
-      /*
-        THE TWO GEOMETRIES, AND WHY THEY ARE SEQUENCED — B-16.
+      const clearReconnectTimer = () => {
+        if (reconnectTimer !== undefined) {
+          window.clearTimeout(reconnectTimer)
+          reconnectTimer = undefined
+        }
+      }
 
-        The replay must render at the pty's shape; the tile must then get its
-        own. Doing the second before the first has finished resizes the grid out
-        from under the bytes, which is the bug this repairs, one layer down.
+      const clearStableTimer = () => {
+        if (stableTimer !== undefined) {
+          window.clearTimeout(stableTimer)
+          stableTimer = undefined
+        }
+      }
 
-        `replayLeft` is counted down from `replayed_bytes` — an exact number the
-        server sends BEFORE any byte — so the end of the replay is arithmetic,
-        not a guess about timing. `settle` is idempotent and also fires on a
-        timer, because a replay that arrives short (a dropped frame, a socket
-        that ends mid-burst) must not leave the pty stuck at a size nobody is
-        looking at. Failing towards "send our size late" is the safe direction;
-        failing towards "never send it" is not.
-      */
-      let replayLeft = 0
-      let settled = false
-      let settleTimer: number | undefined
-      const settle = () => {
-        if (settled) return
-        settled = true
+      const scheduleReconnect = (reason: string) => {
+        if (disposed || terminalRefused) return
+        clearReconnectTimer()
+        clearStableTimer()
+        const delay = reconnectDelayMs(reconnectAttempt)
+        reconnectAttempt += 1
+        setPhase({ kind: 'reconnecting', attempt: reconnectAttempt, reason })
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = undefined
+          openSocket()
+        }, delay)
+      }
+
+      const openSocket = () => {
+        if (disposed || terminalRefused) return
+        clearReconnectTimer()
+        clearStableTimer()
         if (settleTimer !== undefined) { window.clearTimeout(settleTimer); settleTimer = undefined }
-        refit()
-        nudge()
-        sendSize()
-      }
+        const ws = new WebSocket(terminalUrl(label))
+        ws.binaryType = 'arraybuffer'
+        socket = ws
 
+        /*
+          THE TWO GEOMETRIES, AND WHY THEY ARE SEQUENCED — B-16.
 
-      ws.onmessage = ev => {
-        if (typeof ev.data === 'string') {
-          const control = parseControl(ev.data)
-          if (!control) return
-          if (control.event === 'attached') {
-            const ack = control as AttachedEvent
-            setPhase({ kind: 'attached', ack })
-            /*
-              B-16 — RENDER THE REPLAY AT THE GEOMETRY IT WAS DRAWN AT.
-              Reported 2026-08-19: *"terminal also status bar elromlik ha
-              projektet valtok, beleirok, majd visszavaltok"*, and the half that
-              names the cause: *"beiras utan megjavul"*. A keystroke changes
-              nothing about the socket, the pty or the buffer — it makes the
-              remote program REPAINT. So the screen was stale, not lost.
+          The replay must render at the pty's shape; the tile must then get its
+          own. Doing the second before the first has finished resizes the grid out
+          from under the bytes, which is the bug this repairs, one layer down.
 
-              This ack reaches the browser BEFORE any replay byte (the bridge
-              sends it, then starts the output pump), which is what makes the
-              repair possible here and nowhere else: adopt the pty's shape
-              first, and the bytes that follow land on the grid they were
-              composed for. Without it the viewer fitted to its own tile and
-              rendered a screen laid out for some other width — silently,
-              because the result still looks like a terminal.
+          `replayLeft` is counted down from `replayed_bytes` — an exact number the
+          server sends BEFORE any byte — so the end of the replay is arithmetic,
+          not a guess about timing. `settle` is idempotent and also fires on a
+          timer, because a replay that arrives short (a dropped frame, a socket
+          that ends mid-burst) must not leave the pty stuck at a size nobody is
+          looking at. Failing towards "send our size late" is the safe direction;
+          failing towards "never send it" is not.
+        */
+        let replayLeft = 0
+        let settled = false
+        let pendingCloseReason: string | null = null
+        const settle = () => {
+          if (disposed || socket !== ws || settled) return
+          settled = true
+          if (settleTimer !== undefined) { window.clearTimeout(settleTimer); settleTimer = undefined }
+          refit()
+          nudge()
+          sendSize()
+        }
 
-              Then, and only then, our own size goes back. If it differs the
-              program gets a SIGWINCH and repaints, which is the ordinary path;
-              if it matches there is nothing to repaint and nothing is stale.
-            */
-            if (ack.rows && ack.cols) term.resize(ack.cols, ack.rows)
-            // Our own size goes back only once the replay has landed — see
-            // `settle` below. Sending it here would resize the grid out from
-            // under the very bytes this is protecting.
-            replayLeft = ack.replayed_bytes
-            if (replayLeft <= 0) settle()
-            else settleTimer = window.setTimeout(settle, REPLAY_GRACE_MS)
-            if (claimFocusRef.current?.() ?? true) term.focus()
+        ws.onmessage = ev => {
+          if (disposed || socket !== ws) return
+          if (typeof ev.data === 'string') {
+            const control = parseControl(ev.data)
+            if (!control) return
+            if (control.event === 'attached') {
+              const ack = control as AttachedEvent
+              if (hadAttached) {
+                // Clear prior screen before replaying the server's ring buffer so a
+                // reconnect never duplicates output below the old viewport (B-450).
+                selectionPaused = false
+                pausedChunks = []
+                pausedBytes = 0
+                setOutputPaused(false)
+                if (typeof (term as { reset?: () => void }).reset === 'function') {
+                  (term as { reset: () => void }).reset()
+                }
+              }
+              hadAttached = true
+              clearStableTimer()
+              // Only reset backoff once the socket stays attached for STABLE_ATTACH_MS, so an
+              // attach followed by an immediate close (e.g. exited agent failing resize) backs off.
+              stableTimer = window.setTimeout(() => {
+                stableTimer = undefined
+                if (!disposed && socket === ws) reconnectAttempt = 0
+              }, STABLE_ATTACH_MS)
+              setPhase({ kind: 'attached', ack })
+              /*
+                B-16 — RENDER THE REPLAY AT THE GEOMETRY IT WAS DRAWN AT.
+                Reported 2026-08-19: *"terminal also status bar elromlik ha
+                projektet valtok, beleirok, majd visszavaltok"*, and the half that
+                names the cause: *"beiras utan megjavul"*. A keystroke changes
+                nothing about the socket, the pty or the buffer — it makes the
+                remote program REPAINT. So the screen was stale, not lost.
+
+                This ack reaches the browser BEFORE any replay byte (the bridge
+                sends it, then starts the output pump), which is what makes the
+                repair possible here and nowhere else: adopt the pty's shape
+                first, and the bytes that follow land on the grid they were
+                composed for. Without it the viewer fitted to its own tile and
+                rendered a screen laid out for some other width — silently,
+                because the result still looks like a terminal.
+
+                Then, and only then, our own size goes back. If it differs the
+                program gets a SIGWINCH and repaints, which is the ordinary path;
+                if it matches there is nothing to repaint and nothing is stale.
+              */
+              if (ack.rows && ack.cols) term.resize(ack.cols, ack.rows)
+              // Our own size goes back only once the replay has landed — see
+              // `settle` below. Sending it here would resize the grid out from
+              // under the very bytes this is protecting.
+              replayLeft = ack.replayed_bytes
+              if (replayLeft <= 0) settle()
+              else settleTimer = window.setTimeout(settle, REPLAY_GRACE_MS)
+              if (claimFocusRef.current?.() ?? true) term.focus()
+              return
+            }
+            if (control.event === 'refused') {
+              // Explicit server refusal (e.g. agent exited / unknown label): stop retrying.
+              terminalRefused = true
+              clearReconnectTimer()
+              setPhase({ kind: 'refused', reason: String((control as { reason?: unknown }).reason ?? control.event) })
+              return
+            }
+            if (control.event === 'unavailable') {
+              // Owner service temporarily unreachable: keep retrying with backoff.
+              pendingCloseReason = String((control as { reason?: unknown }).reason ?? 'owner unavailable — reconnecting…')
+              return
+            }
             return
           }
-          if (control.event === 'unavailable' || control.event === 'refused') {
-            setPhase({ kind: 'refused', reason: String((control as { reason?: unknown }).reason ?? control.event) })
+          // Bytes, straight through. No decode: see the header of this file.
+          const bytes = new Uint8Array(ev.data as ArrayBuffer)
+          // The replay is counted DOWN, not detected. `replayed_bytes` is exact
+          // and the server sends it before a single byte, so the end of the
+          // replay is arithmetic rather than a guess about timing.
+          if (replayLeft > 0) {
+            replayLeft -= bytes.length
+            if (replayLeft <= 0) settle()
           }
-          return
-        }
-        // Bytes, straight through. No decode: see the header of this file.
-        const bytes = new Uint8Array(ev.data as ArrayBuffer)
-        // The replay is counted DOWN, not detected. `replayed_bytes` is exact
-        // and the server sends it before a single byte, so the end of the
-        // replay is arithmetic rather than a guess about timing.
-        if (replayLeft > 0) {
-          replayLeft -= bytes.length
-          if (replayLeft <= 0) settle()
-        }
-        /*
-          Round 5: while the reader holds a selection, the render holds — the
-          bytes queue and flush in order when the selection clears. Past the
-          cap, resuming beats an unbounded buffer: the announcement says why
-          the terminal started moving again.
-        */
-        if (selectionPaused) {
-          pausedChunks.push(bytes)
-          pausedBytes += bytes.length
-          if (pausedBytes > SELECTION_PAUSE_CAP_BYTES) {
-            announce({ ok: false, reason: 'output resumed — more than 1 MB arrived while the selection was held' })
-            term.clearSelection()
+          /*
+            Round 5: while the reader holds a selection, the render holds — the
+            bytes queue and flush in order when the selection clears. Past the
+            cap, resuming beats an unbounded buffer: the announcement says why
+            the terminal started moving again.
+          */
+          if (selectionPaused) {
+            pausedChunks.push(bytes)
+            pausedBytes += bytes.length
+            if (pausedBytes > SELECTION_PAUSE_CAP_BYTES) {
+              announce({ ok: false, reason: 'output resumed — more than 1 MB arrived while the selection was held' })
+              term.clearSelection()
+            }
+            return
           }
-          return
+          term.write(bytes)
         }
-        term.write(bytes)
+        ws.onerror = () => {
+          if (disposed || socket !== ws || terminalRefused) return
+          pendingCloseReason = pendingCloseReason ?? 'connection lost — reconnecting…'
+        }
+        ws.onclose = () => {
+          if (disposed || socket !== ws) return
+          if (settleTimer !== undefined) { window.clearTimeout(settleTimer); settleTimer = undefined }
+          clearStableTimer()
+          if (terminalRefused) return
+          scheduleReconnect(pendingCloseReason ?? 'connection closed — reconnecting…')
+        }
       }
-      ws.onerror = () => {
-        setPhase(p => (p.kind === 'attached' ? p : { kind: 'refused', reason: 'the connection was not established' }))
+
+      const wsConnecting = typeof WebSocket.CONNECTING === 'number' ? WebSocket.CONNECTING : 0
+      const connectNow = () => {
+        if (disposed || terminalRefused) return
+        if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === wsConnecting)) return
+        openSocket()
       }
-      ws.onclose = () => {
-        setPhase(p => (
-          p.kind === 'refused'
-            ? p
-            : { kind: 'closed', reason: 'the connection closed — the agent may still be running' }
-        ))
-      }
+      reconnectRef.current = connectNow
+      openSocket()
 
       const typed = term.onData(data => {
         onInputRef.current?.()
-        if (ws.readyState === WebSocket.OPEN) ws.send(encoder.encode(data))
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(encoder.encode(data))
+        } else if (!terminalRefused) {
+          // Typing into a disconnected terminal triggers an immediate reconnect attempt (B-450),
+          // throttled so mouse-tracking escape sequences cannot bypass backoff.
+          const now = Date.now()
+          if (now - lastInputReconnectAt >= INPUT_RECONNECT_THROTTLE_MS) {
+            lastInputReconnectAt = now
+            connectNow()
+          }
+        }
       })
+
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'visible') connectNow()
+      }
+      const onOnline = () => connectNow()
+      const onHostClick = () => connectNow()
+      document.addEventListener('visibilitychange', onVisibilityChange)
+      window.addEventListener('online', onOnline)
 
       const observer = new ResizeObserver(() => {
         refit()
@@ -1195,6 +1297,7 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
       const lost = () => onFocusChange?.(false)
       el.addEventListener('focusin', gained)
       el.addEventListener('focusout', lost)
+      el.addEventListener('click', onHostClick)
 
       /*
         A clipboard IMAGE, which no key can carry on its own.
@@ -1209,6 +1312,11 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
         through as well would put the browser's own text rendering of it into
         the pty beside the path.
       */
+      const failPaste = (reason: string) => {
+        setPasted({ kind: 'failed', reason })
+        window.clearTimeout(pasteNoticeTimer.current)
+        pasteNoticeTimer.current = window.setTimeout(() => setPasted(null), 6000)
+      }
       const onPaste = (ev: ClipboardEvent) => {
         const image = pastedImage(ev.clipboardData)
         if (!image) return
@@ -1217,25 +1325,30 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
         setPasted({ kind: 'sending' })
         void uploadPastedImage(image).then(result => {
           if (!result.ok) {
-            setPasted({ kind: 'failed', reason: result.reason })
-            window.clearTimeout(pasteNoticeTimer.current)
-            pasteNoticeTimer.current = window.setTimeout(() => setPasted(null), 6000)
+            failPaste(result.reason)
             return
           }
           setPasted(null)
           // One binary frame, the same shape `onData` sends. A trailing space and
           // NO newline: the reader decides what to write beside it and when to send.
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(new TextEncoder().encode(result.path + ' '))
+          if (socket && socket.readyState === WebSocket.OPEN) {
+            socket.send(encoder.encode(result.path + ' '))
+          } else {
+            failPaste('terminal disconnected while uploading — reconnect and paste again')
           }
         })
       }
       el.addEventListener('paste', onPaste, true)
 
       dispose = () => {
+        clearReconnectTimer()
+        clearStableTimer()
         if (settleTimer !== undefined) window.clearTimeout(settleTimer)
         window.clearTimeout(copyNoticeTimer.current)
         window.clearTimeout(pasteNoticeTimer.current)
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+        window.removeEventListener('online', onOnline)
+        el.removeEventListener('click', onHostClick)
         el.removeEventListener('paste', onPaste, true)
         el.removeEventListener('copy', onCopy)
         el.removeEventListener('mousedown', onMouseDown, true)
@@ -1244,6 +1357,7 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
         classWatch.disconnect()
         termRef.current = null
         copyRef.current = null
+        reconnectRef.current = null
         observer.disconnect()
         el.removeEventListener('focusin', gained)
         el.removeEventListener('focusout', lost)
@@ -1254,7 +1368,7 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
         typed.dispose()
         term.dispose()
       }
-      if (disposed) { dispose(); ws.close() }
+      if (disposed) { dispose(); (socket as WebSocket | null)?.close() }
     })()
 
     return () => {
@@ -1595,13 +1709,23 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
             )}
           </>
         )}
+        {phase.kind === 'reconnecting' && (
+          <span className="text-xs text-amber-400 flex items-center gap-1.5 min-w-0" data-fleet-terminal-phase="reconnecting">
+            <span className="truncate">{phase.reason}</span>
+            <button
+              type="button"
+              className="underline shrink-0 hover:text-amber-200"
+              data-fleet-terminal-reconnect="yes"
+              onClick={() => reconnectRef.current?.()}
+            >
+              reconnect
+            </button>
+          </span>
+        )}
         {phase.kind === 'refused' && (
           <span className="text-xs text-red-400 truncate" data-fleet-terminal-phase="refused">
             did not open: {phase.reason}
           </span>
-        )}
-        {phase.kind === 'closed' && (
-          <span className="text-xs text-amber-400 truncate" data-fleet-terminal-phase="closed">{phase.reason}</span>
         )}
 
         {/*

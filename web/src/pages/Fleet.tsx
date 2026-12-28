@@ -43,6 +43,12 @@ import FleetUsageStrip from '../components/FleetUsageStrip'
 import FleetWaves from '../components/FleetWaves'
 import FleetRepoSync from '../components/FleetRepoSync'
 import FleetMap from '../components/FleetMap'
+import {
+  canAutoReloadForBuild,
+  checkBuildFreshness,
+  isPageSafeToAutoReload,
+  markAutoReloadedForBuild,
+} from '../lib/buildFreshness'
 import FleetRelay from '../components/FleetRelay'
 import FleetAutoAnswer, { FleetAutoAnswerMark } from '../components/FleetAutoAnswer'
 import { publishAgentNames } from '../lib/fleetAutoAnswer'
@@ -2265,7 +2271,10 @@ export default function Fleet() {
     agentParam(window.location.search) ? null : initialNav.project
   ))
   const [navNotice, setNavNotice] = useState<string | null>(null)
+  const [staleBuild, setStaleBuild] = useState<string | null>(null)
   const navReconciledRef = useRef(false)
+  const hadFetchErrorRef = useRef(false)
+  const lastFreshnessCheckRef = useRef(0)
   // The remembered view, cached against the project it belongs to. `localStorage`
   // has no subscription, so a write has to put the new value here as well or the
   // next render reads the old choice back — and the project it was read FOR is
@@ -2502,11 +2511,34 @@ export default function Fleet() {
     void saveSplits(next)
   }, [splits])
 
+  const checkForNewBuild = useCallback(async (force = false) => {
+    const now = Date.now()
+    if (!force && now - lastFreshnessCheckRef.current < 30_000) return
+    lastFreshnessCheckRef.current = now
+    const { stale, servedEntry } = await checkBuildFreshness()
+    if (!stale || !servedEntry) return
+    if (isPageSafeToAutoReload() && canAutoReloadForBuild(servedEntry) && markAutoReloadedForBuild(servedEntry)) {
+      window.location.reload()
+      return
+    }
+    setStaleBuild(servedEntry)
+  }, [])
+
   const load = useCallback(() => {
     fetch('/api/fleet/agents')
       .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-      .then(d => { setData(d); setAnsweredAt(Date.now()); setError(null) })
-      .catch(e => setError(String(e.message ?? e)))
+      .then(d => {
+        const recovered = hadFetchErrorRef.current
+        hadFetchErrorRef.current = false
+        setData(d)
+        setAnsweredAt(Date.now())
+        setError(null)
+        if (recovered) void checkForNewBuild(true)
+      })
+      .catch(e => {
+        hadFetchErrorRef.current = true
+        setError(String(e.message ?? e))
+      })
     // The channel graph rides the same cycle. A failed answer keeps the last
     // one on screen — the wires are already labelled with their write ages, so
     // a gap between polls reads as stale data, not as silence about a failure;
@@ -2516,13 +2548,25 @@ export default function Fleet() {
       .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: ChannelsPayload) => setChannels(d))
       .catch(() => { /* keep the last graph; see above */ })
-  }, [])
+  }, [checkForNewBuild])
 
   useEffect(() => {
     load()
     const t = setInterval(load, 5000)
-    return () => clearInterval(t)
-  }, [load])
+    const onReturn = () => {
+      if (document.visibilityState === 'visible') {
+        void checkForNewBuild(false)
+      }
+    }
+    const onFocus = () => { void checkForNewBuild(false) }
+    document.addEventListener('visibilitychange', onReturn)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      clearInterval(t)
+      document.removeEventListener('visibilitychange', onReturn)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [load, checkForNewBuild])
 
   /**
    * pid → the label the owner last confirmed — B-30, second half.
@@ -4504,21 +4548,51 @@ export default function Fleet() {
             rather than beside it — the shell itself is a row, and an unwrapped
             notice would become a third column of its own. */}
         <div className="relative flex-1 min-h-0 min-w-0 flex flex-col">
-        {navNotice && (
-          <div
-            role="status"
-            data-fleet-nav-notice
-            className="absolute top-2 right-3 z-30 max-w-md flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-surface-panel/95 px-3 py-1.5 text-xs text-amber-300 shadow-lg"
-          >
-            <span>{navNotice}</span>
-            <button
-              type="button"
-              onClick={() => setNavNotice(null)}
-              aria-label="Dismiss restore notice"
-              className="px-1 text-amber-200 hover:text-white shrink-0"
-            >
-              ×
-            </button>
+        {(staleBuild || navNotice) && (
+          <div className="absolute top-2 right-3 z-40 max-w-md flex flex-col items-end gap-1.5">
+            {staleBuild && (
+              <div
+                role="status"
+                data-fleet-stale-build="yes"
+                className="flex items-center justify-between gap-2 rounded border border-sky-500/50 bg-surface-panel/95 px-3 py-1.5 text-xs text-sky-200 shadow-lg"
+              >
+                <span>Fleet updated on the server — reload to load the new UI.</span>
+                <button
+                  type="button"
+                  onClick={() => { markAutoReloadedForBuild(staleBuild); window.location.reload() }}
+                  className="rounded border border-sky-400/50 px-2 py-0.5 text-sky-100 hover:bg-sky-500/20 shrink-0"
+                  data-fleet-stale-reload="yes"
+                >
+                  Reload
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStaleBuild(null)}
+                  aria-label="Dismiss update notice"
+                  className="px-1 text-sky-300 hover:text-white shrink-0"
+                  data-fleet-stale-dismiss="yes"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+            {navNotice && (
+              <div
+                role="status"
+                data-fleet-nav-notice
+                className="flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-surface-panel/95 px-3 py-1.5 text-xs text-amber-300 shadow-lg"
+              >
+                <span>{navNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setNavNotice(null)}
+                  aria-label="Dismiss restore notice"
+                  className="px-1 text-amber-200 hover:text-white shrink-0"
+                >
+                  ×
+                </button>
+              </div>
+            )}
           </div>
         )}
         {shellWidth > 0 && roomLeft.overflowed && (

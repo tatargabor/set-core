@@ -235,6 +235,7 @@ export default function FleetInstruct({ agent, compact, terminalOpen, boxOpen = 
       className={compact ? 'min-w-0' : (boxOpen || report || failure ? 'mt-2 border-t border-surface-line pt-2' : '')}
       data-fleet-instruct={can.kind}
       data-fleet-instruct-open={boxOpen ? 'yes' : 'no'}
+      data-unsent-text={text.trim() || heard.trim() ? 'yes' : 'no'}
       data-fleet-own-surface="instruct"
     >
       {boxOpen && (

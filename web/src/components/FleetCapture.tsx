@@ -119,6 +119,7 @@ export default function FleetCapture() {
     <>
       <span className="inline-flex items-center gap-0.5 shrink-0">
         <button type="button" onClick={() => open ? close() : setOpen(true)} aria-expanded={open} data-fleet-capture={open ? 'open' : 'closed'}
+                data-unsent-text={text.trim() || heard.trim() || open_.length > 0 ? 'yes' : 'no'}
                 aria-label="Tell or ask the fleet" title="Tell or ask the fleet: type or dictate for any project"
                 className={`inline-flex items-center gap-1 rounded-l border px-1.5 py-0.5 text-xs shrink-0 ${open || text
                   ? 'border-sky-400/60 bg-sky-400/10 text-sky-300' : 'border-surface-line text-fg-muted hover:text-fg-strong'}`}>

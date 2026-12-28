@@ -211,6 +211,20 @@ export function terminalUrl(label: string, loc: { protocol: string; host: string
 }
 
 /**
+ * Backoff schedule (ms) when a live terminal WebSocket drops (B-450).
+ *
+ * A `set-web` restart can take ~15 s while startup completes, while `set-agent-owner`
+ * keeps every agent PTY alive underneath. Reconnecting across that window re-attaches
+ * the terminal cleanly without requiring a manual browser refresh.
+ */
+export const RECONNECT_DELAYS_MS = [500, 1000, 2000, 3000, 5000, 10000] as const
+
+export function reconnectDelayMs(attempt: number): number {
+  const idx = Math.max(0, Math.min(attempt, RECONNECT_DELAYS_MS.length - 1))
+  return RECONNECT_DELAYS_MS[idx]
+}
+
+/**
  * The address a link in the terminal output should open, or `null` for one that
  * must not be opened at all — asked for on 2026-08-20: *"terminal ablakban URL
  * nyitható legyen uj lapon"*.

@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-450 — `FleetTerminal` never reconnected its WebSocket after a `set-web` restart or network drop, leaving live terminals dead to keyboard input until manual browser refresh
+- **state:** open — fix committed (2026-12-28), awaiting live browser visual confirmation of reconnect header + stacked update/nav notices. `FleetTerminal` in `web/src/components/FleetTerminal.tsx` now automatically reconnects dropped/unavailable WebSockets with backoff (`RECONNECT_DELAYS_MS`, resetting backoff only after 5 s of stable attach, stopping only on explicit server `event: "refused"`), resets xterm cleanly before replay on re-attach so output never duplicates, triggers immediate reconnect on `visibilitychange` (tab return), `online`, clicking, throttled typing into a disconnected terminal, or clicking `reconnect`, and `Fleet` checks `buildFreshness` on outage recovery / tab return to safely auto-reload when a new frontend bundle was deployed (guarded against reload loops and deferred while dirty editors, dictation, open dialogs, or unsent drafts in open/closed `FleetCapture`/`FleetInstruct`/text fields exist).
+- **reported:** 2026-12-28 by the user (*"amikor bejövök a fleetbe, nem tudok beleírni a terminálba... nyomni kellett egy refresht a böngészőn, és utána tudtam beleírni"*).
+- **measured:** `web/src/components/FleetTerminal.tsx:1019-1182` constructed `new WebSocket(terminalUrl(label))` once per mount with no reconnect on `ws.onclose` or `ws.onerror` (in fact `ws.onerror` locked `phase` to `refused`), while `term.onData` silently discarded keystrokes whenever `ws.readyState !== WebSocket.OPEN`. Every `set-web` restart (~15 s downtime while `set-agent-owner` keeps all PTYs alive) left every open terminal permanently un-typable until a full page reload.
+- **fail direction:** silent dead terminal — the pane still showed the last screen and accepted clicks while silently dropping every keystroke.
+- **fixed when:** a closed or temporarily unavailable terminal WebSocket automatically reconnects, resets the viewport before replaying, forwards keystrokes through the new socket, stops retrying on explicit `refused`, and `buildFreshness` triggers a loop-guarded safe reload when `/index.html` serves a new entry script, held by unit tests in `web/tests/unit/fleetTerminalReconnect.test.tsx` and `web/tests/unit/buildFreshness.test.ts`.
+
 ### B-449 — Permissive CORS (`allow_origins=["*"]`), unprotected `/api/{project}/*` / non-fleet WebSockets, and `require_same_origin` port/Host hardening
 - **state:** open.
 - **reported:** 2026-12-28 by Sonnet `code-reviewer` during the `B-448` review.

@@ -278,6 +278,7 @@ export default function VoiceInput({
       {/* Mic button — never disable stopping an active recording (W6) */}
       <button
         type="button"
+        data-voice-recording={recording ? 'yes' : 'no'}
         onClick={toggleRecording}
         disabled={disabled && !recording}
         title={recording ? 'Stop recording' : 'Start voice input'}

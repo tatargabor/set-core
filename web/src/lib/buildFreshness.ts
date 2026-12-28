@@ -114,3 +114,100 @@ export async function classifyLoadFailure(
     return { kind: 'unknown', reason: plain }
   }
 }
+
+const AUTO_RELOAD_ENTRY_KEY = 'set.fleet.autoReloadedEntry'
+
+/** Extract the module entry script path from served `index.html`, or `null`. */
+export function extractEntryScriptPath(html: string): string | null {
+  const m = html.match(/<script\b[^>]*\btype=["']module["'][^>]*\bsrc=["']([^"']+)["'][^>]*>/i)
+    ?? html.match(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*\btype=["']module["'][^>]*>/i)
+  if (!m?.[1]) return null
+  try {
+    return new URL(m[1], 'http://localhost').pathname
+  } catch {
+    return m[1]
+  }
+}
+
+/**
+ * Measure whether the server is serving a newer frontend bundle than this tab loaded (B-450).
+ *
+ * Returns `{ stale: false, servedEntry: null }` when no entry script can be read (e.g. jsdom)
+ * or when the server cannot be reached — never guesses staleness on a network error.
+ */
+export async function checkBuildFreshness(
+  fetchFn: typeof fetch = fetch,
+  doc: Document = document,
+): Promise<{ stale: boolean; servedEntry: string | null }> {
+  const current = entryScriptPath(doc)
+  if (!current) return { stale: false, servedEntry: null }
+  try {
+    const res = await fetchFn('/index.html', { cache: 'no-store' })
+    if (!res.ok) return { stale: false, servedEntry: null }
+    const html = await res.text()
+    const servedEntry = extractEntryScriptPath(html)
+    const fresh = servedHtmlHasEntry(html, current)
+    return { stale: fresh === false && Boolean(servedEntry), servedEntry }
+  } catch {
+    return { stale: false, servedEntry: null }
+  }
+}
+
+/** Guard against reload loops: auto-reload at most once per distinct served entry script hash. */
+export function canAutoReloadForBuild(
+  servedEntry: string | null,
+  storage?: Pick<Storage, 'getItem'> | null,
+): boolean {
+  if (!servedEntry) return false
+  try {
+    const store = storage === undefined ? (typeof sessionStorage !== 'undefined' ? sessionStorage : null) : storage
+    if (!store) return false
+    return store.getItem(AUTO_RELOAD_ENTRY_KEY) !== servedEntry
+  } catch {
+    return false
+  }
+}
+
+export function markAutoReloadedForBuild(
+  servedEntry: string,
+  storage?: Pick<Storage, 'setItem'> | null,
+): boolean {
+  try {
+    const store = storage === undefined ? (typeof sessionStorage !== 'undefined' ? sessionStorage : null) : storage
+    if (!store) return false
+    store.setItem(AUTO_RELOAD_ENTRY_KEY, servedEntry)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const TEXT_INPUT_TYPES = new Set(['', 'text', 'search', 'url', 'email'])
+
+/**
+ * Whether it is safe to auto-reload the Fleet tab right now without losing in-progress user work.
+ *
+ * Defers reload while a file editor has unsaved changes, voice dictation is active, the `tell`
+ * capture panel is open or holds unsent text, any modal dialog is open, or any editable text
+ * field (`textarea` / text `input`, excluding xterm's internal helper textarea) has unsent text.
+ */
+export function isPageSafeToAutoReload(doc: Document = document): boolean {
+  if (doc.querySelector('[data-fleet-file-dirty="yes"]')) return false
+  if (doc.querySelector('[data-voice-recording="yes"]')) return false
+  if (doc.querySelector('[data-fleet-terminal-dictate="recording"]')) return false
+  if (doc.querySelector('[data-fleet-capture="open"]')) return false
+  if (doc.querySelector('[data-unsent-text="yes"]')) return false
+  if (doc.querySelector('[role="dialog"]')) return false
+  for (const el of Array.from(doc.querySelectorAll('textarea, input'))) {
+    if (el.classList.contains('xterm-helper-textarea')) continue
+    if (el.tagName === 'TEXTAREA') {
+      const ta = el as HTMLTextAreaElement
+      if (!ta.readOnly && !ta.disabled && ta.value.trim().length > 0) return false
+    } else if (el.tagName === 'INPUT') {
+      const inp = el as HTMLInputElement
+      const t = (inp.getAttribute('type') ?? '').toLowerCase()
+      if (TEXT_INPUT_TYPES.has(t) && !inp.readOnly && !inp.disabled && inp.value.trim().length > 0) return false
+    }
+  }
+  return true
+}

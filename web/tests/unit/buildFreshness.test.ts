@@ -15,9 +15,14 @@
  */
 import { describe, expect, it } from 'vitest'
 import {
+  canAutoReloadForBuild,
+  checkBuildFreshness,
   classifyLoadFailure,
   entryScriptPath,
+  extractEntryScriptPath,
   isChunkLoadError,
+  isPageSafeToAutoReload,
+  markAutoReloadedForBuild,
   servedHtmlHasEntry,
   STALE_REASON,
 } from '../../src/lib/buildFreshness'
@@ -116,5 +121,92 @@ describe('what the reader is told', () => {
     const never = (() => { throw new Error('the server must not be asked') }) as unknown as typeof fetch
     const out = await classifyLoadFailure(new TypeError('x is not a function'), never, docWith('/a.js'))
     expect(out).toEqual({ kind: 'unknown', reason: 'x is not a function' })
+  })
+})
+
+describe('automatic safe reload on newly deployed frontend builds (B-450)', () => {
+  it('extracts the module entry path regardless of attribute order', () => {
+    expect(extractEntryScriptPath('<script type="module" crossorigin src="/assets/index-AAA.js"></script>'))
+      .toBe('/assets/index-AAA.js')
+    expect(extractEntryScriptPath('<script src="/assets/index-BBB.js" type="module"></script>'))
+      .toBe('/assets/index-BBB.js')
+    expect(extractEntryScriptPath('<html><body>no module</body></html>')).toBeNull()
+  })
+
+  it('detects a newly deployed bundle without false positives when unchanged or unmeasurable', async () => {
+    const stale = await checkBuildFreshness(
+      served('<script type="module" src="/assets/index-NEW.js"></script>'),
+      docWith('/assets/index-OLD.js'),
+    )
+    expect(stale).toEqual({ stale: true, servedEntry: '/assets/index-NEW.js' })
+
+    const current = await checkBuildFreshness(
+      served('<script type="module" src="/assets/index-OLD.js"></script>'),
+      docWith('/assets/index-OLD.js'),
+    )
+    expect(current).toEqual({ stale: false, servedEntry: '/assets/index-OLD.js' })
+
+    const noEntry = await checkBuildFreshness(
+      (() => { throw new Error('must not fetch without entry') }) as unknown as typeof fetch,
+      docWith(null),
+    )
+    expect(noEntry).toEqual({ stale: false, servedEntry: null })
+  })
+
+  it('prevents reload loops by allowing at most one auto-reload per served entry hash and refuses without storage', () => {
+    const mem = new Map<string, string>()
+    const store = {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => { mem.set(k, v) },
+    }
+    expect(canAutoReloadForBuild('/assets/index-V2.js', null)).toBe(false)
+    expect(markAutoReloadedForBuild('/assets/index-V2.js', null)).toBe(false)
+    expect(canAutoReloadForBuild('/assets/index-V2.js', store)).toBe(true)
+    expect(markAutoReloadedForBuild('/assets/index-V2.js', store)).toBe(true)
+    expect(canAutoReloadForBuild('/assets/index-V2.js', store)).toBe(false)
+    expect(canAutoReloadForBuild('/assets/index-V3.js', store)).toBe(true)
+  })
+
+  it('defers auto-reload when dirty edits, active recording, unsent drafts, capture box, or a dialog is open', () => {
+    const doc = docWith('/assets/index-OLD.js')
+    expect(isPageSafeToAutoReload(doc)).toBe(true)
+
+    for (const [attr, val] of [
+      ['data-fleet-file-dirty', 'yes'],
+      ['data-voice-recording', 'yes'],
+      ['data-fleet-terminal-dictate', 'recording'],
+      ['data-fleet-capture', 'open'],
+      ['data-unsent-text', 'yes'],
+      ['role', 'dialog'],
+    ] as const) {
+      const el = doc.createElement('div')
+      el.setAttribute(attr, val)
+      doc.body.appendChild(el)
+      expect(isPageSafeToAutoReload(doc), `expected unsafe when ${attr}=${val}`).toBe(false)
+      el.remove()
+    }
+
+    // Ordinary editable textarea (e.g. FleetInstruct draft) blocks reload, while xterm's helper textarea does not.
+    const xtermTa = doc.createElement('textarea')
+    xtermTa.className = 'xterm-helper-textarea'
+    xtermTa.value = 'ignored'
+    doc.body.appendChild(xtermTa)
+    expect(isPageSafeToAutoReload(doc)).toBe(true)
+    xtermTa.remove()
+
+    const draftTa = doc.createElement('textarea')
+    draftTa.value = 'half-written instruction'
+    doc.body.appendChild(draftTa)
+    expect(isPageSafeToAutoReload(doc)).toBe(false)
+    draftTa.remove()
+
+    const draftInp = doc.createElement('input')
+    draftInp.type = 'text'
+    draftInp.value = 'unsent input'
+    doc.body.appendChild(draftInp)
+    expect(isPageSafeToAutoReload(doc)).toBe(false)
+    draftInp.remove()
+
+    expect(isPageSafeToAutoReload(doc)).toBe(true)
   })
 })
