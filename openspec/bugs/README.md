@@ -68,6 +68,55 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-440 — `agy_ecosystem.py` caps bridged always-on rules at 36 KB total / 12 KB per file, truncating large family rules
+- **state:** closed (2026-12-28, this commit). Raised `MAX_RULES_CHARS` to `120_000` and `MAX_SINGLE_RULE_CHARS` to `60_000` in `lib/set_orch/fleet/agy_ecosystem.py`, and added UTF-8 byte-bounded line splitting (`_split_oversized_section`) in `collect_claude_messages()` so every emitted `SessionStart` `systemMessage` step stays within `MAX_SYSTEM_MESSAGE_CHARS` (30,000 bytes) even when a single rule exceeds 30 KB or uses multi-byte UTF-8. Held by `test_b440_large_always_on_rules_survive_and_chunk_under_system_message_cap` in `tests/unit/test_agy_harness.py` (43 passed on `itldev1`; Sonnet `set-verdict code-reviewer` GO).
+- **reported:** 2026-12-25 by a peer project's desk, over the bus.
+- **measured:** `lib/set_orch/fleet/agy_ecosystem.py:31-32` capped bridged always-on rules at `MAX_RULES_CHARS = 36_000` and `MAX_SINGLE_RULE_CHARS = 12_000` while a single family rule file reaches ~44 KB and combined always-on rules reach ~101 KB, causing truncation and demotion to `scoped_index` on `agy` coordinators.
+- **fail direction:** silent: an `agy` coordinator started without most of its always-on project rules.
+- **fixed when:** a 44 KB single rule and ~88 KB combined always-on rules are all bridged intact into `collect_claude_messages()`, with every step `<= MAX_SYSTEM_MESSAGE_CHARS`, held by unit tests.
+
+### B-439 — `set-hook-disk-scan` blocks normal repo searches under `/mnt`, `/media`, `/run/media` and refuses `command -v find` from a home folder
+- **state:** open
+- **reported:** 2026-12-27 by a peer session (from a Claude Sonnet review), over the bus.
+- **measured:** by reading `bin/set-hook-disk-scan`: (1) line 32 `ROOT` includes `\/(?:media|mnt)(?:\/.*)?|\/run\/media(?:\/.*)?` which matches any depth under `/mnt`, `/media`, `/run/media`; combined with `isRoot(p, cwd)` resolving relative paths against `cwd` (lines 64–71, 328), a repository located under `/mnt/...` has pathless Grep/Glob, `find .`, and `grep -r x src` refused; (2) lines 74 and 221 place `"command"` in `PREFIX` and skip forward until a walker word is found, so `command -v find` (or `du`/`tree`/`fd`) treats `find` as the executed command with no path argument and refuses it from a home folder.
+- **fail direction:** fail-closed (false positive): legitimate commands in mounted repos and `command -v <walker>` checks are blocked.
+- **fixed when:** `ROOT` matches mount roots without blocking subdirectories of repositories inside them, `command -v`/`-V` is not treated as running a walker, and both cases are pinned by unit tests in `tests/unit/test_disk_scan_guard.py`.
+
+### B-438 — `agy` auto-clear leaves the cleared conversation's background tasks (`schedule` cron, `sac wait`) active, causing split-brain wakeups
+- **state:** open
+- **reported:** 2026-12-28 by a consumer project's session, over the bus.
+- **measured:** observed 2026-12-28 03:35–03:50 CET in a live `agy` coordinator: after auto-clear ran `/clear` and spawned a successor conversation inside the same `agy` PID, the old conversation's background tasks (`schedule` cron, `sac wait`, and a running shell task) were not cancelled and woke the old conversation at 454k tokens while the successor was active in the foreground. Verified `.claude/skills/handoff/SKILL.md` and `set-claude-handoff` contain no instruction or pre-clear hook cancelling active `schedule` / `sac wait` tasks before `/clear`.
+- **fail direction:** fail-open (split-brain): two conversations inside the same `agy` process act concurrently on the same thread.
+- **fixed when:** the handoff/auto-clear procedure cancels active `schedule` and `sac wait` background tasks before `/clear` (and/or `agy` pre-clear cancels them), verified so a cleared conversation receives no post-clear wakeups.
+
+### B-437 — fleet-started interactive `agy` in an untrusted worktree stalls silently on the trust prompt with `session_id=null`
+- **state:** open
+- **reported:** 2026-12-28 by a consumer project's session, over the bus (two `set-fleet-start --kind fix` interactive `agy` starts in worktrees sat with `session_id=null` and zero brain transcript).
+- **measured:** inspected `agy` CLI logs (`cli-20261228_023338.log`, two starts at 02:33:38, and `cli-20261227_205615.log`): `agy` checks `~/.gemini/antigravity-cli/settings.json`'s `trustedWorkspaces` by exact directory path (not inherited from `$HOME` or the parent repo). For an unlisted worktree path, `agy` launches its TUI (`Starting CLI program` / `CLI ready for user input`), parks indefinitely on its workspace-trust prompt, and never runs `-i` (`HandleUserInput`), creates a conversation, or fires `SessionStart` (`delivered: false`, `session_ids: []`). In the 2026-12-27 log, accepting the prompt 4 h 07 m later added the path to `trustedWorkspaces`, reloaded hooks, and immediately executed `-i`. In code: `lib/set_orch/fleet/desk.py:317` (`trusted_by_runtime`) only checks Claude's trust file (not `agy`'s `trustedWorkspaces`), and `POST /api/fleet/agents` (`lib/set_orch/api/fleet.py:1908-1950`) performs no trust pre-check for interactive `agy` starts.
+- **fail direction:** silent stall: `set-fleet-start` returns 200 and records an open mandate while the agent never starts its first turn.
+- **fixed when:** `trusted_by_runtime` and interactive `agy` fleet starts check `agy`'s `trustedWorkspaces` and refuse loudly with an actionable `not-trusted` message (or surface the trust prompt in fleet state), held by unit tests.
+
+### B-436 — `watch-auto-clear.sh` computes Claude project slugs without replacing dots, stalling auto-clear in dotted paths (e.g. `~/.cache/...`)
+- **state:** open (upstream in `set-claude-handoff`; forwarded to its desk; vendored `.claude/hooks/watch-auto-clear.sh` needs refresh once fixed).
+- **reported:** 2026-12-28 by a consumer project's session, over the bus.
+- **measured:** `.claude/hooks/watch-auto-clear.sh:463` (and upstream `set-claude-handoff` `templates/watch-auto-clear.sh:463`): `slug=$(printf '%s' "$cwd" | sed 's/\//-/g')` turns a dotted worktree path (`~/.cache/<lanes>/<wt>`) into `-home-<user>-.cache-...`, whereas Claude Code replaces `.` with `-` too (`-home-<user>--cache-...`). Measured on 3 workers in `~/.cache/...` worktrees: all 3 hit 400k, armed handoffs, and stalled with `idle:transcript missing`.
+- **fail direction:** silent: auto-clear never fires for Claude sessions running in worktrees under dotted directories.
+- **fixed when:** `transcript_for_record` normalises slugs identically to Claude Code (replacing `/` and `.` with `-`), upstream fix lands in `set-claude-handoff`, and `.claude/hooks/watch-auto-clear.sh` is updated with a test covering dotted paths.
+
+### B-435 — `work_close` never closes a work agent whose requester has ended
+- **state:** open (lifecycle policy change; plan alongside B-102 and B-434).
+- **reported:** 2026-12-28 by a peer project's session, over the bus, on the owner's instruction.
+- **measured:** `lib/set_orch/fleet/work_close.py:82-116`: `decision()` checks `is_work_agent`, operator takeover, active state/attention, `waiting_on`, and `last_movement_seconds`, and never inspects whether `mandate.requested_by` is still live or has ended. Measured 2026-12-28: 8 or more finished work agents started by a coordinator that had already exited stayed open.
+- **fail direction:** silent leak: orphaned work agents whose requester has exited remain running until manually stopped (compounded when B-102 masks their idleness).
+- **fixed when:** `work_close` (or the fleet sweep) handles a quiet work agent whose requester has ended (without operator takeover) and closes it, held by unit tests.
+
+### B-434 — `set-fleet-mandate done` checks unticked tasks across the whole change instead of the mandate's own scope
+- **state:** open (contract change to `set-fleet-mandate` / `fleet-work-agent-done`; requires an OpenSpec change).
+- **reported:** 2026-12-28 by a peer project's session, over the bus, on the owner's instruction.
+- **measured:** `lib/set_orch/fleet/mandate_cli.py:617-637` calls `close_record.open_work(record)`, which counts every unticked task in the mandate's declared `change` and refuses with exit 3 whenever any task remains unticked. Measured on 2026-12-28 across 11 finished planning and single-group work agents: 6 ran `done` and were refused with 31–63 unticked tasks belonging to later groups of the same change, then fell back to `--partial` (which leaves the mandate open); 4 more used `--partial` from the start; 1 never tried.
+- **fail direction:** fail-closed into immortality: planning and single-group workers cannot end their own mandate when their slice is finished, so they stay open indefinitely.
+- **fixed when:** a mandate can declare its own scope (or a scoped `done` form can record remaining change tasks while closing the worker's mandate) so a finished slice worker ends cleanly while the B-348 guard still refuses an incomplete full-change worker, held by unit tests.
+
 ### B-433 — `set-hook-agy-session` discards `sac hook stop` block decisions for unread bus mail
 - **state:** closed (2026-12-26). `agy_ecosystem.run_sac_stop()` invokes `sac hook stop` with `SET_AGENT_TRIAGE=off` (avoiding sequential multi-room letterbox waits that could outlast `agy`'s 10 s Stop hook timeout after `shouldNudge` spends the nudge), passes the closing `PLANNER_RESPONSE` text as `last_assistant_message`, and translates `{"decision": "block", "reason": ...}` into `agy`'s Stop contract `{"decision": "continue", "reason": ...}`. `bin/set-hook-agy-session` keeps the session record `busy` during the check, skips it on `continuationActive`, non-normal `terminationReason`, and one-shot `-p` PIDs, and suppresses `_maybe_launch_agy_relay` when continuing. Measured: `tests/unit/test_agy_harness.py` (42 passed on `itldev1`).
 - **reported:** 2026-12-26 by `set-verdict code-reviewer` during the B-430 Part 2 review.
@@ -2668,11 +2717,11 @@ named and stopped; remove the unit then.
 
 ### B-102 — `last_movement_seconds` is read from a log file that is rewritten without new entries
 
-- **state:** open
+- **state:** open (**high priority — raised 2026-12-28**, now disables `work_close` closing finished work agents)
 - **reported:** 2026-08-28 by this session, while measuring the runtime session record for
   `fleet-input-attention`. Not a task in that change: its specs put every other consumer of
   the log's mtime explicitly out of scope, and this one is a defect in a field that shipped
-  long before it.
+  long before it. **Escalated 2026-12-28** by a peer project's session on the owner's instruction.
 - **measured:** for each live session, the log's `mtime` compared with the timestamp of the
   newest ENTRY inside it. **2 of 10** logs had an mtime **90 min** and **58 min** later than
   any entry they held; the record's `statusUpdatedAt` matched the newest entry in **10 of 10**.
@@ -2681,10 +2730,18 @@ named and stopped; remove the unit then.
   project row's "stalest agent here", the freshest/stalest pair, the tile — therefore reports a
   session as having moved up to an hour and a half more recently than it did. Fail direction is
   the reassuring one: a stopped session looks fresh.
-- **fixed when:** `last_movement_seconds` comes from the newest entry the tail actually holds
-  (or the record's stamp), a unit test holds the measured shape — mtime touched now, newest
-  entry an hour old, reported movement an hour — and the fleet screen's stalest column stops
-  disagreeing with the same session's own last log line.
+  **2026-12-28 re-measurement:** across **11 finished work agents** (last timestamped transcript
+  entry 7–14 h old, idle since 19:57Z–02:43Z), `work_close.decision` returned
+  `keep/recent-movement` for all 11 (`last_movement_seconds` 385–3087 s because
+  `lib/set_orch/fleet/state.py:1562` uses `os.path.getmtime(session_log)`, and untimed lines —
+  `last-prompt`, `mode`, `permission-mode`, `session-owner`, `atis-latch`, `api-request-route` —
+  rewrite the file). `idle_close`, `desk.py`, `takeover.py`, and `parked_wake.py` read the same
+  field.
+- **fixed when:** `last_movement_seconds` comes from the newest timestamped entry the tail
+  actually holds (or the record's stamp), a unit test holds the measured shape — mtime touched
+  now (and untimed metadata lines appended), newest entry an hour old, reported movement an
+  hour — and `work_close` / the fleet screen stop disagreeing with the session's last real log
+  entry.
 
 ### B-104 — the docs, an agent rule, a LIVE spec and the public site all instruct people to run `set-design-sync`, which does not exist
 

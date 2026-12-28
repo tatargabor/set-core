@@ -388,4 +388,4 @@ Model providers (Anthropic included) will build orchestration into their platfor
 
 **Start now.** There will be bugs. But this is a self-healing system — the sentinel detects, investigates, and fixes. The more people use it, the faster it improves.
 
-[Join us →](https://git.setcode.dev/root/set-core/-/issues)
+[Join us →](https://github.com/tatargabor/set-core/issues)

@@ -125,4 +125,4 @@ port of MIT-licensed upstream code; its copyright and permission notice, the
 upstream commit it derives from and the port lineage are in
 [`lib/set_kb/LICENSE-UPSTREAM`](lib/set_kb/LICENSE-UPSTREAM).
 
-**Website:** [setcode.dev](https://setcode.dev) · **Source:** [git.setcode.dev/root/set-core](https://git.setcode.dev/root/set-core)
+**Website:** [setcode.dev](https://setcode.dev) · **Source:** [github.com/tatargabor/set-core](https://github.com/tatargabor/set-core)

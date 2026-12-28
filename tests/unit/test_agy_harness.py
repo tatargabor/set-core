@@ -1926,3 +1926,69 @@ def test_b433_set_hook_agy_session_stop_forwards_continue_and_guards_loops(tmp_p
     last_big = mod._last_agy_assistant_message(str(big_tr))
     assert last_big is not None and last_big.endswith("Final tail reply")
     assert len(last_big) < 256 * 1024
+
+
+def test_b440_large_always_on_rules_survive_and_chunk_under_system_message_cap(tmp_path: Path):
+    """B-440: a 44 KB single rule + 90 KB combined rules must not be truncated or demoted,
+    and every emitted SessionStart systemMessage must stay within MAX_SYSTEM_MESSAGE_CHARS."""
+    from set_orch.fleet import agy_ecosystem as eco
+
+    proj = tmp_path / "proj"
+    rules = proj / ".claude" / "rules"
+    rules.mkdir(parents=True)
+    (proj / ".git").mkdir()
+
+    # 44 KB single always-on rule (exceeds old 12 KB single cap and 30 KB step cap)
+    big_lines = [f"Rule line {i:04d}: " + ("a" * 70) for i in range(520)]
+    big_tail = "TAIL_MARKER_44K_RULE_END"
+    (rules / "01-working-rules.md").write_text("\n".join(big_lines) + "\n" + big_tail + "\n")
+    assert (rules / "01-working-rules.md").stat().st_size > 44_000
+
+    # Additional always-on rules pushing total past old 36 KB cap (~88 KB total)
+    second_tail = "TAIL_MARKER_SECOND_RULE"
+    (rules / "02-extra-a.md").write_text(("b" * 79 + "\n") * 280 + second_tail + "\n")
+    third_tail = "TAIL_MARKER_THIRD_RULE"
+    (rules / "03-extra-b.md").write_text(("c" * 79 + "\n") * 280 + third_tail + "\n")
+
+    msgs = eco.collect_claude_messages(str(proj), home=tmp_path / "home")
+    assert len(msgs) >= 4
+    for msg in msgs:
+        assert len(msg.encode("utf-8")) <= eco.MAX_SYSTEM_MESSAGE_CHARS
+    joined = "\n".join(msgs)
+    for line in big_lines:
+        assert line in joined
+    assert big_tail in joined
+    assert second_tail in joined
+    assert third_tail in joined
+    assert "truncated; read" not in joined
+    assert "over inline budget" not in joined
+
+    # Also verify a single unbroken line (and multi-byte UTF-8) splits under the byte cap without loss
+    long_line_proj = tmp_path / "longline"
+    (long_line_proj / ".claude" / "rules").mkdir(parents=True)
+    (long_line_proj / ".git").mkdir()
+    (long_line_proj / ".claude" / "rules" / "long.md").write_text("X" * 5000 + "END_LONG_LINE")
+    small_msgs = eco.collect_claude_messages(str(long_line_proj), home=tmp_path / "home", max_chars=1000)
+    assert all(len(m.encode("utf-8")) <= 1000 for m in small_msgs)
+    small_joined = "".join(small_msgs)
+    assert small_joined.count("X") == 5000
+    assert "END_LONG_LINE" in small_joined
+
+    utf8_proj = tmp_path / "utf8"
+    (utf8_proj / ".claude" / "rules").mkdir(parents=True)
+    (utf8_proj / ".git").mkdir()
+    (utf8_proj / ".claude" / "rules" / "box.md").write_text("─" * 1500 + "\nŰÁÉÓÖŐÚÜŰ_TAIL")
+    utf8_msgs = eco.collect_claude_messages(str(utf8_proj), home=tmp_path / "home", max_chars=1000)
+    assert all(len(m.encode("utf-8")) <= 1000 for m in utf8_msgs)
+    utf8_joined = "".join(utf8_msgs)
+    assert utf8_joined.count("─") == 1500
+    assert "ŰÁÉÓÖŐÚÜŰ_TAIL" in utf8_joined
+
+    # Verify the raised caps still bound runaway files (> MAX_SINGLE_RULE_CHARS)
+    huge_proj = tmp_path / "huge"
+    (huge_proj / ".claude" / "rules").mkdir(parents=True)
+    (huge_proj / ".git").mkdir()
+    (huge_proj / ".claude" / "rules" / "huge.md").write_text("z" * (eco.MAX_SINGLE_RULE_CHARS + 500))
+    huge_msgs = eco.collect_claude_messages(str(huge_proj), home=tmp_path / "home")
+    assert all(len(m.encode("utf-8")) <= eco.MAX_SYSTEM_MESSAGE_CHARS for m in huge_msgs)
+    assert "truncated; read `.claude/rules/huge.md`" in "\n".join(huge_msgs)

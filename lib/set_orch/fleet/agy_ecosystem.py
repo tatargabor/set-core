@@ -25,11 +25,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
-#: Caps keep injected project instructions well within context budgets while matching
-#: Claude Code's own always-on rule discipline.
+#: Caps keep injected project instructions bounded while accommodating full
+#: family rule sets (measured 2026-12-25: a single family rule file reaches ~44 KB
+#: and combined always-on rules reach ~101 KB). Oversized sections are split into
+#: separate `systemMessage` steps under `MAX_SYSTEM_MESSAGE_CHARS` (B-440).
 MAX_CLAUDE_MD_CHARS = 28_000
-MAX_RULES_CHARS = 36_000
-MAX_SINGLE_RULE_CHARS = 12_000
+MAX_RULES_CHARS = 120_000
+MAX_SINGLE_RULE_CHARS = 60_000
 MAX_SKILLS_CHARS = 12_000
 MAX_SKILL_DESC_CHARS = 240
 #: `agy` truncates a single `systemMessage` step around ~48 KB (measured 2026-12-10).
@@ -323,32 +325,101 @@ def _collect_sections(
     return header, sections
 
 
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _slice_by_utf8_bytes(text: str, limit: int) -> List[str]:
+    """Slice a single string into non-empty chunks each at most `limit` UTF-8 bytes."""
+    if _utf8_len(text) <= limit:
+        return [text] if text else []
+    out: List[str] = []
+    buf: List[str] = []
+    used = 0
+    for ch in text:
+        ch_bytes = len(ch.encode("utf-8"))
+        if buf and used + ch_bytes > limit:
+            out.append("".join(buf))
+            buf = [ch]
+            used = ch_bytes
+        else:
+            buf.append(ch)
+            used += ch_bytes
+    if buf:
+        out.append("".join(buf))
+    return out
+
+
+def _split_oversized_section(section: str, max_chars: int) -> List[str]:
+    """Split a section that exceeds `max_chars` (UTF-8 bytes) cleanly on line boundaries (B-440).
+
+    `agy` truncates a single `systemMessage` around ~48 KB (bytes), so bounding each chunk by
+    UTF-8 byte length (which also bounds character count) prevents multi-byte text from
+    exceeding the transport ceiling.
+    """
+    limit = max(1, int(max_chars))
+    if _utf8_len(section) <= limit:
+        return [section]
+    chunks: List[str] = []
+    buf: List[str] = []
+    buf_bytes = 0
+    for line in section.splitlines(keepends=True):
+        line_bytes = _utf8_len(line)
+        if line_bytes > limit:
+            if buf:
+                chunks.append("".join(buf).rstrip("\n"))
+                buf = []
+                buf_bytes = 0
+            pieces = _slice_by_utf8_bytes(line, limit)
+            for idx, piece in enumerate(pieces):
+                chunks.append(piece.rstrip("\n") if idx == len(pieces) - 1 else piece)
+            continue
+        if buf and buf_bytes + line_bytes > limit:
+            chunks.append("".join(buf).rstrip("\n"))
+            buf = [line]
+            buf_bytes = line_bytes
+        else:
+            buf.append(line)
+            buf_bytes += line_bytes
+    if buf:
+        chunks.append("".join(buf).rstrip("\n"))
+    return [c for c in chunks if c]
+
+
 def collect_claude_messages(
     cwd: Optional[str],
     *,
     home: Optional[Path] = None,
     max_chars: int = MAX_SYSTEM_MESSAGE_CHARS,
 ) -> List[str]:
-    """Assemble project `.claude` context split into `systemMessage` chunks under `max_chars`.
+    """Assemble project `.claude` context split into `systemMessage` chunks under `max_chars` bytes.
 
     `agy` truncates a single `SessionStart` `systemMessage` at ~48 KB; splitting
-    into bounded steps keeps every section — especially project skills and agent
-    definitions — intact in repositories with large `CLAUDE.md` + `.claude/rules/`.
+    into bounded steps keeps every section — especially large always-on rules,
+    project skills, and agent definitions — intact.
     """
     collected = _collect_sections(cwd, home=home)
     if collected is None:
         return []
     header, sections = collected
-    messages: List[str] = []
-    current = header
+    limit = max(1, int(max_chars))
+    pieces: List[str] = []
     for sec in sections:
-        candidate = f"{current}\n\n{sec}"
-        if current != header and len(candidate) > max_chars:
+        pieces.extend(_split_oversized_section(sec, limit))
+    messages: List[str] = []
+    if _utf8_len(header) > limit:
+        messages.extend(_split_oversized_section(header, limit))
+        current = ""
+    else:
+        current = header
+    for piece in pieces:
+        if not current:
+            current = piece
+            continue
+        candidate = f"{current}\n\n{piece}"
+        if _utf8_len(candidate) > limit:
             messages.append(current)
-            current = sec
-        elif current == header and len(candidate) > max_chars:
-            messages.append(header)
-            current = sec
+            current = piece
         else:
             current = candidate
     if current:

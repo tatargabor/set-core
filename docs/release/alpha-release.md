@@ -93,7 +93,7 @@ set-project init --name my-project --project-type web --template nextjs
 
 ## Reporting bugs
 
-- **GitHub Issues:** [setcode-dev/set-core/issues](https://git.setcode.dev/root/set-core/issues) (primary)
+- **GitHub Issues:** [tatargabor/set-core/issues](https://github.com/tatargabor/set-core/issues) (primary)
 - **What to include:** `set/orchestration/python.log` (or `journalctl --user -u set-web` since the restart), `orchestration-state.json`, the spec you tried, and what happened vs. what you expected.
 - **Known-issue triage:** Check this document first — if your symptom matches one of the items above, comment on the linked tracking issue instead of opening a new one.
 
