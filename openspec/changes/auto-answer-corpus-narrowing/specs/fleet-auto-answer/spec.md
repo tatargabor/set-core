@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A partly settled question is pushed back to the agent once
-When the decider may not answer every question of an `ask` call, and checked sources other than the standing delegation settle or contradict a point of it, the decider SHALL return the call to the asking agent instead of sending it to the owner. The returned text SHALL show each such source as its path and verbatim quote (or as the owner's own words), and for a question of the call that has an allowed, verified choice, that choice. It SHALL say that the owner was not asked, that the agent has to check the sources itself, that only what remains open is to be asked, one clear question at a time, and that nothing is approved by it. It SHALL carry the automatic answer's mark, SHALL never count as the owner's words, and SHALL NOT contain prose of the model.
+When the decider may not answer every question of an `ask` call, and checked sources other than the standing delegation settle or contradict a point of it, the decider SHALL return the call to the asking agent instead of sending it to the owner. The returned text SHALL show each such source as its path and verbatim quote (or as the owner's own words), with the sentence the quote stands in or a mark where it is cut, and for a question of the call whose allowed choice rests on such a source, that choice. It SHALL say that the owner was not asked, that the agent has to check the sources itself, that only what remains open is to be asked, one clear question at a time, and that nothing is approved by it. It SHALL carry the automatic answer's mark, SHALL never count as the owner's words, and SHALL NOT contain prose of the model.
 
 A session SHALL get at most one push-back until the owner has typed or answered something in it since (the record of it is kept for seven days). When that cannot be shown, or the push-back cannot be recorded first, there SHALL be none. There SHALL also be none for a permission prompt, a continuation, a question marked never to be answered automatically, or a question already on the owner's channel. A question SHALL NOT be a reason for a push-back when the model flags it as outward, when its text says the decision is the owner's, or when it or one of its options names an outward step. A credential, or a word of the machine's own never list, SHALL count in the question only when the question asks for leave or an option consents: it is often just the subject. Such a question in a call that is pushed back for another one SHALL be returned with the statement that it needs the owner's own word, and with no pointer to any source. Without a push-back the call SHALL go on as before. The decision log SHALL record it with the outcome `narrowed`.
 
@@ -47,3 +47,16 @@ The decider's prompt SHALL list the outward acts without those the machine allow
 #### Scenario: Nothing is allowed
 - **WHEN** `auto_answer.allow_families` is empty
 - **THEN** the prompt's list names pushing
+
+## MODIFIED Requirements
+
+### Requirement: The decider is the relay's outbound and forwards to the operator's
+The framework SHALL provide an outbound command, `set-auto-answer`, that accepts the relay's envelope on standard input exactly as the configured outbound does, and SHALL pass the envelope on to the command configured as `auto_answer.forward_command`, except when the question is pushed back to the agent. When the switch `auto_answer.enabled` is off, the envelope SHALL be forwarded unchanged and no answer SHALL be written by the decider. In local mode (`local-auto-mode`) nothing SHALL be forwarded: a question the decider may not answer goes back to its terminal, or once to the agent when it is partly settled. The decider SHALL return to the relay without waiting for its decision, so the relay's hook is not held by the model call.
+
+#### Scenario: Switch off
+- **WHEN** `auto_answer.enabled` is false and a relayed question arrives
+- **THEN** the forward command receives the envelope byte-for-byte and no answer file is written by the decider
+
+#### Scenario: The relay is not held
+- **WHEN** the relay runs the decider
+- **THEN** the decider exits within a few seconds, before the decision is made

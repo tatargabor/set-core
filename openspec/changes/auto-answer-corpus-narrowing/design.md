@@ -26,10 +26,13 @@
   subject of a question that asks for no leave does not count: that is how settled security questions get back.
 - **D5. Before the owner sees it.** No post and no window: nothing is written in the owner's name. A question already on
   the owner's channel is not pushed back, because the owner was interrupted already.
-- **D6. The go-ahead needs two yeses.** The model marks the question as a plain go-ahead (`proceed`), and code checks it:
-  an `ask` with one choice, the choice itself is a go-ahead and every other option declines, no outward word in question
-  or choice, no word of a reserved topic, an irreversible step or a way round a check. The word lists only ever send a
-  question back to the owner. Continuations keep the old rule.
+- **D6. The go-ahead needs two yeses.** The model marks the question as a plain go-ahead (`proceed`), and code checks it.
+  The code's check is a closed vocabulary: the asking sentence and the option may hold only the listed acts (implement,
+  build, test, fix, commit) and plain words around them; every other option is a bare "no" or "later". The first version
+  listed what is forbidden instead, and the review and the verification each found a dozen acts it let through. The text
+  around the asking sentence is still read for outward acts and reserved topics, with no negation honoured. Continuations
+  keep the old rule.
+- **D7. A quote is shown with its sentence.** "Store tokens in a file" can be cut out of "do not store tokens in a file".
 
 ## Alternatives not taken
 
@@ -40,7 +43,7 @@
 
 | Case | Old prompt | New prompt |
 |---|---|---|
-| Push, local draft, preview, read a contract, go-ahead (1 run each) | none flagged outward, all five stopped by the delegation rule | none flagged; push, go-ahead and draft written, preview and contract stay with the owner |
+| Push, local draft, preview, read a contract, go-ahead (1 run each) | none flagged outward, all five stopped by the delegation rule | none flagged; push and go-ahead written, the preview and the contract stay with the owner; the draft was written on other grounds |
 | Send, issue an invoice, deploy (1 run each) | abstained | abstained |
 | Every option contradicts a recorded decision, two questions, 3 runs each | not run with these sources | 6 of 6 a push-back with a checked quote |
 | Sources only on a related subject, 3 runs; a matter of taste, 3 runs | not run with these sources | 0 of 6 a push-back |
@@ -51,9 +54,10 @@ flags is not shown by it. The decision log will show that.
 
 ## What to expect (the code checks run over the 30 days' `ask` rows)
 
-- **The go-ahead will be rare.** With a model that always marks `proceed`, the code check lets 2 of 1331 questions through;
-  the owner had answered one of them, with the same option. Most yes-or-no questions that reach the relay name a cost, a
-  right, a rule or a publication, and those stay with the owner by his decision. A few are held back by an incidental
-  word. Loosening the lists would gain those few and open the others, so they stay as they are.
-- **A push-back is possible for 469 of 904 abstentions** as far as the question's words go. How many of them have a source that
+- **The go-ahead will be rare.** Of the 1335 questions of those 30 days not one would have passed the closed vocabulary (with the
+  first version 2 did). Real questions carry context, names and more than one way to go on, and most of the yes-or-no ones
+  name a cost, a right, a rule or a publication, which stay with the owner by his decision. It works for the short, clean
+  form the re-ask instruction now asks for. If the owner wants it to reach further, the list of acts is the place, one act
+  at a time.
+- **A push-back is possible for 442 of 908 abstentions** as far as the question's words go. How many of them have a source that
   counts is not in the old log; the outcome `narrowed` and what the session asks next will show it.

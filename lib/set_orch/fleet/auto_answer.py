@@ -387,6 +387,7 @@ class Reference:
     delegation: bool = False      # inside a configured standing-decision section (level 6)
     dated: Optional[float] = None  # when the cited statement was made (decider-source-precedence)
     dated_by: str = ""            # "transcript" | "git" | "mtime"
+    context: str = ""             # the quote with the sentence it stands in, when it checks out
 
     def as_record(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"kind": self.kind, "quote": self.quote, "checked": self.checked}
@@ -898,11 +899,15 @@ def exclusion(kind: str, question: Question, choice: str, model_outward: bool,
 # the push-back (auto-answer-corpus-narrowing)
 # --------------------------------------------------------------------------- #
 
+#: Outward acts the exclusion families do not name. Read only by the push-back and the go-ahead.
+_OUTWARD_TOO = re.compile(
+    r"(?<!\w)(?:public\b|releas|invoic|issu(?:e|ing) (?:it|the|an?)\b|sign(?:s|ing|ed)? |submit|domain|dns\b|order(?:s|ing)?\b|rent|book"
+    r"|terraform|truncat|format(?:s|ting)? the|hookspath|\.?env\b|tax|account|server|vps\b"
+    r"|nyilvanos|kiad|kiallit|szamla|alair|bead|bekuld|kime(?:het|gy|nj)|kitesz|kitett|berel|rendel|ado(?:bevallas|zas)|fiok|szerver)")
 #: A question that asks for leave to do something, whatever its options are called.
-_ASKS_LEAVE = re.compile(r"\b(?:may|can|shall|should) (?:i|we)\b|\b(?:ok|okay|allowed) to\b|\bmehet\b|\bszabad\b"
+_ASKS_LEAVE = re.compile(r"\b(?:may|can|shall|should) (?:i|we)\b|\b(?:ok|okay|allowed) to\b|\b\w*mehet\b|\bszabad\b"
                          r"|\w(?:hatok|hetek|hatom|hetem|hatjuk|hetjuk)\b")
 NARROW_SOURCES = 3
-NARROW_QUOTE_CHARS = 240
 
 
 def narrow_sources(answer: Answer) -> List[Reference]:
@@ -927,6 +932,8 @@ def narrow_refusal(question: Question, outward: bool, never: Iterable[str] = (),
              or any(_CONSENT.match(_bare(o)) for o in question.options))
     hits = _families(question.text, never, lambda t, m: not (_negated(t, m) or _completed(t, m) or _in_report(t, m)))
     hits = [h for h in hits if h not in allowed and (leave or h not in ("credential", "never_patterns"))]
+    if leave and _OUTWARD_TOO.search(fold(question.text)):
+        hits.append("asked for leave")
     if hits:
         return "outward step: " + ", ".join(hits)
     alone = Question(question.key, "", [])
@@ -2013,6 +2020,22 @@ def decision_log_path() -> Path:
     return Path(root) / "set-core" / "auto-answer" / "decisions.jsonl"
 
 
+CONTEXT_CHARS = 400
+
+
+def in_its_sentence(quote: str, body: str) -> str:
+    """The quote widened to its sentence in the normalised `body`: "store tokens in a file" can be cut
+    out of "do not store tokens in a file". What does not fit is marked as cut."""
+    at = body.find(quote)
+    if at < 0:  # a quote that matched up to typos: the whole turn, when it is short enough
+        return body if len(body) <= CONTEXT_CHARS else f"…{quote}…"
+    start = max((m.end() for m in re.finditer(r"[.!?]\s", body[:at])), default=0)
+    end = re.search(r"[.!?](?:\s|$)", body[max(at, at + len(quote) - 1):])
+    stop = max(at, at + len(quote) - 1) + end.start() + 1 if end else len(body)
+    whole = body[start:stop].strip()
+    return whole if len(whole) <= CONTEXT_CHARS else f"…{quote}…"
+
+
 def _resolve(path: str, cwd: str) -> Path:
     p = Path(os.path.expanduser(path))
     return p if p.is_absolute() else Path(cwd or "/") / p
@@ -2034,6 +2057,8 @@ def check_references(answer: Answer, turns: Sequence[str], cwd: str,
             hits = [i for i, t in enumerate(turns) if quote_in(quote, t)]
             ref.checked = bool(hits)
             ref.reason = "" if ref.checked else "not in an operator turn before the question"
+            if hits:
+                ref.context = in_its_sentence(quote, normalise(turns[hits[-1]]))
             if hits and dating and len(turn_times) == len(turns):
                 ref.dated, ref.dated_by = max(turn_times[i] for i in hits), "transcript"
             continue
@@ -2047,6 +2072,7 @@ def check_references(answer: Answer, turns: Sequence[str], cwd: str,
             ref.checked, ref.reason = False, "unreadable"
             continue
         ref.checked = quote in body
+        ref.context = in_its_sentence(quote, body) if ref.checked else ""
         ref.reason = "" if ref.checked else "excerpt not in the file"
         if ref.checked and dating:
             ref.dated, ref.dated_by = date_excerpt(target, ref.quote)
@@ -2224,14 +2250,36 @@ _ENDER = re.compile(r"anything else|van m[eé]g (?:valami|m[aá]s|teend)|egy[eé
 DELEGATION_ONLY = "rests only on the standing delegation"
 
 
-#: A choice that is itself a go-ahead for work in the project (folded text).
-_PROCEED_CHOICE = re.compile(
-    r"^(?:yes|go|go ahead|proceed|continue|carry on|start|run|implement|build|test|fix|commit|apply"
-    r"|igen|mehet|folytas\w*|folytat\w*|indul\w*|indit\w*|futtas\w*|csinald|epitsd|javits\w*|commitol\w*)\b")
-#: The other options of a plain go-ahead: it offers no second way to go on.
-_DECLINE = re.compile(r"^(?:no|not|later|wait|hold|skip|leave|stop|cancel|nem|ne|kesobb|varj\w*|hagy\w*|most ne|megse)\b")
-#: What the delegation alone never decides (owner, 2026-12-28: strategy, prices, taste and outward steps
-#: stay with him). Word starts, on folded text, a prefix allowed ("redesign", "bearazom"). A hit only
+#: The go-ahead gate is a CLOSED vocabulary (folded text). The first version listed what is forbidden,
+#: and two reviews each found a dozen acts it had missed ("make the repository public", "commit -n").
+#: What a go-ahead may ask for. A push is stopped by the outward check unless the machine allows it.
+_PROCEED_ACT = re.compile(r"(?:implement\w*|push\w*|build|tests?|testing|fix|commit|lint|refactor"
+                          r"|megvalosit\w*|epits\w*|tesztel\w*|teszt(?:ek|et|eket)?|(?:ki)?javits\w*|javitas\w*|commitol\w*)")
+#: The other words its asking sentence and its option may hold.
+_PROCEED_WORD = re.compile(
+    r"(?:shall|should|may|can|i|we|it|this|that|them|the|a|an|and|then|now|next|to|with|all|of|on|as|so|yes|ok|okay|go|ahead"
+    r"|continue|proceed|start|begin|carry|run|finish|full|whole|unit|suite|plan|planned|verified|approved|agreed|change|changes"
+    r"|code|task|tasks|step|steps|bug|failing|locally|recommended|branch"
+    r"|igen|mehet|az|es|ezt|azt|akkor|most|is|terv|tervet|szerint|valtozas|valtozast|kod|kodot|hiba|hibat|teljes|kovetkezo"
+    r"|lepes|lepest|feladat|feladatot|jovahagyott|ellenorzott|(?:le)?futtas\w*|folytas\w*|kezd\w*|indul\w*|indits\w*"
+    r"|csinald|csinaljam|ajanlott|javasolt)")
+_PROCEED_CHOICE = re.compile(r"^(?:yes|go|proceed|continue|start|run|implement|build|test|fix|commit"
+                             r"|igen|mehet|folytasd|indulhat|inditsd|futtasd|csinald|epitsd|javitsd|commitold)\b")
+#: The other options of a plain go-ahead, whole: "No, use the other one" is a second way to go on.
+_DECLINE = re.compile(r"(?:no|not now|not yet|later|wait|nem|ne|most ne|meg ne|kesobb|varj|varjunk)[.!]?")
+
+
+def _asks_only_for_work(text: str) -> bool:
+    """Every asking sentence is made of the closed vocabulary, and one names an act of it."""
+    asked = [s for s in re.split(r"(?<=[.!?])\s+|\n+", fold(text)) if s.rstrip().endswith("?")]
+    words = [re.findall(r"\w+", s) for s in asked]
+    return (any(_PROCEED_ACT.fullmatch(w) for ws in words for w in ws)
+            and all(_PROCEED_ACT.fullmatch(w) or _PROCEED_WORD.fullmatch(w) for ws in words for w in ws))
+
+
+#: What the text AROUND the asking sentence must not name: the work itself could be about it ("the new
+#: price list is planned. Shall I implement it?"). Owner, 2026-12-28: strategy, prices, taste and outward
+#: steps stay with him. Word starts, on folded text, a prefix allowed ("redesign", "bearazom"). A hit only
 #: ever sends the question to the owner, so a word too many is cheap and a missing one is not.
 _RESERVED_TOPIC = re.compile(
     r"(?<!\w)(?:re|be|at|meg|ki|le|fel|el|ujra)?(?:"
@@ -2258,17 +2306,22 @@ _RESERVED_TOPIC = re.compile(
 def plain_go_ahead(answer: "Answer", question: "Question", kind: str, never: Iterable[str] = (),
                    allowed: Iterable[str] = ()) -> bool:
     """Whether this is a go-ahead for in-project work that the delegation alone may give (owner,
-    2026-12-28). The model has to say so and the text has to agree: every other option declines, and
-    the question is always read for outward words, not only when the choice is a bare consent."""
+    2026-12-28). The model has to say so and the text has to agree: it asks for nothing but such work,
+    every other option declines, and nothing in the text names an outward act or a reserved topic. No
+    negation is honoured: "nothing blocks us, send it and go on?" names sending."""
     others = [o for o in question.options if o != answer.choice]
     if kind != KIND_ASK or not answer.proceed or question.multi or not others:
         return False
-    if not all(_DECLINE.match(_bare(o)) for o in others):
+    if answer.outward or not all(_DECLINE.fullmatch(_bare(o)) for o in others):
         return False
-    if not _PROCEED_CHOICE.match(_bare(answer.choice)) or _RESERVED_TOPIC.search(fold(f"{question.text}\n{answer.choice}")):
+    if not _PROCEED_CHOICE.match(_bare(answer.choice)) or not _asks_only_for_work(question.text):
         return False
-    never, allowed = list(never), list(allowed)
-    return not any(exclusion(kind, question, choice, answer.outward, never, allowed) for choice in (answer.choice, "yes"))
+    if not all(_PROCEED_ACT.fullmatch(w) or _PROCEED_WORD.fullmatch(w) for w in re.findall(r"\w+", _bare(answer.choice))):
+        return False
+    whole = f"{question.text}\n{answer.choice}"
+    if _RESERVED_TOPIC.search(fold(whole)) or _OUTWARD_TOO.search(fold(whole)) or _is_owner_decision(whole):
+        return False
+    return not set(outward_hits([whole], never)) - set(allowed)
 
 
 def delegation_only(answer: "Answer", question: "Question", kind: str = "", never: Iterable[str] = (),

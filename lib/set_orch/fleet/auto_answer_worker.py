@@ -662,7 +662,7 @@ def _narrow_texts(questions: List[aa.Question], decision: aa.Decision, allowed: 
     out = {}
     for q in questions:
         point = points.get(q.key)
-        shown = [_shown_source(r, cwd, aa.NARROW_QUOTE_CHARS, "what the owner said")
+        shown = [_shown_source(replace(r, quote=r.context or r.quote), cwd, aa.CONTEXT_CHARS + 2, "what the owner said")
                  for r in aa.narrow_sources(point)[:aa.NARROW_SOURCES]] if point else []
         out[q.key] = _scrub_home_paths(aa.narrow_text(point.choice if point else "", shown, q.key in owners))
     return out

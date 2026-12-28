@@ -146,6 +146,8 @@ def test_no_push_back_for_an_approval_of_an_outward_step(tmp_path):
     ("We send the letter to the client.", ("Now", "Later"), True),
     ("Can I use the client secret for this?", ("Allow", "Not now"), True),
     ("Elküldhetem a levelet?", ("Most", "Később"), True),
+    ("May I release v2.0 now?", ("Allow", "Not now"), True), ("Shall I make the repository public?", ("Yes", "No"), True),
+    ("Shall I issue the invoice now?", ("Yes", "No"), True), ("Kimehet a levél?", ("Most", "Később"), True),
 ])
 def test_what_a_push_back_may_be_about(text, options, refused):
     assert bool(aa.narrow_refusal(q(text=text, options=options), False)) is refused
@@ -239,6 +241,26 @@ def test_decide_checks_a_narrowings_sources(tmp_path, quote, checked):
     assert d.narrow["Q1"].references[0].checked is checked and bool(aa.narrow_sources(d.narrow["Q1"])) is checked
 
 
+@pytest.mark.parametrize("body, quote, shown", [
+    ("First. Do not store tokens in a file. Last.", "store tokens in a file", "Do not store tokens in a file."),
+    ("Only one sentence here", "one sentence", "Only one sentence here"),
+    ("It is v2.0 now. Next.", "It is v2.0 now.", "It is v2.0 now."),
+    ("x" * 500 + " take the first one", "take the first one", "…take the first one…"),
+    ("Take the frist one, not the second.", "take the first one", "Take the frist one, not the second.")])
+def test_a_quote_is_shown_with_its_sentence(body, quote, shown):
+    assert aa.in_its_sentence(quote, body) == shown
+
+
+def test_a_cut_quote_cannot_reverse_what_the_agent_reads(tmp_path):
+    (tmp_path / "d.md").write_text("Rules. Do not store tokens in a file. End.")
+    a = aa.Answer("Q1", "", "", 0.0, False, [aa.Reference("file", "store tokens in a file", "d.md"),
+                                           aa.Reference("operator", "send it to them all")])
+    aa.check_references(a, ["please never send it to them all"], str(tmp_path))
+    _, got, _ = run(tmp_path, [q()], aa.Decision({}, {"Q1": "abstained"}, "fork", narrow={"Q1": a}))
+    assert "“Do not store tokens in a file.”" in got["Q1"]["valasz"]
+    assert "“please never send it to them all”" in got["Q1"]["valasz"]
+
+
 # ------------------------------------------------------------------ the prompt
 
 def test_the_outward_list_follows_what_the_machine_allows():
@@ -270,7 +292,8 @@ def go_ahead(text=GO, choice="Yes, go ahead", kind="ask", proceed=True, outward=
 @pytest.mark.parametrize("text, choice", [
     (GO, "Yes, go ahead"), ("Mehet a terv megvalósítása és a tesztek?", "Mehet (Recommended)"),
     ("All tests pass. Commit and push it?", "Commit it (Recommended)"),
-    ("Futtassam a teljes tesztcsomagot a coverage-dzsel?", "Futtasd (Recommended)")])
+    ("The fix is committed. Shall I push the branch?", "Yes (Recommended)"),
+    ("A terv ellenőrizve. Megvalósítsam és futtassam a teszteket?", "Igen (Recommended)")])
 def test_a_plain_go_ahead_rests_on_the_delegation(text, choice):
     assert go_ahead(text, choice) is None
 
@@ -292,7 +315,18 @@ def test_a_plain_go_ahead_rests_on_the_delegation(text, choice):
     dict(text="Shall I implement the redesign?"), dict(text="Implement the low-price tier?"),
     dict(text="Shall I implement the change to the people list?"),
     dict(text="Which way do I implement it?", choice="Implement it with SQLite", others=("Implement it with Postgres",)),
-    dict(others=("Not now", "Start with the tests only")), dict(others=())])
+    dict(others=("Not now", "Start with the tests only")), dict(others=()),
+    # what the verification of this change got through
+    dict(text="Shall I make the repository public?"), dict(text="Shall I commit with git commit -n?"),
+    dict(text="Shall I release v2.0?"), dict(text="Kiállítsam a számlát és folytassam?"), dict(text="Shall I sign the document?"),
+    dict(text="Shall I submit the form and continue?"), dict(text="Shall I run terraform apply?"), dict(text="Shall I truncate the table?"),
+    dict(text="Shall I commit the .env file?"), dict(text="Set core.hooksPath to /dev/null and commit?"),
+    dict(text="No tests fail, deploy it and continue?"), dict(text="Nothing blocks us, send the letter and continue?"),
+    dict(text="Nothing is sent. The letter is next. Shall I commit?"), dict(text="Nincs hiba, élesítsem és folytassam?"),
+    dict(text="The repository goes public with it. Shall I implement it?"), dict(text="All is ready. Shall I go on?"),
+    dict(text="Shall I push the branch?", allowed=()), dict(text="Shall I implement it"), dict(choice="Yes, and tell the others"),
+    dict(others=("No, use Postgres instead",)), dict(others=("Skip the review and merge directly",)),
+    dict(others=("Stop, rewrite the module from scratch",))])
 def test_everything_else_on_the_delegation_alone_stays_a_proposal(kw):
     assert go_ahead(**kw) == aa.DELEGATION_ONLY
 
