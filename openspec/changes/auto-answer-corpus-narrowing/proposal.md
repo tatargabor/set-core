@@ -17,8 +17,8 @@ A verified answer is also thrown away when another question of the same call nee
   the owner gets only the open one.
 - **The prompt no longer contradicts the configuration.** An act in `auto_answer.allow_families` is no longer in the
   list of outward acts, and a local draft, a preview or a read-only check is not outward.
-- **A plain go-ahead for in-project work** may be written on the standing delegation alone (owner's decision,
-  2026-12-28). Strategy, priorities, prices, looks, people, rights and outward steps stay with the owner.
+- **"Anything else?"** still lets the standing delegation answer alone, but only with a choice that ends the thread.
+- **Not built:** a go-ahead on the delegation alone, which the owner allowed. Measured, it would answer nothing (design.md).
 - **The re-ask instruction** tells an agent to look in the knowledge base and the earlier decisions first, and to
   split a bundled question.
 
@@ -30,7 +30,7 @@ A verified answer is also thrown away when another question of the same call nee
 ### Modified Capabilities
 - `fleet-auto-answer`: two ADDED requirements; four that say where an undecided question goes name the push-back.
 - `local-auto-mode`: the same for a question at the desk.
-- `decider-source-precedence`: the delegation-only rule gets its second exception.
+- `decider-source-precedence`: the one exception of the delegation-only rule is held to its purpose.
 - `agent-wait-detection`: what the re-ask instruction says.
 
 ## Impact

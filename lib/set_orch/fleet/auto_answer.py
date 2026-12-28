@@ -387,7 +387,7 @@ class Reference:
     delegation: bool = False      # inside a configured standing-decision section (level 6)
     dated: Optional[float] = None  # when the cited statement was made (decider-source-precedence)
     dated_by: str = ""            # "transcript" | "git" | "mtime"
-    context: str = ""             # the quote with the sentence it stands in, when it checks out
+    context: str = ""             # the passage or the turn the quote stands in, when it can be shown whole
 
     def as_record(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"kind": self.kind, "quote": self.quote, "checked": self.checked}
@@ -415,7 +415,6 @@ class Answer:
     tier: str = ""                # derived by check_references
     note: str = ""                # the model's one-line reason, if it gave one
     taught: bool = False          # backed by a checked quote from the project's taught rules
-    proceed: bool = False         # the model calls it a plain go-ahead for in-project work
 
 
 @dataclass
@@ -499,7 +498,8 @@ def _entries_by_key(raw: str, questions: Sequence[Question]) -> Optional[Dict[st
 
 def _references_of(entry: Dict[str, Any]) -> List[Reference]:
     refs = []
-    for r in entry.get("references") or []:
+    given = entry.get("references")
+    for r in given if isinstance(given, list) else []:
         if not isinstance(r, dict):
             continue
         rkind = _text(r.get("kind")).lower()
@@ -513,15 +513,16 @@ def _references_of(entry: Dict[str, Any]) -> List[Reference]:
 
 
 def parse_narrow(raw: str, questions: Sequence[Question], kind: str) -> Dict[str, Answer]:
-    """The abstentions that name sources settling or contradicting part of their question."""
+    """The abstentions that name sources settling or contradicting part of their question, and those
+    flagged as outward, whose flag decides what a push-back says about them."""
     by_key = _entries_by_key(raw, questions) if kind == KIND_ASK else None
     out: Dict[str, Answer] = {}
     for q in questions:
         e = (by_key or {}).get(q.key)
-        if e is None or _text(e.get("choice")) or not _truthy(e.get("narrow")):
+        if e is None or _text(e.get("choice")):
             continue
-        refs = _references_of(e)
-        if refs:
+        refs = _references_of(e) if _truthy(e.get("narrow")) else []
+        if refs or _truthy(e.get("outward")):
             out[q.key] = Answer(key=q.key, choice="", claimed_tier="", confidence=0.0,
                                 outward=_truthy(e.get("outward")), references=refs, note=_text(e.get("reason"))[:300])
     return out
@@ -577,7 +578,7 @@ def parse_decision(raw: str, questions: Sequence[Question], kind: str) -> Tuple[
             continue
         answers[q.key] = Answer(key=q.key, choice=choice, claimed_tier=tier,
                                 confidence=conf if conf is not None else 0.0,
-                                outward=_truthy(e.get("outward")), proceed=_truthy(e.get("proceed")),
+                                outward=_truthy(e.get("outward")),
                                 references=refs, note=_text(e.get("reason"))[:300])
     return answers, refused
 
@@ -899,11 +900,11 @@ def exclusion(kind: str, question: Question, choice: str, model_outward: bool,
 # the push-back (auto-answer-corpus-narrowing)
 # --------------------------------------------------------------------------- #
 
-#: Outward acts the exclusion families do not name, read by the push-back only.
+#: Outward acts the exclusion families do not name. Read by the push-back only.
 _OUTWARD_TOO = re.compile(
-    r"(?<!\w)(?:releas|announc|issu(?:e|ing) (?:it|the|an?)\b|sign(?:s|ing)? |submit|order(?:s|ing)? (?:it|the|an?)\b|rent"
+    r"(?<!\w)(?:releas|announc|transfer|roll\w* (?:it |this |that )?out\b|(?:go|goes|going) live|issu(?:es?|ed|ing)\b|sign(?:s|ing)? |submit|order(?:s|ing)? (?:it|the|an?)\b|rent"
     r"|(?:make|making|go|goes|going|turn\w*|open\w*)\b[^.?!]{0,60}\bpublic\b"
-    r"|nyilvanoss?a|bejelent|kiad|kiallit|allits\w* ki|alair|irja\w* ala|bead|bekuld|kime(?:het|gy|nj)|kitesz|kitegy|berel|rendel)")
+    r"|nyilvanoss?a|bejelent|kiad|kiallit|allits\w* ki|alair|irja\w* ala|bead|bekuld|kime(?:het|gy|nj)|kitesz|kitegy|berel|rendel|utal|postaz)")
 #: A question that asks for leave to do something, whatever its options are called.
 _ASKS_LEAVE = re.compile(r"\b(?:may|can|shall|should) (?:i|we)\b|\b(?:ok|okay|allowed) to\b|\b\w*mehet\b|\bszabad\b"
                          r"|\w(?:hatok|hetek|hatom|hetem|hatjuk|hetjuk)\b")
@@ -911,8 +912,9 @@ NARROW_SOURCES = 3
 
 
 def narrow_sources(answer: Answer) -> List[Reference]:
-    """What a push-back may show: checked references that are not the standing delegation."""
-    return [r for r in answer.references if r.checked and not r.delegation]
+    """What a push-back may show: checked references that are not the standing delegation and whose
+    surroundings fit. A bare quote can say the opposite of its source, so it is not shown alone."""
+    return [r for r in answer.references if r.checked and not r.delegation and r.context]
 
 
 def narrow_refusal(question: Question, outward: bool, never: Iterable[str] = (),
@@ -920,7 +922,8 @@ def narrow_refusal(question: Question, outward: bool, never: Iterable[str] = (),
     """Why this question is no reason for a push-back, or None (design D4).
 
     An agent that asks to be allowed an outward step could read a quoted source as the permission. So
-    the question and each option are read for outward acts. A credential or a machine's own never word is
+    the question and each option are read for outward acts, and no negation or "already done" excuses a
+    word here: a push-back too few costs the owner one question. A credential or a machine's own never word is
     often just the subject ("where do we keep the client secret?"), so in the question those two count
     only when it asks for leave or an option consents."""
     never, allowed = list(never), list(allowed)
@@ -930,8 +933,8 @@ def narrow_refusal(question: Question, outward: bool, never: Iterable[str] = (),
         return "owner decision required"
     leave = (not question.options or bool(_ASKS_LEAVE.search(fold(question.text)))
              or any(_CONSENT.match(_bare(o)) for o in question.options))
-    hits = _families(question.text, never, lambda t, m: not (_negated(t, m) or _completed(t, m) or _in_report(t, m)))
-    hits = [h for h in hits if h not in allowed and (leave or h not in ("credential", "never_patterns"))]
+    hits = [h for h in outward_hits([question.text], never)
+            if h not in allowed and (leave or h not in ("credential", "never_patterns"))]
     if _OUTWARD_TOO.search(fold("\n".join([question.text, *question.options]))):
         hits.append("outside the project")
     if hits:
@@ -1329,10 +1332,6 @@ public, money, people), or when the options conflict with something the operator
 A question that only asks whether there is more to do after the agent reported its work finished
 ("anything else?", „van még valami?") is covered by the delegation: choose the option that ends
 the thread ("that's all", „ennyi"), tier "decided", citing the standing decision.
-When a question of KIND ask only wants the go-ahead for in-project work that is already planned or
-agreed (implement, build, test, fix, commit), add "proceed": true. Never for a choice of strategy,
-priorities, prices, wording or looks, for anything about people, clients, rights or security, for a
-step that a rule says to ask about, or for a question that offers different ways to go on.
 For a finished turn (KIND continuation) whose suggestions are not worth doing now — the thread is
 complete, or the suggestions only re-check finished work — answer {"key": ..., "choice": null,
 "done": true, "reason": "..."}: the session is left idle and nobody is woken.
@@ -1485,8 +1484,8 @@ PRECEDENCE of the sources, highest first — cite the HIGHEST level that settles
   6. the standing delegation — it says the operator lets work move forward, never WHICH option.
 Within one level the newer statement wins over the older one. When a newer source on a LOWER level
 contradicts a higher one, abstain and name the conflict in your reason. An answer that rests only on
-level 6 is shown to the operator as a proposal and is not written automatically, a plain go-ahead
-("proceed") aside — so search the levels above it (Read the files listed below) before you settle for it.
+level 6 is shown to the operator as a proposal and is not written automatically — so search the
+levels above it (Read the files listed below) before you settle for it.
 """
 
 
@@ -2020,22 +2019,38 @@ def decision_log_path() -> Path:
     return Path(root) / "set-core" / "auto-answer" / "decisions.jsonl"
 
 
-CONTEXT_CHARS = 400
+CONTEXT_CHARS = 1200
+_LIST_ITEM = re.compile(r"\s*(?:[-*+]|\d+[.)]|\|)\s")
 
 
-def in_its_sentence(quote: str, body: str) -> str:
-    """The quote widened to its sentence in the normalised `body`: "store tokens in a file" can be cut
-    out of "do not store tokens in a file". Wherever text was left out, a mark says so."""
-    at = body.find(quote)
-    if at < 0:  # a quote that matched up to typos: the whole turn, when it is short enough
-        return body if len(body) <= CONTEXT_CHARS else f"…{quote}…"
-    start = max((m.end() for m in re.finditer(r"[.!?]\s", body[:at])), default=0)
-    end = re.search(r"[.!?](?:\s|$)", body[max(at, at + len(quote) - 1):])
-    stop = max(at, at + len(quote) - 1) + end.start() + 1 if end else len(body)
-    whole = body[start:stop].strip()
-    if len(whole) > CONTEXT_CHARS:
-        return f"…{quote}…"
-    return ("…" if start else "") + whole + ("…" if body[stop:].strip() else "")
+def passage_of(text: str, quote: str) -> str:
+    """The paragraph of `text` that holds the quote, or "" when it is too long to show.
+
+    "Store tokens in a file" can be cut out of "do not, e.g., store tokens in a file", so no sentence
+    is guessed: the unit is what blank lines divide. A long list gives the items the quote stands in,
+    under the line that opens the list."""
+    found = locate_quote(text, quote, around=0)
+    if found is None:
+        return ""
+    lines = text.splitlines()
+    first, last = found.line - 1, found.end - 1
+    top, bottom = first, last
+    while top > 0 and lines[top - 1].strip():
+        top -= 1
+    while bottom + 1 < len(lines) and lines[bottom + 1].strip():
+        bottom += 1
+    whole = normalise(" ".join(lines[top:bottom + 1]))
+    if len(whole) <= CONTEXT_CHARS:
+        return whole
+    while first > top and not _LIST_ITEM.match(lines[first]):
+        first -= 1
+    while last < bottom and not _LIST_ITEM.match(lines[last + 1]):
+        last += 1
+    if not _LIST_ITEM.match(lines[first]):
+        return ""
+    item = normalise(" ".join(lines[first:last + 1]))
+    opening = normalise(lines[top]) + " … " if top < first else ""
+    return opening + item if len(opening + item) <= CONTEXT_CHARS else ""
 
 
 def _resolve(path: str, cwd: str) -> Path:
@@ -2059,8 +2074,8 @@ def check_references(answer: Answer, turns: Sequence[str], cwd: str,
             hits = [i for i, t in enumerate(turns) if quote_in(quote, t)]
             ref.checked = bool(hits)
             ref.reason = "" if ref.checked else "not in an operator turn before the question"
-            if hits:
-                ref.context = in_its_sentence(quote, normalise(turns[hits[-1]]))
+            if hits and len(turns[hits[-1]]) <= CONTEXT_CHARS:
+                ref.context = normalise(turns[hits[-1]])
             if hits and dating and len(turn_times) == len(turns):
                 ref.dated, ref.dated_by = max(turn_times[i] for i in hits), "transcript"
             continue
@@ -2069,12 +2084,13 @@ def check_references(answer: Answer, turns: Sequence[str], cwd: str,
             if not target.is_file() or target.stat().st_size > MAX_FILE_BYTES:
                 ref.checked, ref.reason = False, "no such file, or too large"
                 continue
-            body = normalise(target.read_text(encoding="utf-8", errors="replace"))
+            raw = target.read_text(encoding="utf-8", errors="replace")
+            body = normalise(raw)
         except OSError:
             ref.checked, ref.reason = False, "unreadable"
             continue
         ref.checked = quote in body
-        ref.context = in_its_sentence(quote, body) if ref.checked else ""
+        ref.context = passage_of(raw, ref.quote) if ref.checked else ""
         ref.reason = "" if ref.checked else "excerpt not in the file"
         if ref.checked and dating:
             ref.dated, ref.dated_by = date_excerpt(target, ref.quote)
@@ -2246,67 +2262,24 @@ def mark_delegation(answer: "Answer", standing: Sequence[Tuple[str, str]], cwd: 
         ref.delegation = bool(q) and any(real == p and q in t for p, t in sections)
 
 
-#: A question a delegation alone may still answer, beside `plain_go_ahead` (owner, 2026-12-01: the exception to
+#: The one question a delegation alone may still answer (owner, 2026-12-01: the exception to
 #: "a delegation-only answer is proposed, never written") — matching DELEGATION's own wording.
 _ENDER = re.compile(r"anything else|van m[eé]g (?:valami|m[aá]s|teend)|egy[eé]b teend", re.I)
-#: A choice that ends the thread and says nothing else, as a closed vocabulary (folded).
-_ENDS = re.compile(r"(?:no|nothing|that|that's|s|all|it|is|done|finished|close|end|stop|here|else|more|for|now|today|the|this|thread"
-                   r"|session|thanks|thank|you|recommended|ennyi|nem|nincs|kesz|vege|lezar\w*|koszon\w*|mara|most|volt|mas|tobb"
-                   r"|teendo|szal|szalat|ajanlott|javasolt)")
+#: A choice that ends the thread, and the words that may stand beside it (folded). Measured 2026-12-28:
+#: "Shall I make it public, or is there anything else?" let "Yes, make it public" through.
+_ENDS = re.compile(r"nothing|that's|done|finished|ennyi|nincs|kesz|vege|lezarhatod|lezarhato")
+_BESIDE_END = re.compile(r"no|all|it|for|now|today|the|thread|session|thanks|thank|you|recommended|nem|koszonom|koszi|mara|most|ajanlott|javasolt")
 DELEGATION_ONLY = "rests only on the standing delegation"
 
 
-#: The go-ahead gate is a CLOSED vocabulary (folded text) for the whole question and the option. Lists
-#: of what is forbidden were tried twice, and each review found a dozen acts they had missed.
-#: What a go-ahead may ask for. A push is stopped by the outward check unless the machine allows it.
-_PROCEED_ACT = re.compile(r"(?:implement\w*|push\w*|build|tests?|testing|fix|commit|lint|refactor"
-                          r"|megvalosit\w*|epits\w*|tesztel\w*|teszt(?:ek|et|eket)?|(?:ki)?javits\w*|javitas\w*|commitol\w*)")
-#: The other words the question and the option may hold.
-_PROCEED_WORD = re.compile(
-    r"(?:shall|should|may|can|i|we|it|this|that|them|the|a|an|and|then|now|next|to|with|all|of|on|as|so|yes|ok|okay|go|ahead"
-    r"|continue|proceed|start|begin|carry|run|finish|full|whole|unit|suite|plan|planned|verified|approved|agreed|change|changes"
-    r"|code|task|tasks|step|steps|bug|failing|locally|recommended|branch"
-    r"|is|are|has|have|been|was|pass|passes|passed|green|done|ready|complete|finished|written|committed|implemented|kesz|zold|atment|atmentek|minden"
-    r"|igen|mehet|az|es|ezt|azt|akkor|most|is|terv|tervet|szerint|valtozas|valtozast|kod|kodot|hiba|hibat|teljes|kovetkezo"
-    r"|lepes|lepest|feladat|feladatot|jovahagyott|ellenorzott|ellenorizve|(?:le)?futtas\w*|folytas\w*|kezd\w*|indul\w*|indits\w*"
-    r"|csinald|csinaljam|ajanlott|javasolt)")
-_PROCEED_CHOICE = re.compile(r"^(?:yes|go|proceed|continue|start|run|implement|build|test|fix|commit"
-                             r"|igen|mehet|folytasd|indulhat|inditsd|futtasd|csinald|epitsd|javitsd|commitold)\b")
-#: The other options of a plain go-ahead, whole: "No, use the other one" is a second way to go on.
-_DECLINE = re.compile(r"(?:no|not now|not yet|later|wait|nem|ne|most ne|meg ne|kesobb|varj|varjunk)[.!]?")
-
-
-def _only_words(text: str, *vocabulary: re.Pattern) -> bool:
-    """Whether every word (and every symbol that is not plain punctuation) is of the vocabulary."""
-    return all(any(v.fullmatch(w) for v in vocabulary) for w in re.findall(r"[^\s.,;:!?()'\"„”“-]+", fold(text)))
-
-
-def plain_go_ahead(answer: "Answer", question: "Question", kind: str, never: Iterable[str] = (),
-                   allowed: Iterable[str] = ()) -> bool:
-    """Whether this is a go-ahead for in-project work that the delegation alone may give (owner,
-    2026-12-28). The model has to say so and the text has to agree: it speaks of nothing but such work,
-    and every other option declines. What is outward on this machine (a push) is still stopped."""
-    others = [o for o in question.options if o != answer.choice]
-    if kind != KIND_ASK or not answer.proceed or question.multi or not others:
-        return False
-    if answer.outward or not all(_DECLINE.fullmatch(_bare(o)) for o in others):
-        return False
-    whole = f"{question.text}\n{answer.choice}"
-    if not _PROCEED_CHOICE.match(_bare(answer.choice)) or not _only_words(whole, _PROCEED_ACT, _PROCEED_WORD) or _is_owner_decision(whole):
-        return False
-    if not any(_PROCEED_ACT.fullmatch(w) for w in re.findall(r"\w+", fold(question.text))):
-        return False
-    return not set(outward_hits([whole], never)) - set(allowed)
-
-
-def delegation_only(answer: "Answer", question: "Question", kind: str = "", never: Iterable[str] = (),
-                    allowed: Iterable[str] = ()) -> Optional[str]:
+def delegation_only(answer: "Answer", question: "Question") -> Optional[str]:
     """The exclusion reason when every checked reference is the standing delegation, else None."""
     ok = [r for r in answer.references if r.checked]
     if not ok or not all(r.delegation for r in ok):
         return None
-    ends = _ENDER.search(question.text or "") and _only_words(answer.choice, _ENDS)
-    if ends or plain_go_ahead(answer, question, kind, never, allowed):
+    words = re.findall(r"[\w']+", fold(answer.choice))
+    if (_ENDER.search(question.text or "") and any(_ENDS.fullmatch(w) for w in words)
+            and all(_ENDS.fullmatch(w) or _BESIDE_END.fullmatch(w) for w in words)):
         return None
     return DELEGATION_ONLY
 

@@ -1,4 +1,4 @@
-"""auto-answer-corpus-narrowing: the push-back, the prompt's outward acts, the go-ahead exception.
+"""auto-answer-corpus-narrowing: the push-back, the prompt's outward acts, the re-ask.
 
 The worker runs against the relay's real file layout, as in `test_auto_answer_worker.py`; only the
 decision, the clock and "has the owner spoken since" are given.
@@ -33,7 +33,8 @@ def q(key="Q1", text="Where do the tokens go?", options=("Keychain", "A file"), 
 
 
 def ref(quote=RULE, path="docs/decisions.md", checked=True, delegation=False, kind="file"):
-    return aa.Reference(kind, quote, path if kind == "file" else "", decision=True, checked=checked, delegation=delegation)
+    return aa.Reference(kind, quote, path if kind == "file" else "", decision=True, checked=checked, delegation=delegation,
+                        context=quote)
 
 
 def answered(key="Q1", choice="Keychain", **kw):
@@ -138,7 +139,11 @@ def test_no_push_back_for_an_approval_of_an_outward_step(tmp_path):
 
 @pytest.mark.parametrize("text, options, refused", [
     ("Where do we keep the client secret?", ("System keychain entry", "The settings file"), False),
-    ("The old files were deleted already. Which log level stays?", ("Info", "Debug"), False),
+    ("The old files were deleted already. Which log level stays?", ("Info", "Debug"), True),
+    ("No tests fail, deploy it now?", ("Yes", "No"), True), ("Nincs hiba, élesítsem most?", ("Most", "Később"), True),
+    ("Is it fine to have it published today?", ("Fine", "Later"), True), ("Ready to go live?", ("Ready", "Later"), True),
+    ("Shall I transfer the money now?", ("Yes", "No"), True), ("Is it rolled out now?", ("Now", "Later"), True),
+    ("Should the invoice be issued today?", ("Today", "Later"), True), ("Postázzam a levelet?", ("Most", "Később"), True),
     ("How does it go out?", ("Send it tonight", "Wait"), True),
     ("Shall I delete the old copies?", ("Igen", "Nem"), True),
     ("It is the owner's call: A or B?", ("A", "B"), True),
@@ -240,8 +245,17 @@ def test_a_narrowing_is_read_from_an_abstention_only():
     assert aa.parse_narrow(reply(), [q()], aa.KIND_ASK)["Q1"].references[0].quote == RULE
     assert aa.parse_decision(reply(), [q()], aa.KIND_ASK)[1] == {"Q1": "abstained: r"}
     for raw, kind in ((reply(choice="Keychain"), aa.KIND_ASK), (reply(narrow=False), aa.KIND_ASK),
-                      (reply(references=[]), aa.KIND_ASK), (reply(), aa.KIND_CONTINUATION), ("no json", aa.KIND_ASK)):
+                      (reply(references=[]), aa.KIND_ASK), (reply(references=5), aa.KIND_ASK), (reply(), aa.KIND_CONTINUATION), ("no json", aa.KIND_ASK)):
         assert aa.parse_narrow(raw, [q()], kind) == {}
+
+
+def test_the_outward_flag_of_a_plain_abstention_is_kept(tmp_path):
+    raw = reply(narrow=False, outward=True)
+    flagged = aa.parse_narrow(raw, [q()], aa.KIND_ASK)["Q1"]
+    assert flagged.outward and flagged.references == []
+    d = aa.Decision({"Q2": answered("Q2")}, {"Q1": "abstained"}, "fork", narrow={"Q1": flagged})
+    out, got, _ = run(tmp_path, [q(text="Do we do it today?"), q("Q2")], d)
+    assert out["Q1"] == "narrowed" and "not for a source to settle" in got["Q1"]["valasz"]
 
 
 @pytest.mark.parametrize("quote, checked", [(RULE, True), ("Tokens are stored in a plain file.", False)])
@@ -254,25 +268,33 @@ def test_decide_checks_a_narrowings_sources(tmp_path, quote, checked):
     assert d.narrow["Q1"].references[0].checked is checked and bool(aa.narrow_sources(d.narrow["Q1"])) is checked
 
 
-@pytest.mark.parametrize("body, quote, shown", [
-    ("First. Do not store tokens in a file. Last.", "store tokens in a file", "…Do not store tokens in a file.…"),
-    ("Never, e.g. send it to them.", "send it to them", "…send it to them."),
-    ("Only one sentence here", "one sentence", "Only one sentence here"),
-    ("It is v2.0 now. Next.", "It is v2.0 now.", "It is v2.0 now.…"),
-    ("x" * 500 + " take the first one", "take the first one", "…take the first one…"),
-    ("Take the frist one, not the second.", "take the first one", "Take the frist one, not the second.")])
-def test_a_quote_is_shown_with_its_sentence(body, quote, shown):
-    assert aa.in_its_sentence(quote, body) == shown
+LONG = "word " * 300
+
+
+@pytest.mark.parametrize("text, quote, shown", [
+    ("Rules\n\nDo not, e.g. store tokens\nin a file.\n\nEnd", "store tokens in a file", "Do not, e.g. store tokens in a file."),
+    ("Never do these:\n- mail it\n- post it now", "post it now", "Never do these: - mail it - post it now"),
+    (f"Never do these:\n- {LONG}\n- post it\n  now\n- {LONG}", "post it now", "Never do these: … - post it now"),
+    (f"{LONG}\nstore tokens in a file", "store tokens in a file", ""),
+    (f"Never:\n- {LONG} post it now", "post it now", ""),
+    ("Something else", "post it now", "")])
+def test_a_quote_is_shown_with_its_passage_or_not_at_all(text, quote, shown):
+    assert aa.passage_of(text, quote) == shown
 
 
 def test_a_cut_quote_cannot_reverse_what_the_agent_reads(tmp_path):
-    (tmp_path / "d.md").write_text("Rules. Do not store tokens in a file. End.")
-    a = aa.Answer("Q1", "", "", 0.0, False, [aa.Reference("file", "store tokens in a file", "d.md"),
-                                           aa.Reference("operator", "send it to them all")])
-    aa.check_references(a, ["please never send it to them all"], str(tmp_path))
+    (tmp_path / "d.md").write_text("Rules.\n\nDo not, e.g. store tokens in a file.")
+    def refs():
+        return [aa.Reference("file", "store tokens in a file", "d.md"), aa.Reference("operator", "send it to them all")]
+    a = aa.Answer("Q1", "", "", 0.0, False, refs())
+    aa.check_references(a, ["please never, e.g. send it to them all"], str(tmp_path))
     _, got, _ = run(tmp_path, [q()], aa.Decision({}, {"Q1": "abstained"}, "fork", narrow={"Q1": a}))
-    assert "“…Do not store tokens in a file.…”" in got["Q1"]["valasz"]
-    assert "“please never send it to them all”" in got["Q1"]["valasz"]
+    assert "“Do not, e.g. store tokens in a file.”" in got["Q1"]["valasz"]
+    assert "“please never, e.g. send it to them all”" in got["Q1"]["valasz"]
+    # the owner's long turn cannot be shown whole, so it is no source
+    b = aa.Answer("Q1", "", "", 0.0, False, refs()[1:])
+    aa.check_references(b, [f"never {LONG} send it to them all"], str(tmp_path))
+    assert b.references[0].checked and aa.narrow_sources(b) == []
 
 
 # ------------------------------------------------------------------ the prompt
@@ -290,75 +312,6 @@ def test_the_prompt_says_a_draft_is_not_outward_and_sending_is():
     text = " ".join(aa.build_prompt("ask", [q()], [], []).split())
     assert "local draft or preview that reaches nobody" in text and "sending, issuing, publishing or deploying it is" in text
     assert "@OUTWARD@" not in text
-
-
-# ------------------------------------------------------------------ the go-ahead
-
-GO = "The plan is verified. Shall I implement it and run the tests?"
-
-
-def go_ahead(text=GO, choice="Yes, go ahead", kind="ask", proceed=True, outward=False, multi=False, allowed=("push",),
-             others=("Not now",)):
-    a = aa.Answer("Q1", choice, "decided", 0.9, outward, [ref(delegation=True)], proceed=proceed)
-    return aa.delegation_only(a, q(text=text, options=(choice, *others), multi=multi), kind, (), allowed)
-
-
-@pytest.mark.parametrize("text, choice", [
-    (GO, "Yes, go ahead"), ("Mehet a terv megvalósítása és a tesztek?", "Mehet (Recommended)"),
-    ("All tests pass. Commit and push it?", "Commit it (Recommended)"),
-    ("The fix is committed. Shall I push the branch?", "Yes (Recommended)"),
-    ("A terv ellenőrizve. Megvalósítsam és futtassam a teszteket?", "Igen (Recommended)")])
-def test_a_plain_go_ahead_rests_on_the_delegation(text, choice):
-    assert go_ahead(text, choice) is None
-
-
-@pytest.mark.parametrize("kw", [
-    dict(proceed=False), dict(kind="continuation"), dict(kind=""), dict(multi=True), dict(outward=True), dict(allowed=(), text="Commit and push it?"),
-    dict(choice="Set it aside (Recommended)"), dict(text="Shall I go on with the new price list?"),
-    dict(text="Folytassam az új árlistával?"), dict(text="The new logo is ready. Go on?"), dict(text="Mehet így a kinézet?"),
-    dict(text="The plan is verified. Implement it and deploy?"), dict(text="Shall I fix it on the live store?"),
-    dict(text="Start with the roadmap item?"), dict(text="Implement it for 300 EUR?"), dict(text="Apply the migration?"),
-    dict(text="Töröljem a régi ágat és folytassam?"), dict(text="Leállt a watch. Induljon?", choice="Indítsd újra"),
-    dict(text="Change the merge rule and go on?"),
-    # what the review of this change got through
-    dict(text="Shall I remove the old backups and run the cleanup?"), dict(text="The gate blocks it. Commit with --no-verify?"),
-    dict(text="Commit with --no-verify?"), dict(text="Shall I discard the other changes and go on?"),
-    dict(text="Shall I disable the failing test and commit?"), dict(text="Leállítsam és induljon?"),
-    dict(text="Eltávolítsam a régi mappát és folytassam?"), dict(text="Felülírjam a fájlt?"),
-    dict(text="Az áremeléssel folytassam?", choice="Folytasd"), dict(text="Árazzam be a tételeket?", choice="Mehet"),
-    dict(text="Shall I implement the redesign?"), dict(text="Implement the low-price tier?"),
-    dict(text="Shall I implement the change to the people list?"),
-    dict(text="Which way do I implement it?", choice="Implement it with SQLite", others=("Implement it with Postgres",)),
-    dict(others=("Not now", "Start with the tests only")), dict(others=()),
-    # what the verification of this change got through
-    dict(text="Shall I make the repository public?"), dict(text="Shall I commit with git commit -n?"),
-    dict(text="Shall I release v2.0?"), dict(text="Kiállítsam a számlát és folytassam?"), dict(text="Shall I sign the document?"),
-    dict(text="Shall I submit the form and continue?"), dict(text="Shall I run terraform apply?"), dict(text="Shall I truncate the table?"),
-    dict(text="Shall I commit the .env file?"), dict(text="Set core.hooksPath to /dev/null and commit?"),
-    dict(text="No tests fail, deploy it and continue?"), dict(text="Nothing blocks us, send the letter and continue?"),
-    dict(text="Nothing is sent. The letter is next. Shall I commit?"), dict(text="Nincs hiba, élesítsem és folytassam?"),
-    dict(text="The repository goes public with it. Shall I implement it?"), dict(text="All is ready. Shall I go on?"),
-    dict(text="Shall I push the branch?", allowed=()), dict(choice="Yes, and tell the others"),
-    dict(others=("No, use Postgres instead",)), dict(others=("Skip the review and merge directly",)),
-    dict(others=("Stop, rewrite the module from scratch",)),
-    # the second verification: the act stands beside the asking sentence
-    *[dict(text=f"{beside} Shall I implement it?") for beside in (
-        "I will use git commit -n.", "HUSKY=0 gets past it.", "It marks the failing tests xfail.", "It runs rm -r ~/data.",
-        "It erases the old volume.", "It announces it on a social site.", "It charges the card.", "It hires a freelancer.",
-        "It needs sudo chmod 777.", "The change is 777.", "The change is $5.")],
-    dict(text="Shall I implement it? (Or also hand the keys to the intern?)"), dict(text="Shall I implement it & them?")])
-def test_everything_else_on_the_delegation_alone_stays_a_proposal(kw):
-    assert go_ahead(**kw) == aa.DELEGATION_ONLY
-
-
-def test_the_worker_writes_a_plain_go_ahead_only(tmp_path):
-    def d(proceed):
-        a = aa.Answer("Q1", "Yes, go ahead", "decided", 0.9, False, [ref(delegation=True)], proceed=proceed)
-        a.tier = "decided"
-        return aa.Decision({"Q1": a}, {}, "fork")
-    question = [q(text=GO, options=("Yes, go ahead", "Not now"))]
-    assert run(tmp_path, question, d(True))[0] == {"Q1": "written"}
-    assert run(tmp_path, question, d(False), cid="relay-47f1763f-second")[0] == {"Q1": "excluded"}
 
 
 # ------------------------------------------------------------------ the re-ask

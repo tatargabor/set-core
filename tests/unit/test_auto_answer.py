@@ -1159,7 +1159,7 @@ def test_delegation_only_excludes_unless_the_question_is_an_ender_or_another_sou
     ender = answer_with(d)
     ender.choice = "Ennyi, köszönöm"
     assert aa.delegation_only(ender, q(text="Kész vagyok. Van még valami?")) is None
-    for choice in ("Yes, make it public", "Nem, küldd el a levelet", "No, rewrite the module"):  # a question that also asks for something else
+    for choice in ("Yes, make it public", "Nem, küldd el a levelet", "No, rewrite the module", "Today", "All", "Most"):  # a question that also asks for something else
         ender.choice = choice
         assert aa.delegation_only(ender, q(text="Shall I go on, or is there anything else?")) == aa.DELEGATION_ONLY
     taught = aa.Reference("file", "Mindig mehet", path=".claude/rules/auto-answer-taught.md", checked=True)

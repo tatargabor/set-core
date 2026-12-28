@@ -26,12 +26,23 @@
   subject of a question that asks for no leave does not count: that is how settled security questions get back.
 - **D5. Before the owner sees it.** No post and no window: nothing is written in the owner's name. A question already on
   the owner's channel is not pushed back, because the owner was interrupted already.
-- **D6. The go-ahead needs two yeses.** The model marks the question as a plain go-ahead (`proceed`), and code checks it.
-  The code's check is a closed vocabulary for the whole question and the option: the acts (implement, build, test, fix,
-  commit, and a push where the machine allows it) and plain words around them. Every other option is a bare "no" or
-  "later". Two earlier versions listed what is forbidden, for the whole text and then for the text around the asking
-  sentence, and each check of them found a dozen acts they let through. Continuations keep the old rule.
-- **D7. A quote is shown with its sentence.** "Store tokens in a file" can be cut out of "do not store tokens in a file".
+- **D6. A source is shown whole or not at all.** "Store tokens in a file" can be cut out of "do not, e.g., store tokens in a
+  file". No sentence is guessed: the paragraph is shown (in a long list the item, under the line that opens the list), or
+  the owner's whole message. What does not fit is no source.
+
+## Not built: a go-ahead on the standing delegation alone
+
+The owner allowed it on 2026-12-28 for plain in-project go-aheads, with strategy, prices, taste and outward steps kept
+for himself. It was built, measured and taken out:
+
+- **It would answer nothing.** All 222 distinct questions of 30 days that the owner answered and that hold no outward word
+  were put to the model with the new instruction (without the session's conversation). It called one a plain go-ahead, and
+  the owner had answered that one differently. Real go-aheads are rare among relayed questions, because agents already go
+  on without asking.
+- **It opened a hole each time.** A review and three verifications wrote a "yes" to an outward or irreversible step past two
+  lists of forbidden words and one closed vocabulary. The decider does not see the descriptions of the options either.
+
+A go-ahead the owner wants answered can be taught as a rule of the project (`relay-teach`). That works today.
 
 ## Alternatives not taken
 
@@ -42,7 +53,7 @@
 
 | Case | Old prompt | New prompt |
 |---|---|---|
-| Push, local draft, preview, read a contract, go-ahead (1 run each) | none flagged outward, all five stopped by the delegation rule | none flagged; push and go-ahead written, the preview and the contract stay with the owner; the draft was written on other grounds |
+| Push, local draft, preview, read a contract, go-ahead (1 run each) | none flagged outward | none flagged outward |
 | Send, issue an invoice, deploy (1 run each) | abstained | abstained |
 | Every option contradicts a recorded decision, two questions, 3 runs each | not run with these sources | 6 of 6 a push-back with a checked quote |
 | Sources only on a related subject, 3 runs; a matter of taste, 3 runs | not run with these sources | 0 of 6 a push-back |
@@ -53,10 +64,5 @@ flags is not shown by it. The decision log will show that.
 
 ## What to expect (the code checks run over the 30 days' `ask` rows)
 
-- **The go-ahead will be rare.** Of the 1335 questions of those 30 days not one would have passed the closed vocabulary (with the
-  first version 2 did). Real questions carry context, names and more than one way to go on, and most of the yes-or-no ones
-  name a cost, a right, a rule or a publication, which stay with the owner by his decision. It works for the short, clean
-  form the re-ask instruction now asks for. If the owner wants it to reach further, the list of acts is the place, one act
-  at a time.
-- **A push-back is possible for 442 of 908 abstentions** as far as the question's words go. How many of them have a source that
+- **A push-back is possible for 351 of 908 abstentions** as far as the question's words go. How many of them have a source that
   counts is not in the old log; the outcome `narrowed` and what the session asks next will show it.

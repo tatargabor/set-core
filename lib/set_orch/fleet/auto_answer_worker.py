@@ -662,7 +662,7 @@ def _narrow_texts(questions: List[aa.Question], decision: aa.Decision, allowed: 
     out = {}
     for q in questions:
         point = points.get(q.key)
-        shown = [_shown_source(replace(r, quote=r.context or r.quote), cwd, aa.CONTEXT_CHARS + 2, "what the owner said")
+        shown = [_shown_source(replace(r, quote=r.context), cwd, aa.CONTEXT_CHARS, "what the owner said")
                  for r in aa.narrow_sources(point)[:aa.NARROW_SOURCES]] if point else []
         out[q.key] = _scrub_home_paths(aa.narrow_text(point.choice if point else "", shown, q.key in owners))
     return out
@@ -737,7 +737,7 @@ def work(payload: str, relay_vars: Dict[str, str], world: Optional[World] = None
         a.taught = any(aa.is_taught_reference(r, cwd, taught_files) for r in a.references)
         excl = (aa.exclusion(kind, q, a.choice, a.outward, never, aa.allow_families(w.get), taught=a.taught)
                 # decider-source-precedence: the standing delegation alone proposes, never writes.
-                or aa.delegation_only(a, q, kind, never, aa.allow_families(w.get)))
+                or aa.delegation_only(a, q))
         outcome[q.key] = aa.allow(a.tier, a.confidence, excl, bar)
         reasons[q.key] = excl or ("" if outcome[q.key] == aa.OUTCOME_ALLOWED else
                                   f"likely {a.confidence:.2f} below {bar:.2f}")
