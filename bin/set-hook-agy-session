@@ -434,15 +434,30 @@ def _maybe_launch_agy_relay(
     if not session_id:
         return
     try:
+        import logging
         from set_orch.fleet import continuation as ct
         from set_orch.fleet import question_relay as qr
         from set_orch.fleet import relay_backfill as rb
+        from set_orch.fleet import wait_detect as wd
 
         state = qr.readiness()
         if not (state["enabled"] and state["ready"]) or state["target"] != "command":
             return
         raw_cont = qr.local_config.get(ct.KEY_CONTINUE)
         if raw_cont is not None and not qr._truthy(raw_cont):
+            return
+        _relay_log()
+        log = logging.getLogger("set_hook_agy_session")
+        last_msg = _last_agy_assistant_message(payload.get("transcriptPath"))
+        turn = wd.turn_key({"session_id": session_id, "last_assistant_message": last_msg})
+        verdict = wd.read_verdict(session_id)
+        if not verdict or verdict.get("turn") != turn or verdict.get("verdict") != "DONE":
+            got = (
+                str(verdict.get("verdict"))
+                if (verdict and verdict.get("turn") == turn)
+                else ("stale" if verdict else "missing")
+            )
+            log.info("agy stop [%s]: verdict %s; skipping continuation carrier", session_id[:8], got)
             return
         label = os.environ.get("SET_FLEET_LABEL") or rb.fleet_label(session_id, rb.World())
         if not label:
@@ -455,9 +470,18 @@ def _maybe_launch_agy_relay(
             "transcript": transcript or "",
             "armed": time.time(),
             "label": label,
+            "turn": turn,
         })
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 — a turn always may end
+        try:
+            import logging
+            _relay_log()
+            logging.getLogger("set_hook_agy_session").warning(
+                "agy stop [%s]: relay launch failed (%s)",
+                session_id[:8], type(exc).__name__,
+            )
+        except Exception:
+            pass
 
 
 def _should_check_sac_stop(

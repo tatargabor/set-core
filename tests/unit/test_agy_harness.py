@@ -686,6 +686,7 @@ def test_continuation_and_auto_answer_understand_agy_transcript(tmp_path: Path):
 def test_relay_backfill_run_agy_stop_posts_and_types_answer(tmp_path: Path):
     from set_orch.fleet import question_relay as qr
     from set_orch.fleet import relay_backfill as rb
+    from set_orch.fleet import wait_detect as wd
 
     log = tmp_path / "transcript.jsonl"
     log.write_text("\n".join([
@@ -702,6 +703,10 @@ def test_relay_backfill_run_agy_stop_posts_and_types_answer(tmp_path: Path):
     ]) + "\n")
 
     base = tmp_path / "relay"
+    turn = wd.turn_key({"session_id": "conv-agy-stop-1", "last_assistant_message": "Part 1 is done and tested."})
+    vpath = wd.verdict_path("conv-agy-stop-1", base)
+    vpath.parent.mkdir(parents=True, exist_ok=True)
+    vpath.write_text(json.dumps({"turn": turn, "verdict": "DONE", "at": 1796893215.0}), encoding="utf-8")
     posted = []
 
     def fake_run(cmd, env_input, *, env=None, **kw):
@@ -738,6 +743,7 @@ def test_relay_backfill_run_agy_stop_posts_and_types_answer(tmp_path: Path):
             "transcript": str(log),
             "armed": 1796893215.0,
             "label": "agy-worker-1",
+            "turn": turn,
         },
         world,
         suggester=lambda _msg: ("Part 1 done.", ["Commit the changes"], "Finish integration"),

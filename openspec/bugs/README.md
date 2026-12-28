@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-444 — `agy` Stop hook launches `KIND_AGY_STOP` continuation carriers even when `wait_detect` writes a `SELF` / `SKIPPED` verdict
+- **state:** closed (2026-12-28, this commit). `_maybe_launch_agy_relay` in `bin/set-hook-agy-session` now checks `wait_detect.read_verdict(session_id)` for a matching `turn` key with `verdict == "DONE"` before launching the carrier (logging skips at INFO and errors at WARNING), and `run_agy_stop` in `lib/set_orch/fleet/relay_backfill.py` fails closed on missing, stale, or non-`DONE` verdicts and yields on `awaiting_clear`.
+- **reported:** 2026-12-28 by this session, during live auto-answer monitoring after `local-auto-mode` and `auto-answer-corpus-narrowing` shipped.
+- **measured:** in a 15-minute live window (`decisions.jsonl`, 13:35–13:50 CET), 10 of 30 continuation decisions were excluded continuations from `agy` sessions waiting on their own background scripts or subagents — turns where `wait_detect` had written `"verdict": "SELF"` for that turn, because `bin/set-hook-agy-session:_maybe_launch_agy_relay` launched `KIND_AGY_STOP` unconditionally and `lib/set_orch/fleet/relay_backfill.py:run_agy_stop` never checked `wait_detect.read_verdict` or `awaiting_clear`.
+- **fail direction:** fail-open (noise / spam): `agy` turns waiting on their own background work or pending auto-clear were still pushed to the continuation suggester and Auto-Answer / relay channel.
+- **fixed when:** `_maybe_launch_agy_relay` only launches when `wait_detect` wrote `"DONE"` for the exact turn key, `run_agy_stop` fails closed without a matching `"DONE"` verdict and returns `"awaiting-clear"` when auto-clear owns the turn, held by unit tests in `tests/unit/test_local_auto_mode.py` and `tests/unit/test_agy_harness.py`.
+
 ### B-443 — a source shown in a push-back can lose the line that reverses it in two rare Markdown shapes
 - **state:** open.
 - **reported:** 2026-12-28 by the closing verification of `auto-answer-corpus-narrowing`.

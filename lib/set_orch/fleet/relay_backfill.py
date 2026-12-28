@@ -660,9 +660,11 @@ def run_agy_stop(
 ) -> str:
     """Carrier for a finished `agy` turn (`Stop` hook is synchronous, so work runs detached).
 
+    Requires a matching `DONE` verdict from `wait_detect` for `job["turn"]` (failing closed on
+    missing, stale, or non-`DONE` verdicts) and yields to auto-clear when `awaiting_clear` holds.
     Reads the newest assistant message + opening prompt from the `agy` transcript, builds a
     continuation question (using the configured suggester when available, or a clean excerpt
-    fallback when the classifier/suggester is unavailable), and delegates to `run_continuation`
+    fallback when the suggester is unavailable), and delegates to `run_continuation`
     so the question reaches Auto-Answer and Discord and any reply is typed into the `agy` PTY.
     """
     from . import continuation as ct
@@ -699,6 +701,24 @@ def run_agy_stop(
         logger.debug("relay backfill [%s]: agy stop has no assistant text; nothing posted", sid)
         return "empty"
 
+    from . import wait_detect as wd
+    cwd = str(job.get("cwd") or "")
+    turn = str(job.get("turn") or "")
+    verdict = wd.read_verdict(session_id, base)
+    if not turn or not verdict or verdict.get("turn") != turn:
+        logger.info(
+            "relay backfill [%s]: agy stop has no matching verdict (job=%s, got=%s); nothing posted",
+            sid, turn or "-", verdict.get("turn") if verdict else "-",
+        )
+        return "no-verdict"
+    if verdict.get("verdict") != "DONE":
+        logger.info("relay backfill [%s]: agy stop verdict %s; nothing posted", sid, verdict.get("verdict"))
+        return f"verdict {verdict.get('verdict')}"
+    clear = wd.awaiting_clear({"session_id": session_id, "cwd": cwd, "last_assistant_message": message}, w.get, w.wall)
+    if clear:
+        logger.info("relay backfill [%s]: %s; the auto-clear owns the next step — nothing posted", sid, clear)
+        return "awaiting-clear"
+
     opening = ct.opening_prompt(transcript) if transcript else None
     parsed = (
         suggester(message)
@@ -714,7 +734,6 @@ def run_agy_stop(
         nexts = []
         goal = (" ".join(opening.split())[:ct.GOAL_MAX]) if opening else ""
 
-    cwd = str(job.get("cwd") or "")
     project = str(job.get("project") or (w.project_name(cwd) if cwd else "unknown"))
     question = ct.continuation_question(project, sid, summary, goal)
     options = ct.continuation_options(nexts)

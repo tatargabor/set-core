@@ -474,3 +474,174 @@ def test_a_turn_the_bus_continues_is_not_judged_by_the_detector(agy, monkeypatch
     out = agy.handle({"hookEventName": "Stop", "conversationId": "conv-1", "cwd": "/x", "terminationReason": "NO_TOOL_CALL",
                       "fullyIdle": True}, proc_root="/nonexistent")
     assert out == {"decision": "continue", "reason": "mail"} and asked == []
+
+
+@pytest.mark.parametrize("verdict,same_turn,expected_launches", [
+    ("SELF", True, 0),
+    ("SKIPPED", True, 0),
+    ("WAITING", True, 0),
+    ("DONE", False, 0),
+    (None, True, 0),
+    ("DONE", True, 1),
+])
+def test_agy_relay_only_launches_on_matching_done_verdict(
+    agy, tmp_path, monkeypatch, verdict, same_turn, expected_launches,
+):
+    from set_orch.fleet import relay_backfill as rb
+
+    transcript = tmp_path / "transcript.jsonl"
+    msg = "Background script running, waiting for it."
+    transcript.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": msg}) + "\n", encoding="utf-8")
+    base = tmp_path / "relay"
+    monkeypatch.setenv("SET_QUESTION_RELAY_DIR", str(base))
+    monkeypatch.setenv("SET_FLEET_LABEL", "agy-test-1")
+    monkeypatch.setattr(qr, "readiness", lambda *a, **k: {"enabled": True, "ready": True, "target": "command"})
+    monkeypatch.setattr(qr.local_config, "get", lambda *a, **k: None)
+
+    turn = wd.turn_key({"session_id": "conv-verdict", "last_assistant_message": msg})
+    if verdict is not None:
+        vpath = wd.verdict_path("conv-verdict", base)
+        vpath.parent.mkdir(parents=True, exist_ok=True)
+        vpath.write_text(json.dumps({
+            "turn": turn if same_turn else "msg-stale0000000000",
+            "verdict": verdict,
+            "at": 1000.0,
+        }), encoding="utf-8")
+
+    launched = []
+    monkeypatch.setattr(rb, "launch_carrier", lambda job: launched.append(job))
+    agy._maybe_launch_agy_relay(
+        {"conversationId": "conv-verdict", "transcriptPath": str(transcript), "terminationReason": "NO_TOOL_CALL"},
+        pid=None, cwd=str(tmp_path),
+    )
+    assert len(launched) == expected_launches
+    if expected_launches:
+        assert launched[0]["turn"] == turn
+
+
+@pytest.mark.parametrize("verdict,pass_turn,same_turn,expected_outcome", [
+    ("SELF", True, True, "verdict SELF"),
+    ("SKIPPED", True, True, "verdict SKIPPED"),
+    ("WAITING", True, True, "verdict WAITING"),
+    ("DONE", False, True, "no-verdict"),
+    ("DONE", True, False, "no-verdict"),
+    (None, True, True, "no-verdict"),
+])
+def test_run_agy_stop_fails_closed_without_matching_done_verdict(
+    tmp_path, verdict, pass_turn, same_turn, expected_outcome,
+):
+    from set_orch.fleet import relay_backfill as rb
+
+    log = tmp_path / "transcript.jsonl"
+    msg = "Waiting for background task-99 to finish."
+    log.write_text(json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T12:00:00Z", "content": msg}) + "\n")
+    base = tmp_path / "relay"
+    turn = wd.turn_key({"session_id": "conv-self-1", "last_assistant_message": msg})
+    if verdict is not None:
+        vpath = wd.verdict_path("conv-self-1", base)
+        vpath.parent.mkdir(parents=True, exist_ok=True)
+        vpath.write_text(
+            json.dumps({"turn": turn if same_turn else "msg-stale0000000000", "verdict": verdict, "at": 1000.0}),
+            encoding="utf-8",
+        )
+
+    called = []
+    cfg = {qr.KEY_ENABLED: True, qr.KEY_TARGET: "command", qr.KEY_COMMAND: "/bin/true", qr.KEY_AUDIENCE: "DEV"}
+    world = rb.World(get=lambda k, **kw: cfg.get(k), run=lambda *a, **k: called.append("run") or 1,
+                     base=base, project_name=lambda _c: "set-core", wall=lambda: 1798462000.0)
+    job = {
+        "kind": rb.KIND_AGY_STOP, "session_id": "conv-self-1", "cwd": str(tmp_path),
+        "transcript": str(log), "armed": 1798461990.0, "label": "agy-self-1",
+    }
+    if pass_turn:
+        job["turn"] = turn
+    clock = Clock()
+    outcome = rb.run_agy_stop(
+        job,
+        world,
+        suggester=lambda _m: called.append("suggest") or ("sum", [], ""),
+        clock=clock,
+        label_live=lambda _l: True,
+        type_line=lambda *a: called.append("type"),
+        sleep=lambda s: setattr(clock, "t", clock.t + s),
+    )
+    assert outcome == expected_outcome
+    assert called == []
+
+
+def test_run_agy_stop_yields_when_awaiting_clear(tmp_path, monkeypatch):
+    from set_orch.fleet import relay_backfill as rb
+
+    log = tmp_path / "transcript.jsonl"
+    msg = "Handoff written; ready for automatic clear."
+    log.write_text(json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T12:00:00Z", "content": msg}) + "\n")
+    base = tmp_path / "relay"
+    turn = wd.turn_key({"session_id": "conv-clear-1", "last_assistant_message": msg})
+    vpath = wd.verdict_path("conv-clear-1", base)
+    vpath.parent.mkdir(parents=True, exist_ok=True)
+    vpath.write_text(json.dumps({"turn": turn, "verdict": "DONE", "at": 1000.0}), encoding="utf-8")
+    monkeypatch.setattr(wd, "awaiting_clear", lambda *a, **k: "armed at 250k")
+
+    called = []
+    cfg = {qr.KEY_ENABLED: True, qr.KEY_TARGET: "command", qr.KEY_COMMAND: "/bin/true", qr.KEY_AUDIENCE: "DEV"}
+    world = rb.World(get=lambda k, **kw: cfg.get(k), run=lambda *a, **k: called.append("run") or 1,
+                     base=base, project_name=lambda _c: "set-core", wall=lambda: 1798462000.0)
+    clock = Clock()
+    outcome = rb.run_agy_stop(
+        {"kind": rb.KIND_AGY_STOP, "session_id": "conv-clear-1", "cwd": str(tmp_path),
+         "transcript": str(log), "armed": 1798461990.0, "label": "agy-clear-1", "turn": turn},
+        world,
+        suggester=lambda _m: called.append("suggest") or ("sum", [], ""),
+        clock=clock,
+        label_live=lambda _l: True,
+        type_line=lambda *a: called.append("type"),
+        sleep=lambda s: setattr(clock, "t", clock.t + s),
+    )
+    assert outcome == "awaiting-clear"
+    assert called == []
+
+
+@pytest.mark.parametrize("classified,expected_launches", [
+    ("SELF", 0),
+    ("DONE", 1),
+])
+def test_agy_handle_stop_multi_entry_turn_matches_verdict_and_gates_carrier(
+    agy, tmp_path, monkeypatch, classified, expected_launches,
+):
+    from set_orch.fleet import relay_backfill as rb
+
+    log = tmp_path / "transcript.jsonl"
+    log.write_text("\n".join([
+        json.dumps({"type": "USER_INPUT", "content": "Run the suite and report."}),
+        json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Started the suite."}),
+        json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "All checks are settled."}),
+    ]) + "\n", encoding="utf-8")
+    base = tmp_path / "relay"
+    monkeypatch.setenv("SET_QUESTION_RELAY_DIR", str(base))
+    monkeypatch.setenv("SET_FLEET_LABEL", "agy-multi-1")
+    monkeypatch.setattr("set_orch.fleet.agy_ecosystem.run_sac_stop", lambda **k: None)
+    monkeypatch.setattr(qr, "mode", lambda *a, **k: qr.MODE_RELAY)
+    monkeypatch.setattr(qr, "readiness", lambda *a, **k: {"enabled": True, "ready": True, "target": "command"})
+    monkeypatch.setattr(qr.local_config, "get", lambda *a, **k: None)
+    monkeypatch.setattr(wd, "classify", lambda m, get=None: classified)
+
+    launched = []
+    monkeypatch.setattr(rb, "launch_carrier", lambda job: launched.append(job))
+    out = agy.handle({
+        "hookEventName": "Stop",
+        "conversationId": "conv-multi-1",
+        "cwd": str(tmp_path),
+        "transcriptPath": str(log),
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": True,
+        "continuationActive": False,
+    }, proc_root="/nonexistent")
+    assert out == {}
+    assert len(launched) == expected_launches
+    if expected_launches:
+        expected_turn = wd.turn_key({
+            "session_id": "conv-multi-1",
+            "last_assistant_message": "Started the suite.\nAll checks are settled.",
+        })
+        assert launched[0]["turn"] == expected_turn
+        assert wd.read_verdict("conv-multi-1", base)["turn"] == expected_turn
