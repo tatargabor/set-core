@@ -95,6 +95,115 @@ def test_text_that_looks_like_a_placeholder_is_left_alone():
     assert prompts[0].rstrip().endswith("what is {fleet} and {projects}?")
 
 
+def test_target_prefers_named_coordinator_and_desk_over_generic_lead_and_supports_model_agent_pick(caplog):
+    multi_work = {
+        "projects": [
+            {"name": "alpha", "lead_pid": 10, "agents": [
+                {"pid": 10, "depth": 0}, {"pid": 11, "depth": 1}, {"pid": 12, "depth": 1},
+                {"pid": 13, "depth": 1}, {"pid": 14, "depth": 1}, {"pid": 15, "depth": 1},
+            ]},
+            {"name": "beta", "lead_pid": 20, "agents": [
+                {"pid": 20, "depth": 0}, {"pid": 21, "depth": 1}, {"pid": 22, "depth": 1},
+            ]},
+        ],
+        "groups": [{"agents": [
+            {"pid": 10, "project": "alpha", "title": "alpha-1528", "label": "alpha-1528", "session_id": "s10", "state": "quiet", "desk": False, "runs": {"kind": None}},
+            {"pid": 11, "project": "alpha", "title": "Alpha coordinator", "label": "alpha-koordinátor", "session_id": "s11", "state": "work", "desk": False, "runs": {"kind": "coordinate"}},
+            {"pid": 12, "project": "alpha", "title": "Stage builder", "label": "alpha-builder", "session_id": "s12", "state": "quiet", "desk": False, "runs": {"kind": "fix"}},
+            {"pid": 13, "project": "alpha", "title": "Old coordinator", "label": "alpha-coord-99", "session_id": "s13", "state": "done", "desk": False, "runs": {"kind": "coordinate"}},
+            {"pid": 14, "project": "gamma", "title": "Foreign coord", "label": "gamma-koordinator", "session_id": "s14", "state": "work", "desk": False, "runs": {"kind": "coordinate"}},
+            {"pid": 15, "project": "alpha (deleted)", "title": "Non-matching coord fix", "label": "alpha-coord-fix", "session_id": "s15", "state": "quiet", "desk": False, "runs": {"kind": "fix"}},
+            {"pid": 20, "project": "beta", "title": "Desk", "label": "beta-desk", "session_id": "s20", "state": "work", "desk": True, "runs": {"kind": "coordinate"}},
+            {"pid": 21, "project": "beta", "title": "Coord impl", "label": "fleet-super-coordinator-impl", "session_id": "s21", "state": "work", "desk": False, "runs": {"kind": "fix"}},
+            {"pid": 22, "project": "beta", "title": "Coding lane", "label": "beta-build-1228", "session_id": "s22", "state": "work", "desk": False, "runs": {"kind": "coordinate"}},
+        ], "closed": []}],
+    }
+    # Default routing picks own accented coordinator over generic lead, non-suffix coord-fix, foreign coord, and done coord.
+    prompts = []
+    out = capture.route(
+        "how is alpha?",
+        work=multi_work,
+        registry=REGISTRY,
+        ask=lambda p: (prompts.append(p), json.dumps({"parts": [{"project": "alpha", "agent": None, "text": "how is alpha?"}], "answer": None}), "ok")[1:],
+        now=lambda: 1000.0,
+    )
+    assert out["parts"][0]["to"]["label"] == "alpha-koordinátor"
+    assert out["parts"][0]["to"]["state"] == "work"
+    assert "[agent: alpha-koordinátor]" in prompts[0]
+    proj_map = {p["name"]: p for p in out["projects"]}
+    assert [a["label"] for a in proj_map["alpha"]["agents"]] == [
+        "alpha-koordinátor", "alpha-1528", "alpha-builder", "alpha-coord-fix", "gamma-koordinator", "alpha-coord-99",
+    ]
+    # `fleet-super-coordinator-impl` does NOT match tier 0, so desk beats it; non-lead coordinate lane beats fix lane.
+    assert [a["label"] for a in proj_map["beta"]["agents"]] == ["beta-desk", "beta-build-1228", "fleet-super-coordinator-impl"]
+    assert proj_map["beta"]["to"]["label"] == "beta-desk"
+
+    # Model-picked specialist agent is honored; unknown agent falls back to the coordinator and logs at debug.
+    out_spec = capture.route(
+        "tell the builder to fix stages",
+        work=multi_work,
+        registry=REGISTRY,
+        ask=lambda p: (json.dumps({"parts": [{"project": "alpha", "agent": "alpha-builder", "text": "tell the builder to fix stages"}], "answer": None}), "ok"),
+        now=lambda: 1000.0,
+    )
+    assert out_spec["parts"][0]["to"]["label"] == "alpha-builder"
+
+    with caplog.at_level("DEBUG", logger="set_orch.fleet.capture"):
+        out_bad = capture.route(
+            "status in alpha",
+            work=multi_work,
+            registry=REGISTRY,
+            ask=lambda p: (json.dumps({"parts": [{"project": "alpha", "agent": "nonexistent", "text": "status in alpha"}], "answer": None}), "ok"),
+            now=lambda: 1000.0,
+        )
+    assert out_bad["parts"][0]["to"]["label"] == "alpha-koordinátor"
+    assert "nonexistent" in caplog.text
+
+    # `project:` prefix fast path honors one explicitly named live agent without calling the model...
+    called = []
+    out_fast = capture.route(
+        "alpha: tell alpha-builder to fix stages",
+        work=multi_work,
+        registry=REGISTRY,
+        ask=lambda p: (called.append(p), None, "unused")[1:],
+        now=lambda: 1000.0,
+    )
+    assert not called and out_fast["by"] == "name" and out_fast["parts"][0]["to"]["label"] == "alpha-builder"
+
+    # ...while naming two distinct agents falls through to the model so it can split them.
+    out_two_named = capture.route(
+        "alpha: tell alpha-builder X and ask alpha-koordinátor Y",
+        work=multi_work,
+        registry=REGISTRY,
+        ask=lambda p: (called.append(p), json.dumps({"parts": [
+            {"project": "alpha", "agent": "alpha-builder", "text": "tell alpha-builder X"},
+            {"project": "alpha", "agent": "alpha-koordinátor", "text": "ask alpha-koordinátor Y"},
+        ], "answer": None}), "ok")[1:],
+        now=lambda: 1000.0,
+    )
+    assert len(called) == 1 and [p["to"]["label"] for p in out_two_named["parts"]] == ["alpha-builder", "alpha-koordinátor"]
+
+
+def test_target_ranking_tiers_2_3_4_and_foreign_deleted_child():
+    work = {
+        "projects": [
+            {"name": "alpha", "lead_pid": 1, "agents": [{"pid": 1, "depth": 0}, {"pid": 2, "depth": 1}, {"pid": 3, "depth": 1}, {"pid": 4, "depth": 1}]},
+            {"name": "beta", "lead_pid": 10, "agents": [{"pid": 10, "depth": 0}, {"pid": 11, "depth": 1}]},
+        ],
+        "groups": [{"agents": [
+            {"pid": 1, "project": "alpha", "title": "Coord lead", "label": "alpha-lead", "session_id": "s1", "state": "quiet", "desk": False, "runs": {"kind": "coordinate"}},
+            {"pid": 2, "project": "alpha", "title": "Other coord", "label": "alpha-sub", "session_id": "s2", "state": "work", "desk": False, "runs": {"kind": "coordinate"}},
+            {"pid": 3, "project": "alpha", "title": "Fix lane", "label": "alpha-fix", "session_id": "s3", "state": "work", "desk": False, "runs": {"kind": "fix"}},
+            {"pid": 4, "project": "gamma (deleted)", "title": "Foreign coord", "label": "gamma-coord", "session_id": "s4", "state": "work", "desk": False, "runs": {"kind": "coordinate"}},
+            {"pid": 10, "project": "beta", "title": "Hand lead", "label": "beta-1500", "session_id": "s10", "state": "quiet", "desk": False, "runs": {"kind": None}},
+            {"pid": 11, "project": "beta", "title": "Coord child", "label": "beta-coord-1432", "session_id": "s11", "state": "work", "desk": False, "runs": {"kind": "coordinate"}},
+        ], "closed": []}],
+    }
+    assert [t["label"] for t in capture._targets("alpha", work)] == ["alpha-lead", "alpha-sub", "alpha-fix", "gamma-coord"]
+    # Trailing digits after `coord` (`beta-coord-1432`) still match tier 0.
+    assert [t["label"] for t in capture._targets("beta", work)] == ["beta-coord-1432", "beta-1500"]
+
+
 # -- sending --------------------------------------------------------------------------- #
 
 FREE = {"pid": 7, "session_id": "s", "population": "started-here", "terminal_label": "a-1", "state": "quiet", "attention": "input",

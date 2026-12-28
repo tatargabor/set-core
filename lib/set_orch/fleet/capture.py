@@ -35,10 +35,11 @@ TEXT_MAX = 6000
 PROMPT = """You sort one message of the operator of a fleet of coding agents. The message may be dictated, in Hungarian or English, with misheard names. You do not carry it out.
 
 Reply with one JSON object and nothing else:
-{"parts": [{"project": "<a name from PROJECTS, or null>", "text": "<copied from the message>"}], "answer": null}
+{"parts": [{"project": "<a name from PROJECTS, or null>", "agent": "<exact agent label from FLEET for that project, or null>", "text": "<copied from the message>"}], "answer": null}
 
 - An instruction, or a question an agent of a project has to answer: a part. Several projects: one part each. `text` is copied character for character from the message; never reword, translate, shorten or correct it. One project only: the whole message is its text.
 - `project` is null when you cannot tell. Do not guess between two that fit. A name may be misheard or inflected ("set promóban" is set-promo). One of the other names may stand in the message as an ordinary word: then it names no project.
+- Within a project that has several agents, set `agent` to the exact `[agent: <label>]` label from FLEET ONLY when the message explicitly names that agent or clearly targets that specialist agent's topic; otherwise leave `agent` null (the project's coordinator/lead is chosen automatically).
 - A question about the fleet itself that FLEET answers (who works, what finished, what waits for the operator): `parts` is [] and `answer` is a short plain answer in the language of the message. Only from FLEET. When FLEET does not hold it, say so. A message can hold both: then give the parts and the answer, and leave the answered question out of the parts.
 
 NOW: {now}
@@ -84,9 +85,14 @@ def snapshot(work: Mapping[str, Any], now: float) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for project in work.get("projects") or []:
         rows = [agents[a["pid"]] for a in project["agents"] if a["pid"] in agents]
-        out.append({"project": project["name"], "agents": [
-            f"{r.get('title')}: {words.get(r.get('state'), r.get('state'))}, last moved {_age(r.get('last_movement_seconds'))} ago"
-            for r in rows]})
+        formatted = []
+        for r in rows:
+            lbl = r.get("label") or r.get("name")
+            tag = f" [agent: {lbl}]" if lbl else ""
+            formatted.append(
+                f"{r.get('title')}: {words.get(r.get('state'), r.get('state'))}, last moved {_age(r.get('last_movement_seconds'))} ago{tag}"
+            )
+        out.append({"project": project["name"], "agents": formatted})
     closed = [f"{c.get('project')}: {c.get('title')}, closed {_age(now - c['at'])} ago ({c.get('reason')})"
               for g in work.get("groups") or [] for c in g.get("closed") or [] if isinstance(c.get("at"), (int, float))]
     if closed:
@@ -341,14 +347,98 @@ terminal_queue = TerminalQueue()
 COMMAND_MARKS = ("/", "!", "#", "@")
 
 
-def _target(project: Optional[str], work: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+#: Matches an explicit coordinator label suffix (`*-koordinator`, `*-coordinator`, `*-coord`, optional digits), accent-folded.
+_COORD_LABEL_RE = re.compile(r"(?:^|[-_\s])(?:koordinator|coordinator|coord)(?:[-_\s]?\d+)*$")
+
+
+def _agent_rank(agent: Mapping[str, Any], project: str, lead_pid: Any, idx: int) -> Tuple[int, int, int, int]:
+    """Order a project's live agents for `tell` delivery: own-project before foreign children,
+    `done` always last; within that: named coordinator > desk > coordinating lead >
+    other coordinate-kind agent > work_view lead > other agents."""
+    is_done = 1 if agent.get("state") == "done" else 0
+    own_proj = str(agent.get("project") or "").removesuffix(" (deleted)").strip()
+    is_foreign = 1 if (own_proj and project and fold(own_proj) != fold(project)) else 0
+    lbl = str(agent.get("label") or agent.get("name") or "")
+    runs = agent.get("runs")
+    runs_kind = runs.get("kind") if isinstance(runs, Mapping) else None
+    if _COORD_LABEL_RE.search(fold(lbl)):
+        tier = 0
+    elif agent.get("desk"):
+        tier = 1
+    elif agent.get("pid") == lead_pid and runs_kind == "coordinate":
+        tier = 2
+    elif runs_kind == "coordinate":
+        tier = 3
+    elif agent.get("pid") == lead_pid:
+        tier = 4
+    else:
+        tier = 5
+    return (is_done, is_foreign, tier, idx)
+
+
+def _target_row(agent: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "pid": agent["pid"],
+        "session_id": agent.get("session_id"),
+        "title": agent.get("title"),
+        "label": agent.get("label") or agent.get("name"),
+        "state": agent.get("state"),
+    }
+
+
+def _targets(project: Optional[str], work: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """All live agents of `project` ordered best-target-first."""
     entry = next((p for p in work.get("projects") or [] if p["name"] == project), None)
     if entry is None:
-        return None
+        return []
     agents = {a["pid"]: a for g in work.get("groups") or [] for a in g.get("agents") or []}
-    lead = agents.get(entry["lead_pid"])
-    return lead and {"pid": lead["pid"], "session_id": lead.get("session_id"), "title": lead.get("title"),
-                     "label": lead.get("label") or lead.get("name")}
+    lead_pid = entry.get("lead_pid")
+    found: List[Tuple[int, Mapping[str, Any]]] = []
+    seen: set[int] = set()
+    for idx, ref in enumerate(entry.get("agents") or []):
+        pid = ref.get("pid") if isinstance(ref, Mapping) else None
+        if pid is not None and pid not in seen and pid in agents:
+            seen.add(pid)
+            found.append((idx, agents[pid]))
+    ranked = sorted(found, key=lambda pair: _agent_rank(pair[1], str(entry["name"]), lead_pid, pair[0]))
+    return [_target_row(a) for _, a in ranked]
+
+
+def _pick_target(targets: Sequence[Dict[str, Any]], project: Optional[str],
+                 agent_label: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    if not targets:
+        return None
+    if agent_label:
+        want = fold(agent_label.strip())
+        if want:
+            for t in targets:
+                if t.get("label") and fold(str(t["label"])) == want:
+                    return t
+            logger.debug("fleet capture: model agent %r not found in project %r; falling back to %s",
+                         agent_label, project, targets[0].get("label"))
+    return targets[0]
+
+
+def _target(project: Optional[str], work: Mapping[str, Any], agent_label: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    return _pick_target(_targets(project, work), project, agent_label)
+
+
+def _named_agents_in(rest: str, targets: Sequence[Mapping[str, Any]]) -> List[str]:
+    """Live target labels (3+ chars) named as whole tokens in `rest`, in target-rank order."""
+    folded_rest = fold(rest)
+    if not folded_rest:
+        return []
+    matched: List[str] = []
+    seen: set[str] = set()
+    for t in targets:
+        lbl = str(t.get("label") or "").strip()
+        folded_lbl = fold(lbl)
+        if len(folded_lbl) < 3 or folded_lbl in seen:
+            continue
+        if re.search(rf"(?<![\w-]){re.escape(folded_lbl)}(?![\w-])", folded_rest):
+            seen.add(folded_lbl)
+            matched.append(lbl)
+    return matched
 
 
 def _squeeze(text: str) -> str:
@@ -383,7 +473,12 @@ def _parse(reply: Optional[str], text: str, names: Sequence[str]) -> Optional[Di
         said = _squeeze(str(raw.get("text") or "")) if isinstance(raw, dict) else ""
         if not said or said not in _squeeze(text):
             return None
-        parts.append({"text": said, "project": raw.get("project") if raw.get("project") in names else None})
+        agent_raw = raw.get("agent")
+        agent_lbl = agent_raw.strip() if isinstance(agent_raw, str) and agent_raw.strip() else None
+        part: Dict[str, Any] = {"text": said, "project": raw.get("project") if raw.get("project") in names else None}
+        if agent_lbl is not None:
+            part["agent"] = agent_lbl
+        parts.append(part)
     answer = data.get("answer")
     answer = answer.strip() if isinstance(answer, str) and answer.strip() else None
     if len(parts) == 1 and answer is None:
@@ -399,11 +494,17 @@ def route(text: str, *, work: Mapping[str, Any], registry: Sequence[Mapping[str,
     roots = {str(p["name"]): str(p.get("path") or "") for p in registry if p.get("name") and not p.get("archived")}
     names = sorted({*roots, *(p["name"] for p in work.get("projects") or [])}, key=str.lower)
     known = {a: t for a, t in (aliases or {}).items() if t in names}
-    head, colon, _ = text.partition(":")
+    project_targets = {n: _targets(n, work) for n in names}
+    head, colon, rest = text.partition(":")
     first = [n for n in names if colon and fold(n) == fold(head.strip())]
+    fast_project = first[0] if (first and about_projects(text, "", names, known) == first) else None
+    fast_agents = _named_agents_in(rest, project_targets[fast_project]) if fast_project else []
     note = None
-    if first and about_projects(text, "", names, known) == first:
-        by, found = "name", {"parts": [{"text": text, "project": first[0]}], "answer": None}
+    if fast_project and len(fast_agents) <= 1:
+        part: Dict[str, Any] = {"text": text, "project": fast_project}
+        if fast_agents:
+            part["agent"] = fast_agents[0]
+        by, found = "name", {"parts": [part], "answer": None}
     else:
         others: Dict[str, List[str]] = {}
         for alias, target in known.items():
@@ -423,7 +524,11 @@ def route(text: str, *, work: Mapping[str, Any], registry: Sequence[Mapping[str,
             logger.warning("fleet capture: no usable reply (%s)", why)
     missing = left_out(text, [p["text"] for p in found["parts"]]) if found["parts"] else ""
     for part in found["parts"]:
-        part["to"], part["root"] = _target(part["project"], work), roots.get(part["project"] or "") or None
+        chosen_agent = part.pop("agent", None)
+        part["to"] = _pick_target(project_targets.get(part["project"] or "", ()), part["project"], chosen_agent)
+        part["root"] = roots.get(part["project"] or "") or None
     logger.info("fleet capture: by=%s parts=%d answered=%s", by, len(found["parts"]), found["answer"] is not None)
     return {**found, "by": by, "note": note, "left_out": missing or None,
-            "projects": [{"name": n, "root": roots.get(n) or None, "to": _target(n, work)} for n in names]}
+            "projects": [{"name": n, "root": roots.get(n) or None,
+                          "to": project_targets[n][0] if project_targets[n] else None,
+                          "agents": project_targets[n]} for n in names]}

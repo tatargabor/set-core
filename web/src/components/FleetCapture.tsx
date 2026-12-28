@@ -13,9 +13,9 @@ import { useEffect, useRef, useState } from 'react'
 import { Mic, PenLine, X } from 'lucide-react'
 
 import VoiceInput from './VoiceInput'
-import { sendPart, sortText, whereTo, type CaptureAnswer, type Sent } from '../lib/fleetCapture'
+import { sendPart, sortText, targetOf, whereTo, type CaptureAnswer, type Sent } from '../lib/fleetCapture'
 
-type Row = { id: number; text: string; project: string; showText: boolean; sent?: Sent }
+type Row = { id: number; text: string; project: string; targetPid: number | null; showText: boolean; sent?: Sent }
 
 export default function FleetCapture() {
   const [open, setOpen] = useState(false)
@@ -85,12 +85,16 @@ export default function FleetCapture() {
     setBusy(false)
     if (typeof answer === 'string') { setFailure(answer); return }
     setFound(answer)
-    setRows(answer.parts.map(p => ({
-      id: nextRowId.current++,
-      text: p.text,
-      project: p.project ?? '',
-      showText: answer.parts.length > 1 || p.text.trim() !== body,
-    })))
+    setRows(answer.parts.map(p => {
+      const proj = p.project ? answer.projects.find(item => item.name === p.project) : undefined
+      return {
+        id: nextRowId.current++,
+        text: p.text,
+        project: p.project ?? '',
+        targetPid: p.to?.pid ?? proj?.to?.pid ?? null,
+        showText: answer.parts.length > 1 || p.text.trim() !== body,
+      }
+    }))
   }
   const add = (said: string, autoSort = true) => {
     setHeard('')
@@ -112,16 +116,19 @@ export default function FleetCapture() {
   const openWithMic = () => { setAutoDictate(true); setOpen(true) }
   const project = (name: string) => found?.projects.find(p => p.name === name)
   const open_ = rows.filter(r => !r.sent || r.sent.state === 'refused')
-  const ready = open_.length > 0 && open_.every(r => r.text.trim() && whereTo(project(r.project)))
+  const ready = open_.length > 0 && open_.every(r => r.text.trim() && whereTo(project(r.project), r.targetPid))
   const send = async () => {
     if (!ready || busy) return
     panel.current?.focus()
     setBusy(true); sending.current = true
-    // Parts of one project go as one text: two would start two agents where none runs.
+    // Parts for the same project + target agent go as one text: two would start two agents where none runs.
     let next = rows
-    for (const name of new Set(open_.map(r => r.project))) {
-      const own = next.filter(r => r.project === name && open_.includes(r))
-      const sent = await sendPart(own.map(r => r.text.trim()).join('\n'), project(name)!)
+    const groupKey = (r: Row) => `${r.project}::${targetOf(project(r.project), r.targetPid)?.pid ?? 'new'}`
+    for (const key of new Set(open_.map(groupKey))) {
+      const own = next.filter(r => groupKey(r) === key && open_.includes(r))
+      const proj = project(own[0].project)!
+      const target = targetOf(proj, own[0].targetPid)
+      const sent = await sendPart(own.map(r => r.text.trim()).join('\n'), proj, new Date(), 2000, target)
       next = next.map(r => own.includes(r) ? { ...r, sent } : r)
       setRows(next)
     }
@@ -188,16 +195,39 @@ export default function FleetCapture() {
                   : `in no part, stays in the box: ${found.left_out}`}
               </div>
             )}
-            {rows.map((r, i) => (
+            {rows.map((r, i) => {
+              const proj = project(r.project)
+              const agents = proj?.agents ?? []
+              const chosen = targetOf(proj, r.targetPid)
+              return (
               <div key={r.id} data-fleet-capture-part={r.project} className="mt-2 rounded border border-surface-line p-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-                    <select value={r.project} disabled={busy || !open_.includes(r)} onChange={e => edit(r.id, { project: e.target.value })} aria-label="project"
+                    <select value={r.project} disabled={busy || !open_.includes(r)}
+                            onChange={e => {
+                              const nextProj = project(e.target.value)
+                              edit(r.id, { project: e.target.value, targetPid: nextProj?.to?.pid ?? null })
+                            }}
+                            aria-label="project"
                             className={`max-w-full rounded border bg-surface-raised px-1 py-0.5 ${r.project ? 'border-surface-edge text-fg-strong' : 'border-amber-400/60 text-amber-300'}`}>
                       <option value="">which project?</option>
                       {found?.projects.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
                     </select>
-                    <span className="min-w-0 truncate text-fg-muted">{r.project && (whereTo(project(r.project)) ?? 'no agent runs there and its folder is not known')}</span>
+                    {r.project && agents.length > 1 ? (
+                      <select value={chosen ? String(chosen.pid) : ''} disabled={busy || !open_.includes(r)}
+                              onChange={e => edit(r.id, { targetPid: e.target.value ? Number(e.target.value) : null })}
+                              aria-label="agent" data-fleet-capture-agent
+                              className="max-w-full rounded border border-surface-edge bg-surface-raised px-1 py-0.5 text-fg-normal">
+                        {agents.map(a => {
+                          const name = a.label ?? a.title ?? String(a.pid)
+                          const state = a.state ? ` (${a.state})` : ''
+                          const hint = a.title && a.title !== name ? ` — ${a.title.length > 36 ? `${a.title.slice(0, 35)}…` : a.title}` : ''
+                          return <option key={a.pid} value={String(a.pid)}>{`to ${name}${state}${hint}`}</option>
+                        })}
+                      </select>
+                    ) : (
+                      <span className="min-w-0 truncate text-fg-muted">{r.project && (whereTo(proj, r.targetPid) ?? 'no agent runs there and its folder is not known')}</span>
+                    )}
                   </div>
                   {!busy && open_.includes(r) && (
                     <button type="button" onClick={() => remove(r.id)}
@@ -215,7 +245,8 @@ export default function FleetCapture() {
                   : null}
                 {r.sent && <div role="status" className={`mt-1 ${{ sent: 'text-emerald-300', queued: 'text-sky-300', unsure: 'text-amber-300', refused: 'text-red-400' }[r.sent.state]}`}>{r.sent.state === 'refused' && 'not sent: '}{r.sent.says}</div>}
               </div>
-            ))}
+              )
+            })}
           </div>
           {open_.length === 0 && !rows.some(r => r.sent?.state === 'unsure') && !(rows.length === 0 && found?.answer && (found.parts?.length ?? 0) === 0) && text.trim() && (
             <div className="shrink-0 pt-2">

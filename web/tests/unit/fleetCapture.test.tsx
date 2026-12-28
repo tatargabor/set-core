@@ -210,3 +210,61 @@ it('dismisses one of two parts cleanly before sending, keeps focus in the panel 
   expect(document.querySelector('[data-fleet-capture-sort]')).not.toBeNull()
   expect(calls2.map(c => c.url)).toEqual(['/api/fleet/capture', '/api/fleet/capture/send', '/api/fleet/agents'])
 })
+
+it('honors a model-picked specialist, shows agent state in the picker, resets agent on project switch, and sends per target', async () => {
+  const multiProjects = [
+    {
+      name: 'alpha',
+      root: '/w/alpha',
+      to: { pid: 11, session_id: 's11', title: 'Alpha coordinator', label: 'alpha-koordinator', state: 'work' },
+      agents: [
+        { pid: 11, session_id: 's11', title: 'Alpha coordinator', label: 'alpha-koordinator', state: 'work' },
+        { pid: 12, session_id: 's12', title: 'Stage builder', label: 'alpha-builder', state: 'quiet' },
+        { pid: 10, session_id: 's10', title: 'alpha-1528', label: 'alpha-1528', state: 'done' },
+      ],
+    },
+    {
+      name: 'beta',
+      root: '/w/beta',
+      to: { pid: 21, session_id: 's21', title: 'Beta desk', label: 'beta-desk', state: 'work' },
+      agents: [
+        { pid: 21, session_id: 's21', title: 'Beta desk', label: 'beta-desk', state: 'work' },
+        { pid: 22, session_id: 's22', title: 'Beta lane', label: 'beta-lane', state: 'quiet' },
+      ],
+    },
+  ]
+  const calls = serve({
+    projects: multiProjects,
+    parts: [
+      // Distinct from project default (11): model explicitly selected specialist pid 12!
+      { text: 'for builder', project: 'alpha', to: multiProjects[0].agents[1] },
+      { text: 'for other', project: 'alpha', to: multiProjects[0].agents[0] },
+    ],
+  })
+  open(); type('for builder, for other')
+  await waitFor(() => expect(send()).not.toBeNull())
+  const selects = Array.from(document.querySelectorAll<HTMLSelectElement>('[data-fleet-capture-agent]'))
+  expect(selects).toHaveLength(2)
+  expect(selects[0].value).toBe('12')
+  expect(selects[1].value).toBe('11')
+  // Agent options surface state so finished agents look distinct from working ones.
+  const optionTexts = Array.from(selects[0].options).map(o => o.textContent)
+  expect(optionTexts).toContain('to alpha-koordinator (work) — Alpha coordinator')
+  expect(optionTexts).toContain('to alpha-1528 (done)')
+
+  // Switching project on part 2 resets its targetPid to beta's default (21), then switching back resets to alpha's default (11).
+  const projSelects = Array.from(document.querySelectorAll<HTMLSelectElement>('select[aria-label="project"]'))
+  fireEvent.change(projSelects[1], { target: { value: 'beta' } })
+  expect(document.querySelectorAll<HTMLSelectElement>('[data-fleet-capture-agent]')[1].value).toBe('21')
+  fireEvent.change(projSelects[1], { target: { value: 'alpha' } })
+  expect(document.querySelectorAll<HTMLSelectElement>('[data-fleet-capture-agent]')[1].value).toBe('11')
+
+  // Switch part 2 to alpha-1528 (pid 10) -> sends two separate requests to pid 12 (model-picked) and pid 10 (user-picked).
+  fireEvent.change(document.querySelectorAll<HTMLSelectElement>('[data-fleet-capture-agent]')[1], { target: { value: '10' } })
+  fireEvent.click(send())
+  await waitFor(() => expect(box().value).toBe(''))
+  expect(calls.slice(1)).toEqual([
+    { url: '/api/fleet/capture/send', body: { pid: 12, session_id: 's12', text: 'for builder' } },
+    { url: '/api/fleet/capture/send', body: { pid: 10, session_id: 's10', text: 'for other' } },
+  ])
+})
