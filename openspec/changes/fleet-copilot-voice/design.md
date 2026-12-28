@@ -1,0 +1,59 @@
+# Design: fleet-copilot-voice
+
+## Architecture
+
+### 1. Browser Soniox key resolution (`lib/set_orch/api/media.py`)
+- `GET /api/soniox-key` checks `os.environ.get("SONIOX_API_KEY")` first.
+- If unset, it reads `~/.config/set-copilot/.env` (honoring `XDG_CONFIG_HOME` when set, falling
+  back to `Path.home() / ".config" / "set-copilot" / ".env"`) and parses a `SONIOX_API_KEY=...`
+  line (stripping optional single/double quotes and inline whitespace). The key is never logged.
+- `VoiceInput.tsx`:
+  - Defaults language to `'hu'` when `localStorage.getItem('set-voice-lang')` is absent.
+  - When `showUnavailable` is set and `!apiKey` or `!micAvailable`, renders a compact disabled mic
+    button with an explicit reason in `title` and `aria-label` instead of returning `null`.
+  - Supports `compact?: boolean` for tight inputs (`FleetRelayBoard`).
+- `FleetCapture.tsx`:
+  - Adds a 1-click mic button directly beside `tell` in the header that opens the panel and
+    passes `autoStart` to `VoiceInput` so dictation starts immediately.
+
+### 2. Per-session `set-copilot` state & actions (`lib/set_orch/fleet/copilot_bridge.py`, `lib/set_orch/api/fleet_copilot.py`)
+- **Runtime directory parity:** Uses `<cwd>/.set/copilot/<session_id>` (or `shared` when
+  `session_id` is empty/unsafe) — byte-identical to `/ds`, `/dd`, `/meeting-copilot`, and
+  `wait_detect.DICTATION_PID`.
+- **State inspection (`inspect_dir` / `agent_copilot_state`):**
+  - Reads `capture.pid`; checks process liveness (`os.kill(pid, 0)`); checks `/proc/<pid>/cmdline`
+    for `--mic-only` to classify `mode: "dictation" | "meeting"`; reads `capture.pid` mtime as
+    `started_at`.
+  - Reads `wall.pid` (alive?) + `wall.url` (accepted ONLY when scheme is `http://` or `https://`).
+  - Reads `mirror.pid` (alive?) + `wall-mirror.enabled`.
+- **Single-poll fleet endpoint (`GET /api/fleet/copilot`):**
+  - Scans all live agents once and returns `{available, sessions: {label -> state}, active_meetings: [...]}`.
+  - Frontend polls every 3s (in a shared lightweight store `fleetCopilot.ts`) so every open
+    terminal window and the fleet header stay in sync — even when `/ds` or `/meeting-copilot`
+    was typed manually in a terminal.
+- **Direct `ds`/`dd` execution:**
+  - `POST /api/fleet/agents/{label}/copilot/dictate/start`: starts
+    `set-copilot capture --mic-only --max-minutes <N> --detach` with `SET_COPILOT_DIR`. Idempotent
+    when capture is already running.
+  - `POST /api/fleet/agents/{label}/copilot/dictate/stop`: runs `set-copilot stop --print` with
+    the same `SET_COPILOT_DIR`, strips `[set-copilot]` tooling lines, and writes the spoken text
+    to the agent's PTY via `takeover.owner_type(label, text)` (no Esc, submits with Enter by
+    default; when `submit=false`, writes text without Enter).
+- **Meeting Copilot execution:**
+  - `POST /api/fleet/agents/{label}/copilot/meeting/start`: builds
+    `/meeting-copilot start [--lite|--zero] [wall] [mirror]` and types it into the agent's PTY
+    via `takeover.owner_type`.
+  - `POST /api/fleet/agents/{label}/copilot/meeting/stop`: types `/meeting-copilot stop` into
+    the agent's PTY so the agent writes its closing summary before stopping capture + wall.
+  - `POST /api/fleet/copilot/meeting/launch`: starts a fresh dedicated agent session in the
+    chosen registered project (`fleet_start_agent`, label `meeting-<project>-<HHMMSS>`, with the
+    `/meeting-copilot start ...` mandate/prompt) so long working sessions are not burdened by
+    meeting-poll wakes.
+
+### 3. UI layout & overlay discipline (`ui-quality.md`)
+- All popovers (`FleetTerminal` meeting popover, `FleetMeeting` header panel) are rendered with
+  `position: fixed` and `z-40`, an explicit close button + Esc handler, and never push or resize
+  the header or terminal.
+- Transient dictation confirmation notices auto-close after 10s; errors stay visible until
+  dismissed or retried.
+- Every live Wall URL is rendered as a clickable `<a href={wallUrl} target="_blank" rel="noopener">`.

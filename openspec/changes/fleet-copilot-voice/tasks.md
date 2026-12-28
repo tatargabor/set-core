@@ -1,0 +1,19 @@
+# Tasks: fleet-copilot-voice
+
+## 1. Backend — Soniox fallback & set-copilot bridge
+- [x] 1.1 Update `GET /api/soniox-key` in `lib/set_orch/api/media.py` to fall back to `<config>/set-copilot/.env` and enforce `require_same_origin` (unit tested, zero secret logging).
+- [x] 1.2 Create `lib/set_orch/fleet/copilot_bridge.py` (runtime dir scoping, `inspect_dir` with PID liveness + `/proc`/`ps` mode detection + reused-PID check + safe `wall.url` validation, `clean_dictation_output`, `start_dictation`, `stop_dictation` with timeout/nonzero stdout recovery and `CopilotConflict`, `meeting_command`).
+- [x] 1.3 Create `lib/set_orch/api/fleet_copilot.py` (`GET /api/fleet/copilot`, per-agent `dictate/start`, `dictate/stop` with post-stop state re-check and text preservation on 409/502/503, `meeting/start`, `meeting/stop`, and `POST /api/fleet/copilot/meeting/launch`, all guarded by `require_same_origin`) and register it in `lib/set_orch/api/__init__.py` before `/api/{project}/...`.
+- [x] 1.4 Add unit tests in `tests/unit/test_fleet_copilot_voice.py` covering Soniox fallback, same-origin guard, runtime state inspection, unsafe `wall.url` rejection, tooling status stripping, `ds`/`dd` start/stop/empty/conflict/dialog/draft/command-prefix/timeout recovery, and `meeting-copilot` start/stop/launch.
+
+## 2. Frontend — VoiceInput, per-window ds/dd & meeting-copilot, header meeting panel
+- [x] 2.1 Update `web/src/components/VoiceInput.tsx` (default `hu`, compact mode, `showUnavailable` disabled state with tooltip reason) and add direct header mic button in `FleetCapture.tsx` + compact `VoiceInput` (functional updater) in `FleetRelayBoard.tsx`.
+- [x] 2.2 Add `web/src/lib/fleetCopilot.ts` (shared 3s poller for `FleetMeeting`, passive store subscriber for `FleetTerminal`, API helpers for `ds`/`dd` and `meeting-copilot`).
+- [x] 2.3 Wire `ds`/`dd` mic toggle and `meeting-copilot` floating popover (with clickable Wall link, focus-on-open for `Esc`, copyable preserved text on failure) into `web/src/components/FleetTerminal.tsx` and add `web/src/components/FleetMeeting.tsx` to the fleet header in `web/src/pages/Fleet.tsx`.
+- [x] 2.4 Add web unit tests in `web/tests/unit/fleetCopilotVoice.test.tsx`.
+
+## 3. Verification & deploy
+- [x] 3.1 Run Python (`23 passed`) and Web (`71 passed` across 6 affected suites) unit tests on `itldev1` via `set-run-heavy`, build `web/dist`, and run `openspec validate fleet-copilot-voice --strict`.
+- [x] 3.2 Run Sonnet `set-verdict code-reviewer` on the full diff and address all findings (`GO`, 0 CRITICAL, 0 WARNING).
+- [x] 3.3 Restart `set-web`, verify `/api/soniox-key` (200 local / 403 cross-origin) and `/api/fleet/copilot` (200, `available: true`) live, and visually inspect live Chromium screenshots of the fleet header (`tell` + mic + `meeting`), `tell` panel with `VoiceInput`, `meeting` popover, and open `FleetTerminal` tiles (fixing narrow-header icon overlap and re-verifying `overlap: false`).
+- [x] 3.4 Run `set-leakscan --staged`, commit with explicit pathspecs, and push to `origin/main`.

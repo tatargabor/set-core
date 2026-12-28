@@ -1,7 +1,7 @@
 import { tabSwitchDirection } from '../lib/fleetLatest'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Bot, BotOff, ChevronDown, ChevronRight, CircleStop, Copy, Eye, Maximize2, Minimize2, MousePointer2, Scissors, X } from 'lucide-react'
+import { Bot, BotOff, ChevronDown, ChevronRight, CircleStop, Copy, ExternalLink, Eye, Headphones, Maximize2, Mic, Minimize2, MousePointer2, Play, Scissors, Square, X } from 'lucide-react'
 import {
   buildListingIndex, referenceAtColumn, terminalReferences, terminalTarget, unprovenInBase, type FileRef, type ListingIndex,
   type TerminalTarget,
@@ -25,6 +25,15 @@ import {
 } from '../lib/fleetTerminal'
 import { IconButton } from './TileControls'
 import { setAgentOff, useHereState } from '../lib/fleetAutoAnswer'
+import {
+  formatElapsed,
+  startAgentDictation,
+  startAgentMeeting,
+  stopAgentDictation,
+  stopAgentMeeting,
+  useAgentCopilot,
+  type MeetingMode,
+} from '../lib/fleetCopilot'
 
 /**
  * One framework-owned terminal, in the browser — task 8.1.
@@ -295,6 +304,265 @@ function AutoAnswerHere({ label }: { label: string }) {
       label={text}
       onClick={toggle}
     />
+  )
+}
+
+/**
+ * Per-window `set-copilot` controls (`fleet-copilot-voice`):
+ *  - `ds`/`dd` mic toggle (direct detached capture scoped to `<cwd>/.set/copilot/<sid>`, zero LLM turns on start)
+ *  - `meeting-copilot` popover (`position: fixed`, never pushes layout) for start/stop + clickable Wall link
+ */
+function CopilotControlsHere({ label }: { label: string }) {
+  const { available, state } = useAgentCopilot(label)
+  const [busy, setBusy] = useState<'dictate' | 'meeting' | null>(null)
+  const [meetingOpen, setMeetingOpen] = useState(false)
+  const [mode, setMode] = useState<MeetingMode>('default')
+  const [wall, setWall] = useState(true)
+  const [mirror, setMirror] = useState(false)
+  const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string; kept?: string } | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+
+  const dictating = Boolean(state?.active && (state.mode === 'dictation' || state.mode === 'unknown'))
+  const inMeeting = Boolean(state?.active && state.mode === 'meeting')
+
+  useEffect(() => {
+    if (meetingOpen) dialogRef.current?.focus()
+  }, [meetingOpen])
+
+  useEffect(() => {
+    if (!dictating && !inMeeting) return
+    const id = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [dictating, inMeeting])
+
+  useEffect(() => {
+    if (!notice || notice.tone !== 'ok') return
+    const id = setTimeout(() => setNotice(null), 10_000)
+    return () => clearTimeout(id)
+  }, [notice])
+
+  const toggleDictate = async () => {
+    if (busy || !available) return
+    setBusy('dictate')
+    setNotice(null)
+    if (dictating) {
+      const res = await stopAgentDictation(label, true)
+      setBusy(null)
+      if (!res.ok) {
+        const kept = typeof res.data?.detail?.text === 'string' ? res.data.detail.text : undefined
+        setNotice({ tone: 'err', text: `${label}: ${res.error ?? 'could not stop dictation'}`, kept })
+      } else if (res.data?.empty) {
+        setNotice({ tone: 'ok', text: `${label}: dictation stopped — no speech captured` })
+      } else {
+        const preview = String(res.data?.text ?? '').slice(0, 60)
+        setNotice({ tone: 'ok', text: `${label}: sent dictation — ${preview}${preview.length === 60 ? '…' : ''}` })
+      }
+      return
+    }
+    const res = await startAgentDictation(label)
+    setBusy(null)
+    if (!res.ok) {
+      setNotice({ tone: 'err', text: `${label}: ${res.error ?? 'could not start dictation'}` })
+    }
+  }
+
+  const startMeeting = async () => {
+    if (busy || !available) return
+    setBusy('meeting')
+    setNotice(null)
+    const res = await startAgentMeeting(label, { mode, wall, mirror: wall && mirror })
+    setBusy(null)
+    if (!res.ok) {
+      setNotice({ tone: 'err', text: res.error ?? 'could not start meeting copilot' })
+      return
+    }
+    setMeetingOpen(false)
+    setNotice({ tone: 'ok', text: `Sent ${res.data?.command ?? '/meeting-copilot start'}` })
+  }
+
+  const stopMeeting = async () => {
+    if (busy) return
+    setBusy('meeting')
+    setNotice(null)
+    const res = await stopAgentMeeting(label)
+    setBusy(null)
+    if (!res.ok) {
+      setNotice({ tone: 'err', text: res.error ?? 'could not stop meeting copilot' })
+      return
+    }
+    setMeetingOpen(false)
+    setNotice({ tone: 'ok', text: 'Sent /meeting-copilot stop' })
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        disabled={busy !== null || !available}
+        onClick={() => void toggleDictate()}
+        data-fleet-terminal-dictate={dictating ? 'recording' : 'idle'}
+        aria-pressed={dictating}
+        aria-label={dictating ? 'Stop dictation (/dd) and send to this terminal' : 'Start dictation (/ds) into this terminal'}
+        title={!available
+          ? 'set-copilot is not installed on PATH'
+          : dictating
+            ? 'Recording (/ds) — click to stop (/dd) and send spoken text to this agent'
+            : 'Dictate into this terminal (/ds → /dd via set-copilot)'}
+        className={`inline-flex items-center gap-0.5 rounded p-0.5 leading-none shrink-0 ${
+          dictating
+            ? 'bg-red-600/90 text-white animate-pulse'
+            : 'text-fg-muted hover:text-fg-strong hover:bg-surface-raised/60'
+        } disabled:opacity-40`}
+      >
+        <Mic size={13} strokeWidth={dictating ? 2.25 : 1.75} aria-hidden />
+        {dictating && <span className="text-xs tabular-nums">{formatElapsed(state?.started_at ?? null, nowMs)}</span>}
+      </button>
+
+      <button
+        type="button"
+        disabled={!available}
+        onClick={() => setMeetingOpen(v => !v)}
+        data-fleet-terminal-meeting={inMeeting ? 'live' : (meetingOpen ? 'open' : 'idle')}
+        aria-expanded={meetingOpen}
+        aria-label={inMeeting ? 'Meeting Copilot active in this terminal' : 'Meeting Copilot controls for this terminal'}
+        title={!available
+          ? 'set-copilot is not installed on PATH'
+          : inMeeting
+            ? 'Meeting Copilot is active — click for Wall link or to stop'
+            : 'Start or manage /meeting-copilot in this terminal'}
+        className={`inline-flex items-center gap-0.5 rounded p-0.5 leading-none shrink-0 ${
+          inMeeting
+            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/50'
+            : meetingOpen
+              ? 'bg-surface-raised/60 text-sky-300'
+              : 'text-fg-muted hover:text-fg-strong hover:bg-surface-raised/60'
+        } disabled:opacity-40`}
+      >
+        <Headphones size={13} strokeWidth={inMeeting ? 2.25 : 1.75} aria-hidden />
+        {inMeeting && <span className="text-xs tabular-nums">{formatElapsed(state?.started_at ?? null, nowMs)}</span>}
+      </button>
+
+      {meetingOpen && createPortal(
+        <div
+          ref={dialogRef}
+          tabIndex={-1}
+          role="dialog"
+          aria-label={`Meeting Copilot for ${label}`}
+          data-fleet-terminal-meeting-panel={label}
+          onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); setMeetingOpen(false) } }}
+          className="fixed z-40 top-14 right-6 w-[min(340px,calc(100vw-2rem))] rounded border border-surface-edge bg-surface-panel p-3 text-xs shadow-xl space-y-2.5 focus:outline-none"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-fg-loud truncate">Meeting Copilot · {label}</span>
+            <button type="button" onClick={() => setMeetingOpen(false)} aria-label="Close" className="text-fg-muted hover:text-fg-strong">
+              <X size={14} />
+            </button>
+          </div>
+          {inMeeting ? (
+            <div className="space-y-2">
+              <div className="flex items-center gap-2 text-emerald-300">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                <span>Active · {formatElapsed(state?.started_at ?? null, nowMs)}</span>
+                {state?.mirror && <span className="text-fg-muted">(mirror on)</span>}
+              </div>
+              <div className="flex items-center gap-2">
+                {state?.wall_url && (
+                  <a
+                    href={state.wall_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-fleet-terminal-wall-link={label}
+                    className="inline-flex items-center gap-1 rounded border border-sky-400/50 bg-sky-400/10 px-2 py-1 text-sky-300 hover:bg-sky-400/20"
+                  >
+                    Open Wall <ExternalLink size={11} aria-hidden />
+                  </a>
+                )}
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void stopMeeting()}
+                  data-fleet-terminal-meeting-stop={label}
+                  className="ml-auto inline-flex items-center gap-1 rounded border border-red-400/50 bg-red-400/10 px-2 py-1 text-red-300 hover:bg-red-400/20 disabled:opacity-40"
+                >
+                  <Square size={10} aria-hidden /> Stop meeting
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="flex items-center gap-2">
+                <label className="text-fg-muted shrink-0">Mode</label>
+                <select
+                  value={mode}
+                  onChange={e => setMode(e.target.value as MeetingMode)}
+                  aria-label="Meeting mode"
+                  className="flex-1 rounded border border-surface-edge bg-surface-page px-2 py-1 text-fg-strong"
+                >
+                  <option value="default">active lookup</option>
+                  <option value="lite">--lite</option>
+                  <option value="zero">--zero</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-3 text-fg-normal">
+                <label className="inline-flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={wall}
+                    onChange={e => { setWall(e.target.checked); if (!e.target.checked) setMirror(false) }}
+                  />
+                  wall
+                </label>
+                <label className={`inline-flex items-center gap-1.5 ${wall ? '' : 'opacity-40'}`}>
+                  <input
+                    type="checkbox"
+                    checked={wall && mirror}
+                    disabled={!wall}
+                    onChange={e => setMirror(e.target.checked)}
+                  />
+                  mirror
+                </label>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void startMeeting()}
+                  data-fleet-terminal-meeting-start={label}
+                  className="ml-auto inline-flex items-center gap-1 rounded border border-emerald-400/60 bg-emerald-400/15 px-2.5 py-1 text-emerald-200 hover:bg-emerald-400/25 disabled:opacity-40"
+                >
+                  <Play size={10} aria-hidden /> Start
+                </button>
+              </div>
+            </div>
+          )}
+        </div>,
+        document.body,
+      )}
+
+      {notice && createPortal(
+        <div
+          role={notice.tone === 'err' ? 'alert' : 'status'}
+          data-fleet-terminal-copilot-notice={notice.tone}
+          className={`fixed z-40 bottom-4 right-4 max-w-md rounded border px-3 py-2 text-xs shadow-lg space-y-1 ${
+            notice.tone === 'err'
+              ? 'border-red-400/60 bg-surface-panel text-red-300'
+              : 'border-emerald-400/50 bg-surface-panel text-emerald-300'
+          }`}
+        >
+          <div className="flex items-start gap-2">
+            <span className="flex-1 break-words">{notice.text}</span>
+            <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss" className="text-fg-muted hover:text-fg-strong shrink-0">
+              <X size={12} />
+            </button>
+          </div>
+          {notice.kept && (
+            <div className="rounded border border-surface-line bg-surface-page px-2 py-1 text-fg-normal select-all break-words">
+              {notice.kept}
+            </div>
+          )}
+        </div>,
+        document.body,
+      )}
+    </>
   )
 }
 
@@ -1292,7 +1560,7 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
   */
   const header = (
       <div
-        className={`flex items-center gap-1.5 min-w-0${merged ? '' : ' mb-1.5'}`}
+        className={`flex items-center ${merged ? 'gap-0.5' : 'gap-1.5 mb-1.5'} min-w-0`}
         data-fleet-terminal-header={merged ? 'merged' : 'own-row'}
       >
         {!merged && <span className="text-xs text-fg-strong shrink-0">terminal</span>}
@@ -1437,6 +1705,7 @@ export default function FleetTerminal({ label, onClose, full, onToggleFull, onFo
         />
 
         <span className={`flex items-center gap-0.5 shrink-0${merged ? '' : ' ml-auto'}`}>
+          {!tmuxViewer && <CopilotControlsHere label={label} />}
           {!tmuxViewer && <AutoAnswerHere label={label} />}
           {/* Two controls, never one. Requirement 5.4: closing the view is not a
               stop, so the stop has to be its own act — and it still says so, in

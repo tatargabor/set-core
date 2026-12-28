@@ -24,6 +24,7 @@ from .fleet import router as fleet_router
 from .fleet_mandate import router as fleet_mandate_router
 from .fleet_work_view import router as fleet_work_view_router
 from .fleet_capture import router as fleet_capture_router
+from .fleet_copilot import router as fleet_copilot_router
 from .fleet_relay_teach import router as fleet_relay_teach_router
 from .now import router as now_router
 from .fleet_watchdog import router as fleet_watchdog_router
@@ -56,6 +57,7 @@ router.include_router(fleet_router)
 router.include_router(fleet_mandate_router)
 router.include_router(fleet_work_view_router)
 router.include_router(fleet_capture_router)
+router.include_router(fleet_copilot_router)
 # `/api/fleet/question-relay/{id}/detail|teach` — the same family (CB-16).
 router.include_router(fleet_relay_teach_router)
 # `/api/fleet/now...` — the Now card; a `/api/fleet/...` family, so also before

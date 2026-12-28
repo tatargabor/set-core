@@ -1,0 +1,78 @@
+# fleet-copilot-voice Specification
+
+## ADDED Requirements
+
+### Requirement: Soniox API key resolves from set-copilot user config when unset in process environment
+`GET /api/soniox-key` SHALL return `SONIOX_API_KEY` from the process environment when set, and
+SHALL fall back to reading `SONIOX_API_KEY` from `~/.config/set-copilot/.env` (honouring
+`XDG_CONFIG_HOME`) when absent from the environment. It SHALL return HTTP 404 when neither holds
+a non-empty key, and SHALL never log the key value.
+
+#### Scenario: Key present only in set-copilot user env file
+- **WHEN** `SONIOX_API_KEY` is unset in `os.environ` and `<config>/set-copilot/.env` defines `SONIOX_API_KEY="sk-test"`
+- **THEN** `GET /api/soniox-key` returns HTTP 200 with `{"api_key": "sk-test"}`
+
+#### Scenario: Key absent everywhere
+- **WHEN** neither `os.environ` nor `<config>/set-copilot/.env` defines `SONIOX_API_KEY`
+- **THEN** `GET /api/soniox-key` returns HTTP 404
+
+#### Scenario: Cross-origin request is rejected
+- **WHEN** a request to `GET /api/soniox-key` or `/api/fleet/**/copilot/**` carries an `Origin` header whose host differs from `Host` (and is not localhost-to-localhost)
+- **THEN** the endpoint returns HTTP 403 without leaking keys or starting/stopping the microphone
+
+### Requirement: VoiceInput supports visible unavailable state, compact mode, and quick header dictation
+`VoiceInput` SHALL support a `showUnavailable` mode that renders a disabled mic button explaining
+the reason in `title` and `aria-label` when the Soniox key or browser microphone API is
+unavailable (while preserving absent-when-unconfigured default for existing callers).
+`FleetCapture` SHALL offer a direct header dictation button that opens the capture panel with
+recording started and `showUnavailable` enabled, and `FleetRelayBoard` SHALL include a compact
+`VoiceInput` next to its free-text answer input.
+
+#### Scenario: Dictation button opens FleetCapture already recording
+- **WHEN** the operator clicks the header dictation button beside `tell`
+- **THEN** the `tell` panel opens and `VoiceInput` starts recording immediately
+
+### Requirement: Every agent terminal window exposes set-copilot ds and dd dictation controls
+Every framework-held `FleetTerminal` header SHALL show a dictation toggle backed by
+`POST /api/fleet/agents/{label}/copilot/dictate/start` and `.../stop`, scoped to the agent's
+`<cwd>/.set/copilot/<session_id>` runtime directory. Starting SHALL run
+`set-copilot capture --mic-only --detach` (idempotent if dictation is already active, and
+refusing with HTTP 409 if a meeting capture is active); stopping SHALL refuse with HTTP 409 if a
+meeting capture is active, run `set-copilot stop --print`, strip tooling status lines, re-check
+the live agent state after stopping, and deliver the spoken text into the agent's PTY without
+sending Esc when the terminal has no open dialog, waiting prompt, standing draft, or leading
+command prefix (`/ ! # @`). Whenever delivery is refused or fails, or stop times out with
+recovered stdout, the error response SHALL preserve `text` so the UI displays it copyable.
+
+#### Scenario: Stop dictation strips tooling lines and submits spoken text to the PTY
+- **WHEN** `POST /api/fleet/agents/{label}/copilot/dictate/stop` receives `[set-copilot]` status lines alongside transcribed speech and the terminal is ready
+- **THEN** only the transcribed speech is written to the agent's PTY followed by Enter, and the response reports `submitted: true`
+
+#### Scenario: Stop dictation with no captured speech does not write to the PTY
+- **WHEN** `set-copilot stop --print` yields only tooling status lines
+- **THEN** nothing is written to the PTY and the response reports `empty: true` and `submitted: false`
+
+#### Scenario: Stop dictation refuses and preserves text when a dialog opens during stop
+- **WHEN** the terminal is free before `stop_dictation` runs, and shows `attention == "prompt"` or `runtime_status == "waiting"` after `stop_dictation` returns
+- **THEN** the endpoint returns HTTP 409 with `detail.text` carrying the spoken text and writes nothing to the PTY
+
+#### Scenario: Dictation start and stop refuse with HTTP 409 during an active meeting capture
+- **WHEN** the session's runtime dir holds a live meeting capture (`mode == "meeting"`)
+- **THEN** both `dictate/start` and `dictate/stop` return HTTP 409 without disturbing the meeting capture
+
+### Requirement: Agent windows and the fleet header expose meeting-copilot controls
+Every framework-held `FleetTerminal` header SHALL expose a Meeting Copilot control with a
+floating popover (never pushing layout) that starts `/meeting-copilot start [--lite|--zero]
+[wall] [mirror]` in that terminal, displays live meeting status and a clickable Wall link when
+`wall.url` uses `http://` or `https://`, and stops via `/meeting-copilot stop`. The fleet header
+SHALL expose a `meeting` control listing active meeting sessions across the fleet and launching a
+fresh dedicated meeting session for any registered project via
+`POST /api/fleet/copilot/meeting/launch`.
+
+#### Scenario: Meeting start builds exact skill command and sends it to the agent PTY
+- **WHEN** `POST /api/fleet/agents/{label}/copilot/meeting/start` is called with `mode="lite"`, `wall=true`, `mirror=true`
+- **THEN** `/meeting-copilot start --lite wall mirror` is typed into the agent's PTY followed by Enter
+
+#### Scenario: Unsafe wall.url scheme is ignored
+- **WHEN** `wall.url` contains a non-http/https string such as `javascript:alert(1)`
+- **THEN** `inspect_dir` reports `wall_url: null`

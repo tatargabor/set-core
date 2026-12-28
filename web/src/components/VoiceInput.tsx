@@ -7,15 +7,21 @@ interface Props {
   disabled?: boolean
   /** Optional: start recording as soon as the component mounts (splash voice entry). */
   autoStart?: boolean
+  /** Compact sizing for tight inline rows (e.g. relay board answer box). */
+  compact?: boolean
+  /** Render a disabled button with the reason tooltip instead of hiding when unavailable. */
+  showUnavailable?: boolean
 }
 
 type Language = 'hu' | 'en'
 
-export default function VoiceInput({ onTranscript, onPartial, disabled, autoStart }: Props) {
+export default function VoiceInput({
+  onTranscript, onPartial, disabled, autoStart, compact = false, showUnavailable = false,
+}: Props) {
   const { checked: keyChecked, apiKey, micSupported: micAvailable } = useSonioxAvailable()
   const [recording, setRecording] = useState(false)
   const [language, setLanguage] = useState<Language>(() => {
-    return (localStorage.getItem('set-voice-lang') as Language) || 'en'
+    return (localStorage.getItem('set-voice-lang') as Language) || 'hu'
   })
   const [duration, setDuration] = useState(0)
   const [error, setError] = useState<string | null>(null)
@@ -146,9 +152,31 @@ export default function VoiceInput({ onTranscript, onPartial, disabled, autoStar
     }
   }, [autoStart, apiKey, keyChecked, disabled, recording, startRecording])
 
-  // Don't render if no API key or mic not available
+  // Don't render if no API key or mic not available (unless caller asks for an explicit disabled badge)
   if (!keyChecked || !apiKey || !micAvailable) {
-    return null
+    if (!showUnavailable || !keyChecked) return null
+    const reason = !apiKey
+      ? 'Voice input unavailable — Soniox API key not configured'
+      : 'Voice input unavailable — browser microphone requires HTTPS or localhost'
+    return (
+      <button
+        type="button"
+        disabled
+        title={reason}
+        aria-label={reason}
+        data-voice-unavailable={!apiKey ? 'no-key' : 'no-mic'}
+        className={`flex items-center justify-center rounded-lg bg-surface-raised text-fg-ghost opacity-50 cursor-not-allowed ${
+          compact ? 'min-w-[28px] min-h-[28px]' : 'min-w-[36px] min-h-[36px]'
+        }`}
+      >
+        <svg width={compact ? 14 : 16} height={compact ? 14 : 16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+          <line x1="12" y1="19" x2="12" y2="23" />
+          <line x1="8" y1="23" x2="16" y2="23" />
+        </svg>
+      </button>
+    )
   }
 
   const formatDuration = (secs: number) => {
@@ -158,13 +186,16 @@ export default function VoiceInput({ onTranscript, onPartial, disabled, autoStar
   }
 
   return (
-    <div className="flex items-center gap-1">
+    <div className="flex items-center gap-1 shrink-0">
       {/* Language selector */}
       <select
         value={language}
         onChange={e => setLanguage(e.target.value as Language)}
         disabled={recording || disabled}
-        className="bg-surface-raised text-fg-normal text-sm rounded px-1 min-h-[44px] md:min-h-[32px] border border-surface-edge focus:outline-none focus:border-blue-500 disabled:opacity-50"
+        aria-label="Dictation language"
+        className={`bg-surface-raised text-fg-normal rounded px-1 border border-surface-edge focus:outline-none focus:border-blue-500 disabled:opacity-50 ${
+          compact ? 'text-xs min-h-[28px]' : 'text-sm min-h-[44px] md:min-h-[32px]'
+        }`}
       >
         <option value="hu">HU</option>
         <option value="en">EN</option>
@@ -172,16 +203,20 @@ export default function VoiceInput({ onTranscript, onPartial, disabled, autoStar
 
       {/* Mic button */}
       <button
+        type="button"
         onClick={toggleRecording}
         disabled={disabled}
         title={recording ? 'Stop recording' : 'Start voice input'}
-        className={`flex items-center justify-center min-w-[44px] min-h-[44px] rounded-lg transition-all ${
+        aria-label={recording ? 'Stop recording' : 'Start voice input'}
+        className={`flex items-center justify-center rounded-lg transition-all ${
+          compact ? 'min-w-[28px] min-h-[28px]' : 'min-w-[44px] min-h-[44px]'
+        } ${
           recording
             ? 'bg-red-600 hover:bg-red-500 text-white animate-pulse'
             : 'bg-surface-raised hover:bg-surface-strong text-fg-muted hover:text-fg-strong'
         } disabled:opacity-50 disabled:cursor-not-allowed`}
       >
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <svg width={compact ? 14 : 18} height={compact ? 14 : 18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
           <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
           <line x1="12" y1="19" x2="12" y2="23" />

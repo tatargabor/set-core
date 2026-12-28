@@ -39,6 +39,8 @@ describe('FleetRelayBoard multi-select (B-273)', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       if (String(url).endsWith('/detail'))
         return new Response(JSON.stringify(detailFor(true)), { status: 200 })
+      if (String(url) === '/api/soniox-key')
+        return new Response('', { status: 404 })
       posts.push({ url: String(url), body: JSON.parse(String(init?.body ?? '{}')) })
       return new Response(JSON.stringify({ answered: true, count: 1, teach: null }), { status: 200 })
     }))

@@ -9,7 +9,7 @@
  * that sorting again cannot send it twice; what was refused, not delivered or in no part stays in it.
  */
 import { useEffect, useRef, useState } from 'react'
-import { PenLine, X } from 'lucide-react'
+import { Mic, PenLine, X } from 'lucide-react'
 
 import VoiceInput from './VoiceInput'
 import { sendPart, sortText, whereTo, type CaptureAnswer, type Sent } from '../lib/fleetCapture'
@@ -18,6 +18,7 @@ type Row = { text: string; project: string; sent?: Sent }
 
 export default function FleetCapture() {
   const [open, setOpen] = useState(false)
+  const [autoDictate, setAutoDictate] = useState(false)
   const [text, setText] = useState('')
   const [heard, setHeard] = useState('')
   const [busy, setBusy] = useState(false)
@@ -43,7 +44,8 @@ export default function FleetCapture() {
     else write(prev => prev ? `${prev} ${said}` : said)
   }
   // Closing ends the recording without its last words: what was heard so far is kept.
-  const close = () => { if (heard.trim()) add(heard.trim()); setOpen(false) }
+  const close = () => { if (heard.trim()) add(heard.trim()); setAutoDictate(false); setOpen(false) }
+  const openWithMic = () => { setAutoDictate(true); setOpen(true) }
   const sort = async () => {
     const body = text.trim()
     if (!body || busy) return
@@ -83,12 +85,20 @@ export default function FleetCapture() {
 
   return (
     <>
-      <button type="button" onClick={() => open ? close() : setOpen(true)} aria-expanded={open} data-fleet-capture={open ? 'open' : 'closed'}
-              aria-label="Tell or ask the fleet" title="Tell or ask the fleet: type or dictate for any project"
-              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs shrink-0 ${open || text
-                ? 'border-sky-400/60 bg-sky-400/10 text-sky-300' : 'border-surface-line text-fg-muted hover:text-fg-strong'}`}>
-        <PenLine size={13} strokeWidth={1.75} aria-hidden />tell
-      </button>
+      <span className="inline-flex items-center gap-0.5 shrink-0">
+        <button type="button" onClick={() => open ? close() : setOpen(true)} aria-expanded={open} data-fleet-capture={open ? 'open' : 'closed'}
+                aria-label="Tell or ask the fleet" title="Tell or ask the fleet: type or dictate for any project"
+                className={`inline-flex items-center gap-1 rounded-l border px-1.5 py-0.5 text-xs shrink-0 ${open || text
+                  ? 'border-sky-400/60 bg-sky-400/10 text-sky-300' : 'border-surface-line text-fg-muted hover:text-fg-strong'}`}>
+          <PenLine size={13} strokeWidth={1.75} aria-hidden />tell
+        </button>
+        <button type="button" onClick={openWithMic} data-fleet-capture-dictate
+                aria-label="Dictate to the fleet" title="Dictate directly into Tell (opens panel and starts microphone)"
+                className={`inline-flex items-center rounded-r border border-l-0 px-1.5 py-0.5 text-xs shrink-0 ${open && autoDictate
+                  ? 'border-red-500/70 bg-red-500/15 text-red-300' : 'border-surface-line text-fg-muted hover:text-fg-strong'}`}>
+          <Mic size={13} strokeWidth={1.75} aria-hidden />
+        </button>
+      </span>
       {open && (
         <div role="dialog" aria-label="Tell or ask the fleet" data-fleet-capture-panel
              onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); close() } }}
@@ -98,7 +108,7 @@ export default function FleetCapture() {
                       onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void sort() } }}
                       placeholder="Tell or ask anything, for one project or several" aria-label="what to tell or ask"
                       className="min-w-0 flex-1 resize-y rounded border border-surface-edge bg-surface-page px-2 py-1 text-sm text-fg-normal placeholder:text-fg-ghost focus:outline-none focus:border-sky-400/60" />
-            <VoiceInput disabled={busy} onPartial={setHeard} onTranscript={add} />
+            <VoiceInput disabled={busy} autoStart={autoDictate} showUnavailable onPartial={setHeard} onTranscript={add} />
             <button type="button" onClick={close} aria-label="Close" className="text-fg-muted hover:text-fg-strong"><X size={14} /></button>
           </div>
           {heard.trim() && <div className="mt-1 italic text-fg-ghost">hearing: {heard}</div>}

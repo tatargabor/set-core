@@ -25,6 +25,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import FleetCitation from './FleetCitation'
+import VoiceInput from './VoiceInput'
 import { age } from '../lib/fleetAge'
 import { agentName, kindLabel } from '../lib/fleetAutoAnswer'
 import {
@@ -402,16 +403,28 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
                           })}
                         </div>
                       )}
-                      <input type="text" value={note}
-                             onChange={e => setIn(setNotes, id, i, e.target.value)}
-                             onKeyDown={e => {
-                               if (e.key === 'Enter' && qs.length === 1 && canSend) send(id, composed, d)
-                             }}
-                             placeholder={qs.length === 1
-                               ? 'custom note or own answer (Enter sends)'
-                               : 'custom note or own answer'}
-                             className="w-full rounded border border-surface-line bg-surface-panel px-2 py-1 text-fg-strong placeholder:text-fg-ghost"
-                             data-fleet-relay-board-text={i + 1} />
+                      <div className="flex items-center gap-1.5">
+                        <input type="text" value={note}
+                               onChange={e => setIn(setNotes, id, i, e.target.value)}
+                               onKeyDown={e => {
+                                 if (e.key === 'Enter' && qs.length === 1 && canSend) send(id, composed, d)
+                               }}
+                               placeholder={qs.length === 1
+                                 ? 'custom note or own answer (Enter sends)'
+                                 : 'custom note or own answer'}
+                               className="min-w-0 flex-1 rounded border border-surface-line bg-surface-panel px-2 py-1 text-fg-strong placeholder:text-fg-ghost"
+                               data-fleet-relay-board-text={i + 1} />
+                        <VoiceInput
+                          compact
+                          disabled={isSending}
+                          onPartial={() => {}}
+                          onTranscript={t => setNotes(prev => {
+                            const row = prev[id] ?? {}
+                            const cur = row[i] ?? ''
+                            return { ...prev, [id]: { ...row, [i]: cur ? `${cur} ${t}` : t } }
+                          })}
+                        />
+                      </div>
                       {d.teach.allowed && (
                         <div className="space-y-1" data-fleet-relay-board-teach={`${id}#${i}`}>
                           <label className="flex items-center gap-1.5 text-xs text-sky-300/90"

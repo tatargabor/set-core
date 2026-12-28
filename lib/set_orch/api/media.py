@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from urllib.parse import urlparse
+
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from ..state import load_state, StateCorruptionError
@@ -14,10 +16,68 @@ from .helpers import _resolve_project, _state_path, _list_worktrees
 
 router = APIRouter()
 
+def _copilot_env_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "set-copilot" / ".env"
+
+
+def _read_env_value(path: Path, key_name: str) -> str | None:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[7:].strip()
+        if "=" not in stripped:
+            continue
+        name, val = stripped.split("=", 1)
+        if name.strip() != key_name:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1].strip()
+        if val:
+            return val
+    return None
+
+
+def resolve_soniox_key() -> str | None:
+    """Resolve SONIOX_API_KEY from environment, falling back to set-copilot's user .env."""
+    env_key = (os.environ.get("SONIOX_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    return _read_env_value(_copilot_env_path(), "SONIOX_API_KEY")
+
+
+def require_same_origin(request: Request) -> None:
+    """Reject cross-origin browser requests while allowing same-origin and local CLI calls."""
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return
+    try:
+        origin_host = (urlparse(origin).hostname or "").lower()
+    except ValueError:
+        raise HTTPException(403, "Invalid Origin header")
+    host_hdr = (request.headers.get("host") or "").strip()
+    try:
+        req_host = (urlparse(f"http://{host_hdr}").hostname or "").lower() if host_hdr else ""
+    except ValueError:
+        req_host = ""
+    local_hosts = {"localhost", "127.0.0.1", "::1"}
+    if not origin_host or (origin_host != req_host and not (origin_host in local_hosts and req_host in local_hosts)):
+        raise HTTPException(403, "Cross-origin request refused")
+
+
 @router.get("/api/soniox-key")
-async def get_soniox_key():
-    """Return Soniox API key from environment for voice input."""
-    key = os.environ.get("SONIOX_API_KEY")
+async def get_soniox_key(request: Request):
+    """Return Soniox API key from environment or set-copilot user config for voice input."""
+    require_same_origin(request)
+    key = resolve_soniox_key()
     if not key:
         raise HTTPException(404, "Soniox API key not configured")
     return {"api_key": key}

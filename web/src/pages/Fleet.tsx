@@ -51,6 +51,7 @@ import FleetCloses from '../components/FleetCloses'
 import FleetWatchdog from '../components/FleetWatchdog'
 import FleetThreads from '../components/FleetThreads'
 import FleetCapture from '../components/FleetCapture'
+import FleetMeeting from '../components/FleetMeeting'
 import FleetSplitter from '../components/FleetSplitter'
 import { useFileListings } from '../hooks/useFileListings'
 import {
@@ -1525,7 +1526,7 @@ function AgentCard({ agent, open, onToggle, enlarged, focused, typing, ownerReac
           wrapping row, a long name pushed the icons onto a second line — a
           title bar that moves is not a title bar. The left half wraps; the
           right half never does. */}
-      <div className="relative flex items-start gap-2" data-fleet-tile-head={agent.pid}
+      <div className="relative flex flex-wrap items-center gap-x-1.5 gap-y-0.5" data-fleet-tile-head={agent.pid}
            /* The same figures the tab puts in its tooltip — remaining minutes,
               size and rewrite cost — so changing view mode changes nothing about
               what is reachable, only about how much room it has. */
@@ -1641,7 +1642,7 @@ function AgentCard({ agent, open, onToggle, enlarged, focused, typing, ownerReac
             left of the tile's controls, so the reader's eye goes name → what the
             terminal is doing → what can be done to the tile. Empty and
             zero-width when no terminal is open. */}
-        <span ref={setTermSlot} className="flex items-center gap-1.5 min-w-0 shrink" data-fleet-terminal-slot={agent.pid} />
+        <span ref={setTermSlot} className="flex items-center gap-0.5 shrink-0" data-fleet-terminal-slot={agent.pid} />
         {/* Window controls, top right — asked for 2026-08-19. They used to be
             four sentences in a row under the excerpt, which is a paragraph
             where a title bar belongs. Every sentence survives in the tooltip
@@ -4105,6 +4106,8 @@ export default function Fleet() {
         )}
         {/* One line for any project, typed or dictated (fleet-super-coordinator). */}
         <FleetCapture />
+        {/* Meeting Copilot: live meetings + launch fresh dedicated session (fleet-copilot-voice). */}
+        <FleetMeeting onJumpToAgent={pid => goTo(a => a.pid === pid, false)} />
         {/* The question relay: while it is on, agents' blocking questions go to the chat
             channel. Beside the PM switch because both are machine-wide modes; the count
             of questions waiting on the channel rides on it, closed. */}
