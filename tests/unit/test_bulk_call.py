@@ -223,10 +223,10 @@ def test_the_reader_asks_neon_in_the_repository_root(repo):
     assert "no shell and no git" in prompt_of(kw) and "Read these first: a.py" in prompt_of(kw)
 
 
-def test_the_deny_list_of_projects_holds_on_agy_too(repo):
+def test_the_glm_deny_list_does_not_block_trusted_agy_neon(repo):
     run = FakeRun()
-    assert _read(run, repo, project="aiplus-demo").code == gr.EXIT_REFUSED
-    assert run.agy == []
+    got = _read(run, repo, project="aiplus-demo")
+    assert got.code == 0 and len(run.agy) == 1
 
 
 def test_a_folder_that_is_not_one_project_is_refused(repo, monkeypatch, tmp_path):

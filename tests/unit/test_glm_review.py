@@ -58,10 +58,14 @@ def test_project_not_listed_reads_nothing(tmp_path):
     assert rep.state == "not-listed" and not (tmp_path / ".set").exists()
 
 
-def test_denied_project_is_skipped_cursor_unchanged(tmp_path):
+def test_denied_project_is_skipped_on_glm_and_allowed_on_agy(tmp_path):
     make_repo(tmp_path)
-    rep = gr.review_project("p", str(tmp_path), get=cfg(**OPT, **{"glm_read.deny": "p"}), reader=reader_with([]))
+    rep = gr.review_project("p", str(tmp_path), get=cfg(**OPT, **{"bulk_model.provider": "glm", "glm_read.deny": "p"}),
+                            reader=reader_with([]))
     assert rep.state == "denied" and not (tmp_path / ".set").exists()
+    rep_agy = gr.review_project("p", str(tmp_path), get=cfg(**OPT, **{"bulk_model.provider": "agy", "glm_read.deny": "p"}),
+                                reader=reader_with([]))
+    assert rep_agy.state == "no-cursor-set"
 
 
 def test_first_run_sets_cursor_to_head_and_reads_nothing(tmp_path):

@@ -3,7 +3,9 @@
 Since 2026-12-22 the reader runs on Gemini Neon on agy (change agy-neon-bulk-model);
 `bulk_model.provider glm` puts it back on GLM. The commands, the `glm_read.*` and `glm_night.*`
 settings and this module keep their names, so nothing that calls them breaks: read "glm" in
-them as "the bulk reader". `glm_read.deny` holds for both providers.
+them as "the bulk reader". `glm_read.deny` applies to GLM/z.ai and unapproved providers only —
+Anthropic and Google (`agy`, `gemini`) are trusted for customer data (owner, 2026-12-28);
+`threads/finder.py` deliberately keeps its own conservative Sonnet fallback on `glm_read.deny`.
 
 Measured 2026-12-05/06 over 24 h of every session on the owner's machine: ~918M input-token
 equivalents on Opus, ~201M on Sonnet, ~0.1M on GLM, and 75-78 % of the Opus cost was cache
@@ -109,18 +111,36 @@ def denied_by(project: str, get: Getter = local_config.get) -> Optional[str]:
     return None
 
 
-def is_glm_session(environ: Optional[Mapping[str, str]] = None) -> bool:
-    """Whether the calling process runs on a non-Anthropic provider bound by `glm_read.deny` (B-351).
+#: Providers trusted with customer data — kept in sync with `routing/baseline.yaml` `customer-data` limit (owner, 2026-12-28).
+TRUSTED_PROVIDERS = ("anthropic", "agy", "gemini")
 
-    Checks the explicit `SET_PROVIDER` exported by `providers.resolve` (any value other than
-    `anthropic` — including `glm`, `agy`, `gemini`, or a custom alias — returns True; an
-    explicit `anthropic` still falls through to base-URL and model-alias checks), and falls
-    back to GLM model aliases or a non-Anthropic `ANTHROPIC_BASE_URL` for sessions started
-    before `SET_PROVIDER` existed.
+
+def _trusted_gemini_base_url() -> str:
+    """Configured `gemini` provider `credential.base_url`, or empty string if absent/unreadable."""
+    try:
+        from .providers.config import load_or_legacy
+        cfg, _ = load_or_legacy()
+        entry = cfg.providers.get("gemini")
+        cred = entry.credential if entry else None
+        return cred.base_url.strip().rstrip("/").lower() if cred and cred.base_url else ""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("glm read: the gemini base_url could not be read (%s)", type(exc).__name__)
+        return ""
+
+
+def is_glm_session(environ: Optional[Mapping[str, str]] = None, *,
+                   gemini_base_url: Optional[str] = None) -> bool:
+    """Whether the calling process runs on an untrusted provider bound by `glm_read.deny` (B-351).
+
+    Anthropic (`anthropic`) and Google (`agy`, `gemini`) are trusted and return False (unless
+    pointed at a GLM model alias or an unrecognized `ANTHROPIC_BASE_URL`). For `SET_PROVIDER=gemini`,
+    a non-Anthropic `ANTHROPIC_BASE_URL` is accepted only when it matches the configured `gemini`
+    provider's `base_url` (never arbitrary loopback endpoints). GLM/z.ai and unknown providers
+    return True.
     """
     env = os.environ if environ is None else environ
     explicit = str(env.get("SET_PROVIDER") or "").strip().lower()
-    if explicit and explicit != "anthropic":
+    if explicit and explicit not in TRUSTED_PROVIDERS:
         return True
     for key in ("ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
                 "ANTHROPIC_DEFAULT_OPUS_MODEL"):
@@ -131,6 +151,10 @@ def is_glm_session(environ: Optional[Mapping[str, str]] = None) -> bool:
     if base_url:
         host = (urlparse(base_url).hostname or "").lower()
         if host and host != "anthropic.com" and not host.endswith(".anthropic.com"):
+            if explicit == "gemini":
+                expected = (gemini_base_url if gemini_base_url is not None else _trusted_gemini_base_url()).strip().rstrip("/").lower()
+                if expected and base_url.rstrip("/").lower() == expected:
+                    return False
             return True
     return False
 
@@ -140,9 +164,9 @@ def project_denied_in_session(name: str, path: Optional[str] = None, *,
                               environ: Optional[Mapping[str, str]] = None) -> bool:
     """Whether `name` (or its directory basename) must be hidden from the calling session (B-351).
 
-    Always False outside a GLM session. Inside a GLM session, checks `glm_read.deny`
-    against both the registry name and the path basename (failing closed on an unreadable
-    deny list, matching `denied_by`).
+    Always False in trusted sessions (Anthropic, agy, gemini). Inside an untrusted-provider
+    session (GLM/z.ai or unknown), checks `glm_read.deny` against both the registry name and
+    the path basename (failing closed on an unreadable deny list, matching `denied_by`).
     """
     if not is_glm_session(environ):
         return False
@@ -285,17 +309,17 @@ def read(question: str, paths: Sequence[str] = (), *, cwd: Optional[str] = None,
         from .heavy_runs import project_name
         project_of = project_name
     project = project_of(root)
-    entry = denied_by(project, get)
-    if entry:
-        logger.info("glm read: refused in %s (glm_read.deny %s)", project, entry)
-        return ReadResult(EXIT_REFUSED, "", f"the bulk reader is not allowed in {project} (glm_read.deny: {entry}); "
-                                            "read it yourself or ask a Sonnet subagent")
     route = bulk_call.choice(get, "read", root)
     if route.provider == bulk_call.AGY:
         return _read_agy(question, paths, root, project, get, run, timeout)
     if route.provider != bulk_call.GLM:
         logger.info("bulk read: %s stopped, %s", project, route.why)
         return ReadResult(EXIT_REFUSED, "", f"{route.why}; read it yourself or with a subagent on that model")
+    entry = denied_by(project, get)
+    if entry:
+        logger.info("glm read: refused in %s (glm_read.deny %s)", project, entry)
+        return ReadResult(EXIT_REFUSED, "", f"GLM is not allowed in {project} (glm_read.deny: {entry}); "
+                                            "use Neon (agy) or a Sonnet subagent")
     model = str(get("glm_read.model", default=None) or route.model)
     args = build_args(build_prompt(question, paths, max_words(get)), model)
     if route.effort:

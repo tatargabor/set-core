@@ -207,7 +207,7 @@ projects:
   the model's name, so `agy/gemini-4-neon@high` is `gemini-4-neon-high`.
 - **What the machine lacks is skipped**: a provider not in `providers.json`, no credential, no CLI, `agy` not signed in.
   `set-route explain <kind>` says which and why. No candidate left: the start is refused.
-- **Limits** say which models a kind may run on at all (`verdict`, `review` and `customer-data` ship as `anthropic/*`). Any
+- **Limits** say which models a kind may run on at all (`verdict` and `review` ship as `anthropic/*`; `customer-data` ships as `anthropic/*`, `agy/*`, `gemini/*`). Any
   layer may narrow one. Only the machine file may widen one, and it needs a `reason`; `set-route show` prints it every time.
 - **A mistake fails**, naming the file and the entry. It is never answered from a weaker layer.
 - **Older settings** (`bulk_model.*`, `projects.<name>.provider` in `providers.json`) are still followed below the file that

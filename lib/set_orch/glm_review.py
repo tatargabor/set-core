@@ -205,9 +205,9 @@ def review_project(project: str, root: str, *, since: Optional[str] = None, dry_
         rep.state, rep.note = "not-listed", "not in glm_review.projects"
         logger.debug("glm review: %s not in glm_review.projects", project)
         return rep
-    if glm_read.denied_by(project, get):
+    if bulk_call.choice(get, "read", root).provider == bulk_call.GLM and glm_read.denied_by(project, get):
         rep.state, rep.code = "denied", 1
-        rep.note = f"glm_read.deny forbids the bulk reader in {project}"
+        rep.note = f"glm_read.deny forbids GLM in {project}"
         logger.warning("glm review: %s", rep.note)
         return rep
     branch = main_branch(root, get, run)

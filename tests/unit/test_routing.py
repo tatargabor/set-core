@@ -175,10 +175,30 @@ def test_a_project_can_narrow_and_a_widened_machine_does_not_undo_it(box):
 
 
 def test_customer_data_keeps_any_kind_off_outside_providers(box):
+    # Google Gemini Neon (`agy/*`), `gemini/*`, and Anthropic (`anthropic/*`) are trusted for customer data;
+    # untrusted providers (`glm/*`, `astra/*`, custom) are skipped with `customer-data` as the reason.
+    from set_orch import glm_read as gr
+    from set_orch.routing import store as rstore
+    baseline_cd = (rstore.read_file(rstore.BASELINE) or {})["limits"]["customer-data"]["only"]
+    assert {p.split("/", 1)[0] for p in baseline_cd} == set(gr.TRUSTED_PROVIDERS)
+
     assert box.route("read").chosen.provider == "agy"
+    assert box.route("read", customer_data=True).chosen.provider == "agy"
+    box.providers({
+        **PROVIDERS,
+        "providers": {
+            **PROVIDERS["providers"],
+            "gemini": {"models": ["gemini-3-pro"], "requires_credential": False, "credential": None,
+                       "default_model": "gemini-3-pro", "env": {}, "args": []},
+            "astra": {"models": ["x"], "requires_credential": False, "credential": None,
+                      "default_model": "x", "env": {}, "args": []},
+        },
+    })
+    box.machine.write_text(use("read", "glm/glm-5.3", "astra/x", "gemini/gemini-3-pro", "anthropic/sonnet@low"))
     route = box.route("read", customer_data=True)
-    assert route.chosen.provider == "anthropic"
-    assert "customer-data" in route.skipped[0].reason
+    assert route.chosen.provider == "gemini"
+    assert [s.candidate for s in route.skipped] == ["glm/glm-5.3", "astra/x"]
+    assert all("customer-data" in s.reason for s in route.skipped)
 
 
 # -- broken files ----------------------------------------------------------- #

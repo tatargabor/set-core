@@ -21,8 +21,9 @@ permission rules, evaluated deny first.
   recorded as read.
 - **Names stay.** `set-glm-read`, `glm_read.deny`, `.set/glm-review/` and the finder's `glm` reader
   label are in other projects' rules and in stored cursors.
-- **`glm_read.deny` holds for both providers.** It protects customer data from an outside model;
-  which outside model it is does not matter.
+- **`glm_read.deny` applies to GLM/z.ai only.** Anthropic and Google (`agy`, `gemini`) are trusted
+  for customer data (owner, 2026-12-28), so `agy` bulk reads are allowed even on projects listed in
+  `glm_read.deny`, while GLM remains refused.
 
 ## Risks
 

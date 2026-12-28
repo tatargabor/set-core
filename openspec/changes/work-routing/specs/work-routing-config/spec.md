@@ -45,15 +45,15 @@ Resolution SHALL take the first candidate that is available on this machine and 
 - **THEN** the command exits non-zero and names every candidate with its reason
 
 ### Requirement: A limit cannot be loosened silently
-The system SHALL keep limits apart from preferences and SHALL ship `verdict` and `review` limited to Anthropic models. It SHALL ship a `customer-data` limit to Anthropic models, applied to any kind when the caller says the work holds customer data. Any layer MAY tighten a limit. Only the machine file MAY loosen one, and only with a written reason. A project file that loosens a limit, or a machine file that does so without a reason, SHALL be refused with the file and the kind named.
+The system SHALL keep limits apart from preferences and SHALL ship `verdict` and `review` limited to Anthropic models. It SHALL ship a `customer-data` limit allowing Anthropic and Google (`anthropic/*`, `agy/*`, `gemini/*`) while excluding GLM/z.ai and unapproved providers, applied to any kind when the caller says the work holds customer data. Any layer MAY tighten a limit. Only the machine file MAY loosen one, and only with a written reason. A project file that loosens a limit, or a machine file that does so without a reason, SHALL be refused with the file and the kind named.
 
 #### Scenario: A verdict asked for on Neon
 - **WHEN** a layer puts `agy/gemini-4-neon@high` first for `verdict` and no limit is loosened
 - **THEN** that candidate is skipped with the limit as its reason
 
 #### Scenario: Customer data in bulk reading
-- **WHEN** `read` is resolved for customer data and its first candidate is on `agy`
-- **THEN** that candidate is skipped with the customer-data limit as its reason
+- **WHEN** `read` is resolved for customer data and its first candidate is on `glm` (while `agy` and `anthropic` follow)
+- **THEN** the `glm` candidate is skipped with the customer-data limit as its reason and `agy` is allowed
 
 #### Scenario: A loosened limit is visible
 - **WHEN** the machine file loosens a limit with a reason

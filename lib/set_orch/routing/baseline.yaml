@@ -44,4 +44,4 @@ limits:
   verdict:
     only: [anthropic/*]
   customer-data:
-    only: [anthropic/*]
+    only: [anthropic/*, agy/*, gemini/*]

@@ -249,8 +249,29 @@ def test_b351_glm_session_hides_denied_projects_in_registry_wide_tools(tmp_path,
     from set_orch.threads import view as tview
 
     assert gr.is_glm_session({"SET_PROVIDER": "glm"}) is True
-    assert gr.is_glm_session({"SET_PROVIDER": "agy"}) is True
-    assert gr.is_glm_session({"SET_PROVIDER": "gemini"}) is True
+    assert gr.is_glm_session({"SET_PROVIDER": "agy"}) is False
+    assert gr.is_glm_session({"SET_PROVIDER": "gemini"}) is False
+    # Exercise real providers.json lookup (without injecting gemini_base_url) for SET_PROVIDER=gemini
+    cfg_dir = tmp_path / "xdg" / "set-core"
+    cfg_dir.mkdir(parents=True)
+    providers_file = cfg_dir / "providers.json"
+    providers_file.write_text(json.dumps({
+        "version": 1,
+        "default": {"provider": "anthropic", "model": "sonnet"},
+        "providers": {
+            "anthropic": {"models": ["sonnet"], "requires_credential": False, "credential": None,
+                          "default_model": "sonnet", "env": {}, "args": []},
+            "gemini": {"models": ["gemini-3-pro"], "requires_credential": True,
+                       "credential": {"base_url": "http://127.0.0.1:4141", "token": "test-tok"},
+                       "default_model": "gemini-3-pro", "env": {}, "args": []},
+        },
+        "projects": {},
+    }), encoding="utf-8")
+    providers_file.chmod(0o600)
+    monkeypatch.delenv("SET_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    assert gr.is_glm_session({"SET_PROVIDER": "gemini", "ANTHROPIC_BASE_URL": "http://127.0.0.1:4141"}) is False
+    assert gr.is_glm_session({"SET_PROVIDER": "gemini", "ANTHROPIC_BASE_URL": "http://127.0.0.1:9999"}) is True
     assert gr.is_glm_session({"SET_PROVIDER": "custom-glm"}) is True
     assert gr.is_glm_session({"SET_PROVIDER": "anthropic"}) is False
     assert gr.is_glm_session({
@@ -289,8 +310,16 @@ def test_b351_glm_session_hides_denied_projects_in_registry_wide_tools(tmp_path,
         "public-tool", "aiplus-secret", "alias-name", "innocent-dup", "aiplus-dup",
     ]
 
-    # Inside non-Anthropic session (`agy` and `glm`): denied projects AND same-path aliases dropped
+    # Inside trusted Google (`agy`) session: all five remain visible
     monkeypatch.setenv("SET_PROVIDER", "agy")
+    watched_agy, filtered_agy = pf.watched_projects(w_pf)
+    assert [p["name"] for p in watched_agy] == [
+        "public-tool", "aiplus-secret", "alias-name", "innocent-dup", "aiplus-dup",
+    ]
+    assert filtered_agy == 0
+
+    # Inside untrusted (`glm`) session: denied projects AND same-path aliases dropped
+    monkeypatch.setenv("SET_PROVIDER", "glm")
     watched_glm, filtered_glm = pf.watched_projects(w_pf)
     assert [p["name"] for p in watched_glm] == ["public-tool"]
     assert filtered_glm == 4
@@ -368,6 +397,9 @@ def test_b351_glm_session_hides_denied_projects_in_registry_wide_tools(tmp_path,
         assert forbidden not in asks_out
 
     # find --dry-run hides denied projects and same-path aliases
+    sessions_root = tmp_path / "sessions"
+    sessions_root.mkdir()
+    monkeypatch.setattr(tfinder.transcripts, "DEFAULT_ROOT", sessions_root)
     lines.clear()
     args_dry = type("Args", (), {"dry_run": True, "project": None, "max_calls": None,
                                  "only_sessions": None, "run_token": None})()

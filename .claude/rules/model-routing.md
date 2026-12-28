@@ -34,8 +34,9 @@ session-start context**; `set-route show` prints them again.
 
 - **A change written outside Anthropic gets a `review` of its diff before the commit**, and what the review finds is fixed
   first. Measured on GLM: 5 of 14 commits were defective, all of them fail-open, and almost all had passing tests.
-- **Customer data stays on the `customer-data` limit** (`set-route resolve <kind> --customer-data`). A project whose own rules
-  forbid an outside model wins, always.
+- **Customer data stays on the `customer-data` limit** (`set-route resolve <kind> --customer-data`): Anthropic (`anthropic/*`)
+  and Google (`agy/*`, `gemini/*` — including Gemini Neon) are trusted for customer data; GLM / z.ai and unapproved
+  providers are excluded. A project rule forbidding GLM / z.ai applies only to GLM / z.ai, never to Gemini Neon.
 - **A digest is a lead.** Check the one line you rely on.
 - **Out of quota** → take the route's next candidate; do not wait for the first one to come back.
 - **A subagent is for one bounded piece of work, on the narrowest agent type that can do it.** Read-only search → `Explore`;
