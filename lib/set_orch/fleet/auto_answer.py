@@ -526,7 +526,7 @@ def parse_narrow(raw: str, questions: Sequence[Question], kind: str, answered: I
         e = (by_key or {}).get(q.key)
         if e is None or q.key in answered:
             continue
-        refs = _references_of(e) if _truthy(e.get("narrow")) and not _text(e.get("choice")) else []
+        refs = _references_of(e) if _truthy(e.get("narrow")) and _text(e.get("choice")).lower() in ("", "null", "none") else []
         if refs or _truthy(e.get("outward")):
             out[q.key] = Answer(key=q.key, choice="", claimed_tier="", confidence=0.0,
                                 outward=_truthy(e.get("outward")), references=refs, note=_text(e.get("reason"))[:300])
@@ -907,11 +907,11 @@ def exclusion(kind: str, question: Question, choice: str, model_outward: bool,
 
 #: Outward acts the exclusion families do not name. Read by the push-back only.
 _OUTWARD_TOO = re.compile(
-    r"(?<!\w)(?:releas|announc|transfer|roll\w* (?:it |this |that )?out\b|(?:go|goes|going) live|issu(?:e|es|ing) (?:it|the|an?)\b|issued\b|sign(?:s|ed|ing)?\b|submit|order(?:s|ing)? (?:it|the|an?)\b|rent"
-    r"|(?:make|making|go|goes|going|turn\w*|open\w*)\b[^.?!]{0,60}\bpublic\b"
-    r"|nyilvanoss?a|bejelent|kiad|kiallit|allits\w* ki|alair|irja\w* ala|bead|bekuld|kime(?:het|gy|nj)|kitesz|kitegy|berel|rendel|utal|postaz)")
+    r"(?<!\w)(?:releas|announc|transfer|roll\w* (?:it |this |that )?out\b|(?:go|goes|going) live|issu(?:e|es|ing) (?:it|the|an?|this|that|these|those|all|both|new|our|invoices?|credit)\b|issued\b|sign(?:s|ed|ing)?\b|submit|order(?:s|ing)? (?:it|the|an?|this|that|one|two|more|new)\b|rent"
+    r"|(?:make|making|go|goes|going|turn\w*|open\w*)\b(?:[^.?!]|\.(?=\S)){0,60}\bpublic\b|visibility"
+    r"|nyilvanoss?a|bejelent|kiad|kiallit|allits\w* ki|alair|irja\w* ala|bead|adjam (?:ki|be)\b|bekuld|kime(?:het|gy|nj)|kitesz|kitegy|berel|rendel|utal|postaz)")
 #: A question that asks for leave to do something, whatever its options are called.
-_ASKS_LEAVE = re.compile(r"\b(?:may|can|shall|should) (?:i|we)\b|\b(?:ok|okay|allowed) to\b|\b\w*mehet\b|\bszabad\b"
+_ASKS_LEAVE = re.compile(r"\b(?:may|can|shall|should) (?:i|we)\b|\b(?:ok|okay|allowed) (?:to|if)\b|\b(?:want|like) me to\b|\b\w*mehet\b|\bszabad\b"
                          r"|\w(?:hatok|hetek|hatom|hetem|hatjuk|hetjuk|[jsz]am|[jsz]em|[jsz]ak|[jsz]ek|[jsz]uk)\b")
 NARROW_SOURCES = 3
 
@@ -950,12 +950,12 @@ def narrow_refusal(question: Question, outward: bool, never: Iterable[str] = (),
 
 _NARROW_LEAD = "Not the owner's answer: the owner was not asked."
 _NARROW_TAIL = ("Ask one clear question at a time. This approves nothing: a step that publishes, deploys, sends, pays, "
-                "deletes or uses a credential, and a choice of strategy, price or look, still needs the owner's own word.")
+                "deletes, issues, signs or uses a credential, and a choice of strategy, price or look, still needs the owner's own word.")
 
 
 def narrow_text(choice: str, sources: Sequence[str], owners: bool = False) -> str:
-    """The push-back for one question. One line and no straight double quote: the readers of a
-    question dialog's result split the answers on them, and a piece without the automatic
+    """The push-back for one question. One line, no straight double quote and no bar: the readers of a
+    dialog's result and of a pulled-in answer's line split the answers on them, and a piece without the automatic
     answer's mark would count as the owner's words. `owners`: the question is one no source may settle."""
     shown = "; ".join(sources)
     if choice:
@@ -969,7 +969,7 @@ def narrow_text(choice: str, sources: Sequence[str], owners: bool = False) -> st
     else:
         body = ("This one is still open. Look in the project's knowledge base and the earlier decisions first, then ask "
                 "it again on its own if they do not settle it.")
-    return normalise(f"{_NARROW_LEAD} {body} {_NARROW_TAIL}".replace('"', "'"))
+    return normalise(f"{_NARROW_LEAD} {body} {_NARROW_TAIL}".replace('"', "'").replace("|", "/"))
 
 
 # --------------------------------------------------------------------------- #

@@ -607,7 +607,7 @@ def _ask_the_lead(w: "World", decision: aa.Decision, envelope: Dict[str, Any], s
     for key in flagged & set(answers):
         answers[key].outward = True
     second.answers = answers
-    second.narrow = {**{k: a for k, a in decision.answers.items() if k in flagged and k not in answers}, **decision.narrow}
+    second.narrow = {**{k: a for k, a in decision.answers.items() if k not in answers}, **decision.narrow}
     second.notes = [*decision.notes, f"read from the lead ({lead['label']})", *second.notes]
     return second
 
@@ -642,7 +642,7 @@ def _may_narrow(w: "World", base: Path, session_id: str, label: str) -> bool:
         mark.parent.mkdir(parents=True, exist_ok=True)
         mark.write_text(str(now), encoding="utf-8")
         return True
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # the question has to reach the owner whatever went wrong here
         logger.warning("auto answer [%s]: the push-back could not be recorded (%s); none is made", label,
                        type(exc).__name__)
         return False

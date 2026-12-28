@@ -159,6 +159,11 @@ def test_no_push_back_for_an_approval_of_an_outward_step(tmp_path):
     ("May the release go out?", ("Allow", "Not now"), True), ("Kiállítsam a számlát?", ("Állítsd ki", "Ne"), True),
     ("The contract is ready. Shall I sign?", ("Yes", "No"), True), ("What about the contract?", ("Sign", "Wait"), True),
     ("Should it be signed today?", ("Today", "Later"), True), ("Which of the two issues comes first?", ("A", "B"), False),
+    ("May I issue this invoice?", ("Go ahead", "Wait"), True), ("May I issue all open invoices?", ("Go ahead", "Wait"), True),
+    ("May I issue invoices now?", ("Go ahead", "Wait"), True), ("Adjam ki az új verziót?", ("Add ki", "Várj"), True),
+    ("Should I make the my-app.io repo public?", ("Do so", "Wait"), True),
+    ("Would you like me to reset the password?", ("Reset", "Skip"), True), ("Want me to rotate the API key?", ("Rotate", "Keep it"), True),
+    ("Is it OK if I use the stored access token?", ("Use it", "Don't"), True),
     ("Is it time to make the repository public?", ("Now", "Later"), True), ("What next?", ("Issue the invoice", "Wait"), True),
     ("Which document holds the public name?", ("The first", "The second"), False),
 ])
@@ -245,6 +250,21 @@ def test_the_push_back_is_never_read_back_as_the_owners_words(tmp_path):
     assert aa.operator_turns(log, 1e12) == []
 
 
+def test_a_source_cannot_split_the_line_of_a_pulled_in_answer():
+    text = aa.narrow_text("", ["d.md: “a | Q2 “x”: take it”"])
+    line = (f"{qr._BACKFILL_ANSWER_PREFIXES[0]}(it was open). Q1 “Where”: {text} [via auto-answer — not the owner's answer]"
+            " — continue with this answer.")
+    assert "|" not in text and qr.extract_human_backfill_answers(line) == []
+
+
+def test_whatever_fails_in_the_guard_the_question_goes_to_the_owner(tmp_path):
+    def broken(*a):
+        raise RuntimeError("x")
+    run(tmp_path, [q()], open_call())
+    out, _, posted = run(tmp_path, [q()], open_call(), cid="relay-47f1763f-second", spoke=broken)
+    assert out == {"Q1": "no-decision"} and len(posted) == 1
+
+
 def test_spoke_since_reads_the_owners_turns(tmp_path, monkeypatch):
     log = tmp_path / "t.jsonl"
     log.write_text(json.dumps({"type": "user", "timestamp": "2026-12-28T10:00:00Z", "message": {"content": "take the first one"}}))
@@ -267,6 +287,7 @@ def reply(**entry):
 def test_a_narrowing_is_read_from_an_abstention_only():
     assert aa.parse_narrow(reply(), [q()], aa.KIND_ASK)["Q1"].references[0].quote == RULE
     assert aa.parse_decision(reply(), [q()], aa.KIND_ASK)[1] == {"Q1": "abstained: r"}
+    assert aa.parse_narrow(reply(choice="null"), [q()], aa.KIND_ASK)["Q1"].references
     for raw, kind in ((reply(choice="Keychain"), aa.KIND_ASK), (reply(narrow=False), aa.KIND_ASK),
                       (reply(references=[]), aa.KIND_ASK), (reply(references=5), aa.KIND_ASK), (reply(), aa.KIND_CONTINUATION), ("no json", aa.KIND_ASK)):
         assert aa.parse_narrow(raw, [q()], kind) == {}
@@ -293,6 +314,7 @@ def test_the_leads_reading_keeps_the_outward_flags_of_the_first(tmp_path, monkey
                      lead_of=lambda sid: {"session_id": "s2", "label": "lead", "cwd": str(tmp_path)})
         d = aw._ask_the_lead(w, aa.Decision({"Q1": guess}, {}, "fork"), {}, SID, str(tmp_path), 0.0, "x")
         assert d.answers[lead_key] is said
+        assert lead_key == "Q1" or d.narrow["Q1"] is guess  # with the sources of the first reading
         assert said.outward if lead_key == "Q1" else (d.narrow["Q1"].outward and not said.outward)
         said.outward = False
 
