@@ -36,7 +36,8 @@ parsed=$(printf '%s' "$input" | jq -r '
             ([.subagents[] | select((.status // "running") == "running")] | length)
          elif (.agents | type) == "array" then
             (.agents | length)
-         else 0 end | tostring)
+         else 0 end | tostring),
+        (if (.context_window | type) == "object" then "1" else "0" end)
     ] | .[]
 ' 2>/dev/null) || exit 0
 
@@ -51,6 +52,7 @@ parsed=$(printf '%s' "$input" | jq -r '
     IFS= read -r total_input
     IFS= read -r total_output
     IFS= read -r agents
+    IFS= read -r has_ctx_window
 } <<< "$parsed"
 
 # Append effort only if non-empty and not already embedded in display_name
@@ -159,14 +161,22 @@ if [ -n "$agy_pid" ]; then
                       --arg tr "$new_tr" \
                       --arg old "$old_sid" \
                       --argjson now "$now_ms" \
-                      --argjson is_clear "$([ "$total_input" -eq 0 ] && echo true || echo false)" '
+                      --argjson is_clear "$([ "${has_ctx_window:-0}" -eq 1 ] && [ "$total_input" -eq 0 ] && echo true || echo false)" '
                     .sessionId = $sid
                     | .transcriptPath = $tr
                     | .status = "idle"
                     | .statusUpdatedAt = $now
                     | .updatedAt = $now
-                    | if $is_clear then .clearedFrom = $old | .clearedAt = $now
-                      else del(.clearedFrom, .clearedAt) end
+                    | if $is_clear then
+                          .clearedFrom = $old
+                          | .clearedAt = $now
+                          | .supersededSessions = ((((if (.supersededSessions | type) == "array" then .supersededSessions else [] end) | map(select(. != $old and . != $sid))) + [$old]) | .[-32:])
+                      else
+                          del(.clearedFrom, .clearedAt)
+                          | if (.supersededSessions | type) == "array" then
+                                .supersededSessions |= map(select(. != $sid))
+                            else . end
+                      end
                 ' "$rec_file" > "$tmp_rec" 2>/dev/null && [ -s "$tmp_rec" ]; then
                     chmod 600 "$tmp_rec" 2>/dev/null || true
                     mv -f "$tmp_rec" "$rec_file" 2>/dev/null || rm -f "$tmp_rec" 2>/dev/null

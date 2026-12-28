@@ -99,6 +99,50 @@ def _read_existing_record(record_dir: Path, pid: int) -> Optional[Dict[str, Any]
         return None
 
 
+def _superseded_sessions(
+    existing: Optional[Dict[str, Any]],
+    *,
+    add: Optional[str] = None,
+    exclude: Optional[str] = None,
+) -> list[str]:
+    """Ordered, deduplicated list of conversations already superseded by /clear on this PID (B-438)."""
+    seen: list[str] = []
+    if isinstance(existing, dict) and isinstance(existing.get("supersededSessions"), list):
+        for item in existing["supersededSessions"]:
+            if isinstance(item, str) and item and item != exclude and item not in seen:
+                seen.append(item)
+    if add and add != exclude:
+        seen = [s for s in seen if s != add]
+        seen.append(add)
+    return seen[-32:]
+
+
+def _write_record_if_current(
+    record_dir: Path,
+    pid: int,
+    session_id: str,
+    record: Dict[str, Any],
+) -> None:
+    """Re-read `<pid>.json` before a late write so an interleaved `/clear` is never clobbered (B-438 W1)."""
+    current = _read_existing_record(record_dir, pid)
+    if isinstance(current, dict):
+        cur_sid = current.get("sessionId")
+        if session_id and cur_sid and cur_sid != session_id:
+            return
+        if session_id and session_id in _superseded_sessions(current):
+            return
+    _write_record(record_dir, pid, record)
+
+
+def _superseded_stop_message(session_id: str, active_sid: str) -> str:
+    return (
+        f"[set-core] STOP: conversation {session_id} was already superseded by /clear "
+        f"in this agy process (active successor: {active_sid}). "
+        "Cancel the timers and background tasks that THIS conversation started with manage_task "
+        "immediately and stop: do not send reports, edit handoff files, or arm new timers."
+    )
+
+
 def _arm_warn_path(record_dir: Path, pid: int) -> Path:
     return record_dir / f".arm-warn-{pid}.txt"
 
@@ -513,6 +557,29 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
     record: Optional[Dict[str, Any]] = None
     should_check_sac_stop = False
 
+    # B-438: a cleared conversation whose timers/background tasks survived inside the same
+    # agy PID must never overwrite <pid>.json, re-arm auto-clear, open a question picker,
+    # or pull bus mail / Stop loops.
+    existing_superseded = _superseded_sessions(existing_record)
+    if (
+        pid is not None
+        and event != "SessionStart"
+        and session_id
+        and isinstance(existing_record, dict)
+        and existing_record.get("sessionId") != session_id
+        and session_id in existing_superseded
+    ):
+        active_sid = str(existing_record.get("sessionId") or "")
+        stop_msg = _superseded_stop_message(session_id, active_sid)
+        if event == "PreInvocation":
+            return {"injectSteps": [{"systemMessage": {"systemMessage": stop_msg}}]}
+        if event == "PreToolUse":
+            tool_name = (payload.get("toolCall") or {}).get("name") if isinstance(payload.get("toolCall"), dict) else None
+            if tool_name == "ask_question":
+                return {"decision": "deny", "reason": stop_msg}
+            return {"decision": "allow"}
+        return {}
+
     held = event == "PreToolUse" and (payload.get("toolCall") or {}).get("name") == "ask_question" \
         and not (pid is not None and _is_oneshot_pid(pid, proc_root))
 
@@ -567,6 +634,20 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
                 record["clearedFrom"] = existing_record["clearedFrom"]
             if existing_record.get("clearedAt"):
                 record["clearedAt"] = existing_record["clearedAt"]
+        # W2: if a superseded conversation fires SessionStart, never invert the guard by
+        # marking the active successor as superseded.
+        add_superseded = (
+            clear_predecessor
+            if (event == "SessionStart" and session_id not in existing_superseded)
+            else None
+        )
+        superseded = _superseded_sessions(
+            existing_record,
+            add=add_superseded,
+            exclude=session_id or None,
+        )
+        if superseded:
+            record["supersededSessions"] = superseded
         if waiting_for:
             record["waitingFor"] = waiting_for
         if os.environ.get("SET_FLEET_LABEL"):
@@ -642,7 +723,7 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
             record["statusUpdatedAt"] = int(time.time() * 1000)
             record["updatedAt"] = record["statusUpdatedAt"]
             try:
-                _write_record(record_dir, pid, record)
+                _write_record_if_current(record_dir, pid, session_id, record)
             except OSError:
                 pass
         _maybe_launch_agy_relay(payload, pid=pid, cwd=cwd, proc_root=proc_root)
@@ -659,7 +740,7 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
             record.update(status="waiting", waitingFor="ask_question", statusUpdatedAt=int(time.time() * 1000))
             record["updatedAt"] = record["statusUpdatedAt"]
             try:
-                _write_record(record_dir, pid, record)
+                _write_record_if_current(record_dir, pid, session_id, record)
             except OSError:
                 pass
         return {"decision": "allow"}

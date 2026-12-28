@@ -1986,3 +1986,192 @@ def test_b440_large_always_on_rules_survive_and_chunk_under_system_message_cap(t
     huge_msgs = eco.collect_claude_messages(str(huge_proj), home=tmp_path / "home")
     assert all(len(m.encode("utf-8")) <= eco.MAX_SYSTEM_MESSAGE_CHARS for m in huge_msgs)
     assert "truncated; read `.claude/rules/huge.md`" in "\n".join(huge_msgs)
+
+
+def test_b438_superseded_agy_conversation_is_isolated_and_told_to_stop(tmp_path: Path, monkeypatch):
+    """B-438: after /clear on the same agy PID, a zombie wakeup of the cleared conversation
+    must not overwrite <pid>.json, must not re-arm handoff, must not run Stop continuations,
+    and must receive a stop-and-cancel instruction on PreInvocation."""
+    import importlib.machinery
+    import importlib.util
+    import shutil
+    import subprocess
+
+    statusline = ROOT / "bin" / "set-agy-statusline"
+    hook_path = ROOT / "bin" / "set-hook-agy-session"
+    loader = importlib.machinery.SourceFileLoader("set_hook_agy_b438_mod", str(hook_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+
+    xdg = tmp_path / "xdg"
+    proj = tmp_path / "proj"
+    hdir = proj / ".set" / "handoff"
+    hdir.mkdir(parents=True)
+    hooks_dir = proj / ".claude" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    for fname in ("clear-gate.mjs", "handoff-arm.mjs", "handoff-reinject-clear.mjs"):
+        shutil.copy2(ROOT / ".claude" / "hooks" / fname, hooks_dir / fname)
+
+    pid = 777438
+    old_sid = "1111aaaa-0000-4000-8000-000000000001"
+    new_sid = "2222bbbb-0000-4000-8000-000000000002"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+    monkeypatch.setenv("SET_AGY_HOOK_PID", str(pid))
+    monkeypatch.delenv("SET_FLEET_MANDATE", raising=False)
+
+    # 1. Original session starts and writes <pid>.json
+    mod.handle({
+        "hookEventName": "SessionStart",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "transcriptPath": str(tmp_path / "t1.jsonl"),
+    })
+    rec_file = xdg / "set-core" / "agy-sessions" / f"{pid}.json"
+    assert json.loads(rec_file.read_text())["sessionId"] == old_sid
+
+    # 2. /clear updates statusline with total_input_tokens == 0 -> records supersededSessions
+    env = dict(os.environ, XDG_DATA_HOME=str(xdg), SET_AGY_STATUSLINE_PID=str(pid))
+    clear_payload = {
+        "cwd": str(proj),
+        "session_id": new_sid,
+        "model": {"display_name": "Gemini 4 Neon (High)"},
+        "context_window": {"total_input_tokens": 0, "total_output_tokens": 0, "context_window_size": 1048576},
+    }
+    res = subprocess.run([str(statusline)], input=json.dumps(clear_payload), text=True, capture_output=True, env=env)
+    assert res.returncode == 0
+    rec_after_clear = json.loads(rec_file.read_text())
+    assert rec_after_clear["sessionId"] == new_sid
+    assert old_sid in rec_after_clear.get("supersededSessions", [])
+
+    # 3. Successor SessionStart consumes clearedFrom while retaining supersededSessions
+    mod.handle({
+        "hookEventName": "SessionStart",
+        "conversationId": new_sid,
+        "cwd": str(proj),
+        "transcriptPath": str(tmp_path / "t2.jsonl"),
+    })
+    rec_after_start = json.loads(rec_file.read_text())
+    assert rec_after_start["sessionId"] == new_sid
+    assert old_sid in rec_after_start.get("supersededSessions", [])
+
+    # 4. Zombie old_sid wakes up on a surviving timer inside the same PID:
+    # (a) PreInvocation injects stop-and-cancel notice and does NOT overwrite <pid>.json
+    zombie_pre = mod.handle({
+        "hookEventName": "PreInvocation",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "transcriptPath": str(tmp_path / "t1.jsonl"),
+        "invocationNum": 5,
+    })
+    msgs = [s["systemMessage"]["systemMessage"] for s in zombie_pre.get("injectSteps", [])]
+    assert any("superseded by /clear" in m and new_sid in m for m in msgs), msgs
+    assert json.loads(rec_file.read_text())["sessionId"] == new_sid
+
+    # (b) PostToolUse editing a handoff does NOT arm .written-<old_sid> and does NOT overwrite <pid>.json
+    sheet = hdir / "1228-beef--zombie-test.md"
+    sheet.write_text("\n".join([
+        "# HANDOFF: zombie-test — 2026-12-28T15:20:00+01:00   ·   ID: 1228-beef",
+        "## 0. Start here — probe commands", "none",
+        "## 1. Open work — EVERY thread on this line", "none",
+        "## 2. What was decided (and where it is written)", "none",
+        "## 3. What is blocked — DECISION or WORK", "none",
+        "## 4. What this round measured / changed", "none left",
+        "## 5. Next steps, in order", "1. ship",
+        "## 6. What NOT to touch", "no parallel thread",
+        "## 7. What we learned about the METHOD", "nothing",
+    ]) + "\n")
+    zombie_post = mod.handle({
+        "hookEventName": "PostToolUse",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "toolCall": {"name": "write_file", "args": {"Path": str(sheet)}},
+    })
+    assert zombie_post == {}
+    assert not (hdir / ".written-1111aaaa").exists()
+    assert json.loads(rec_file.read_text())["sessionId"] == new_sid
+
+    # (c) Stop does NOT run sac stop / wait_detect / relay and does NOT overwrite <pid>.json
+    from set_orch.fleet import agy_ecosystem as eco
+    called = []
+    monkeypatch.setattr(eco, "run_sac_stop", lambda *a, **k: called.append("sac_stop") or {"decision": "continue"})
+    monkeypatch.setattr(mod, "_detect_wait", lambda *a, **k: called.append("wait") or {"decision": "continue"})
+    monkeypatch.setattr(mod, "_maybe_launch_agy_relay", lambda *a, **k: called.append("relay"))
+    zombie_stop = mod.handle({
+        "hookEventName": "Stop",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "transcriptPath": str(tmp_path / "t1.jsonl"),
+    })
+    assert zombie_stop == {}
+    assert called == []
+    assert json.loads(rec_file.read_text())["sessionId"] == new_sid
+
+    # (d) PreToolUse denies ask_question (so a zombie cannot open a picker) and allows other tools
+    zombie_ask = mod.handle({
+        "hookEventName": "PreToolUse",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "toolCall": {"name": "ask_question", "args": {}},
+    })
+    assert zombie_ask["decision"] == "deny"
+    assert "superseded by /clear" in zombie_ask["reason"]
+    assert mod.handle({
+        "hookEventName": "PreToolUse",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "toolCall": {"name": "manage_task", "args": {}},
+    }) == {"decision": "allow"}
+
+    # 5. Explicit /resume back to old_sid (total_input_tokens > 0) clears old_sid from supersededSessions
+    resume_payload = {
+        "cwd": str(proj),
+        "session_id": old_sid,
+        "model": {"display_name": "Gemini 4 Neon (High)"},
+        "context_window": {"total_input_tokens": 200000, "total_output_tokens": 2000, "context_window_size": 1048576},
+    }
+    res2 = subprocess.run([str(statusline)], input=json.dumps(resume_payload), text=True, capture_output=True, env=env)
+    assert res2.returncode == 0
+    rec_resumed = json.loads(rec_file.read_text())
+    assert rec_resumed["sessionId"] == old_sid
+    assert old_sid not in rec_resumed.get("supersededSessions", [])
+    resumed_pre = mod.handle({
+        "hookEventName": "PreInvocation",
+        "conversationId": old_sid,
+        "cwd": str(proj),
+        "invocationNum": 6,
+    })
+    assert "injectSteps" not in resumed_pre
+
+    # 6. SessionStart(third_sid) WITHOUT prior statusline step still marks predecessor superseded (W5)
+    third_sid = "3333cccc-0000-4000-8000-000000000003"
+    mod.handle({
+        "hookEventName": "SessionStart",
+        "conversationId": third_sid,
+        "cwd": str(proj),
+        "transcriptPath": str(tmp_path / "t3.jsonl"),
+    })
+    rec_third = json.loads(rec_file.read_text())
+    assert rec_third["sessionId"] == third_sid
+    assert old_sid in rec_third.get("supersededSessions", [])
+
+    # 7. Late Stop write after an interleaved /clear does NOT clobber the new session (W1)
+    def simulate_clear_mid_stop(*a, **k):
+        interleaved = json.loads(rec_file.read_text())
+        interleaved["sessionId"] = "4444dddd-0000-4000-8000-000000000004"
+        interleaved["supersededSessions"] = [old_sid, third_sid]
+        rec_file.write_text(json.dumps(interleaved))
+        return None
+
+    monkeypatch.setattr(eco, "run_sac_stop", simulate_clear_mid_stop)
+    monkeypatch.setattr(mod, "_detect_wait", lambda *a, **k: None)
+    monkeypatch.setattr(mod, "_maybe_launch_agy_relay", lambda *a, **k: None)
+    mod.handle({
+        "hookEventName": "Stop",
+        "conversationId": third_sid,
+        "cwd": str(proj),
+        "transcriptPath": str(tmp_path / "t3.jsonl"),
+    })
+    rec_after_late = json.loads(rec_file.read_text())
+    assert rec_after_late["sessionId"] == "4444dddd-0000-4000-8000-000000000004"
+    assert third_sid in rec_after_late["supersededSessions"]
