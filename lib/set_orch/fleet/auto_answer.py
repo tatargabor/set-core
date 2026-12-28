@@ -95,6 +95,7 @@ KIND_CONTINUATION = "continuation"
 
 TIER_DECIDED, TIER_FOUND, TIER_LIKELY = "decided", "found", "likely"
 TIERS = (TIER_DECIDED, TIER_FOUND, TIER_LIKELY)
+_TIER_RANK = {TIER_LIKELY: 0, TIER_FOUND: 1, TIER_DECIDED: 2}
 
 
 def _text(value: Any) -> str:
@@ -2124,11 +2125,17 @@ def check_references(answer: Answer, turns: Sequence[str], cwd: str,
             ref.dated, ref.dated_by = date_excerpt(target, ref.quote)
     ok = [r for r in answer.references if r.checked]
     if any(r.kind == "operator" or r.decision for r in ok):
-        answer.tier = TIER_DECIDED
+        evidenced = TIER_DECIDED
     elif ok:
-        answer.tier = TIER_FOUND
+        evidenced = TIER_FOUND
     else:
-        answer.tier = TIER_LIKELY
+        evidenced = TIER_LIKELY
+    # Reference verification may demote an unsupported claim, never promote a
+    # model's own lower tier (B-446): a `likely` guess citing background context
+    # stays `likely` so `likely_min` and lead lookup still apply.
+    claimed = _text(answer.claimed_tier).lower()
+    cap = claimed if claimed in _TIER_RANK else TIER_LIKELY
+    answer.tier = evidenced if _TIER_RANK[evidenced] <= _TIER_RANK[cap] else cap
     return answer
 
 

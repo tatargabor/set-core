@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-446 — `check_references` promoted `claimed_tier="likely"` guesses to `decided`/`found`, bypassing `likely_min`
+- **state:** closed (2026-12-28, this commit). `check_references` in `lib/set_orch/fleet/auto_answer.py` now caps the evidence-derived tier by `answer.claimed_tier` (`_TIER_RANK`), so reference verification can only confirm or demote a claimed tier and never promote a `likely` inference (or `found` citation) above what the model judged.
+- **reported:** 2026-12-28 by this session during live auto-answer monitoring.
+- **measured:** `lib/set_orch/fleet/auto_answer.py:2125-2132` set `answer.tier` unconditionally from checked references (`operator`/decision → `decided`, other checked file → `found`) without consulting `answer.claimed_tier`. Across `~/.local/share/set-core/auto-answer/decisions.jsonl`, 355 of 415 `claimed_tier="likely"` rows (85.5 %) were promoted to `decided`/`found`; 77 were auto-written (72 below `likely_min=0.80`) and 36 were cancelled or disagreed with by the operator — including a live `ask` at `2026-12-28 15:44 CET` where the model judged `claimed_tier="likely"`, `confidence=0.55`, explicitly noting no recorded decision covered the action, yet was promoted to `decided` and auto-written because it attached a general operator turn and a decisions-file excerpt as background context.
+- **fail direction:** fail-open: low-confidence `likely` inferences bypassed both `likely_min` gating and lead-session lookup (`_ask_the_lead`) whenever the model cited any verifiable background text.
+- **fixed when:** `check_references` never promotes `likely` to `found`/`decided` or `found` to `decided`, keeps `ref.checked` intact for context display, and routes `likely` below `likely_min` to `below-bar`, held by `test_check_references_never_promotes_claimed_tier` in `tests/unit/test_auto_answer.py`.
+
 ### B-445 — `VoiceInput` overwrote `finalTextRef` on every Soniox `onPartialResult`, dropping every sentence before the last chunk
 - **state:** closed (2026-12-28, this commit; awaiting user's live multi-sentence mic confirmation). Replaced `finalTextRef.current = finalText` with incremental per-client accumulation in `accumulateSonioxResult` (`web/src/components/VoiceInput.tsx`), flushed accumulated text on `onError`, stripped `<end>`/`<fin>` control tokens, keyed `VoiceInput` by call id in `FleetRelayBoard`, and held `onTranscript`/`onPartial` in refs.
 - **reported:** 2026-12-28 by the user (*"diktálás mindig az utolsó mondat marad csak meg az előtte lévő elveszik"*).

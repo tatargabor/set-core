@@ -705,6 +705,38 @@ def test_references_that_fail(tmp_path, ref):
     assert a.tier == "likely" and ref.checked is False and ref.reason
 
 
+@pytest.mark.parametrize("claimed,ref_kind,decision,expected_tier", [
+    # B-446: reference check may only demote, never promote a lower claimed_tier.
+    ("likely", "operator", False, "likely"),
+    ("likely", "file", True, "likely"),
+    ("likely", "file", False, "likely"),
+    ("found", "operator", False, "found"),
+    ("found", "file", True, "found"),
+    ("found", "file", False, "found"),
+    ("decided", "file", False, "found"),
+    ("decided", "operator", False, "decided"),
+    ("decided", "file", True, "decided"),
+    ("", "operator", False, "likely"),
+])
+def test_check_references_never_promotes_claimed_tier(tmp_path, claimed, ref_kind, decision, expected_tier):
+    """B-446: a model's own `likely` guess citing background operator/file quotes
+    must stay `likely` so `likely_min` still gates automatic writes."""
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "decisions.md").write_text("Loading requires a fresh export and a preview.\n")
+    ref = (aa.Reference("operator", "keep the other tasks moving while we wait") if ref_kind == "operator"
+           else aa.Reference("file", "Loading requires a fresh export and a preview.",
+                             path="docs/decisions.md", decision=decision))
+    a = aa.check_references(
+        answer_with(ref, tier=claimed, conf=0.55),
+        ["keep the other tasks moving while we wait"],
+        str(tmp_path),
+    )
+    assert ref.checked is True
+    assert a.tier == expected_tier
+    if expected_tier == "likely":
+        assert aa.allow(a.tier, a.confidence, None, 0.8) == "below-bar"
+
+
 # --------------------------------------------------------------------------- the whole decision
 
 def run_decide(tmp_path, out, *, launch=True, kb=None, transcript_entries=None, envelope=None, reason="ok", config=None):
