@@ -15,6 +15,32 @@ interface Props {
 
 type Language = 'hu' | 'en'
 
+/**
+ * Accumulate one Soniox real-time WebSocket message into the running transcript.
+ *
+ * Each Soniox `onPartialResult` frame carries ONLY the newly finalized (`is_final: true`)
+ * tokens for that chunk plus the current non-final tail — never the full history. Assigning
+ * instead of appending dropped every sentence before the last finalized chunk.
+ */
+export function accumulateSonioxResult(
+  prevFinal: string,
+  result: { tokens?: Array<{ text?: string; is_final?: boolean }> } | null | undefined,
+): { finalText: string; nonFinalText: string; preview: string } {
+  const tokens = Array.isArray(result?.tokens) ? result.tokens : []
+  const clean = (t: { text?: string }) => {
+    const s = typeof t?.text === 'string' ? t.text : ''
+    return (s === '<end>' || s === '<fin>') ? '' : s
+  }
+  const deltaFinal = tokens.filter(t => t?.is_final).map(clean).join('')
+  const nonFinalText = tokens.filter(t => !t?.is_final).map(clean).join('')
+  const finalText = prevFinal + deltaFinal
+  return {
+    finalText,
+    nonFinalText,
+    preview: (finalText + nonFinalText).trim(),
+  }
+}
+
 export default function VoiceInput({
   onTranscript, onPartial, disabled, autoStart, compact = false, showUnavailable = false,
 }: Props) {
@@ -28,8 +54,10 @@ export default function VoiceInput({
 
   const clientRef = useRef<any>(null)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const finalTextRef = useRef('')
-  const partialRef = useRef('')
+  const onTranscriptRef = useRef(onTranscript)
+  const onPartialRef = useRef(onPartial)
+  onTranscriptRef.current = onTranscript
+  onPartialRef.current = onPartial
 
   // Save language preference
   useEffect(() => {
@@ -52,7 +80,7 @@ export default function VoiceInput({
 
     setRecording(false)
     // onFinished callback handles transcript delivery
-  }, [onTranscript])
+  }, [])
 
   const startRecording = useCallback(async () => {
     if (!apiKey || recording || disabled) return
@@ -62,44 +90,44 @@ export default function VoiceInput({
     try {
       const { SonioxClient } = await import('@soniox/speech-to-text-web')
 
+      // Per-client buffers prevent a quick stop+restart from wiping or mixing an
+      // in-flight client's tail frames, and `delivered` ensures onError/onFinished
+      // deliver accumulated speech at most once.
+      let finalText = ''
+      let partialText = ''
+      let delivered = false
+      const deliver = () => {
+        if (delivered) return
+        delivered = true
+        const full = (finalText + partialText).trim()
+        finalText = ''
+        partialText = ''
+        if (full) {
+          onTranscriptRef.current(full)
+        }
+      }
+
       // Create a new client each time with callbacks
       clientRef.current = new SonioxClient({
         apiKey,
         onFinished: () => {
-          // Deliver accumulated text when Soniox finishes
-          const full = (finalTextRef.current + partialRef.current).trim()
-          if (full) {
-            onTranscript(full)
-          }
-          finalTextRef.current = ''
-          partialRef.current = ''
+          deliver()
         },
         onPartialResult: (result: any) => {
-          const tokens = result?.tokens ?? []
-          // Separate final (confirmed) tokens from non-final (partial) tokens
-          const finalText = tokens.filter((t: any) => t.is_final).map((t: any) => t.text ?? '').join('')
-          const nonFinalText = tokens.filter((t: any) => !t.is_final).map((t: any) => t.text ?? '').join('')
-
-          if (finalText) {
-            finalTextRef.current = finalText
-          }
-          partialRef.current = nonFinalText
-
-          // Show full preview
-          const preview = (finalTextRef.current + nonFinalText).trim()
-          if (preview) {
-            onPartial(preview)
+          const next = accumulateSonioxResult(finalText, result)
+          finalText = next.finalText
+          partialText = next.nonFinalText
+          if (next.preview) {
+            onPartialRef.current(next.preview)
           }
         },
         onError: (status: any, message: string) => {
           console.error('Soniox error:', status, message)
+          deliver()
           setError('Transcription error')
           stopRecording()
         },
       })
-
-      finalTextRef.current = ''
-      partialRef.current = ''
 
       await clientRef.current.start({
         model: 'stt-rt-preview',
@@ -123,7 +151,7 @@ export default function VoiceInput({
       }
       setRecording(false)
     }
-  }, [apiKey, recording, disabled, language, onPartial, stopRecording])
+  }, [apiKey, recording, disabled, language, stopRecording])
 
   const toggleRecording = useCallback(() => {
     if (recording) {

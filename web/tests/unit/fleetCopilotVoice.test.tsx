@@ -124,3 +124,38 @@ describe('FleetMeeting header panel', () => {
     })
   })
 })
+
+describe('VoiceInput Soniox multi-sentence accumulation', () => {
+  it('appends incremental is_final tokens across chunks instead of overwriting earlier sentences', async () => {
+    const { accumulateSonioxResult } =
+      await vi.importActual<typeof import('../../src/components/VoiceInput')>('../../src/components/VoiceInput')
+
+    const s1 = accumulateSonioxResult('', {
+      tokens: [
+        { text: 'Első mondat.', is_final: true },
+        { text: ' Második', is_final: false },
+      ],
+    })
+    expect(s1.finalText).toBe('Első mondat.')
+    expect(s1.preview).toBe('Első mondat. Második')
+
+    const s2 = accumulateSonioxResult(s1.finalText, {
+      tokens: [
+        { text: ' Második mondat.', is_final: true },
+        { text: '<end>', is_final: true },
+        { text: ' Harmadik', is_final: false },
+      ],
+    })
+    expect(s2.finalText).toBe('Első mondat. Második mondat.')
+    expect(s2.preview).toBe('Első mondat. Második mondat. Harmadik')
+
+    const s3 = accumulateSonioxResult(s2.finalText, {
+      tokens: [
+        { text: ' Harmadik mondat.', is_final: true },
+        { text: '<fin>', is_final: true },
+      ],
+    })
+    expect(s3.finalText).toBe('Első mondat. Második mondat. Harmadik mondat.')
+    expect(s3.preview).toBe('Első mondat. Második mondat. Harmadik mondat.')
+  })
+})

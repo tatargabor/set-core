@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-445 — `VoiceInput` overwrote `finalTextRef` on every Soniox `onPartialResult`, dropping every sentence before the last chunk
+- **state:** closed (2026-12-28, this commit; awaiting user's live multi-sentence mic confirmation). Replaced `finalTextRef.current = finalText` with incremental per-client accumulation in `accumulateSonioxResult` (`web/src/components/VoiceInput.tsx`), flushed accumulated text on `onError`, stripped `<end>`/`<fin>` control tokens, keyed `VoiceInput` by call id in `FleetRelayBoard`, and held `onTranscript`/`onPartial` in refs.
+- **reported:** 2026-12-28 by the user (*"diktálás mindig az utolsó mondat marad csak meg az előtte lévő elveszik"*).
+- **measured:** inspected `web/node_modules/@soniox/speech-to-text-web/dist/speech-to-text-web.umd.cjs` (`_onWebSocketMessage` forwards each raw Soniox WebSocket frame directly to `onPartialResult`, where `is_final: true` tokens are per-chunk deltas) against `web/src/components/VoiceInput.tsx:76` (`if (finalText) { finalTextRef.current = finalText }`). Every newly finalized chunk replaced all earlier finalized text.
+- **fail direction:** silent data loss: multi-sentence browser dictations lost every sentence prior to the last finalized chunk.
+- **fixed when:** multiple consecutive `is_final` chunks accumulate in order without losing earlier sentences and ignore `<end>`/`<fin>` tokens, held by `VoiceInput Soniox multi-sentence accumulation` in `web/tests/unit/fleetCopilotVoice.test.tsx`.
+
 ### B-444 — `agy` Stop hook launches `KIND_AGY_STOP` continuation carriers even when `wait_detect` writes a `SELF` / `SKIPPED` verdict
 - **state:** closed (2026-12-28, this commit). `_maybe_launch_agy_relay` in `bin/set-hook-agy-session` now checks `wait_detect.read_verdict(session_id)` for a matching `turn` key with `verdict == "DONE"` before launching the carrier (logging skips at INFO and errors at WARNING), and `run_agy_stop` in `lib/set_orch/fleet/relay_backfill.py` fails closed on missing, stale, or non-`DONE` verdicts and yields on `awaiting_clear`.
 - **reported:** 2026-12-28 by this session, during live auto-answer monitoring after `local-auto-mode` and `auto-answer-corpus-narrowing` shipped.

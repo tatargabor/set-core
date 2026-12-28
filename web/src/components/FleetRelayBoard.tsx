@@ -415,6 +415,7 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
                                className="min-w-0 flex-1 rounded border border-surface-line bg-surface-panel px-2 py-1 text-fg-strong placeholder:text-fg-ghost"
                                data-fleet-relay-board-text={i + 1} />
                         <VoiceInput
+                          key={`${id}-${i}`}
                           compact
                           disabled={isSending}
                           onPartial={() => {}}
