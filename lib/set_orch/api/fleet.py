@@ -31,6 +31,7 @@ CLAUDE.md is a persistence boundary, and this endpoint persists nothing at all.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -38,7 +39,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.routing import APIRoute
@@ -52,6 +53,7 @@ from ..fleet.discovery import (
 )
 from ..fleet import scopes as fleet_scopes
 from ..fleet import tmux_view as fleet_tmux_view
+from ..fleet import trust_prompt as fleet_trust_prompt
 from ..fleet import close_record
 from ..fleet import mandate as fleet_mandate
 from ..fleet import cards as fleet_cards
@@ -458,7 +460,8 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
                    purposes: Optional[List[Any]] = None,
                    descendants: Optional[Dict[str, List[int]]] = None,
                    declared: Optional[tuple] = None,
-                   mandates: Any = _MANDATES_NOT_ASKED) -> Dict[str, Any]:
+                   mandates: Any = _MANDATES_NOT_ASKED,
+                   trust_prompt: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     population, terminal_label, scope, tmux_row = _terminal_population(agent.pid, owned)
 
     held = (owned or {}).get(agent.pid, {})
@@ -559,6 +562,9 @@ def _agent_payload(agent, state, owned: Optional[Dict[int, Dict[str, Any]]] = No
         # What the agent says it is waiting for, verbatim from the runtime's
         # record. Present only for `waiting`; the log cannot produce this.
         "waiting_for": state.waiting_for,
+        # Present when a framework-held terminal with no session log yet is
+        # waiting on a startup folder-trust prompt (B-451).
+        "trust_prompt": trust_prompt,
         # Set when the record declared a state the log contradicts. Carried
         # rather than dropped: a contradiction the surface cannot see is one
         # nobody will ever fix.
@@ -1118,6 +1124,34 @@ def fleet_agents(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
     # Asked once for the whole listing, not once per agent: it is one socket
     # round trip and the answer is the same for every row.
     owned = _owned_by_pid()
+    # B-451: detect framework-held agents sitting at a startup folder-trust prompt
+    # before SessionStart (no session log yet, state=unknown) so they surface in
+    # `asking` / `need` / `waiting-on-you` with one-click Fleet approval.
+    trust_prompts: Dict[int, Dict[str, Any]] = {}
+    if owned:
+        for agent in agents:
+            if agent.session_log is not None or states[agent.pid].state != "unknown":
+                continue
+            held = owned.get(agent.pid)
+            label = str(held.get("label") or "") if isinstance(held, dict) else ""
+            if not label or fleet_trust_prompt.was_recently_answered(label, agent.pid):
+                continue
+            detected = fleet_trust_prompt.detect_trust_prompt(label)
+            if detected:
+                trust_prompts[agent.pid] = {
+                    "label": label,
+                    # Prefer the authoritative process cwd over a possibly line-wrapped TUI path (S1).
+                    "folder": agent.cwd or detected.get("folder") or "",
+                    "harness": detected.get("harness") or getattr(agent, "harness", "claude"),
+                    "prompt": detected.get("prompt") or "Do you trust this folder?",
+                }
+                states[agent.pid] = dataclasses.replace(
+                    states[agent.pid],
+                    state="asking",
+                    attention=attention_state.ATTENTION_PROMPT,
+                    waiting_for="trust prompt",
+                    reason=None,
+                )
     # Read once for the whole listing, like `owned`: one file, one answer.
     mandates = _mandates_for_listing()
     # After `owned`, and deliberately: the record stores the name the FRAMEWORK
@@ -1183,7 +1217,8 @@ def fleet_agents(include_oneshot: bool = Query(False)) -> Dict[str, Any]:
             "agents": [_disambiguate(
                            _agent_payload(a, states[a.pid], owned, seats, purposes,
                                           descendants, declared=declared,
-                                          mandates=mandates),
+                                          mandates=mandates,
+                                          trust_prompt=trust_prompts.get(a.pid)),
                            held_labels)
                        for a in members],
             # Task 7.14. What is waiting for a HUMAN here, independent of who is
@@ -2138,6 +2173,47 @@ def _end_mandate_of(label: str, reason: str,
             store.end(held["id"], reason, closing=closing)
     except Exception as exc:  # noqa: BLE001 — the agent IS stopped
         logger.warning("fleet api: the mandate of %s was not ended (%s)", label, type(exc).__name__)
+
+
+class TrustApproveBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["allow", "deny"] = "allow"
+
+
+def _verify_trust_target_unstarted(label: str) -> Optional[int]:
+    """Confirm `label` is a held interactive agent with no session log yet and `state == 'unknown'`."""
+    held_list = OwnerClient().list_agents()
+    held = next((a for a in held_list if a.get("label") == label), None)
+    if not isinstance(held, dict) or not isinstance(held.get("pid"), int):
+        raise fleet_trust_prompt.TrustPromptGone("no held terminal with that label")
+    pid = int(held["pid"])
+    agent = discover_agent(pid)
+    if agent is None:
+        raise fleet_trust_prompt.TrustPromptGone("agent process is not running")
+    if agent.session_log is not None:
+        raise fleet_trust_prompt.TrustPromptGone("agent session has already started")
+    st = read_state(agent.session_log, record=agent.record)
+    if st.state != "unknown":
+        raise fleet_trust_prompt.TrustPromptGone("agent is no longer at startup trust prompt")
+    return pid
+
+
+@router.post("/api/fleet/agents/{label}/trust-approve")
+def fleet_trust_approve_agent(label: str, body: Optional[TrustApproveBody] = None) -> Dict[str, Any]:
+    """Deliver an explicit operator decision (`allow` or `deny`) to an active startup trust prompt (B-451)."""
+    req = body or TrustApproveBody()
+    try:
+        return fleet_trust_prompt.approve_trust_prompt(
+            label,
+            req.decision,
+            verify_unstarted=lambda: _verify_trust_target_unstarted(label),
+        )
+    except fleet_trust_prompt.TrustPromptGone as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OwnerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except OwnerClientError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/api/fleet/agents/{label}/stop")

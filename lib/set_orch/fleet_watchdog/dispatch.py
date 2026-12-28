@@ -209,6 +209,8 @@ def send(rec: Dict[str, Any], store: Store, now: float, asker: Asker,
 
 def dispatch_ready(store: Store, *, now: float, get=local_config.get, asker: Optional[Asker] = None) -> int:
     """Act on the triaged-real open findings according to the mode. Returns how many were sent."""
+    from .probe import operator_only_probes
+    skip_probes = operator_only_probes()
     m = mode(get)
     if m in ("off", "notify"):
         return 0
@@ -218,6 +220,8 @@ def dispatch_ready(store: Store, *, now: float, get=local_config.get, asker: Opt
         daily = DEFAULT_DAILY
     sent = 0
     for rec in store.open_findings(now):
+        if rec.get("probe") in skip_probes:
+            continue
         if (rec.get("triage") or {}).get("verdict") != "real":
             continue
         d = rec.get("dispatch") or {}
@@ -239,9 +243,12 @@ def dispatch_now(store: Store, fp: str, *, now: float, get=local_config.get,
                  asker: Optional[Asker] = None) -> Dict[str, Any]:
     """The panel's dispatch-now: skips the mode, never the limits except the daily cap's
     hold on THIS finding (a person asked)."""
+    from .probe import operator_only_probes
     rec = store.findings.get(fp)
     if rec is None or rec.get("state") != OPEN:
         return {"ok": False, "reason": "no open finding"}
+    if rec.get("probe") in operator_only_probes():
+        return {"ok": False, "reason": "operator-only probe"}
     d = rec.get("dispatch") or {}
     if d.get("state") == "dispatched":
         return {"ok": False, "reason": "already dispatched"}

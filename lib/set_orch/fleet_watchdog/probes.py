@@ -70,11 +70,18 @@ def fleet_payload(ctx: Context) -> Tuple[bool, Any]:
     return ctx.once("fleet", lambda: _http_json_startup(api_base(ctx.get) + "/api/fleet/agents"))
 
 
-def live_agents(payload: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
+def all_interactive_agents(payload: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
+    """Every interactive agent in the fleet payload, including startup sessions with no session_id yet."""
     for project in payload.get("projects") or []:
         for agent in project.get("agents") or []:
-            if agent.get("kind") == "interactive" and agent.get("session_id"):
+            if agent.get("kind") == "interactive":
                 yield agent
+
+
+def live_agents(payload: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
+    for agent in all_interactive_agents(payload):
+        if agent.get("session_id"):
+            yield agent
 
 
 def _int(get, key: str, default: float) -> float:
@@ -514,14 +521,15 @@ def tell_owner(agent: Dict[str, Any], text: str, home: Optional[str] = None) -> 
     from ..fleet import question_relay as qr
     # No transcript_path: the text already names the pending call, and notify() would
     # append the same summary a second time.
-    hook_input: Dict[str, Any] = {"session_id": agent.get("session_id"), "message": text,
+    sid = agent.get("session_id") or agent.get("terminal_label") or agent.get("name")
+    hook_input: Dict[str, Any] = {"session_id": sid, "message": text,
                                   "cwd": agent.get("cwd") or agent.get("project_root")}
     try:
-        if not qr.readiness()["enabled"]:
+        if not qr.readiness()["enabled"] or qr.mode() == qr.MODE_LOCAL:
             return False
         return qr.notify(hook_input) is None
     except Exception as exc:  # noqa: BLE001 — a notify that fails is reported as a finding
-        logger.warning("watchdog permission-park: relay notify raised %s", type(exc).__name__)
+        logger.warning("watchdog: relay notify raised %s", type(exc).__name__)
         return False
 
 
@@ -598,6 +606,152 @@ def probe_permission_park(ctx: Context, home: Optional[str] = None, *, liveness=
                             "parent_seat": seat, "parent_live": (seats or {}).get(seat) if seat else None},
                            owner_hint=agent.get("project") or "set-core"))
     for gone in [s for s in told if s not in live]:
+        told.pop(gone, None)
+    return out
+
+
+# ---------------------------------------------------------------------------------------
+# trust-prompt-park & unrelayed-need-input (B-451)
+# ---------------------------------------------------------------------------------------
+
+#: Wait this long before alerting on an unrelayed NEED INPUT / asking session so normal
+#: live interactive replies or relay handoffs settle first.
+UNRELAYED_NEED_S = 120
+#: Sessions waiting longer than this are abandoned/parked, not active waits to ping again.
+UNRELAYED_MAX_S = 7200
+
+
+def _relayed_session_ids() -> Tuple[bool, Any]:
+    try:
+        from ..fleet import question_relay as qr
+        return True, {str(rec.get("session_id")) for rec in qr.list_waiting(prune=False) if rec.get("session_id")}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("watchdog unrelayed-need-input: question relay waiting list unreadable (%s)", type(exc).__name__)
+        return False, type(exc).__name__
+
+
+def probe_trust_prompt_park(ctx: Context, *, to_owner=tell_owner) -> List[Finding]:
+    """Detect framework-held agents blocked on a startup folder-trust prompt (0 tokens).
+
+    Notifies the owner once via the question relay (Discord) and opens an operator-only `fail`
+    finding so the Fleet watchdog header and Discord both surface the stuck agent immediately.
+    """
+    ok, payload = fleet_payload(ctx)
+    if not ok:
+        return [unmeasured("trust-prompt-park", "fleet payload", payload)]
+    state = ctx.state("trust-prompt-park")
+    told: Dict[str, str] = state.setdefault("told", {})
+    missed: Dict[str, int] = state.setdefault("missed", {})
+    active_labels, out = set(), []
+    for agent in all_interactive_agents(payload):
+        tp = agent.get("trust_prompt")
+        if not isinstance(tp, dict):
+            continue
+        label = str(tp.get("label") or agent.get("terminal_label") or f"pid-{agent.get('pid')}")
+        folder = str(tp.get("folder") or agent.get("cwd") or "")
+        harness = str(tp.get("harness") or agent.get("harness") or "unknown")
+        project = str(agent.get("project") or "unknown")
+        active_labels.add(label)
+        missed.pop(label, None)
+        notified = told.get(label) == folder
+        if not notified:
+            msg = (f"Fleet agent '{label}' ({project}, {harness}) is blocked on a startup folder-trust "
+                   f"prompt for {folder}. Approve or decline it in Fleet (Trust folder bar), or open its terminal.")
+            if to_owner(agent, msg):
+                told[label] = folder
+                notified = True
+                logger.info("watchdog trust-prompt-park: %s (%s) waiting on folder trust; told owner relay",
+                            label, harness)
+        out.append(Finding(
+            "trust-prompt-park",
+            "fail",
+            f"terminal:{label}",
+            f"fleet agent blocked on startup folder-trust prompt ({harness}); approve or decline in Fleet",
+            {"harness": harness, "notified": notified},
+            owner_hint="set-core",
+        ))
+    # Require two consecutive absent ticks before clearing `told` so a single transient tail
+    # read hiccup does not re-notify Discord for the same stuck folder (S-3).
+    for gone in [lbl for lbl in list(told) if lbl not in active_labels]:
+        count = int(missed.get(gone) or 0) + 1
+        if count >= 2:
+            told.pop(gone, None)
+            missed.pop(gone, None)
+        else:
+            missed[gone] = count
+    for stale in [lbl for lbl in list(missed) if lbl not in told]:
+        missed.pop(stale, None)
+    return out
+
+
+def probe_unrelayed_need_input(
+    ctx: Context,
+    *,
+    relayed_ids=None,
+    to_owner=tell_owner,
+) -> List[Finding]:
+    """Notify the owner when an agent waits on NEED INPUT / asking with no active relay card (0 tokens)."""
+    ok, payload = fleet_payload(ctx)
+    if not ok:
+        return [unmeasured("unrelayed-need-input", "fleet payload", payload)]
+    bound = _int(ctx.get, "watchdog.unrelayed_need_input.bound_s", UNRELAYED_NEED_S)
+    max_age = _int(ctx.get, "watchdog.unrelayed_need_input.max_s", UNRELAYED_MAX_S)
+    if relayed_ids is not None:
+        try:
+            held_sids = set(relayed_ids())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("watchdog unrelayed-need-input: relayed_ids unreadable (%s)", type(exc).__name__)
+            return [unmeasured("unrelayed-need-input", "question relay waiting list", type(exc).__name__)]
+    else:
+        ok_rel, held_sids = _relayed_session_ids()
+        if not ok_rel:
+            return [unmeasured("unrelayed-need-input", "question relay waiting list", held_sids)]
+    told: Dict[str, float] = ctx.state("unrelayed-need-input").setdefault("told", {})
+    needing_sids, out = set(), []
+    for agent in live_agents(payload):
+        sid = str(agent["session_id"])
+        if agent.get("trust_prompt"):
+            continue  # handled by trust-prompt-park
+        if "permission" in str(agent.get("waiting_for") or "").lower() or (
+            agent.get("state") == "asking" and agent.get("waiting_for")
+        ):
+            continue  # handled by permission-park (routes to parent seat first)
+        if sid in held_sids:
+            continue  # already on the relay board / Discord
+        needs_input = agent.get("attention") == "prompt" and (
+            agent.get("handover") == "need_input" or agent.get("state") == "asking"
+        )
+        if not needs_input:
+            continue
+        wait = agent.get("input_wait_seconds")
+        if wait is None:
+            wait = agent.get("last_movement_seconds")
+        if not isinstance(wait, (int, float)) or wait < bound or wait > max_age:
+            continue
+        needing_sids.add(sid)
+        started = ctx.now - float(wait)
+        prior = told.get(sid)
+        if isinstance(prior, (int, float)) and abs(prior - started) <= _SAME_CALL_S:
+            continue
+        name = agent.get("name") or agent.get("terminal_label") or sid[:8]
+        minutes = int(wait // 60)
+        msg = (f"Fleet agent '{name}' ({agent.get('project')}) has been waiting {minutes} min for your "
+               f"input (NEED INPUT / asking, not held in question relay). Open it in Fleet to answer.")
+        if to_owner(agent, msg):
+            told[sid] = started
+            logger.info("watchdog unrelayed-need-input: %s (%s) waiting %d min; told owner relay",
+                        name, sid[:8], minutes)
+            continue
+        out.append(Finding(
+            "unrelayed-need-input",
+            "warn",
+            f"session:{sid}",
+            f"fleet agent waiting {minutes} min on NEED INPUT with no active relay card; notify failed",
+            {"minutes": minutes, "handover": agent.get("handover"), "state": agent.get("state")},
+            owner_hint="set-core",
+        ))
+    # Drop `told` entries once a session is no longer waiting so a subsequent question notifies again (C-1).
+    for gone in [s for s in list(told) if s not in needing_sids]:
         told.pop(gone, None)
     return out
 
@@ -981,6 +1135,8 @@ register(Probe("wake-storm", 600, probe_wake_storm, "idle sessions woken by the 
 register(Probe("auto-clear-miss", 300, probe_auto_clear_miss, "sessions above the auto-clear threshold that never clear"))
 register(Probe("relay-hold", 300, probe_relay_hold, "relayed questions held past a bound"))
 register(Probe("permission-park", 300, probe_permission_park, "fleet agents held on a permission prompt; their requester is told"))
+register(Probe("trust-prompt-park", 300, probe_trust_prompt_park, "fleet agents blocked on a startup folder-trust prompt; owner notified via relay", operator_only=True))
+register(Probe("unrelayed-need-input", 300, probe_unrelayed_need_input, "fleet agents waiting on NEED INPUT / asking with no relay card; owner notified", operator_only=True))
 register(Probe("service-health", 300, probe_service_health, "set-web, the owner, the bus, failed and inactive units"))
 register(Probe("provider-refusal", 600, probe_provider_refusal, "a model provider refusing requests (balance, rate limit)"))
 register(Probe("dashboard-errors", 300, probe_dashboard_errors, "set-web failing set-fleet-ask (desk resolve); restarts it, bounded (B-310)"))

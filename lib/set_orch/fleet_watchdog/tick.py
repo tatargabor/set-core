@@ -116,13 +116,19 @@ def tick(*, base: Optional[Path] = None, get=local_config.get, now: Optional[flo
         with _Lock(store.base / "tick.lock"):
             store.load()
             ctx = Context(now=started, get=get, states=store.data.setdefault("probe_state", {}))
-            result = run_probes(probes if probes is not None else registry(), store, ctx, force=force)
+            active_probes = probes if probes is not None else registry()
+            operator_only = {n for n, p in active_probes.items() if getattr(p, "operator_only", False)}
+            result = run_probes(active_probes, store, ctx, force=force)
             triaged = dispatched = 0
-            if result["opened"]:
+            triage_fps = [
+                fp for fp in result["opened"]
+                if (store.findings.get(fp) or {}).get("probe") not in operator_only
+            ]
+            if triage_fps:
                 try:
                     if triage is None:
                         from .triage import triage_new as triage
-                    triaged = triage(store, result["opened"], now=started, get=get) or 0
+                    triaged = triage(store, triage_fps, now=started, get=get) or 0
                 except Exception:  # noqa: BLE001 — a failed triage leaves findings untriaged
                     logger.warning("watchdog: triage failed; findings stay untriaged", exc_info=True)
             try:

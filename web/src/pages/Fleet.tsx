@@ -315,6 +315,19 @@ function StateLine({ agent, humanShown = false }: { agent: FleetAgent; humanShow
       </span>
     )
   }
+  if (agent.state === 'asking' && agent.trust_prompt) {
+    return (
+      <span
+        className="inline-flex items-center gap-1.5 text-xs text-amber-300 font-semibold whitespace-nowrap"
+        data-fleet-attention={ATT_PROMPT}
+        data-fleet-trust-prompt={agent.trust_prompt.label}
+        title={`${agent.trust_prompt.prompt} (${agent.trust_prompt.folder})`}
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+        trust prompt
+      </span>
+    )
+  }
   if (agent.state === 'unknown') {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs text-amber-400 whitespace-nowrap" title={agent.unknown_reason ?? ''}>
@@ -2272,6 +2285,9 @@ export default function Fleet() {
   ))
   const [navNotice, setNavNotice] = useState<string | null>(null)
   const [staleBuild, setStaleBuild] = useState<string | null>(null)
+  const [trustBusy, setTrustBusy] = useState<Record<string, boolean>>({})
+  const [trustErrors, setTrustErrors] = useState<Record<string, string>>({})
+  const [trustCollapsed, setTrustCollapsed] = useState(false)
   const navReconciledRef = useRef(false)
   const hadFetchErrorRef = useRef(false)
   const lastFreshnessCheckRef = useRef(0)
@@ -2612,6 +2628,57 @@ export default function Fleet() {
     }))
   }, [data])
   const populated = useMemo(() => projects.filter(p => p.agents.length > 0), [projects])
+  const trustWaiting = useMemo(() => {
+    const out: Array<{ project: string; agent: FleetAgent; tp: NonNullable<FleetAgent['trust_prompt']> }> = []
+    for (const p of projects) {
+      for (const a of p.agents) {
+        if (a.trust_prompt) out.push({ project: p.name, agent: a, tp: a.trust_prompt })
+      }
+    }
+    return out
+  }, [projects])
+  const approveTrust = useCallback(async (label: string, decision: 'allow' | 'deny') => {
+    setTrustBusy(prev => ({ ...prev, [label]: true }))
+    setTrustErrors(prev => {
+      if (!(label in prev)) return prev
+      const next = { ...prev }
+      delete next[label]
+      return next
+    })
+    try {
+      const res = await fetch(`/api/fleet/agents/${encodeURIComponent(label)}/trust-approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision }),
+      })
+      if (!res.ok) {
+        const body = await res.json().catch(() => null)
+        setTrustErrors(prev => ({ ...prev, [label]: String(body?.detail ?? `HTTP ${res.status}`) }))
+        return
+      }
+      load()
+    } catch (e) {
+      setTrustErrors(prev => ({ ...prev, [label]: String((e as Error)?.message ?? e) }))
+    } finally {
+      setTrustBusy(prev => {
+        const next = { ...prev }
+        delete next[label]
+        return next
+      })
+    }
+  }, [load])
+  const approveAllTrust = useCallback(async () => {
+    const labels = trustWaiting.map(item => item.tp.label)
+    if (labels.length === 0) return
+    setTrustBusy(prev => {
+      const next = { ...prev }
+      for (const lbl of labels) next[lbl] = true
+      return next
+    })
+    for (const lbl of labels) {
+      await approveTrust(lbl, 'allow')
+    }
+  }, [trustWaiting, approveTrust])
   // No fallback to "whatever discovery listed first": the column picks the
   // first project in the ARRANGED order and says so through `onSelect`, so the
   // selected project is always one the reader can find in the list.
@@ -4548,8 +4615,144 @@ export default function Fleet() {
             rather than beside it — the shell itself is a row, and an unwrapped
             notice would become a third column of its own. */}
         <div className="relative flex-1 min-h-0 min-w-0 flex flex-col">
-        {(staleBuild || navNotice) && (
-          <div className="absolute top-2 right-3 z-40 max-w-md flex flex-col items-end gap-1.5">
+        {(staleBuild || navNotice || trustWaiting.length > 0 || Object.keys(trustErrors).length > 0) && (
+          <div className="absolute top-2 right-3 z-40 max-w-xl flex flex-col items-end gap-1.5">
+            {(trustWaiting.length > 0 || Object.keys(trustErrors).length > 0) && (
+              trustCollapsed && trustWaiting.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setTrustCollapsed(false)}
+                  data-fleet-trust-pill="yes"
+                  className="rounded border border-amber-500/60 bg-surface-panel/95 px-2.5 py-1 text-xs font-semibold text-amber-300 shadow-lg hover:bg-amber-500/20"
+                >
+                  {trustWaiting.length} folder trust waiting
+                  {Object.keys(trustErrors).length > 0 ? ` · ${Object.keys(trustErrors).length} failed` : ''}
+                </button>
+              ) : (
+                <div
+                  role="region"
+                  aria-label="Folder trust approvals"
+                  data-fleet-trust-bar="yes"
+                  className="w-full rounded border border-amber-500/50 bg-surface-panel/95 px-3 py-2 text-xs shadow-xl flex flex-col gap-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-amber-300">
+                      {trustWaiting.length === 0
+                        ? 'Folder trust approval error'
+                        : trustWaiting.length === 1
+                          ? '1 agent is waiting for folder trust approval'
+                          : `${trustWaiting.length} agents are waiting for folder trust approval`}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {trustWaiting.length > 1 && (
+                        <button
+                          type="button"
+                          disabled={Object.values(trustBusy).some(Boolean)}
+                          onClick={() => void approveAllTrust()}
+                          data-fleet-trust-approve-all="yes"
+                          className="rounded border border-emerald-400/60 bg-emerald-500/20 px-2.5 py-0.5 text-emerald-200 font-semibold hover:bg-emerald-500/30 disabled:opacity-50"
+                        >
+                          Trust all ({trustWaiting.length})
+                        </button>
+                      )}
+                      {trustWaiting.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => setTrustCollapsed(true)}
+                          aria-label="Minimize folder trust approvals"
+                          data-fleet-trust-collapse="yes"
+                          className="px-1 text-amber-200 hover:text-white"
+                        >
+                          ×
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setTrustErrors({})}
+                          aria-label="Dismiss folder trust errors"
+                          data-fleet-trust-error-dismiss="yes"
+                          className="px-1 text-amber-200 hover:text-white"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {Object.keys(trustErrors).length > 0 && (
+                    <div className="flex flex-col gap-1">
+                      {Object.entries(trustErrors).map(([lbl, msg]) => (
+                        <div key={lbl} role="alert" data-fleet-trust-error={lbl} className="flex items-center justify-between gap-2 text-red-400">
+                          <span className="min-w-0 truncate">{lbl}: {msg}</span>
+                          {trustWaiting.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setTrustErrors(prev => {
+                                const next = { ...prev }
+                                delete next[lbl]
+                                return next
+                              })}
+                              aria-label={`Dismiss error for ${lbl}`}
+                              data-fleet-trust-error-dismiss={lbl}
+                              className="shrink-0 px-1 text-red-300 hover:text-white"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {trustWaiting.length > 0 && (
+                    <div className="flex flex-col gap-1 max-h-48 overflow-y-auto">
+                      {trustWaiting.map(({ project, agent, tp }) => {
+                        const busy = !!trustBusy[tp.label]
+                        return (
+                          <div
+                            key={tp.label}
+                            data-fleet-trust-row={tp.label}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-surface-page/80 px-2.5 py-1"
+                          >
+                            <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                              <span className="text-fg-strong font-medium shrink-0">{project}</span>
+                              <span className="text-amber-300 font-mono shrink-0">{tp.label}</span>
+                              <span className="text-fg-muted truncate font-mono max-w-[18rem]" title={tp.folder}>{tp.folder}</span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void approveTrust(tp.label, 'allow')}
+                                data-fleet-trust-allow={tp.label}
+                                className="rounded border border-emerald-400/60 bg-emerald-500/20 px-2 py-0.5 text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50"
+                              >
+                                {busy ? 'trusting…' : 'Trust folder'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void approveTrust(tp.label, 'deny')}
+                                data-fleet-trust-deny={tp.label}
+                                className="rounded border border-red-400/50 bg-red-500/10 px-2 py-0.5 text-red-300 hover:bg-red-500/20 disabled:opacity-50"
+                              >
+                                Decline
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => goTo(a => a.pid === agent.pid)}
+                                data-fleet-trust-open={tp.label}
+                                className="rounded border border-surface-line px-2 py-0.5 text-fg-muted hover:text-fg-strong"
+                              >
+                                Open
+                              </button>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )
+            )}
             {staleBuild && (
               <div
                 role="status"

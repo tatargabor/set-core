@@ -218,6 +218,25 @@ def _start_desk(*, label: str, cwd: str, project: str, mandate_id: str,
         raise fleet_desk.LabelHeld(str(exc)) from exc
 
 
+def _trusted_for_desk(root: str) -> Optional[bool]:
+    """Check runtime trust against whichever harness `coordinate` resolves to for `root` (B-451)."""
+    real_root = os.path.realpath(root)
+    project = next(
+        (p.get("name") for p in _registry() if p.get("root") and os.path.realpath(str(p["root"])) == real_root),
+        None,
+    )
+    try:
+        choice = routing.choose_start(routing.COORDINATE, None, None, project=project, root=root)
+        from ..providers import config as providers_config
+        cfg, _ = providers_config.load_or_legacy()
+        spec = cfg.providers.get(choice.provider)
+        harness = getattr(spec, "harness", None) or ("agy" if choice.provider == "agy" else "claude")
+    except Exception as exc:  # noqa: BLE001 — unmeasured rather than guessing a different harness
+        logger.warning("fleet desk: could not resolve desk harness for trust check (%s)", type(exc).__name__)
+        return None
+    return fleet_desk.trusted_by_runtime(root, harness=str(harness))
+
+
 def _resolver() -> fleet_desk.DeskResolver:
     return fleet_desk.DeskResolver(
         mandates=fleet_mandate.MandateStore(),
@@ -225,6 +244,7 @@ def _resolver() -> fleet_desk.DeskResolver:
         projects=_registry,
         start=_start_desk,
         start_location_ok=_start_location_ok,
+        trusted=_trusted_for_desk,
     )
 
 

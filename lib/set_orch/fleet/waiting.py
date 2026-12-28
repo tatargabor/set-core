@@ -146,9 +146,47 @@ def collect_agent_questions(now: float, *, prune: bool = True) -> SourceResult:
         )
 
     agents = fleet_discovery.discover_agents()
+    owned_by_pid: Optional[Dict[int, str]] = None
+    trust_unmeasured = False
     for agent in agents:
         st = fleet_state.read_state(agent.session_log, record=agent.record, now=now)
         if st.attention not in fleet_state.ATTENTION_WAITING_CLASSES:
+            if agent.session_log is None and st.state == fleet_state.UNKNOWN:
+                if owned_by_pid is None:
+                    owned_by_pid = {}
+                    try:
+                        from .owner_client import OwnerClient
+                        for row in OwnerClient().list_agents():
+                            pid = row.get("pid")
+                            lbl = row.get("label")
+                            if isinstance(pid, int) and isinstance(lbl, str) and lbl:
+                                owned_by_pid[pid] = lbl
+                    except Exception as exc:  # noqa: BLE001
+                        trust_unmeasured = True
+                        logger.warning("fleet waiting: could not check startup trust prompts (%s)", type(exc).__name__)
+                lbl = owned_by_pid.get(agent.pid)
+                if lbl:
+                    from . import trust_prompt as fleet_trust_prompt
+                    if not fleet_trust_prompt.was_recently_answered(lbl, agent.pid):
+                        try:
+                            tp = fleet_trust_prompt.detect_trust_prompt(lbl, raise_owner_errors=True)
+                        except Exception as exc:  # noqa: BLE001
+                            trust_unmeasured = True
+                            logger.warning("fleet waiting: could not read startup trust prompt for %s (%s)",
+                                           lbl, type(exc).__name__)
+                            tp = None
+                        if tp:
+                            folder = agent.cwd or tp.get("folder") or ""
+                            key = f"pid:{agent.pid}"
+                            items[key] = _item(
+                                SOURCE_AGENT_QUESTIONS,
+                                f"agent:trust:{lbl}",
+                                project=agent.project_name,
+                                kind="trust_prompt",
+                                title=f"Trust folder: {folder}",
+                                session_id=agent.session_id,
+                                agent=lbl,
+                            )
             continue
         agent_name = agent.name or str(agent.pid)
         key = agent.session_id or f"pid:{agent.pid}"
@@ -176,7 +214,9 @@ def collect_agent_questions(now: float, *, prune: bool = True) -> SourceResult:
             session_id=agent.session_id,
             agent=agent_name,
         )
-    return SourceResult(SOURCE_AGENT_QUESTIONS, True, items=list(items.values()))
+    extra = {"trust_unmeasured": True} if trust_unmeasured else {}
+    reason = "startup folder-trust prompts unmeasured" if trust_unmeasured else None
+    return SourceResult(SOURCE_AGENT_QUESTIONS, True, reason=reason, items=list(items.values()), extra=extra)
 
 
 # --------------------------------------------------------------------------- #

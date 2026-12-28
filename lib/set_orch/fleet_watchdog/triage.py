@@ -227,7 +227,14 @@ def build_prompt(recs: List[Dict[str, Any]], max_chars: int, registry: Dict[str,
 def triage_new(store: Store, fps: List[str], *, now: float, get=local_config.get,
                runner: Optional[Runner] = None, registry: Optional[Dict[str, Any]] = None) -> int:
     """Triage the opened fingerprints in one call. Returns how many got a verdict."""
-    recs = [store.findings[fp] for fp in fps if fp in store.findings and not store.is_muted(store.findings[fp], now)]
+    from .probe import operator_only_probes
+    skip_probes = operator_only_probes()
+    recs = [
+        store.findings[fp] for fp in fps
+        if fp in store.findings
+        and not store.is_muted(store.findings[fp], now)
+        and store.findings[fp].get("probe") not in skip_probes
+    ]
     if not recs:
         return 0
     try:

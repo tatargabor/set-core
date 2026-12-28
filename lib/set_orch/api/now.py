@@ -221,7 +221,7 @@ def build_now(*, now: Optional[float] = None, refresh: bool = False,
     relay = _relay_waiting()
     fw_items = [_framework_item(r, relay) for r in fw_raw]
     sources = [owner_source] + fw_sources
-    unmeasured = sum(1 for s in sources if s.get("measured") is False)
+    unmeasured = sum(1 for s in sources if s.get("measured") is False or s.get("trust_unmeasured"))
 
     if inputs is None:
         inputs = _owner_inputs()

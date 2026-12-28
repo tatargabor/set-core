@@ -314,19 +314,44 @@ def enrolled_on_bus(project: str, *, runner: Optional[Callable[..., Any]] = None
     return False
 
 
-def trusted_by_runtime(root: str, *, record_path: Optional[str] = None) -> Optional[bool]:
+def trusted_by_runtime(
+    root: str,
+    *,
+    record_path: Optional[str] = None,
+    harness: str = "claude",
+) -> Optional[bool]:
     """Whether the runtime has a recorded trust decision for this folder. None when unmeasured.
 
     An untrusted folder stops an unattended start at a prompt. A missing entry is `False`:
     the runtime has never been opened there, which is exactly the case that hangs.
+    Supports both Claude (`~/.claude.json` → `projects[root].hasTrustDialogAccepted`) and
+    Antigravity CLI (`~/.gemini/antigravity-cli/settings.json` → `trustedWorkspaces`).
     """
+    if harness == "agy":
+        path = record_path or os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "settings.json")
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError) as exc:
+            logger.warning("fleet desk: the agy trust record is unreadable (%s)", type(exc).__name__)
+            return None
+        workspaces = data.get("trustedWorkspaces") if isinstance(data, dict) else None
+        if not isinstance(workspaces, list):
+            return None
+        real = os.path.realpath(root)
+        candidates = {root, real}
+        return any(
+            isinstance(entry, str) and (entry in candidates or os.path.realpath(entry) == real)
+            for entry in workspaces
+        )
     path = record_path or os.path.join(os.path.expanduser("~"), ".claude.json")
     try:
         with open(path, encoding="utf-8") as handle:
-            projects = json.load(handle).get("projects")
+            data = json.load(handle)
     except (OSError, ValueError) as exc:
         logger.warning("fleet desk: the runtime's trust record is unreadable (%s)", type(exc).__name__)
         return None
+    projects = data.get("projects") if isinstance(data, dict) else None
     if not isinstance(projects, dict):
         return None
     entry = projects.get(root) or projects.get(os.path.realpath(root))

@@ -179,6 +179,9 @@ def _hours(seconds: float) -> str:
 def line_of(row: Mapping[str, Any], state: str) -> str:
     said = _short(row.get("handover_text"))
     if state == NEED:
+        tp = row.get("trust_prompt")
+        if isinstance(tp, Mapping):
+            return f"trust prompt: {tp.get('folder') or tp.get('label') or 'workspace'}"
         if row.get("state") == "asking" and row.get("waiting_for"):
             return f"{row['waiting_for']}: {row.get('tool') or 'a tool'}"
         return said or ("a question is open" if row.get("state") == "asking" else "a prompt is open")

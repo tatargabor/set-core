@@ -75,6 +75,13 @@ export interface FleetDeskClose {
   bound_seconds: number
 }
 
+export interface FleetTrustPrompt {
+  label: string
+  folder: string
+  harness: string
+  prompt: string
+}
+
 export interface FleetAgent {
   pid: number
   /** The agent's mandate, or null with `mandate_absent` saying why. Both absent
@@ -123,6 +130,8 @@ export interface FleetAgent {
    * doubt it.
    */
   waiting_for?: string | null
+  /** Present when a framework-held agent is blocked on a startup folder-trust prompt (B-451). */
+  trust_prompt?: FleetTrustPrompt | null
   /**
    * A state the record DECLARED that the log refuted. The measurement wins and
    * `state` already holds it; this is the contradiction itself, and it is

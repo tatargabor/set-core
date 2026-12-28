@@ -96,6 +96,9 @@ class Probe:
     interval_s: int
     collect: Callable[[Context], List[Finding]]
     description: str = ""
+    #: Findings from operator-only probes notify the human operator directly and are NEVER
+    #: sent to model triage (0 tokens) or auto-dispatched to an agent.
+    operator_only: bool = False
 
     def interval(self, get: Callable[..., Any]) -> int:
         raw = get(f"watchdog.probe.{self.name}.interval_s")
@@ -117,3 +120,8 @@ def register(probe: Probe) -> Probe:
 def registry() -> Dict[str, Probe]:
     from . import probes  # noqa: F401 — importing registers the built-ins
     return dict(_REGISTRY)
+
+
+def operator_only_probes() -> set:
+    """Names of probes whose findings require human operator action only."""
+    return {name for name, probe in registry().items() if probe.operator_only}
