@@ -6,6 +6,7 @@ import { capabilityStanding, extraSources, shortSource } from '../lib/fleetCapab
 import { RestoreAcrossProjects } from './FleetRestore'
 import type { FleetProject, FleetResponse } from '../lib/fleetTypes'
 import { type ColumnMode, type ColumnSort, buildColumnView, mergeByName } from '../lib/fleetColumnView'
+import { readColumnMode, readColumnSort, writeColumnMode, writeColumnSort } from '../lib/fleetNavMemory'
 import { WorkColumn } from './FleetWork'
 import {
   type FleetArrangement,
@@ -956,16 +957,6 @@ function GroupBlock(p: GroupProps) {
   list read in three places cannot disagree with itself.
 */
 const NO_ORDERS: AgentOrderMap = {}
-
-/*
-  Only `work` is remembered across a reload. `live` is not, because arriving at a column that
-  has already dropped rows hides something nobody chose to hide; the work view drops nothing —
-  it shows every running agent.
-*/
-const MODE_KEY = 'fleet-column-mode'
-const rememberedMode = (): ColumnMode => {
-  try { return window.localStorage.getItem(MODE_KEY) === 'work' ? 'work' : 'arrangement' } catch { return 'arrangement' }
-}
 const AgentOrderContext = createContext<AgentOrderMap>(NO_ORDERS)
 
 // --------------------------------------------------------------------------- //
@@ -1029,27 +1020,22 @@ export default function FleetProjectColumn({
   // where the toggle is rendered for why this cannot hide a failure.
   const [showQuietUngrouped, setShowQuietUngrouped] = useState(false)
   /**
-   * How the column is being LOOKED at, and what has been typed into the filter.
+   * How the column is being LOOKED at (`arrangement` / `live` / `work`) and its sort order.
    *
-   * Not persisted, and not on the server. The arrangement is work the user did
-   * once and relies on; this is a way of looking at it for a minute. A
-   * remembered `live` would also mean arriving at a column that has already
-   * dropped rows before the reader chose anything — the one direction this
-   * screen refuses everywhere else.
+   * Persisted in `localStorage` (`fleetNavMemory`) so a browser refresh returns to the same
+   * navigator tab and sort order. Every mode still shows the full attention header and, in
+   * `live` mode, a clear banner + one-click reset when projects are hidden or none are live.
    */
-  const [mode, setModeState] = useState<ColumnMode>(rememberedMode)
+  const [mode, setModeState] = useState<ColumnMode>(readColumnMode)
   const setMode = useCallback((next: ColumnMode) => {
     setModeState(next)
-    try { window.localStorage.setItem(MODE_KEY, next === 'work' ? 'work' : '') } catch { /* this page only */ }
+    writeColumnMode(next)
   }, [])
-  /**
-   * Whether the flat list is read in the reader's own order or freshest-first.
-   *
-   * Not persisted, for the same reason `mode` is not: arriving at a column that
-   * has already re-ordered itself before the reader chose anything would make
-   * the arrangement — the thing they built by hand — look like it had changed.
-   */
-  const [sort, setSort] = useState<ColumnSort>('order')
+  const [sort, setSortState] = useState<ColumnSort>(readColumnSort)
+  const setSort = useCallback((next: ColumnSort) => {
+    setSortState(next)
+    writeColumnSort(next)
+  }, [])
   const [query, setQuery] = useState('')
   const [menuFor, setMenuFor] = useState<string | null>(null)
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null)

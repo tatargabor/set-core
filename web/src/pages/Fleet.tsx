@@ -66,6 +66,10 @@ import { age } from '../lib/fleetAge'
 import { COLUMN_CHOICES, defaultTerminalPids, fitColumns, readView, resolveColumns, resolveEnlarged, resolveFocus, resolveLogs, resolveTerminals, treeClickAct, writeView } from '../lib/fleetViewState'
 import type { ProjectView } from '../lib/fleetViewState'
 import {
+  EMPTY_NAV_STATE, readNavMemory, reconcileLatestView, reconcileNavState, writeNavMemory,
+  type AgentViewMode,
+} from '../lib/fleetNavMemory'
+import {
   LATEST_VIEW_KEY, MAX_LATEST_COUNT, MIN_LATEST_COUNT, agentsInSlots, allAgents, clampCount, initial as latestInitial,
   latestProject, readLatestPrefs, recencyOf, rootOfAgent, update as latestUpdate, writeLatestPrefs, stepTab, tabSwitchDirection,
 } from '../lib/fleetLatest'
@@ -2256,7 +2260,12 @@ export default function Fleet() {
   const [data, setData] = useState<FleetResponse | null>(null)
   const [answeredAt, setAnsweredAt] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [selected, setSelected] = useState<string | null>(null)
+  const [initialNav] = useState(readNavMemory)
+  const [selected, setSelected] = useState<string | null>(() => (
+    agentParam(window.location.search) ? null : initialNav.project
+  ))
+  const [navNotice, setNavNotice] = useState<string | null>(null)
+  const navReconciledRef = useRef(false)
   // The remembered view, cached against the project it belongs to. `localStorage`
   // has no subscription, so a write has to put the new value here as well or the
   // next render reads the old choice back — and the project it was read FOR is
@@ -3086,6 +3095,78 @@ export default function Fleet() {
   const typingPid = onPage.find(a => typingLabel !== null && a.terminal_label === typingLabel)?.pid ?? null
   useEffect(() => { if (typingPid !== null) setLastAt(typingPid) }, [typingPid])
   const openPid = big ?? onPage.find(a => a.pid === lastAt)?.pid ?? (onPage.length === 1 ? onPage[0].pid : null)
+  // Reconcile remembered navigation state once live discovery data arrives:
+  // always reconcile the underlying project (even when Latest mode is active so
+  // leaving Latest never lands on a stale project), restore open panels/agent,
+  // and fall back gracefully with a dismissible notice when a target is gone.
+  useEffect(() => {
+    if (navReconciledRef.current || !data) return
+    navReconciledRef.current = true
+    if (agentParam(window.location.search)) return
+    let notice: string | null = null
+    if (latestOn) {
+      const latestCheck = reconcileLatestView(readView(LATEST_VIEW_KEY), everyAgent.map(a => a.pid))
+      if (latestCheck.repairView) {
+        writeView(LATEST_VIEW_KEY, latestCheck.repairView)
+        setMemory({ project: LATEST_VIEW_KEY, view: readView(LATEST_VIEW_KEY) })
+      }
+      notice = latestCheck.notice
+    }
+    const res = reconcileNavState(initialNav, projects)
+    if (res.clearSavedProject) {
+      setSelected(null)
+      writeNavMemory({ ...EMPTY_NAV_STATE })
+    } else if (res.project) {
+      if (res.repairView) {
+        writeView(res.project, res.repairView)
+        if (!latestOn) setMemory({ project: res.project, view: readView(res.project) })
+      }
+      if (!latestOn && res.agentPid !== null) setLastAt(res.agentPid)
+      if (res.projectRoot) {
+        if (res.boardOpen) setBoardOpen(prev => new Set([...prev, res.projectRoot!]))
+        if (res.boardMax) setBoardMax(res.projectRoot)
+        if (res.workCycleOpen) setWorkCycleOpen(prev => new Set([...prev, res.projectRoot!]))
+      }
+      if (res.clearSavedAgent) {
+        writeNavMemory({
+          ...initialNav,
+          project: res.project,
+          agentPid: null,
+          agentLabel: null,
+          agentMode: null,
+          boardOpen: res.boardOpen,
+          boardMax: res.boardMax,
+          workCycleOpen: res.workCycleOpen,
+        })
+      }
+    }
+    if (!latestOn && res.notice) notice = res.notice
+    else if (latestOn && !notice && res.clearSavedProject && res.notice) notice = res.notice
+    if (notice) setNavNotice(notice)
+  }, [data, latestOn, initialNav, projects, everyAgent])
+
+  // Persist current selection, active agent identity, view mode, and project panels
+  // after initial reconciliation so browser refresh returns to the same place.
+  useEffect(() => {
+    if (!navReconciledRef.current || latestOn) return
+    if (!selected) return
+    const proj = projects.find(p => p.name === selected)
+    if (!proj) return
+    const activePid = focus ?? enlarged ?? (proj.agents.some(a => a.pid === lastAt) ? lastAt : null)
+    const activeAgent = activePid !== null ? proj.agents.find(a => a.pid === activePid) ?? null : null
+    const agentMode: AgentViewMode | null = focus !== null ? 'focus' : enlarged !== null ? 'enlarged' : activePid !== null ? 'grid' : null
+    const root = proj.root ?? ''
+    writeNavMemory({
+      project: selected,
+      agentPid: activeAgent?.pid ?? null,
+      agentLabel: activeAgent?.terminal_label ?? null,
+      agentMode,
+      boardOpen: Boolean(root && boardOpen.has(root)),
+      boardMax: Boolean(root && boardMax === root),
+      workCycleOpen: Boolean(root && workCycleOpen.has(root)),
+    })
+  }, [latestOn, selected, projects, focus, enlarged, lastAt, boardOpen, boardMax, workCycleOpen])
+
   const lastOpenTerminals = useRef<string[]>([])
   const openTerminals = useMemo(() => {
     const agents = active?.agents ?? []
@@ -4422,7 +4503,24 @@ export default function Fleet() {
         {/* A column wrapper so the overflow notice sits ABOVE the docked row
             rather than beside it — the shell itself is a row, and an unwrapped
             notice would become a third column of its own. */}
-        <div className="flex-1 min-h-0 min-w-0 flex flex-col">
+        <div className="relative flex-1 min-h-0 min-w-0 flex flex-col">
+        {navNotice && (
+          <div
+            role="status"
+            data-fleet-nav-notice
+            className="absolute top-2 right-3 z-30 max-w-md flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-surface-panel/95 px-3 py-1.5 text-xs text-amber-300 shadow-lg"
+          >
+            <span>{navNotice}</span>
+            <button
+              type="button"
+              onClick={() => setNavNotice(null)}
+              aria-label="Dismiss restore notice"
+              className="px-1 text-amber-200 hover:text-white shrink-0"
+            >
+              ×
+            </button>
+          </div>
+        )}
         {shellWidth > 0 && roomLeft.overflowed && (
           <div
             data-fleet-dock-overflow
