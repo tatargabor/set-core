@@ -23,6 +23,7 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 - watch the fleet for quiet failures → `set-watchdog` (`status`; 🩺 in the fleet header)
 - restart the agent owner without losing the fleet → `set-fleet-owner-restart` (`--dry-run` first)
 - which model does which work, and change it → `set-route show` / `explain <kind>` / `set <kind> <provider/model@effort>`
+- stuck, or two designs to choose from → `set-advisor "<question>" [paths] [--diff]` (one read-only answer)
 - start a new fleet terminal agent → `set-fleet-start <label> --kind <kind> --title "<few words>" --goal "<what>"`
 - which agent does what, who started it, what has finished → the fleet column's `work` mode / `GET /api/fleet/work`
 - deploy set-core into a project → `set-project init` (`--dry-run` first)

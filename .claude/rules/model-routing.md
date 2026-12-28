@@ -24,6 +24,8 @@ session-start context**; `set-route show` prints them again.
   worktree of its own for one bounded step.
 - **A verdict:** `set-verdict <agent> "<prompt>"` (e.g. `code-reviewer`, `openspec-verifier`), from any session. A session
   on `agy` or GLM never gives one itself, and there `model: "sonnet"` is not Sonnet.
+- **Stuck, or choosing between designs:** `set-advisor "<question>" [paths] [--diff]` before you ask the owner a technical
+  question. One read-only answer from the strongest model; you decide and go on.
 - **Changing a route:** `set-route set <kind> <provider/model@effort> …` for this machine, `--project <name>` for one project
   on it, `--in-project` for everybody who works on this project (a file to commit). `set-route explain <kind>` says which
   file decided. Change one only when the owner asks.
