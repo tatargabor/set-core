@@ -38,7 +38,7 @@ Reply with one JSON object and nothing else:
 
 - An instruction, or a question an agent of a project has to answer: a part. Several projects: one part each. `text` is copied character for character from the message; never reword, translate, shorten or correct it. One project only: the whole message is its text.
 - `project` is null when you cannot tell. Do not guess between two that fit. A name may be misheard or inflected ("set promóban" is set-promo). One of the other names may stand in the message as an ordinary word: then it names no project.
-- A question about the fleet itself that FLEET answers (who works, what finished, what waits for the operator): `parts` is [] and `answer` is a short plain answer in the language of the message. Only from FLEET. When FLEET does not hold it, say so.
+- A question about the fleet itself that FLEET answers (who works, what finished, what waits for the operator): `parts` is [] and `answer` is a short plain answer in the language of the message. Only from FLEET. When FLEET does not hold it, say so. A message can hold both: then give the parts and the answer, and leave the answered question out of the parts.
 
 NOW: {now}
 PROJECTS (name: other names the operator uses): {projects}
@@ -159,11 +159,10 @@ def _parse(reply: Optional[str], text: str, names: Sequence[str]) -> Optional[Di
             return None
         parts.append({"text": said, "project": raw.get("project") if raw.get("project") in names else None})
     answer = data.get("answer")
-    if len(parts) == 1:
+    answer = answer.strip() if isinstance(answer, str) and answer.strip() else None
+    if len(parts) == 1 and answer is None:
         parts[0]["text"] = text       # nothing of the message is dropped when it goes to one place
-    if parts:
-        return {"parts": parts, "answer": None}
-    return {"parts": [], "answer": answer.strip()} if isinstance(answer, str) and answer.strip() else None
+    return {"parts": parts, "answer": answer} if parts or answer else None
 
 
 def route(text: str, *, work: Mapping[str, Any], registry: Sequence[Mapping[str, Any]],

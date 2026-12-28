@@ -11,3 +11,5 @@
 
   Two critical findings: a lead in another project brought that project's rules as authority, and its words here.
   The reading is now limited to the same repository and to checked quotes of the person. Four warnings fixed.
+- [x] 1.5 Only the person's words count: the summary of a compaction and the lines the framework types are left out [REQ: an-undecided-question-of-a-worker-is-read-from-its-lead-s-conversation]
+  Found by the verification before archiving; both defects were older than this change and held for every automatic answer.

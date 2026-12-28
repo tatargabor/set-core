@@ -83,6 +83,13 @@ def test_a_question_about_the_fleet_is_answered_from_titles_and_states_only():
     assert "SECRET LINE" not in prompts[0]
 
 
+def test_a_question_beside_an_order_is_answered_and_not_sent():
+    out, _ = route("fix the login in alpha. What finished?", {"parts": [{"project": "alpha", "text": "fix the login in alpha."}],
+                                                               "answer": "Export."})
+    assert out["answer"] == "Export." and [p["text"] for p in out["parts"]] == ["fix the login in alpha."]
+    assert out["left_out"] == "What finished?"
+
+
 def test_text_that_looks_like_a_placeholder_is_left_alone():
     _, prompts = route("what is {fleet} and {projects}?", {"parts": [], "answer": "x"})
     assert prompts[0].rstrip().endswith("what is {fleet} and {projects}?")

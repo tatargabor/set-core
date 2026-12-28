@@ -72,7 +72,10 @@ export default function FleetCapture() {
     setBusy(false); sending.current = false; asked.current = ''
     setText([...next.filter(r => r.sent?.state !== 'sent').map(r => r.text.trim()), found?.left_out, late.current].filter(Boolean).join('\n'))
     // What was said meanwhile belongs to no part: it is sorted anew with what is left.
-    if (late.current) { setFound(null); setRows([]) }
+    if (late.current) {
+      setFound(null); setRows([])
+      setFailure(next.filter(r => r.sent && r.sent.state !== 'sent').map(r => `${r.project}: ${r.sent!.says}`).join('\n') || null)
+    }
     late.current = ''
     box.current?.focus()
   }
@@ -100,7 +103,7 @@ export default function FleetCapture() {
           </div>
           {heard.trim() && <div className="mt-1 italic text-fg-ghost">hearing: {heard}</div>}
           {busy && rows.length === 0 && <div className="mt-2 text-fg-muted" role="status">looking for whose it is…</div>}
-          {failure && <div className="mt-2 text-red-400" role="alert">{failure}</div>}
+          {failure && <div className="mt-2 whitespace-pre-wrap text-red-400" role="alert">{failure}</div>}
           {found?.note && <div className="mt-2 text-amber-300">{found.note}</div>}
           {found?.left_out && <div className="mt-2 text-amber-300" data-fleet-capture-left>in no part, stays in the box: {found.left_out}</div>}
           {found?.answer && <div className="mt-2 whitespace-pre-wrap text-sm text-fg-strong" data-fleet-capture-answer>{found.answer}</div>}

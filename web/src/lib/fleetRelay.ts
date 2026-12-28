@@ -106,7 +106,7 @@ export function relayTitle(state: RelayState): string {
     case 'not-ready':
       return `Question relay not configured — missing ${state.missing.join(', ')}. Click for how to set it.`
     case 'on-not-ready':
-      return `Question relay is ON but not configured — missing ${state.missing.join(', ')}; every question is released to the terminal.`
+      return `Question relay is ON but not configured — missing ${state.missing.join(', ')}; every question is released to the terminal, or decided on this machine when automatic answers are on.`
   }
 }
 

@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: The answer arranges the agents by project with a lead
-Beside the arrangement by work, the framework SHALL serve the same agents as one entry per project, ordered by name. An agent SHALL belong to the project of the topmost running agent of its start chain, whatever work its card declares. Each entry SHALL name a lead: a session with no recorded starter (one started to coordinate before the others, then the oldest), else the project's desk, else its first agent. Neither the order nor the lead SHALL depend on what an agent is doing.
+Beside the arrangement by work, the framework SHALL serve the same agents as one entry per project, ordered by name. An agent SHALL belong to the project of the topmost running agent of its start chain, where a desk is always the top, whatever work its card declares. Each entry SHALL name a lead: a session with no recorded starter (one started to coordinate before the others, then the oldest), else the project's desk, else its first agent. Neither the order nor the lead SHALL depend on what an agent is doing.
 
 #### Scenario: A desk, a session of the person and its worker
 - **WHEN** a project has a desk, a session nobody started, and a worker that session started

@@ -1706,6 +1706,17 @@ def _tool_result_text(block: Dict[str, Any]) -> str:
     return ""
 
 
+def _typed_by_a_person(text: str) -> bool:
+    """Not the harness's, not a peer's, and not a line the framework typed into the terminal.
+
+    The runtime records the last kind as typed by a human. One list of them serves here and in the
+    presence check (`state`). Measured 2026-12-28: a next step the automatic answer had chosen itself
+    came back as the operator's words.
+    """
+    from .state import _is_injected
+    return not text.startswith(_INJECTED_PREFIXES + _PEER_PREFIXES) and not _is_injected(text)
+
+
 def _human_origin(entry: Dict[str, Any], origin: Any) -> bool:
     """A typed prompt; an entry with no origin (older runtimes) counts, a declared non-human one does not."""
     return not isinstance(origin, dict) or origin.get("kind") in (None, "human")
@@ -1795,7 +1806,7 @@ def operator_turns_dated(path: Optional[Path], before: float,
                         continue
                     for instruction in _RELAY_CONTINUE.findall(t):
                         keep(instruction)
-                    if t and not t.startswith(_INJECTED_PREFIXES + _PEER_PREFIXES):
+                    if t and _typed_by_a_person(t):
                         keep(t)
                 continue
             ts = _epoch(entry.get("timestamp"))
@@ -1812,7 +1823,7 @@ def operator_turns_dated(path: Optional[Path], before: float,
                     if backfill_human is not None:
                         for ans in backfill_human:
                             keep(ans)
-                    elif t and not t.startswith(_INJECTED_PREFIXES + _PEER_PREFIXES):
+                    elif t and _typed_by_a_person(t):
                         keep(t)
                 continue
             if entry.get("type") != "user" or not _human_origin(entry, entry.get("origin")):
@@ -1849,7 +1860,7 @@ def operator_turns_dated(path: Optional[Path], before: float,
                     continue
                 for instruction in _RELAY_CONTINUE.findall(t):
                     keep(instruction)
-                if t_clean and not t_clean.startswith(_INJECTED_PREFIXES + _PEER_PREFIXES):
+                if t_clean and _typed_by_a_person(t_clean):
                     keep(t_clean)
     return out
 

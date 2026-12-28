@@ -40,7 +40,7 @@ def work(tmp_path, monkeypatch):
     def sleep(s):
         clock[0] += s
 
-    def run(first, second=None, lead="repo/sub", text="A or B?", during=lambda: None, off=None):
+    def run(first, second=None, lead="repo/sub", text="A or B?", during=lambda: None, off=None, kind="ask"):
         lead = lead and {"session_id": LEAD, "label": "steer", "cwd": str(tmp_path / lead)}
         config = {**CONFIG, **({aa.KEY_OFF_AGENTS: json.dumps([f"session:{off}"])} if off else {})}
         asked = []
@@ -53,7 +53,7 @@ def work(tmp_path, monkeypatch):
 
         env = {"questions": [{"id": CID, "key": "Q1", "question": text, "optionsList": ["A", "B"], "multi": False,
                               "audience": "", "source": "p", "valasz_tar": str(tmp_path / "answers")}]}
-        outcome = aw.work(json.dumps(env), {qr.ENV_KIND: "ask", qr.ENV_SESSION: WORKER, qr.ENV_CWD: repo},
+        outcome = aw.work(json.dumps(env), {qr.ENV_KIND: kind, qr.ENV_SESSION: WORKER, qr.ENV_CWD: repo},
                           aw.World(get=lambda k, *a, default=None, **kw: config.get(k, default), decide=decide, sleep=sleep,
                                    wall=lambda: clock[0], log=tmp_path / "log.jsonl", lead_of=lambda s: lead))["Q1"]
         f = tmp_path / "answers" / f"{CID}__Q1.json"
@@ -104,6 +104,11 @@ def test_a_lead_in_another_project_or_switched_off_is_not_read(work, lead, off, 
 def test_the_lead_is_not_read_when_the_person_answered_meanwhile(work, tmp_path):
     outcome, asked, _ = work(nothing(), answered(), during=lambda: qr.waiting_path(WORKER, tmp_path).unlink())
     assert len(asked) == 1
+
+
+@pytest.mark.parametrize("kind", ["permission", "continuation"])
+def test_only_a_question_goes_to_the_lead(work, kind):
+    assert len(work(nothing(), answered(), kind=kind)[1]) == 1
 
 
 def test_a_guess_below_the_bar_does_not_keep_the_lead_from_being_read(work):
@@ -161,3 +166,20 @@ def test_a_compaction_s_summary_is_not_what_the_person_said(tmp_path):
     assert aa.operator_turns(log, 2e9) == ["take A"]
     from set_orch.fleet import state
     assert state._human_entry_epoch(json.dumps(turn)) and state._human_entry_epoch(json.dumps(summary)) is None
+
+
+def test_a_line_the_framework_typed_is_not_what_the_person_said(tmp_path):
+    from set_orch.fleet import continuation, mandate_delivery, owner_restart
+    lines = [mandate_delivery.OPENING_WORK, mandate_delivery.OPENING_DESK, owner_restart.WAKE_LINE,
+             continuation.instruction("take B", by="auto-answer"),
+             f"<pasted_content id=\"1\">\n{owner_restart.WAKE_LINE}\n</pasted_content>"]
+    claude, agy = tmp_path / "c.jsonl", tmp_path / "a.jsonl"
+    claude.write_text("".join(json.dumps({"type": "user", "timestamp": "2026-12-01T10:00:00Z", "origin": {"kind": "human"},
+                                          "message": {"role": "user", "content": t}}) + "\n" for t in [*lines, "take A"]))
+    agy.write_text("".join(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-01T10:00:00Z",
+                                       "content": f"<USER_REQUEST>{t}</USER_REQUEST>"}) + "\n" for t in [*lines, "take A"]))
+    assert aa.operator_turns(claude, 2e9) == ["take A"] == aa.operator_turns(agy, 2e9)
+    # The owner's own answer from the channel still counts.
+    claude.write_text(json.dumps({"type": "user", "timestamp": "2026-12-01T10:00:00Z",
+                                  "message": {"role": "user", "content": continuation.instruction("take C")}}) + "\n")
+    assert "take C" in aa.operator_turns(claude, 2e9)

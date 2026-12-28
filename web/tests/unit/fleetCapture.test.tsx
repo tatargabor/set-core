@@ -123,6 +123,7 @@ it('sorts anew what was said while a part was being refused', async () => {
   fireEvent.click(send()); voice.say!('and Z')
   await waitFor(() => expect(box().value).toBe('do X\nand Z'))
   expect(send()).toBeNull(); expect(calls.filter(c => c.url === '/api/fleet/agents')).toHaveLength(1)
+  expect(screen.getByRole('alert').textContent).toBe('alpha: no seat')
 })
 
 it('does not call a started agent the end of it until the agent has begun', async () => {
