@@ -7,7 +7,7 @@ Answers an agent's relayed blocking point (a question, or a finished turn's "wha
 ## Requirements
 
 ### Requirement: The decider is the relay's outbound and forwards to the operator's
-The framework SHALL provide an outbound command, `set-auto-answer`, that accepts the relay's envelope on standard input exactly as the configured outbound does, and SHALL pass the envelope on to the command configured as `auto_answer.forward_command`. When the switch `auto_answer.enabled` is off, the envelope SHALL be forwarded unchanged and no answer SHALL be written by the decider. The decider SHALL return to the relay without waiting for its decision, so the relay's hook is not held by the model call.
+The framework SHALL provide an outbound command, `set-auto-answer`, that accepts the relay's envelope on standard input exactly as the configured outbound does, and SHALL pass the envelope on to the command configured as `auto_answer.forward_command`. When the switch `auto_answer.enabled` is off, the envelope SHALL be forwarded unchanged and no answer SHALL be written by the decider. In local mode (`local-auto-mode`) nothing SHALL be forwarded: a question the decider may not answer goes back to its terminal. The decider SHALL return to the relay without waiting for its decision, so the relay's hook is not held by the model call.
 
 #### Scenario: Switch off
 - **WHEN** `auto_answer.enabled` is false and a relayed question arrives
@@ -52,7 +52,7 @@ For each question the decider SHALL produce one choice and a tier: `decided` whe
 - **THEN** the quote checks out; a quote that adds or drops a `ne` or `nem` does not
 
 ### Requirement: The lookup reads where decisions live, and only reads
-Before the decision, the decider SHALL run the project knowledge-base search (`set-kb search --json`) in the asking session's working directory with the question and its options, and SHALL hand the ranked sections (path, heading, excerpt) to the decision as candidate sources. When the knowledge base cannot search in that project, the decider SHALL continue without it and SHALL log that it did. The decision SHALL be made by a fork of the asking session (the session's conversation resumed into a new session id, the original left unchanged), on the same model and provider as the original session — `auto_answer.model` SHALL apply only to the fallback — with read-only file tools only, hooks disabled, the relay's guard set, and a time bound. The fork SHALL be asked for the operator's answer and for references, each either an operator message quoted from the conversation or a file path with an excerpt; it SHALL also be pointed at the instruction files of the project and of the user, the project's rules directory, the session's newest handoff, the open OpenSpec changes, the bug register, the project's memory directory, and any paths listed in `auto_answer.extra_paths`. When the session cannot be forked, the decider SHALL fall back to one headless call in the session's working directory with the same sources and SHALL log the fallback. A decision that fails or times out SHALL produce no decision.
+Before the decision, the decider SHALL run the project knowledge-base search (`set-kb search --json`) in the asking session's working directory with the question and its options, and SHALL hand the ranked sections (path, heading, excerpt) to the decision as candidate sources. When the knowledge base cannot search in that project, the decider SHALL continue without it and SHALL log that it did. The decision SHALL be made by a fork of the asking session (the session's conversation resumed into a new session id, the original left unchanged), on the same model and provider as the original session — `auto_answer.model` SHALL apply only to the fallback and to an `agy` session — with read-only file tools only, hooks disabled, the relay's guard set, and a time bound. The fork SHALL be asked for the operator's answer and for references, each either an operator message quoted from the conversation or a file path with an excerpt; it SHALL also be pointed at the instruction files of the project and of the user, the project's rules directory, the session's newest handoff, the open OpenSpec changes, the bug register, the project's memory directory, and any paths listed in `auto_answer.extra_paths`. An `agy` session cannot be forked: its decision SHALL be one headless call on `auto_answer.model` that gets what the operator typed in the session and its recent turns. When any other session cannot be forked, the decider SHALL fall back to one headless call in the session's working directory with the same sources and SHALL log the fallback. A decision that fails or times out SHALL produce no decision.
 
 #### Scenario: The knowledge base finds the answer
 - **WHEN** the answer to the question is written in a section of the project's documentation that is not one of the fixed locations
@@ -67,7 +67,7 @@ Before the decision, the decider SHALL run the project knowledge-base search (`s
 - **THEN** the fork's choice is that option, and its reference quotes the operator's message
 
 #### Scenario: The fork keeps the session's model
-- **WHEN** the asking session runs on a given model through a given provider
+- **WHEN** the asking session is a Claude Code session that runs on a given model through a given provider
 - **THEN** the fork runs on that same model through that same provider, whatever `auto_answer.model` says
 
 #### Scenario: The original session is untouched
@@ -147,7 +147,7 @@ rule change, unless covered by an explicit taught rule, B-362), or when either c
 - **THEN** the prompt is still excluded and forwarded to the operator
 
 ### Requirement: An automatic answer is proposed before it is written, and a human answer wins
-When the decider has an allowed choice — tier `decided` or `found`, or tier `likely` with a confidence at or above `auto_answer.likely_min` — it SHALL forward the question with the proposed answer, its tier, its source and the time it will be written, and SHALL write the answer only after `auto_answer.window_s` seconds, and only if no answer for that question exists by then and the proposal was not cancelled. The decider SHALL never overwrite an answer that is already present.
+When the decider has an allowed choice — tier `decided` or `found`, or tier `likely` with a confidence at or above `auto_answer.likely_min` — it SHALL forward the question with the proposed answer, its tier, its source and the time it will be written, and SHALL write the answer only after `auto_answer.window_s` seconds, and only if no answer for that question exists by then and the proposal was not cancelled. In local mode the proposal is shown on the dashboard only and the wait SHALL be at most 10 seconds. The decider SHALL never overwrite an answer that is already present.
 
 #### Scenario: Nobody answers within the window
 - **WHEN** an allowed choice is proposed and no human answer arrives within the window
@@ -289,7 +289,7 @@ next step that needs no decision. The forwarded post SHALL carry a line naming t
 and the entry SHALL carry `defer_at`. The outcome SHALL be logged as `deferred`, and the answer
 file SHALL name the auto-answer as its writer. A human answer before the deferral SHALL win.
 Permission prompts, calls the project's never rule keeps, and a finished turn judged to have
-nothing worth doing SHALL NOT be deferred. An unparseable or past `away_until` SHALL mean not away.
+nothing worth doing SHALL NOT be deferred, and in local mode no call SHALL be: it goes back to its terminal. An unparseable or past `away_until` SHALL mean not away.
 
 #### Scenario: an owner-only question at night
 - **WHEN** the owner is away and the decider abstains on a question
@@ -310,3 +310,26 @@ nothing worth doing SHALL NOT be deferred. An unparseable or past `away_until` S
 #### Scenario: a finished turn whose goal still has work
 - **WHEN** the owner is away and a continuation's answer rests only on the standing delegation
 - **THEN** after the wait the session is woken with the re-check-your-goal instruction
+
+### Requirement: An undecided question of a worker is read from its lead's conversation
+When the decider finds an answer to none of the questions of an agent's `ask` call, or only guesses below the bar, and the agent was started by one that is running in the same project, the decider SHALL read the same question once more from the starter's conversation, read-only and without interrupting it. An answer SHALL count only when it quotes, checked, a line the person typed in that conversation (a compaction's summary is the model's, and a line the framework typed is nobody's), and the reading itself calls the question decided by it; the exclusions of the first reading SHALL hold as well. A desk SHALL NOT be read as a starter. A permission prompt and a continuation SHALL NOT be read there. An answer found there SHALL name the lead it came from. A question marked for the person SHALL NOT be read there, and neither SHALL a starter that is switched off for automatic answers. When the starter cannot be read or does not settle it, the question SHALL go on as an undecided one.
+
+#### Scenario: The person told the lead
+- **WHEN** a worker asks "A or B?", and the person told the agent that started it to take A
+- **THEN** the worker gets A, with the lead named as the source
+
+#### Scenario: Nobody decided it yet
+- **WHEN** neither conversation settles the question
+- **THEN** it goes to the person
+
+#### Scenario: The lead has an opinion
+- **WHEN** the starter's conversation or files suggest an answer, and the person never said it there
+- **THEN** it goes to the person
+
+#### Scenario: The lead works in another project
+- **WHEN** the starter runs in another repository
+- **THEN** its conversation is not read
+
+#### Scenario: A desk
+- **WHEN** the asking agent is a desk
+- **THEN** no other conversation is read
