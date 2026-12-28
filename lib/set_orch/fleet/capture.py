@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..threads.links import about_projects, fold
 from . import drafts
+from .takeover import terminal_lock
 
 logger = logging.getLogger(__name__)
 
@@ -135,19 +136,6 @@ QUEUE_TTL_S = 1800.0
 QUEUE_POLL_S = 1.5
 QUEUE_SETTLE_S = 10.0
 QUEUE_MAX_PER_AGENT = 20
-
-_TERMINAL_LOCKS_GUARD = threading.Lock()
-_TERMINAL_LOCKS: Dict[str, threading.Lock] = {}
-
-
-def terminal_lock(label: str) -> threading.Lock:
-    """Serialize `owner_type` writes to one framework-held terminal so two senders cannot merge lines."""
-    with _TERMINAL_LOCKS_GUARD:
-        lock = _TERMINAL_LOCKS.get(label)
-        if lock is None:
-            lock = threading.Lock()
-            _TERMINAL_LOCKS[label] = lock
-        return lock
 
 
 @dataclass
@@ -282,6 +270,11 @@ class TerminalQueue:
             if at_free_prompt(row):
                 handled_pids.add(item.pid)
                 with terminal_lock(item.terminal_label):
+                    # Re-check cooldown inside the terminal lock so a concurrent direct send
+                    # cannot be overtaken before its turn starts.
+                    with self._lock:
+                        if ts < self._cooldown_until.get(item.pid, 0.0):
+                            continue
                     # Re-verify with a fresh read right before typing so a dialog or draft cannot race in.
                     try:
                         fresh_rows = fresh_fn()
@@ -312,13 +305,16 @@ class TerminalQueue:
                         with self._lock:
                             self._record_event("failed", item.terminal_label, item.pid, type(exc).__name__, ts)
                         continue
+                    # Set cooldown BEFORE releasing terminal_lock so a direct send waiting on this
+                    # lock sees the settle window immediately instead of double-typing.
+                    done_ts = time.monotonic() if now is None else ts
+                    with self._lock:
+                        self._cooldown_until[item.pid] = done_ts + self._settle_s
+                        self._record_event("delivered", item.terminal_label, item.pid, "typed at free prompt", done_ts)
                 logger.info("fleet capture queue: delivered queued message (%d chars) to %s",
                             len(item.text), item.terminal_label)
                 to_remove.append(item)
                 actions.append(f"delivered:{item.terminal_label}")
-                with self._lock:
-                    self._cooldown_until[item.pid] = ts + self._settle_s
-                    self._record_event("delivered", item.terminal_label, item.pid, "typed at free prompt", ts)
         if to_remove:
             with self._lock:
                 for item in to_remove:

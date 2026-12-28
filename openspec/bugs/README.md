@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-449 — Permissive CORS (`allow_origins=["*"]`), unprotected `/api/{project}/*` / non-fleet WebSockets, and `require_same_origin` port/Host hardening
+- **state:** open.
+- **reported:** 2026-12-28 by Sonnet `code-reviewer` during the `B-448` review.
+- **measured:** `lib/set_orch/server.py:270` configures `CORSMiddleware(allow_origins=["*"])`, allowing cross-origin browser pages to read GET responses (including agent transcripts and project files); mutating non-fleet routes (`POST /api/desktop/open`, `/api/projects`, `/api/usage/accounts/*`, `/api/{project}/*`) and non-fleet WebSockets (`/ws/{project}/stream`, chat WS) lack `Origin` checks; `lib/set_orch/api/media.py:check_same_origin` compares hostnames only (ignoring ports and without a `Host` allowlist against DNS rebinding); and `web/vite.config.ts` string proxy sets `changeOrigin: true`, which would rewrite `Host` to `localhost` if run via `pnpm dev --host` over LAN.
+- **fail direction:** fail-open security boundary (cross-origin read on GET routes; cross-origin actions on non-fleet routes; same-host different-port / DNS rebinding bypass).
+- **fixed when:** CORS allowlist replaces `allow_origins=["*"]`, non-fleet mutating routes and WebSockets enforce same-origin, `check_same_origin` validates port + allowed hosts (with explicit dev-server / Tailscale support verified live), and tests cover every case.
+
+### B-448 — mutating `/api/fleet/*` routes and `/ws/fleet/*` WebSockets accepted cross-origin browser requests without same-origin enforcement
+- **state:** closed (2026-12-28, this commit). `_FleetSameOriginMiddleware` in `lib/set_orch/server.py` now enforces `check_same_origin` across every mutating (`POST`/`PUT`/`DELETE`/`PATCH`) `/api/fleet/*` HTTP route (all fleet routers: `fleet.py`, `files.py`, `fleet_relay_teach.py`, `fleet_mandate.py`, `fleet_work_view.py`, `now.py`, `fleet_watchdog.py`, `fleet_threads.py`, `paste.py`, `fleet_capture.py`, `fleet_copilot.py`, returning HTTP 403) and every `/ws/fleet/*` WebSocket connection (closing with code 1008 before `accept()`), while preserving same-origin, localhost dev (`localhost`/`127.0.0.1`), safe `GET`/`HEAD`/`OPTIONS`, and headerless local CLI calls.
+- **reported:** 2026-12-28 by this session during the post-`B-447` security follow-up audit, expanded to all sibling fleet routers and `/ws/fleet/agents/{label}/terminal` by Sonnet `code-reviewer`.
+- **measured:** `lib/set_orch/server.py` configured permissive CORS (`allow_origins=["*"]`), while `/api/fleet/*` routers outside `fleet_capture.py`/`fleet_copilot.py` (including `POST /api/fleet/agents`, `/instruct`, `/stop`, `PUT /api/fleet/files/content`, `fleet_relay_teach`, `fleet_mandate`, `fleet_work_view`, `now`, `fleet_watchdog`, `fleet_threads`, `paste`) and `WS /ws/fleet/agents/{label}/terminal` never checked `Origin`, allowing any cross-origin page reaching localhost to start/instruct/stop agents, write files, answer prompts, or type directly into an agent PTY.
+- **fail direction:** fail-open security boundary (cross-origin agent control / PTY injection / CSRF).
+- **fixed when:** enumerating `create_app().routes` confirms every non-safe `/api/fleet/*` HTTP route returns HTTP 403 and every `/ws/fleet/*` WebSocket closes before `accept()` on a foreign `Origin` header, held by `test_mutating_fleet_routes_and_ws_reject_foreign_origin_b448` in `tests/unit/test_fleet_api.py`.
+
 ### B-447 — `/api/fleet/capture` and `/api/fleet/capture/send` accepted cross-origin browser requests without `require_same_origin`
 - **state:** closed (2026-12-28, this commit). Both `POST /api/fleet/capture` and `POST /api/fleet/capture/send` in `lib/set_orch/api/fleet_capture.py` now call `require_same_origin(request)` (HTTP 403 on foreign `Origin`), matching `/api/soniox-key` and `/api/fleet/**/copilot/**`.
 - **reported:** 2026-12-28 by Sonnet `code-reviewer` during review of the `fleet-capture` update.

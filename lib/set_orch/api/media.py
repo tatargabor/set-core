@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Optional
 
 from urllib.parse import urlparse
 
@@ -54,23 +55,35 @@ def resolve_soniox_key() -> str | None:
     return _read_env_value(_copilot_env_path(), "SONIOX_API_KEY")
 
 
-def require_same_origin(request: Request) -> None:
-    """Reject cross-origin browser requests while allowing same-origin and local CLI calls."""
-    origin = (request.headers.get("origin") or "").strip()
+def check_same_origin(origin: str, host: str) -> Optional[str]:
+    """Return an error reason if a browser Origin header violates same-origin, else None.
+
+    Empty Origin (headerless local CLI calls) is allowed. Matching hostnames and
+    localhost aliases (`localhost`, `127.0.0.1`, `::1`) are allowed.
+    """
+    origin = (origin or "").strip()
     if not origin:
-        return
+        return None
     try:
         origin_host = (urlparse(origin).hostname or "").lower()
     except ValueError:
-        raise HTTPException(403, "Invalid Origin header")
-    host_hdr = (request.headers.get("host") or "").strip()
+        return "Invalid Origin header"
+    host_hdr = (host or "").strip()
     try:
         req_host = (urlparse(f"http://{host_hdr}").hostname or "").lower() if host_hdr else ""
     except ValueError:
-        req_host = ""
+        return "Invalid Origin header"
     local_hosts = {"localhost", "127.0.0.1", "::1"}
     if not origin_host or (origin_host != req_host and not (origin_host in local_hosts and req_host in local_hosts)):
-        raise HTTPException(403, "Cross-origin request refused")
+        return "Cross-origin request refused"
+    return None
+
+
+def require_same_origin(request: Request) -> None:
+    """Reject cross-origin browser requests while allowing same-origin and local CLI calls."""
+    err = check_same_origin(request.headers.get("origin") or "", request.headers.get("host") or "")
+    if err:
+        raise HTTPException(403, err)
 
 
 @router.get("/api/soniox-key")

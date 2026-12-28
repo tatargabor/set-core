@@ -215,38 +215,43 @@ def fleet_agent_dictate_stop(
     text = result["text"]
     submitted = False
     if text:
-        # Re-read the agent state AFTER stop_dictation returns: stopping can block for seconds,
-        # during which a working agent may open a permission prompt or exit.
-        try:
-            fresh_row = _find_held_agent(label)
-        except HTTPException as exc:
-            if exc.status_code == 404:
+        # Re-read the agent state AFTER stop_dictation returns, inside the per-terminal lock:
+        # stopping can block for seconds, during which another writer or a permission dialog could appear.
+        with takeover.terminal_lock(label):
+            try:
+                fresh_row = _find_held_agent(label)
+            except HTTPException as exc:
+                if exc.status_code == 404:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "agent-gone",
+                            "reason": "the agent exited while dictation was stopping — copy your text below",
+                            "text": text,
+                        },
+                    ) from exc
+                raise
+            _ensure_terminal_ready(fresh_row, label, allow_command=False, text=text)
+            try:
+                if req.submit:
+                    takeover.owner_type(label, text)
+                    if isinstance(fresh_row.get("pid"), int):
+                        capture.terminal_queue.mark_delivered(fresh_row["pid"])
+                    submitted = True
+                else:
+                    payload = " ".join(text.split()).encode("utf-8")
+                    OwnerClient().write(label, payload)
+                    drafts.feed(label, payload)
+            except OwnerClientError as exc:
+                logger.warning("fleet copilot: typing dictation into %s failed (%s)", label, type(exc).__name__)
                 raise HTTPException(
-                    status_code=409,
+                    status_code=503,
                     detail={
-                        "error": "agent-gone",
-                        "reason": "the agent exited while dictation was stopping — copy your text below",
+                        "error": "typing-failed",
+                        "reason": "dictation stopped, but writing into the terminal failed",
                         "text": text,
                     },
                 ) from exc
-            raise
-        _ensure_terminal_ready(fresh_row, label, allow_command=False, text=text)
-        try:
-            if req.submit:
-                takeover.owner_type(label, text)
-                submitted = True
-            else:
-                OwnerClient().write(label, " ".join(text.split()).encode("utf-8"))
-        except OwnerClientError as exc:
-            logger.warning("fleet copilot: typing dictation into %s failed (%s)", label, type(exc).__name__)
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "error": "typing-failed",
-                    "reason": "dictation stopped, but writing into the terminal failed",
-                    "text": text,
-                },
-            ) from exc
         logger.info("fleet copilot: delivered %d dictated chars into %s (submit=%s)", len(text), label, req.submit)
     else:
         logger.info("fleet copilot: dictation stopped for %s with no captured text", label)
@@ -269,14 +274,17 @@ def fleet_agent_meeting_start(
     """Send `/meeting-copilot start ...` into the agent's terminal."""
     require_same_origin(request)
     req = body or MeetingStartBody()
-    row = _find_held_agent(label)
-    _ensure_terminal_ready(row, label, allow_command=True)
     cmd = cb.meeting_command("start", mode=req.mode, wall=req.wall, mirror=req.mirror)
-    try:
-        takeover.owner_type(label, cmd)
-    except OwnerClientError as exc:
-        logger.warning("fleet copilot: meeting start write to %s failed (%s)", label, type(exc).__name__)
-        raise HTTPException(status_code=503, detail="could not write meeting command into terminal") from exc
+    with takeover.terminal_lock(label):
+        row = _find_held_agent(label)
+        _ensure_terminal_ready(row, label, allow_command=True)
+        try:
+            takeover.owner_type(label, cmd)
+            if isinstance(row.get("pid"), int):
+                capture.terminal_queue.mark_delivered(row["pid"])
+        except OwnerClientError as exc:
+            logger.warning("fleet copilot: meeting start write to %s failed (%s)", label, type(exc).__name__)
+            raise HTTPException(status_code=503, detail="could not write meeting command into terminal") from exc
     logger.info("fleet copilot: sent %r to %s", cmd, label)
     return {"ok": True, "label": label, "command": cmd}
 
@@ -285,14 +293,17 @@ def fleet_agent_meeting_start(
 def fleet_agent_meeting_stop(label: str, request: Request) -> Dict[str, Any]:
     """Send `/meeting-copilot stop` into the agent's terminal."""
     require_same_origin(request)
-    row = _find_held_agent(label)
-    _ensure_terminal_ready(row, label, allow_command=True)
     cmd = cb.meeting_command("stop")
-    try:
-        takeover.owner_type(label, cmd)
-    except OwnerClientError as exc:
-        logger.warning("fleet copilot: meeting stop write to %s failed (%s)", label, type(exc).__name__)
-        raise HTTPException(status_code=503, detail="could not write meeting stop into terminal") from exc
+    with takeover.terminal_lock(label):
+        row = _find_held_agent(label)
+        _ensure_terminal_ready(row, label, allow_command=True)
+        try:
+            takeover.owner_type(label, cmd)
+            if isinstance(row.get("pid"), int):
+                capture.terminal_queue.mark_delivered(row["pid"])
+        except OwnerClientError as exc:
+            logger.warning("fleet copilot: meeting stop write to %s failed (%s)", label, type(exc).__name__)
+            raise HTTPException(status_code=503, detail="could not write meeting stop into terminal") from exc
     logger.info("fleet copilot: sent %r to %s", cmd, label)
     return {"ok": True, "label": label, "command": cmd}
 

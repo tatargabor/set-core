@@ -389,3 +389,53 @@ def test_a_replaced_desk_leaves_a_closing_record_with_its_waiting_request(tmp_pa
     assert set(closing) >= {"focus", "report", "requests", "open_work"}
     # Read BEFORE the handover moved the request to the new desk.
     assert closing["requests"]["value"]["waiting"] == [f.eid]
+
+
+def test_terminal_lock_serializes_owner_type_and_is_reentrant():
+    """Shared per-label RLock serializes owner_type/owner_interrupt across capture, copilot, and wake."""
+    import threading
+    from set_orch.fleet import capture as cap
+
+    label = "test-shared-lock-agent"
+    assert cap.terminal_lock(label) is tk.terminal_lock(label)
+
+    writes = []
+    first_wrote = threading.Event()
+    allow_finish = threading.Event()
+
+    class _FakeClient:
+        def write(self, lbl: str, data: bytes) -> None:
+            writes.append((lbl, data))
+
+    client = _FakeClient()
+
+    # Re-entrant: holding terminal_lock(label) in the same thread must not deadlock owner_type.
+    with tk.terminal_lock(label):
+        tk.owner_type(label, "hello", client=client, sleep=lambda _s: None)
+    assert writes == [(label, b"hello"), (label, b"\r")]
+
+    # Cross-thread serialization: a second thread writing to the same label waits until the first finishes.
+    writes.clear()
+
+    def _pause_first(_s: float) -> None:
+        first_wrote.set()
+        allow_finish.wait(timeout=2.0)
+
+    t1 = threading.Thread(target=tk.owner_type, args=(label, "first"), kwargs={"client": client, "sleep": _pause_first})
+    t2 = threading.Thread(target=tk.owner_interrupt, args=(label, "second"), kwargs={"client": client, "sleep": lambda _s: None})
+    t1.start()
+    assert first_wrote.wait(timeout=2.0)
+    t2.start()
+    # Give t2 a moment to block on the lock, then release t1.
+    threading.Event().wait(0.05)
+    assert writes == [(label, b"first")]
+    allow_finish.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert writes == [
+        (label, b"first"),
+        (label, b"\r"),
+        (label, b"\x1b"),
+        (label, b"second"),
+        (label, b"\r"),
+    ]

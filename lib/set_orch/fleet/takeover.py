@@ -42,6 +42,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -89,8 +90,25 @@ SUBMIT_PAUSE_SECONDS = 0.8
 
 __all__ = [
     "NONE", "INTERRUPT", "REPLACE", "BOUND", "PENDING", "Bounds", "bounds", "decide", "CpuSampler",
-    "interrupt_line", "TakeoverWatch", "owner_interrupt", "release_held",
+    "interrupt_line", "TakeoverWatch", "owner_interrupt", "owner_type", "terminal_lock", "release_held",
 ]
+
+_TERMINAL_LOCKS_GUARD = threading.Lock()
+_TERMINAL_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def terminal_lock(label: str) -> threading.RLock:
+    """In-process per-label re-entrant lock serializing PTY writes across `set-web` threads.
+
+    Serializes `capture`, `copilot`, and `takeover` (`owner_type` / `owner_interrupt`) inside the
+    same process; does not serialize separate OS processes or raw WebSocket keystrokes.
+    """
+    with _TERMINAL_LOCKS_GUARD:
+        lock = _TERMINAL_LOCKS.get(label)
+        if lock is None:
+            lock = threading.RLock()
+            _TERMINAL_LOCKS[label] = lock
+        return lock
 
 
 @dataclass(frozen=True)
@@ -297,11 +315,12 @@ def owner_interrupt(label: str, line: str, *, client: Any = None,
     if client is None:
         from .owner_client import OwnerClient
         client = OwnerClient()
-    client.write(label, b"\x1b")
-    sleep(ESC_PAUSE_SECONDS)
-    client.write(label, " ".join(line.split()).encode("utf-8"))
-    sleep(SUBMIT_PAUSE_SECONDS)
-    client.write(label, b"\r")
+    with terminal_lock(label):
+        client.write(label, b"\x1b")
+        sleep(ESC_PAUSE_SECONDS)
+        client.write(label, " ".join(line.split()).encode("utf-8"))
+        sleep(SUBMIT_PAUSE_SECONDS)
+        client.write(label, b"\r")
 
 
 # -- waking the asker when its request is answered (fleet-reply-wake) -------------------
@@ -423,9 +442,10 @@ def owner_type(label: str, line: str, *, client: Any = None,
     if client is None:
         from .owner_client import OwnerClient
         client = OwnerClient()
-    client.write(label, " ".join(line.split()).encode("utf-8"))
-    sleep(SUBMIT_PAUSE_SECONDS)
-    client.write(label, b"\r")
+    with terminal_lock(label):
+        client.write(label, " ".join(line.split()).encode("utf-8"))
+        sleep(SUBMIT_PAUSE_SECONDS)
+        client.write(label, b"\r")
 
 
 def wake_askers(engagements: engagement_mod.EngagementStore, rows: List[Dict[str, Any]], *,

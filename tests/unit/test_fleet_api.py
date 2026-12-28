@@ -1681,3 +1681,48 @@ def test_a_repeating_forecast_failure_warns_once_per_window_b310(caplog):
         "fleet api: desk close forecast not computed (OSError)",
         "fleet api: desk close forecast not computed (ImportError); 3 more since the last warning",
     ]
+
+
+def test_mutating_fleet_routes_and_ws_reject_foreign_origin_b448():
+    """B-448: every mutating /api/fleet/* route and /ws/fleet/* WebSocket refuses foreign Origin."""
+    import re
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+    from set_orch.server import create_app
+
+    app = create_app()
+    client = TestClient(app)
+    foreign = {"Origin": "https://evil.example"}
+
+    def _fill(path: str) -> str:
+        return re.sub(r"\{([^}:]+)(?::[^}]+)?\}", lambda m: "999999" if m.group(1) == "pid" else "dummy", path)
+
+    checked_http = 0
+    checked_ws = 0
+    for route in app.routes:
+        path = getattr(route, "path", "") or ""
+        methods = getattr(route, "methods", None)
+        if methods is not None and (path == "/api/fleet" or path.startswith("/api/fleet/")):
+            for method in sorted(methods - {"GET", "HEAD", "OPTIONS"}):
+                resp = client.request(method, _fill(path), json={}, headers=foreign)
+                assert resp.status_code == 403, f"{method} {path} returned {resp.status_code} instead of 403"
+                checked_http += 1
+        elif methods is None and (path == "/ws/fleet" or path.startswith("/ws/fleet/")):
+            with pytest.raises(WebSocketDisconnect) as exc:
+                with client.websocket_connect(_fill(path), headers=foreign):
+                    pass
+            assert exc.value.code == 1008, f"WS {path} closed with {exc.value.code} instead of 1008"
+            checked_ws += 1
+
+    assert checked_http >= 40, f"expected >=40 mutating /api/fleet/* routes, found {checked_http}"
+    assert checked_ws >= 1, f"expected >=1 /ws/fleet/* WebSocket routes, found {checked_ws}"
+
+    # Local dev origin (localhost -> 127.0.0.1) passes origin check, and headerless CLI calls pass.
+    assert client.post(
+        "/api/fleet/agents",
+        json={},
+        headers={"Origin": "http://localhost:5173", "Host": "127.0.0.1:7400"},
+    ).status_code == 422
+    assert client.post("/api/fleet/agents", json={}).status_code == 422
+    # Safe GET routes are not blocked by the fleet same-origin middleware.
+    assert client.get("/api/fleet/owner", headers=foreign).status_code != 403

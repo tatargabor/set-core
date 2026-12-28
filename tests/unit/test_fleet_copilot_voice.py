@@ -429,3 +429,26 @@ def test_api_dictate_stop_rechecks_state_after_stop_and_preserves_text(tmp_path,
         api_fc.fleet_agent_dictate_stop("demo-1", _req(), api_fc.DictateStopBody(submit=True))
     assert exc4.value.status_code == 502
     assert exc4.value.detail["text"] == "Recovered despite handover timeout."
+
+
+def test_dictate_stop_submit_false_marks_draft_standing_w3(tmp_path, monkeypatch):
+    """W3: writing dictated text with submit=False feeds drafts so capture/copilot sends will not collide."""
+    from set_orch.fleet import drafts
+
+    written = []
+
+    class _FakeOwnerClient:
+        def write(self, label: str, data: bytes) -> None:
+            written.append((label, data))
+
+    monkeypatch.setattr(api_fc.fleet_api, "fleet_agents_route", lambda **kw: _listing(tmp_path))
+    monkeypatch.setattr(api_fc.cb, "stop_dictation", lambda *_a, **_kw: {"text": "Dictated draft", "empty": False})
+    monkeypatch.setattr(api_fc, "OwnerClient", _FakeOwnerClient)
+    drafts.feed("demo-1", b"\r")
+    try:
+        res = api_fc.fleet_agent_dictate_stop("demo-1", _req(), api_fc.DictateStopBody(submit=False))
+        assert res["ok"] is True and res["submitted"] is False
+        assert written == [("demo-1", b"Dictated draft")]
+        assert drafts.stands("demo-1") is True
+    finally:
+        drafts.feed("demo-1", b"\r")

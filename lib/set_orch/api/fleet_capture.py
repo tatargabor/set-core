@@ -62,14 +62,13 @@ def _type_into_terminal(row: Dict[str, Any], text: str) -> Dict[str, Any]:
     if text.startswith(capture.COMMAND_MARKS):
         raise _refuse(f"a text that starts with {text[0]} is a command in its terminal")
     label = str(row["terminal_label"])
-    with capture.terminal_lock(label):
-        try:
-            takeover.owner_type(label, text)
-        except OwnerClientError as exc:
-            # The text and the Enter are two writes, and either can be the one that failed.
-            logger.warning("fleet capture: typing into %s failed (%s)", label, type(exc).__name__)
-            raise HTTPException(status_code=503, detail={
-                "error": "typing-failed", "reason": "the text may stand in its terminal without having been sent"})
+    try:
+        takeover.owner_type(label, text)
+    except OwnerClientError as exc:
+        # The text and the Enter are two writes, and either can be the one that failed.
+        logger.warning("fleet capture: typing into %s failed (%s)", label, type(exc).__name__)
+        raise HTTPException(status_code=503, detail={
+            "error": "typing-failed", "reason": "the text may stand in its terminal without having been sent"})
     logger.info("fleet capture: typed %d characters into %s", len(text), label)
     if isinstance(row.get("pid"), int):
         capture.terminal_queue.mark_delivered(row["pid"])
@@ -106,12 +105,23 @@ def fleet_capture_send(body: SendBody) -> Dict[str, Any]:
         raise _refuse("it is not running any more")
     if row.get("session_id") != body.session_id:
         raise _refuse("it has started a new session since")
-    # Preserve FIFO order and post-send settle window: never let a rapid direct send overtake queued
-    # messages or race into an agent that just began a turn before its status flips to busy.
-    if capture.at_free_prompt(row):
-        if capture.terminal_queue.pending_count(body.pid) > 0 or capture.terminal_queue.in_cooldown(body.pid):
-            return _enqueue_for_terminal(row, body, text)
-        return _type_into_terminal(row, text)
+    # Preserve FIFO order and post-send settle window: hold the per-terminal lock across the
+    # cooldown/pending check, fresh re-read, typing, and mark_delivered so two concurrent sends
+    # or the queue worker cannot race into a terminal that just started a turn or opened a dialog.
+    label = str(row["terminal_label"]) if row.get("terminal_label") else None
+    if label and capture.at_free_prompt(row):
+        with takeover.terminal_lock(label):
+            if capture.terminal_queue.pending_count(body.pid) > 0 or capture.terminal_queue.in_cooldown(body.pid):
+                return _enqueue_for_terminal(row, body, text)
+            fresh_listing = fleet_api.fleet_agents_route(include_oneshot=False, fresh=True)
+            fresh_row = next((r for r in _rows(fresh_listing) if r.get("pid") == body.pid), None)
+            if fresh_row is None:
+                raise _refuse("it is not running any more")
+            if fresh_row.get("session_id") != body.session_id:
+                raise _refuse("it has started a new session since")
+            if capture.at_free_prompt(fresh_row):
+                return _type_into_terminal(fresh_row, text)
+            row = fresh_row
     if row.get("instructable"):
         return fleet_api.fleet_instruct_agent(body.pid, fleet_api.InstructBody(text=text))
     if capture.can_hold_for_terminal(row):

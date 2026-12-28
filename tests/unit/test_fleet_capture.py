@@ -307,3 +307,44 @@ def test_another_session_and_a_terminal_command_are_refused(send):
     assert send(session="old") == ([], "it has started a new session since")
     assert send(pid=8)[1] == "it is not running any more"
     assert "is a command" in send("!rm x")[1] and send("/clear")[0] == []
+
+
+def test_concurrent_direct_sends_do_not_double_type_w1(monkeypatch):
+    """W1: two concurrent direct sends to a free-prompt agent serialize; the second queues via cooldown."""
+    import threading
+    from set_orch.api import fleet_capture as api
+
+    typed = []
+    started = threading.Event()
+    release = threading.Event()
+    fresh_queue = capture.TerminalQueue(ttl_s=60.0, poll_s=60.0, settle_s=10.0)
+
+    def _slow_type(label: str, text: str) -> None:
+        started.set()
+        release.wait(timeout=2.0)
+        typed.append((label, text))
+
+    monkeypatch.setattr(capture, "terminal_queue", fresh_queue)
+    monkeypatch.setattr(api.takeover, "owner_type", _slow_type)
+    row = {**FREE, "session_id": "s1"}
+    monkeypatch.setattr(api.fleet_api, "fleet_agents_route", lambda **kw: {"projects": [{"agents": [dict(row)]}], "unattached": []})
+
+    outcomes = []
+
+    def _call(msg: str) -> None:
+        res = api.fleet_capture_send(api.SendBody(pid=7, session_id="s1", text=msg))
+        outcomes.append((msg, res["outcome"]))
+
+    t1 = threading.Thread(target=_call, args=("first",))
+    t2 = threading.Thread(target=_call, args=("second",))
+    t1.start()
+    assert started.wait(timeout=2.0)
+    t2.start()
+    threading.Event().wait(0.05)
+    release.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+
+    assert len(typed) == 1 and typed[0] == ("a-1", "first")
+    assert sorted(o for _, o in outcomes) == ["queued", "typed"]
+    assert fresh_queue.pending_count(7) == 1

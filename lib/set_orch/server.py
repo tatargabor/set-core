@@ -200,6 +200,48 @@ def _find_orch_config() -> str | None:
     return None
 
 
+_SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class _FleetSameOriginMiddleware:
+    """Enforce same-origin on mutating `/api/fleet/*` HTTP routes and `/ws/fleet/*` WebSockets (B-448)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        scope_type = scope.get("type")
+        path = scope.get("path") or ""
+        if scope_type == "http":
+            method = (scope.get("method") or "GET").upper()
+            if method not in _SAFE_HTTP_METHODS and (path == "/api/fleet" or path.startswith("/api/fleet/")):
+                err = self._origin_error(scope)
+                if err:
+                    response = JSONResponse(status_code=403, content={"detail": err})
+                    await response(scope, receive, send)
+                    return
+        elif scope_type == "websocket":
+            if path == "/ws/fleet" or path.startswith("/ws/fleet/"):
+                err = self._origin_error(scope)
+                if err:
+                    await send({"type": "websocket.close", "code": 1008, "reason": err})
+                    return
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    def _origin_error(scope) -> str | None:
+        from .api.media import check_same_origin
+        origin = ""
+        host = ""
+        for raw_k, raw_v in scope.get("headers") or ():
+            k = raw_k.decode("latin-1").lower()
+            if k == "origin":
+                origin = raw_v.decode("latin-1")
+            elif k == "host":
+                host = raw_v.decode("latin-1")
+        return check_same_origin(origin, host)
+
+
 def create_app(web_dist_dir: str | None = None) -> FastAPI:
     """Create and configure the unified FastAPI application.
 
@@ -216,6 +258,11 @@ def create_app(web_dist_dir: str | None = None) -> FastAPI:
         version="0.2.0",
         lifespan=lifespan,
     )
+
+    # Enforce same-origin on mutating /api/fleet/* HTTP routes and /ws/fleet/* WebSockets
+    # across every fleet router (B-448). Added before CORSMiddleware so CORS preflight OPTIONS
+    # is handled cleanly on the outer layer while non-safe cross-origin requests are refused.
+    app.add_middleware(_FleetSameOriginMiddleware)
 
     # CORS for dev (Vite dev server on different port)
     app.add_middleware(
