@@ -274,6 +274,29 @@ export function resolveFocus(view: ProjectView, alive: readonly number[]): numbe
 }
 
 /**
+ * View patch for jumping directly to an agent (e.g. from the Question Relay's "to terminal ↩"
+ * control): enlarges the target, clears any conflicting single-agent focus, opens a tmux viewer
+ * explicitly when requested, and opens the log for an agent with no attachable terminal.
+ */
+export function jumpViewPatch(
+  current: ProjectView,
+  agent: { pid: number; terminal_label?: string | null; population?: string | null },
+  opts: { openTerminal?: boolean } = {},
+): ProjectView {
+  const patch: ProjectView = { enlarged: agent.pid, focus: null }
+  if (!opts.openTerminal) return patch
+  if (agent.terminal_label && agent.population === 'tmux') {
+    const existing = current.terminals ?? (current.terminal ? [current.terminal] : [])
+    if (!existing.includes(agent.terminal_label)) patch.terminals = [...existing, agent.terminal_label]
+  } else if (!agent.terminal_label || agent.population !== 'started-here') {
+    if (current.logs !== undefined && !current.logs.includes(agent.pid)) {
+      patch.logs = [...current.logs, agent.pid]
+    }
+  }
+  return patch
+}
+
+/**
  * Whose log is open.
  *
  * With no choice recorded, the enlarged tile's log is open — that is the

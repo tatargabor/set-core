@@ -79,6 +79,13 @@ export function clampPane(px: number, max: number = MAX_PANE): number {
   return Math.max(MIN_PANE, Math.min(max, Math.round(px)))
 }
 
+/** Restore every maximised docked band in one map so restoring two never overwrites the first. */
+export function restoreBands(splits: Splits, restore: Readonly<Record<string, number>>): Splits {
+  const next: Splits = { ...splits }
+  for (const [key, size] of Object.entries(restore)) next[key] = clampPane(size)
+  return next
+}
+
 /** Read the stored positions. A failure is "no positions", never an error state:
  *  a screen that will not render because a preference could not be read is a
  *  worse outcome than one rendering at its defaults. */

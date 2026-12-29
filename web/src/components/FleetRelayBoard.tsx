@@ -62,7 +62,7 @@ type Sent = { ok: boolean; lines: string[] }
 /** Per call, per question index. */
 type PerQ<T> = Record<string, Record<number, T>>
 
-export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease, onAnswered, roots = [], onOpenFile }: {
+export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease, onAnswered, roots = [], onOpenFile, canJumpSession, onJumpSession }: {
   waiting: WaitingQuestion[]
   busy: boolean
   /** The project roots on the fleet screen — a citation opens in the file view of one of them. */
@@ -73,6 +73,10 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
   decideBound?: number | null
   onRelease: (sessionId: string) => void
   onAnswered: () => void
+  /** Whether Fleet can switch to this session's terminal. */
+  canJumpSession?: (sessionId: string) => boolean
+  /** Switches Fleet directly to this session's terminal without releasing. */
+  onJumpSession?: (sessionId: string) => void
 }) {
   const [details, setDetails] = useState<Record<string, RelayDetail>>({})
   const [detailErrors, setDetailErrors] = useState<Record<string, string>>({})
@@ -309,6 +313,7 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
               · Re-read failed: {detailError}
             </span>
           ) : null
+          const jumpable = Boolean(onJumpSession && canJumpSession?.(w.session_id))
           const agentCell = (
             <td rowSpan={Math.max(1, qs.length)} className={`border-l-4 ${tone.edge} py-2 pl-2 pr-2 align-top`}
                 data-fleet-relay-board-agent={w.session_id}>
@@ -316,18 +321,37 @@ export default function FleetRelayBoard({ waiting, busy, decideBound, onRelease,
               {status.why && <div className="mb-1 text-xs text-fg-muted" data-fleet-relay-status-why>{status.why}</div>}
               <div className="break-words">
                 {n.project && <span className="text-fg-muted">{n.project} · </span>}
-                <span className={n.live ? 'text-fg-loud font-semibold' : 'text-fg-strong'}>{n.label ?? 'unknown agent'}</span>
+                {jumpable ? (
+                  <button type="button" onClick={() => onJumpSession?.(w.session_id)}
+                          className={`${n.live ? 'text-fg-loud font-semibold' : 'text-fg-strong'} text-left hover:underline underline-offset-2`}
+                          title="Switch Fleet to this session"
+                          data-fleet-relay-jump={w.session_id}>
+                    {n.label ?? 'unknown agent'}
+                  </button>
+                ) : (
+                  <span className={n.live ? 'text-fg-loud font-semibold' : 'text-fg-strong'}>{n.label ?? 'unknown agent'}</span>
+                )}
               </div>
               <div className="text-xs text-fg-muted">
                 {kindLabel(w.kind === 'question' ? 'ask' : w.kind ?? 'ask')} · {age(w.seconds)}
               </div>
-              <div className="mt-1 flex items-center gap-1.5 text-xs">
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
                 {w.release_requested
-                  ? <span className="shrink-0 text-fg-muted">releasing…</span>
+                  ? <>
+                      <span className="shrink-0 text-fg-muted">releasing…</span>
+                      {jumpable && (
+                        <button type="button" onClick={() => onJumpSession?.(w.session_id)}
+                                className="shrink-0 underline decoration-dotted text-sky-300 hover:text-sky-200"
+                                title="Switch Fleet to this session"
+                                data-fleet-relay-open-terminal={w.session_id}>open terminal ↗</button>
+                      )}
+                    </>
                   : (
                     <button type="button" disabled={busy} onClick={() => onRelease(w.session_id)}
                             className="shrink-0 underline decoration-dotted text-fg-muted hover:text-fg-strong"
-                            title="Takes the question OFF the channel: it then waits at the agent's terminal. It answers nothing."
+                            title={jumpable
+                              ? "Takes the question OFF the channel and switches Fleet to this session. It answers nothing."
+                              : "Takes the question OFF the channel: it then waits at the agent's terminal. It answers nothing."}
                             data-fleet-relay-release={w.session_id}>to terminal ↩</button>
                   )}
                 {rereadError}

@@ -29,15 +29,15 @@ Every question of a call the decider has a record of, that is not a permission p
 ## ADDED Requirements
 
 ### Requirement: The relay panel shows every waiting question in full and answers it in place
-Opening the fleet's question-relay panel SHALL show a large floating board, above the layout and moving nothing under it, with its own close control. The board SHALL show one row per waiting question with the agent, the call's kind and age, the question text in full, its options, and the decider's verdict with its reason and proposed answer, with no further click. Each option of a question SHALL be a control; on a call with one question that is not a permission prompt and was not handed back to the terminal, choosing an option SHALL send it at once as the operator's own answer. On a call with several questions the board SHALL send when every question has a choice. Each question SHALL also offer a free-text field: written beside a chosen option it travels WITH the option (sent as "<option> — <text>"), written alone it is the operator's own answer; choosing an option SHALL NOT clear it. The decider's proposed answer SHALL be marked on its option, or offered as an extra choice when it is not one of the options. A permission prompt SHALL show no option, free-text or teach control; its Allow / Deny buttons are `fleet-relay-permission-buttons`. A call the decider has no record of SHALL say that its text is only on the channel or in the terminal.
+Opening the fleet's question-relay panel SHALL show a large floating board, above the layout and moving nothing under it, with its own close control. The board SHALL show one row per waiting question with the agent, the call's kind and age, the question text in full, its options, and the decider's verdict with its reason and proposed answer, with no further click. Each option of a question SHALL be a toggle control that selects or unselects that choice without sending immediately, allowing one or several options to be combined with an optional free-text note and submitted only on explicit Send (or Enter in the note field on a single-question call). On a call with several questions the board SHALL enable Send once every question has a choice or note. Each question SHALL also offer a free-text field: written beside chosen option(s) it travels WITH them (sent as "<options> — <text>"), written alone it is the operator's own answer; toggling an option SHALL NOT clear it. The decider's proposed answer SHALL be marked on its option, or offered as an extra choice when it is not one of the options. A permission prompt SHALL show no option, free-text or teach control; its Allow / Deny buttons are `fleet-relay-permission-buttons`. A call the decider has no record of SHALL say that its text is only on the channel or in the terminal.
 
-#### Scenario: Reading and answering without another click
-- **WHEN** a single-question call waits and the operator opens the relay panel
-- **THEN** the board shows the question in full, its options, and the decider's reason, and one click on an option answers the agent with it
+#### Scenario: Reading, selecting, and sending without leaving the board
+- **WHEN** a single-question call waits, the operator opens the relay panel, clicks one or more options, and clicks Send (or presses Enter in the note field)
+- **THEN** the board shows the question in full, its options, and the decider's reason; clicking options only toggles selection, and clicking Send answers the agent with the chosen option(s)
 
 #### Scenario: A several-question call
 - **WHEN** a call with three questions waits
-- **THEN** nothing is sent until each question has a choice, and then one send delivers all three answers
+- **THEN** Send stays disabled until each question has at least one selected option or note, and then clicking Send delivers all three answers
 
 #### Scenario: A note beside the option
 - **WHEN** the operator picks «Nem tudom, kérdezd meg» and writes "a GLS ügyfélszolgálatot" beside it
@@ -74,3 +74,18 @@ The board's heading SHALL count the calls per status, so a call waiting on the o
 #### Scenario: Automatic answering off for this agent
 - **WHEN** the agent is on the machine's off list
 - **THEN** its row shows "your answer — auto off for this agent", and never "decider reading"
+
+### Requirement: Handing a call back to the terminal jumps Fleet to that session
+Clicking `to terminal ↩` on a waiting row SHALL release the call via `POST /api/fleet/question-relay/release/{session_id}` and, when that session is live in Fleet, SHALL switch Fleet straight to that session's project and enlarged tile (or enlarge it in place when Latest mode is on and already holds that agent, clearing PM mode, maximised/fullscreen board or file overlays, maximised docked bands, and any conflicting single-agent focus, opening its live terminal when attachable or its log otherwise, and focusing its keyboard) and close the relay board. If the release request fails or the session is not in Fleet, the relay board SHALL remain open. When the session is live in Fleet, the row SHALL also allow jumping straight to it without releasing (via the agent's label, or `open terminal ↗` while `releasing…`).
+
+#### Scenario: Release and jump to a live Fleet session
+- **WHEN** the operator clicks `to terminal ↩` on a waiting call whose session is live in Fleet
+- **THEN** the relay releases the call back to the terminal, Fleet switches to that exact session with its terminal/log visible and overlays cleared, and the relay board closes
+
+#### Scenario: Release fails or session is not in Fleet
+- **WHEN** the operator clicks `to terminal ↩` and either the release endpoint fails or the session is not in Fleet
+- **THEN** the relay board stays open so the error or `releasing…` status remains visible
+
+#### Scenario: Direct jump without releasing
+- **WHEN** the operator clicks the agent's name (or `open terminal ↗` while releasing) on a row whose session is live in Fleet
+- **THEN** Fleet switches to that session and closes the relay board without posting to the release endpoint

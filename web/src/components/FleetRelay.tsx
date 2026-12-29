@@ -11,7 +11,8 @@
  * not in its transcript yet (measured). So the count on the CLOSED control is the only
  * place a relayed question is visible at all, and "to terminal" (formerly "answer here instead", renamed 2026-11-24: the owner read it as
  * "let it through" and pulled six questions off the channel at once) is the only way
- * back to the terminal short of turning the whole relay off.
+ * back to the terminal short of turning the whole relay off. When the session is live on
+ * Fleet, clicking "to terminal" also closes the board and switches Fleet straight to it.
  *
  * The detail floats under the header and pushes nothing; it closes on its own control,
  * Escape and an outside click. Since fleet-relay-board (2026-11-26) it is a large board that
@@ -31,11 +32,15 @@ import FleetRelayBoard from './FleetRelayBoard'
 /** Waiting questions come and go on the scale of seconds; the hook polls every 3 s. */
 const READ_INTERVAL_MS = 5_000
 
-export default function FleetRelay({ roots = [], onOpenFile }: {
+export default function FleetRelay({ roots = [], onOpenFile, canJumpSession, onJumpSession }: {
   /** The project roots on the fleet screen, for a citation's "open in file view". */
   roots?: readonly string[]
   /** Opens a project file in the fleet's file view (relay-decider-citations). */
   onOpenFile?: (root: string, path: string, line: number | null) => void
+  /** Whether Fleet can switch to this session's terminal. */
+  canJumpSession?: (sessionId: string) => boolean
+  /** Switches Fleet to this session's terminal; returns true when the session was found. */
+  onJumpSession?: (sessionId: string) => boolean
 } = {}) {
   useAgentNames()
   const [state, setState] = useState<RelayState | null>(null)
@@ -76,9 +81,9 @@ export default function FleetRelay({ roots = [], onOpenFile }: {
     }
   }, [open])
 
-  const post = (url: string, body?: unknown) => {
+  const post = (url: string, body?: unknown): Promise<boolean> => {
     setBusy(true)
-    fetch(url, {
+    return fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -87,9 +92,11 @@ export default function FleetRelay({ roots = [], onOpenFile }: {
         const d = await r.json().catch(() => null)
         if (!r.ok) throw new Error(d?.detail ?? `HTTP ${r.status}`)
         const parsed = parseRelayState(d)
-        if (parsed) { setState(parsed); setError(null) } else setError('unexpected answer shape')
+        if (parsed) { setState(parsed); setError(null); return true }
+        setError('unexpected answer shape')
+        return false
       })
-      .catch(e => { setError(String(e?.message ?? e)); setOpen(true) })
+      .catch(e => { setError(String(e?.message ?? e)); setOpen(true); return false })
       .finally(() => setBusy(false))
   }
 
@@ -218,7 +225,14 @@ export default function FleetRelay({ roots = [], onOpenFile }: {
           )}
 
           <FleetRelayBoard waiting={waiting} busy={busy} decideBound={state.decide_timeout_s}
-                           onRelease={sid => post(`/api/fleet/question-relay/release/${encodeURIComponent(sid)}`)}
+                           onRelease={async sid => {
+                             const ok = await post(`/api/fleet/question-relay/release/${encodeURIComponent(sid)}`)
+                             if (ok && onJumpSession?.(sid)) setOpen(false)
+                           }}
+                           canJumpSession={canJumpSession}
+                           onJumpSession={onJumpSession ? sid => {
+                             if (onJumpSession(sid)) setOpen(false)
+                           } : undefined}
                            onAnswered={read} roots={roots}
                            onOpenFile={onOpenFile ? (root, path, line) => {
                              // The board covers the screen: close it, or the file opens behind it.

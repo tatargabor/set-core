@@ -8,7 +8,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 
+import FleetRelay from '../../src/components/FleetRelay'
 import FleetRelayBoard from '../../src/components/FleetRelayBoard'
+import { restoreBands } from '../../src/lib/fleetSplits'
+import { jumpViewPatch } from '../../src/lib/fleetViewState'
 import type { WaitingQuestion } from '../../src/lib/fleetRelay'
 
 const waiting = (over: Partial<WaitingQuestion> = {}): WaitingQuestion => ({
@@ -553,5 +556,167 @@ describe('FleetRelayBoard concurrent sends and re-read resilience (B-344, B-345)
       await Promise.resolve()
     })
     expect(view.container.querySelector(`[data-fleet-relay-reread-error="${idA}"]`)).toBeNull()
+  })
+})
+
+describe('FleetRelay to-terminal jump', () => {
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  const statePayload = (releaseRequested = false) => ({
+    enabled: true,
+    target: 'command',
+    missing: [],
+    ready: true,
+    unwired: [],
+    decide_timeout_s: 120,
+    waiting: [waiting({ session_id: 'sess-jump-1', release_requested: releaseRequested })],
+  })
+
+  it('releases on to terminal ↩, switches Fleet to the session, and closes the relay dialog', async () => {
+    const called: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const s = String(url)
+      called.push(s)
+      if (s === '/api/fleet/question-relay') return new Response(JSON.stringify(statePayload(false)), { status: 200 })
+      if (s.endsWith('/detail')) return new Response(JSON.stringify(detailBody(false)), { status: 200 })
+      if (s === '/api/fleet/question-relay/release/sess-jump-1')
+        return new Response(JSON.stringify(statePayload(true)), { status: 200 })
+      return new Response('', { status: 404 })
+    }))
+
+    const jumped: string[] = []
+    const view = render(
+      <FleetRelay
+        canJumpSession={sid => sid === 'sess-jump-1'}
+        onJumpSession={sid => { jumped.push(sid); return true }}
+      />,
+    )
+    const trigger = await waitFor(() => {
+      const el = view.container.querySelector<HTMLButtonElement>('[data-fleet-relay-waiting]')
+      expect(el).toBeTruthy()
+      return el!
+    })
+    fireEvent.click(trigger)
+    await waitFor(() => expect(view.getByText('Melyik kettőt nézzem meg?')).toBeTruthy())
+
+    const releaseBtn = view.container.querySelector<HTMLButtonElement>('[data-fleet-relay-release="sess-jump-1"]')!
+    expect(releaseBtn).toBeTruthy()
+    expect(releaseBtn.title).toContain('switches Fleet')
+    fireEvent.click(releaseBtn)
+
+    await waitFor(() => expect(jumped).toEqual(['sess-jump-1']))
+    expect(called).toContain('/api/fleet/question-relay/release/sess-jump-1')
+    expect(view.container.querySelector('[data-fleet-relay-detail]')).toBeNull()
+  })
+
+  it('keeps the dialog open when the session is not in Fleet or when release fails, and supports direct jump and open-terminal', async () => {
+    let failRelease = false
+    let initialReleaseRequested = false
+    const called: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const s = String(url)
+      called.push(s)
+      if (s === '/api/fleet/question-relay') return new Response(JSON.stringify(statePayload(initialReleaseRequested)), { status: 200 })
+      if (s.endsWith('/detail')) return new Response(JSON.stringify(detailBody(false)), { status: 200 })
+      if (s === '/api/fleet/question-relay/release/sess-jump-1') {
+        if (failRelease) return new Response(JSON.stringify({ detail: 'release failed' }), { status: 500 })
+        return new Response(JSON.stringify(statePayload(true)), { status: 200 })
+      }
+      return new Response('', { status: 404 })
+    }))
+
+    const openBoard = async (view: ReturnType<typeof render>) => {
+      const trigger = await waitFor(() => {
+        const el = view.container.querySelector<HTMLButtonElement>('[data-fleet-relay-waiting]')
+        expect(el).toBeTruthy()
+        return el!
+      })
+      fireEvent.click(trigger)
+      await waitFor(() => expect(view.getByText('Melyik kettőt nézzem meg?')).toBeTruthy())
+    }
+
+    // Case 1: release fails -> does not jump, dialog stays open with error.
+    failRelease = true
+    initialReleaseRequested = false
+    const jumped: string[] = []
+    const v1 = render(
+      <FleetRelay
+        canJumpSession={() => true}
+        onJumpSession={sid => { jumped.push(sid); return true }}
+      />,
+    )
+    await openBoard(v1)
+    fireEvent.click(v1.container.querySelector<HTMLButtonElement>('[data-fleet-relay-release="sess-jump-1"]')!)
+    await waitFor(() => expect(v1.container.querySelector('[data-fleet-relay-error]')?.textContent).toContain('release failed'))
+    expect(jumped).toEqual([])
+    expect(v1.container.querySelector('[data-fleet-relay-detail]')).toBeTruthy()
+    cleanup()
+
+    // Case 2: session not in Fleet -> release succeeds, dialog stays open showing releasing…
+    failRelease = false
+    const v2 = render(
+      <FleetRelay
+        canJumpSession={() => false}
+        onJumpSession={() => false}
+      />,
+    )
+    await openBoard(v2)
+    fireEvent.click(v2.container.querySelector<HTMLButtonElement>('[data-fleet-relay-release="sess-jump-1"]')!)
+    await waitFor(() => expect(v2.getByText('releasing…')).toBeTruthy())
+    expect(v2.container.querySelector('[data-fleet-relay-detail]')).toBeTruthy()
+    cleanup()
+
+    // Case 3: clicking the agent label jumps directly without calling /release and closes the dialog.
+    called.length = 0
+    const v3 = render(
+      <FleetRelay
+        canJumpSession={sid => sid === 'sess-jump-1'}
+        onJumpSession={sid => { jumped.push(sid); return true }}
+      />,
+    )
+    await openBoard(v3)
+    fireEvent.click(v3.container.querySelector<HTMLButtonElement>('[data-fleet-relay-jump="sess-jump-1"]')!)
+    await waitFor(() => expect(v3.container.querySelector('[data-fleet-relay-detail]')).toBeNull())
+    expect(jumped).toEqual(['sess-jump-1'])
+    expect(called.some(u => u.includes('/release/'))).toBe(false)
+    cleanup()
+
+    // Case 4: already releasing -> shows open terminal ↗ which jumps without posting /release again.
+    initialReleaseRequested = true
+    called.length = 0
+    jumped.length = 0
+    const v4 = render(
+      <FleetRelay
+        canJumpSession={sid => sid === 'sess-jump-1'}
+        onJumpSession={sid => { jumped.push(sid); return true }}
+      />,
+    )
+    await openBoard(v4)
+    fireEvent.click(v4.container.querySelector<HTMLButtonElement>('[data-fleet-relay-open-terminal="sess-jump-1"]')!)
+    await waitFor(() => expect(v4.container.querySelector('[data-fleet-relay-detail]')).toBeNull())
+    expect(jumped).toEqual(['sess-jump-1'])
+    expect(called.some(u => u.includes('/release/'))).toBe(false)
+  })
+
+  it('jumpViewPatch and restoreBands handle default jump, legacy terminal, tmux duplicates, foreign logs, and two maximised bands', () => {
+    // default path (openTerminal omitted/false): only enlarges and clears focus.
+    expect(jumpViewPatch({ focus: 99, terminals: ['other'], logs: [10] }, { pid: 41, terminal_label: 'tm-1', population: 'tmux' }))
+      .toEqual({ enlarged: 41, focus: null })
+    // started-here: enlarges target and clears stale focus on another agent.
+    expect(jumpViewPatch({ focus: 99, enlarged: 99 }, { pid: 42, terminal_label: 'a-1', population: 'started-here' }, { openTerminal: true }))
+      .toEqual({ enlarged: 42, focus: null })
+    // tmux: adds label to explicit terminals list (without duplicating an already-listed one) and preserves legacy `terminal`.
+    expect(jumpViewPatch({ focus: 99, terminals: ['other'] }, { pid: 43, terminal_label: 'tm-1', population: 'tmux' }, { openTerminal: true }))
+      .toEqual({ enlarged: 43, focus: null, terminals: ['other', 'tm-1'] })
+    expect(jumpViewPatch({ focus: 99, terminals: ['tm-1'] }, { pid: 43, terminal_label: 'tm-1', population: 'tmux' }, { openTerminal: true }))
+      .toEqual({ enlarged: 43, focus: null })
+    expect(jumpViewPatch({ focus: 99, terminal: 'legacy-1' }, { pid: 43, terminal_label: 'tm-1', population: 'tmux' }, { openTerminal: true }))
+      .toEqual({ enlarged: 43, focus: null, terminals: ['legacy-1', 'tm-1'] })
+    // foreign (no terminal): opens log when logs list is tracked so the tile is not blank.
+    expect(jumpViewPatch({ focus: 99, logs: [10] }, { pid: 44, terminal_label: null, population: 'foreign' }, { openTerminal: true }))
+      .toEqual({ enlarged: 44, focus: null, logs: [10, 44] })
+    // restoreBands: restores TWO maximised bands atomically in one map without overwriting each other.
+    expect(restoreBands({ projects: 260, 'band:right': 1600, 'band:bottom': 900 }, { 'band:right': 380, 'band:bottom': 280 }))
+      .toEqual({ projects: 260, 'band:right': 380, 'band:bottom': 280 })
   })
 })

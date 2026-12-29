@@ -61,7 +61,7 @@ import FleetMeeting from '../components/FleetMeeting'
 import FleetSplitter from '../components/FleetSplitter'
 import { useFileListings } from '../hooks/useFileListings'
 import {
-  MAX_PANE, MIN_PANE, SPLIT_PROJECTS, clampPane, loadSplits, positionOf, saveSplits,
+  MAX_PANE, MIN_PANE, SPLIT_PROJECTS, clampPane, loadSplits, positionOf, restoreBands, saveSplits,
   type Splits,
 } from '../lib/fleetSplits'
 import FleetTerminal from '../components/FleetTerminal'
@@ -69,7 +69,7 @@ import { Bot, CirclePlus, Columns2, Columns3, Columns4, EyeOff, FolderTree, Fold
 import { Chip, Dot } from '../components/Chip'
 
 import { age } from '../lib/fleetAge'
-import { COLUMN_CHOICES, defaultTerminalPids, fitColumns, readView, resolveColumns, resolveEnlarged, resolveFocus, resolveLogs, resolveTerminals, treeClickAct, writeView } from '../lib/fleetViewState'
+import { COLUMN_CHOICES, defaultTerminalPids, fitColumns, jumpViewPatch, readView, resolveColumns, resolveEnlarged, resolveFocus, resolveLogs, resolveTerminals, treeClickAct, writeView } from '../lib/fleetViewState'
 import type { ProjectView } from '../lib/fleetViewState'
 import {
   EMPTY_NAV_STATE, readNavMemory, reconcileLatestView, reconcileNavState, writeNavMemory,
@@ -3765,24 +3765,47 @@ export default function Fleet() {
     return null
   }, [projects])
 
-  const goTo = useCallback((match: (a: FleetAgent) => boolean, byItself = false) => {
+  const goTo = useCallback((
+    match: (a: FleetAgent) => boolean,
+    byItself = false,
+    opts: { exitPm?: boolean; openTerminal?: boolean } = {},
+  ): boolean => {
     const hit = findAgent(match)
-    if (!hit) return
+    if (!hit) return false
+    if (!byItself) {
+      setFilesMax(null)
+      setBoardMax(null)
+      setBoardFullscreen(null)
+      setFilesFullscreen(null)
+      if (opts.exitPm && pmOn) void togglePm(false)
+      if (opts.openTerminal && Object.keys(bandRestore).length > 0) {
+        const next = restoreBands(splits, bandRestore)
+        setBandRestore({})
+        setSplits(next)
+        void saveSplits(next)
+      }
+    }
     if (latestOn && latestSlots.includes(hit.agent.pid)) {
+      const patch = jumpViewPatch(readView(LATEST_VIEW_KEY), hit.agent, { openTerminal: opts.openTerminal })
+      writeView(LATEST_VIEW_KEY, patch)
       setEnlarged(LATEST_VIEW_KEY, hit.agent.pid, byItself)
-      return
+      return true
     }
     setLatest({ on: false })
     setSelected(hit.project)
     if (byItself) movedByItself(hit.project)
-    else pickAgent(hit.project, { pid: hit.agent.pid })
-    writeView(hit.project, { enlarged: hit.agent.pid })
+    else pickAgent(hit.project, { pid: hit.agent.pid, label: hit.agent.terminal_label ?? undefined })
+    const patch = jumpViewPatch(readView(hit.project), hit.agent, { openTerminal: opts.openTerminal })
+    writeView(hit.project, patch)
     setMemory({ project: hit.project, view: readView(hit.project) })
-  }, [findAgent, latestOn, latestSlots, setEnlarged, setLatest, movedByItself, pickAgent])
+    return true
+  }, [findAgent, latestOn, latestSlots, setEnlarged, setLatest, movedByItself, pickAgent, pmOn, togglePm, bandRestore, splits])
 
   const canJumpSeat = useCallback((seat: string) => findAgent(a => a.seat === seat) !== null, [findAgent])
-  const onJumpSeat = useCallback((seat: string) => goTo(a => a.seat === seat), [goTo])
+  const onJumpSeat = useCallback((seat: string) => { goTo(a => a.seat === seat) }, [goTo])
   const canJumpPid = useCallback((pid: number) => findAgent(a => a.pid === pid) !== null, [findAgent])
+  const canJumpSession = useCallback((sid: string) => findAgent(a => a.session_id === sid) !== null, [findAgent])
+  const onJumpSession = useCallback((sid: string) => goTo(a => a.session_id === sid, false, { exitPm: true, openTerminal: true }), [goTo])
 
   /**
    * JUMP TO THE AGENT ASKING YOU — asked for 2026-11-19: *"kapcsoljon át arra, ami
@@ -4304,6 +4327,8 @@ export default function Fleet() {
             channel. Beside the PM switch because both are machine-wide modes; the count
             of questions waiting on the channel rides on it, closed. */}
         <FleetRelay roots={relayRoots}
+                    canJumpSession={canJumpSession}
+                    onJumpSession={onJumpSession}
                     onOpenFile={(root, path, line) => openFileFor(root, line === null ? { path } : { path, line })} />
         {/* Automatic answers (fleet-auto-answer): on/off and the count of proposals that
             will be written unless somebody answers; the panel floats like the map's. */}
