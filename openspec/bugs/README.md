@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-455 — `disk-clean apply` fails closed on the whole machine whenever any repo's `list:` command exceeds `set-disk scan`'s 15 s `LIST_TIMEOUT_S`
+- **state:** open
+- **reported:** 2026-12-30 by this session during a live disk-full (`2.6G` free) cleanup.
+- **measured:** `B-396` lowered `LIST_TIMEOUT_S = 15` for `set-disk scan` (`lib/set_orch/disk_cleanup.py:43-44, 478, 594`) while keeping `APPLY_LIST_TIMEOUT_S = 120` for `set-disk apply` (`lib/set_orch/disk_cleanup.py:687`). However, the machine's `disk-clean apply` calls `set-disk scan --json` to fetch `declared` and `keep` contracts, and aborts (`apply deletes no path`) whenever `data["error"]` is non-empty. Measured live on 2026-12-30: `disk-clean apply auto` and `disk-clean apply a2 b2 b4 b5 b6 b7 b8` both exited with `nothing deleted: <project>: run-folders: 'list' command timed out after 15s (not measured)`, whereas calling `disk_cleanup.contracts(repos, list_timeout=APPLY_LIST_TIMEOUT_S)` completed cleanly in `32.7 s` with `error=None` (`declared=18, keep=1`).
+- **fail direction:** total cleanup paralysis when the disk is at 100% — neither `apply auto` nor unrelated repos' approved `ASK` items can run through `disk-clean apply`.
+- **fixed when:** `set-disk` exposes a contracts/scan path that honors `APPLY_LIST_TIMEOUT_S` (e.g. `set-disk scan --json --list-timeout 120` or `set-disk contracts --json`) and `disk-clean apply` uses it instead of the 15 s scan cap, held by unit tests in `tests/unit/test_disk_cleanup.py`.
+
 ### B-454 — `set-hook-agy-session` falsely flags a live `agy` parent conversation as superseded by `/clear` when it spawns an in-process subagent via `invoke_subagent`
 - **state:** open
 - **reported:** 2026-12-28 by a peer project session over the bus (regarding the `B-438` hook mitigation in `930e96b9`).
