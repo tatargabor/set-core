@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-454 — `set-hook-agy-session` falsely flags a live `agy` parent conversation as superseded by `/clear` when it spawns an in-process subagent via `invoke_subagent`
+- **state:** open
+- **reported:** 2026-12-28 by a peer project session over the bus (regarding the `B-438` hook mitigation in `930e96b9`).
+- **measured:** `lib/set_orch/fleet/agy_ecosystem.py:954-965` (`find_clear_predecessor` branch 2) treats any `SessionStart` with a different `sessionId` on the same live `agy` PID and `cwd` (within 24 h) as a fast `/clear` predecessor, and `bin/set-hook-agy-session:603-653` immediately appends the parent's `sessionId` to `supersededSessions` and overwrites `<pid>.json` with the child subagent's `sessionId`. When an `agy` coordinator invokes an in-process subagent via `invoke_subagent` (same PID, same `cwd`, new `conversationId`), the parent receives the `[set-core] STOP: conversation … was already superseded by /clear` `PreInvocation` message even though no `/clear` occurred.
+- **fail direction:** false positive — overwrites the parent's `<pid>.json` session record with the child subagent and injects a stop-and-cancel instruction into a healthy active parent conversation.
+- **fixed when:** `find_clear_predecessor` and `set-hook-agy-session` distinguish an in-process subagent `SessionStart` from a genuine `/clear` successor so spawning a child subagent neither overwrites the parent's `<pid>.json` nor adds the parent to `supersededSessions`, held by unit tests in `tests/unit/test_agy_session_hook.py`.
+
 ### B-453 — `fleet_copilot._ensure_terminal_ready` does not refuse working terminals, and partial `owner_type`/`owner_interrupt` write failures do not mark a draft standing
 - **state:** open
 - **reported:** 2026-12-28 by `code-reviewer` (Sonnet review, non-blocking suggestions).
