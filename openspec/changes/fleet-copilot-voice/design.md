@@ -68,6 +68,26 @@
   **A stop with no `finished` within 8 s** ends with the text kept: the SDK never reports a dead link.
 - **HTTPS is required** (`getUserMedia` needs a secure context): `tailscale serve` on 443, not the
   plain-HTTP port.
-- **Not covered:** a meeting still records on the host. `wait_detect` reads `capture.pid`, so it does
+- **Not covered:** `wait_detect` reads `capture.pid`, so it does
   not know about a browser recording; a dialog it opens meanwhile makes the delivery refuse with the
   text kept.
+
+### 5. A meeting on another machine's microphone (`lib/set_orch/fleet/remote_mic.py`, `web/src/lib/meetingMic.ts`)
+- `set-copilot capture` reads its microphone with `parec`. PulseAudio moves a RUNNING `parec` to another
+  source, so the browser's samples are played into a virtual sink and the capture is moved onto its
+  monitor. Measured on a scratch capture: the moved capture transcribed the played speech, and the
+  host's default devices did not change. `set-copilot` and its skill need no change.
+- **Raw samples, not text:** the transcript, topics, silence and reconnect events all come from the
+  capture. Text from the browser would have needed a second writer for the same file.
+- **Never back to the host's microphone:** the sink stays loaded while a capture reads it, also after the
+  browser left. PulseAudio would otherwise put the stream back on the default source, unnoticed.
+- **The first moment** between the capture's start and the move (up to about half a second plus the
+  agent listing) is still the host's microphone.
+- **Only the microphone stream moves.** The other party's channel keeps recording what the host plays.
+- **Lag is bounded:** the browser drops a link that stops taking audio, the host drops audio past 3 s of backlog.
+- **A device that comes back does not take over:** each press of the button is a device id. A reconnect is
+  refused when another device was chosen meanwhile; otherwise a laptop left behind would win the meeting back.
+- **The move is forgotten at once:** PulseAudio stores a moved stream's device per application, and the next
+  `parec` that names no device followed it onto our sink (measured). A throwaway stream resets that.
+- **"live" needs samples:** the state is read from PulseAudio plus the age of the last sample, so a server
+  restart, a locked phone or a muted microphone is not shown as a working one.

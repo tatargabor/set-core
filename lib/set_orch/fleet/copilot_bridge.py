@@ -192,6 +192,20 @@ def inspect_dir(
     }
 
 
+def is_meeting_capture(pid: int) -> bool:
+    """Whether `pid` is a live capture that records a meeting (not a dictation, not a reused pid)."""
+    if not _default_pid_alive(pid):
+        return False
+    cmdline = _default_read_cmdline(pid)
+    return _looks_like_capture_cmdline(cmdline) and "--mic-only" not in cmdline.split()
+
+
+def meeting_capture_pid(cwd: str, session_id: Optional[str]) -> Optional[int]:
+    """The live meeting capture of this session, or None."""
+    pid = _read_pid_file(session_dir(cwd, session_id) / "capture.pid")
+    return pid if pid and is_meeting_capture(pid) else None
+
+
 def agent_copilot_state(
     cwd: Optional[str],
     session_id: Optional[str],

@@ -15,7 +15,8 @@ import {
   type MeetingMode,
 } from '../lib/fleetCopilot'
 import { isHostBrowser } from '../lib/browserDictation'
-import { HostAudioNote } from './BrowserDictationBar'
+import { startMeetingWithMic } from '../lib/meetingMic'
+import { MeetingMicChoice, MeetingMicNow } from './MeetingMic'
 
 export default function FleetMeeting({
   onJumpToAgent,
@@ -28,6 +29,7 @@ export default function FleetMeeting({
   const [mode, setMode] = useState<MeetingMode>('default')
   const [wall, setWall] = useState(true)
   const [mirror, setMirror] = useState(false)
+  const [micHere, setMicHere] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -63,7 +65,8 @@ export default function FleetMeeting({
     setBusy(true)
     setError(null)
     setNotice(null)
-    const res = await launchMeetingSession({ project, mode, wall, mirror: wall && mirror })
+    const launch = () => launchMeetingSession({ project, mode, wall, mirror: wall && mirror })
+    const res = micHere && snap.remote_mic_available && !isHostBrowser() ? await startMeetingWithMic(launch) : await launch()
     setBusy(false)
     if (!res.ok) {
       setError(res.error ?? 'could not launch meeting session')
@@ -174,6 +177,9 @@ export default function FleetMeeting({
                       <Square size={10} aria-hidden /> stop
                     </button>
                   </span>
+                  <div className="basis-full">
+                    <MeetingMicNow label={m.label} remoteMic={m.remote_mic} available={snap.remote_mic_available} />
+                  </div>
                 </div>
               ))}
             </div>
@@ -181,7 +187,7 @@ export default function FleetMeeting({
 
           <div className="space-y-2 border-t border-surface-line pt-2">
             <div className="text-fg-muted font-medium">Start dedicated meeting session</div>
-            {!isHostBrowser() && <HostAudioNote />}
+            <MeetingMicChoice available={snap.remote_mic_available} here={micHere} onChange={setMicHere} />
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={project}

@@ -97,7 +97,7 @@ export function discardBrowserDictation() {
   current?.discard()
 }
 
-function micError(message: string): string {
+export function micError(message: string): string {
   if (/NotAllowed|Permission/i.test(message)) return 'the browser refused the microphone — allow it for this site and try again'
   if (/NotFound|DevicesNotFound/i.test(message)) return 'no microphone was found on this device'
   if (/NotReadable|TrackStart/i.test(message)) return 'the microphone is in use by another program'

@@ -103,6 +103,29 @@ and SHALL block the automatic page reload.
 - **WHEN** the browser offers no microphone because the page is not a secure context
 - **THEN** the reason is shown, with a link to the page's HTTPS address when the host is a Tailscale name
 
-#### Scenario: Meeting controls on another machine
-- **WHEN** a meeting start control is shown on a non-loopback address
-- **THEN** it says that a meeting records the audio of the machine the agents run on
+### Requirement: A meeting started from another machine listens to that machine's microphone
+On a non-loopback address the meeting start controls SHALL offer the microphone of the device the
+browser runs on, selected by default, and a running meeting SHALL offer to switch to it without a
+restart. The browser SHALL stream its audio over `/ws/fleet/agents/{label}/meeting-mic`, and the
+host SHALL play it into the running `set-copilot` capture, so the session receives the transcript
+live through its unchanged runtime directory. No meeting SHALL be started when the browser refuses
+the microphone. Once a capture listens to a browser it SHALL NOT return to the host's microphone:
+while the browser is disconnected the capture hears silence, and the dashboard says so. The other
+party's sound of an online call on the remote device is not covered. A host without PulseAudio's
+`pactl` and `pacat` SHALL say that a meeting records on the host.
+
+#### Scenario: Meeting started from a laptop
+- **WHEN** the operator starts a meeting with "this device" selected and allows the microphone
+- **THEN** the meeting starts, its capture is moved onto the browser's audio, and its transcript carries what is said beside the laptop during the meeting
+
+#### Scenario: The browser disconnects during the meeting
+- **WHEN** the connection drops or the page is closed
+- **THEN** the capture keeps running on silence, the meeting's panel shows the microphone as disconnected, and an open page reconnects by itself
+
+#### Scenario: A second device takes over
+- **WHEN** another browser switches the same meeting to its own microphone
+- **THEN** the first browser closes its microphone, says why, and does not reconnect
+
+#### Scenario: The meeting ends
+- **WHEN** the capture process ends
+- **THEN** the browser closes its microphone without being asked, and the virtual audio device is removed

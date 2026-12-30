@@ -6,15 +6,7 @@ import { useEffect, useState } from 'react'
 import { Mic, Square, X } from 'lucide-react'
 import { discardBrowserDictation, dismissDictationNotice, stopBrowserDictation, useBrowserDictation } from '../lib/browserDictation'
 import { formatElapsed } from '../lib/fleetCopilot'
-
-/** Beside a meeting start button in a browser on another machine. */
-export function HostAudioNote() {
-  return (
-    <div data-host-audio-note className="rounded border border-amber-400/40 bg-amber-400/10 px-2 py-1 text-amber-300">
-      A meeting records the audio of the machine the agents run on, not of this device.
-    </div>
-  )
-}
+import { dismissMeetingMicNotice, stopMeetingMic, useMeetingMic } from '../lib/meetingMic'
 
 const PHASE_TEXT = {
   starting: 'waiting for the microphone…',
@@ -22,6 +14,70 @@ const PHASE_TEXT = {
   finishing: 'finishing…',
   sending: 'sending…',
 } as const
+
+const PANEL = 'pointer-events-auto rounded border border-surface-edge bg-surface-panel px-3 py-2 text-xs shadow-xl space-y-1.5'
+
+const MIC_TEXT = {
+  connecting: 'connecting…',
+  waiting: 'waiting for the meeting to start…',
+  live: 'the meeting hears this device',
+  reconnecting: 'connection lost — the meeting hears nothing, reconnecting…',
+} as const
+
+/** This device is a meeting's microphone: say so for as long as it is, with the level it hears. */
+function MeetingMicPanel() {
+  const { active, notice } = useMeetingMic()
+
+  useEffect(() => {
+    if (notice?.tone !== 'ok') return
+    const id = setTimeout(dismissMeetingMicNotice, 10_000)
+    return () => clearTimeout(id)
+  }, [notice])
+
+  if (active) {
+    const text = active.silent && active.phase !== 'reconnecting'
+      ? 'this microphone delivers no sound — is it muted, or was the screen locked?'
+      : MIC_TEXT[active.phase]
+    const broken = active.silent || active.phase === 'reconnecting'
+    return (
+      <div data-meeting-mic={active.phase} data-voice-recording="yes" className={PANEL}>
+        <div className="flex items-center gap-2">
+          <Mic size={14} aria-hidden className={`shrink-0 ${active.phase === 'live' && !broken ? 'text-red-400' : 'text-fg-muted'}`} />
+          <span className="min-w-0 flex-1">
+            <span className="block font-medium text-fg-strong truncate">{active.label}</span>
+            <span role={broken ? 'alert' : 'status'} className={broken ? 'text-red-300' : 'text-fg-muted'}>{text}</span>
+          </span>
+          <span aria-hidden title="What this microphone hears" className="h-1.5 w-20 shrink-0 overflow-hidden rounded bg-surface-raised">
+            <span data-meeting-mic-level className="block h-full bg-emerald-400" style={{ width: `${Math.min(100, Math.round(Math.sqrt(active.level) * 160))}%` }} />
+          </span>
+          <button
+            type="button"
+            onClick={stopMeetingMic}
+            data-meeting-mic-stop
+            className="shrink-0 rounded border border-red-400/50 bg-red-400/10 px-2 py-1 text-red-300 hover:bg-red-400/20"
+          >
+            Turn microphone off
+          </button>
+        </div>
+      </div>
+    )
+  }
+  if (!notice) return null
+  return (
+    <div
+      role={notice.tone === 'err' ? 'alert' : 'status'}
+      data-meeting-mic-notice={notice.tone}
+      className={`${PANEL} ${notice.tone === 'err' ? 'text-red-300' : 'text-emerald-300'}`}
+    >
+      <div className="flex items-start gap-2">
+        <span className="flex-1 min-w-0 break-words">{notice.label}: {notice.text}</span>
+        <button type="button" onClick={dismissMeetingMicNotice} aria-label="Dismiss" className="text-fg-muted hover:text-fg-strong shrink-0">
+          <X size={12} />
+        </button>
+      </div>
+    </div>
+  )
+}
 
 export default function BrowserDictationBar() {
   const { active, notice } = useBrowserDictation()
@@ -40,11 +96,10 @@ export default function BrowserDictationBar() {
     return () => clearTimeout(id)
   }, [notice])
 
-  if (!active && !notice) return null
-  return (
+  const dictation = (active || notice) && (
     <div
       data-browser-dictation={active?.phase ?? 'notice'}
-      className="fixed z-50 bottom-4 left-1/2 -translate-x-1/2 w-[min(520px,calc(100vw-2rem))] rounded border border-surface-edge bg-surface-panel px-3 py-2 text-xs shadow-xl space-y-1.5"
+      className={PANEL}
     >
       {active && (
         <>
@@ -106,6 +161,12 @@ export default function BrowserDictationBar() {
           )}
         </div>
       )}
+    </div>
+  )
+  return (
+    <div className="fixed z-50 bottom-4 left-1/2 -translate-x-1/2 w-[min(520px,calc(100vw-2rem))] space-y-2 pointer-events-none">
+      <MeetingMicPanel />
+      {dictation}
     </div>
   )
 }

@@ -7,21 +7,23 @@
     POST /api/fleet/agents/{label}/copilot/meeting/start  — type `/meeting-copilot start ...`
     POST /api/fleet/agents/{label}/copilot/meeting/stop   — type `/meeting-copilot stop`
     POST /api/fleet/copilot/meeting/launch                — start fresh dedicated meeting session
+    WS   /ws/fleet/agents/{label}/meeting-mic             — feed that meeting from the browser's microphone
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..fleet import capture, drafts
 from ..fleet import copilot_bridge as cb
-from ..fleet import takeover
+from ..fleet import remote_mic, takeover
 from ..fleet.owner_client import OwnerClient, OwnerClientError
 from ..project_registry import load_projects
 from . import fleet as fleet_api
@@ -186,6 +188,7 @@ def fleet_copilot_state(request: Request) -> Dict[str, Any]:
     sessions: Dict[str, Dict[str, Any]] = {}
     active_meetings: List[Dict[str, Any]] = []
     seen_dirs: Set[Tuple[str, str]] = set()
+    meeting_pids: Dict[str, int] = {}
 
     for row in _iter_agents(listing):
         label = row.get("terminal_label")
@@ -201,12 +204,24 @@ def fleet_copilot_state(request: Request) -> Dict[str, Any]:
             "project": row.get("project") or row.get("_project"),
             "session_id": sid,
         }
+        if state["active"] and state["mode"] == "meeting":
+            capture_pid = cb.meeting_capture_pid(cwd, sid)
+            if capture_pid:
+                meeting_pids[label] = capture_pid
         sessions[label] = entry
         if state["active"] and state["mode"] == "meeting":
             key = (cwd, cb.safe_session_slug(sid))
             if key not in seen_dirs:
                 seen_dirs.add(key)
                 active_meetings.append(entry)
+
+    try:
+        on_remote = remote_mic.captures_on_remote(list(meeting_pids.values()))
+    except remote_mic.RemoteMicError as exc:
+        logger.warning("fleet copilot: cannot tell which microphone the meetings use (%s)", exc)
+        on_remote = set()
+    for label, capture_pid in meeting_pids.items():
+        sessions[label]["remote_mic"] = remote_mic.feeds.state(label, capture_pid in on_remote)
 
     projects = [
         {"name": p["name"], "path": p["path"]}
@@ -215,6 +230,7 @@ def fleet_copilot_state(request: Request) -> Dict[str, Any]:
     ]
     return {
         "available": available,
+        "remote_mic_available": remote_mic.available(),
         "sessions": sessions,
         "active_meetings": active_meetings,
         "projects": projects,
@@ -364,3 +380,112 @@ def fleet_copilot_meeting_launch(body: MeetingLaunchBody, request: Request) -> D
         "command": cmd,
         "agent": started,
     }
+
+
+#: How long one look at the agent listing serves the wait for a capture; the PID file is read every time.
+_ROW_SECONDS = 5.0
+
+
+def _capture_finder(label: str):
+    """A function that answers with the terminal's live meeting capture, or None."""
+    row: Dict[str, Any] = {}
+    read_at = float("-inf")
+
+    def find() -> Optional[int]:
+        nonlocal row, read_at
+        if time.monotonic() - read_at > _ROW_SECONDS:
+            listing = fleet_api.fleet_agents_route(include_oneshot=False, fresh=False)
+            row = next((r for r in _iter_agents(listing) if r.get("terminal_label") == label), {})
+            read_at = time.monotonic()
+        return cb.meeting_capture_pid(row["cwd"], row.get("session_id")) if row.get("cwd") else None
+
+    return find
+
+
+@router.websocket("/ws/fleet/agents/{label}/meeting-mic")
+async def fleet_meeting_mic(
+    websocket: WebSocket, label: str, rate: int = 16_000, device: str = "", resume: str = "",
+) -> None:
+    """Feed this terminal's meeting capture from the browser's microphone (same-origin: middleware).
+
+        browser → server   binary  s16le mono samples at `rate`
+        server → browser   text    {"event": "waiting"|"live"}
+                                   {"event": "ended"|"unavailable"|"replaced", "reason": ...}
+
+    The last three are final: the browser closes its microphone. Any other close is a dropped
+    connection, and the browser comes back with `resume=waiting|live`, the state it was in. `device`
+    names one press of the button: a device that comes back does not take the meeting from one
+    chosen since.
+    """
+    await websocket.accept()
+
+    async def finish(event: str, reason: str) -> None:
+        try:
+            await websocket.send_json({"event": event, "reason": reason})
+            await websocket.close()
+        except (RuntimeError, WebSocketDisconnect):
+            pass  # the browser left first
+
+    if not remote_mic.available() or not remote_mic.MIN_RATE <= rate <= remote_mic.MAX_RATE:
+        await finish("unavailable", "this host cannot take a remote microphone (it needs PulseAudio's pactl and pacat)")
+        return
+    sink = remote_mic.sink_name(label)
+    player = remote_mic.Player(sink, rate)
+    taken = "another device took over this meeting's microphone"
+    granted, previous = remote_mic.feeds.claim(label, websocket, device, resumed=bool(resume))
+    if not granted:
+        await finish("replaced", taken)
+        return
+    if previous is not None:
+        try:
+            await previous.send_json({"event": "replaced", "reason": taken})
+            await previous.close()
+        except (RuntimeError, WebSocketDisconnect):
+            pass
+    tasks: List[asyncio.Task] = []
+    received = 0
+
+    async def receive() -> None:
+        nonlocal received
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                return
+            samples = message.get("bytes")
+            if samples:
+                received += len(samples)
+                remote_mic.feeds.heard(label)
+                player.write(samples)
+
+    try:
+        await asyncio.to_thread(remote_mic.drop_unused_sinks)
+        await asyncio.to_thread(remote_mic.ensure_sink, sink)
+        await player.ensure()
+        logger.info("fleet copilot: a browser microphone connected for %s", label)
+        pump = asyncio.create_task(receive())
+        feed = asyncio.create_task(remote_mic.run_feed(
+            label, player, find_capture=_capture_finder(label), capture_alive=cb.is_meeting_capture,
+            tell=websocket.send_json, resumed=bool(resume),
+            # After a restart of this server the meeting that was live is found at once, or it is over.
+            wait_seconds=20.0 if resume == "live" else 600.0))
+        tasks = [pump, feed]
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if feed.done():
+            await finish("ended", feed.result())
+    except remote_mic.RemoteMicError as exc:
+        logger.warning("fleet copilot: remote microphone for %s failed (%s)", label, exc)
+        await finish("unavailable", str(exc))
+    except (RuntimeError, WebSocketDisconnect):
+        pass  # the browser left while it was being told something
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        remote_mic.feeds.release(label, websocket)
+        await player.close()
+        try:
+            await asyncio.to_thread(remote_mic.drop_unused_sinks)
+        except remote_mic.RemoteMicError as exc:
+            logger.warning("fleet copilot: could not tidy the virtual microphones (%s)", exc)
+        logger.info("fleet copilot: browser microphone for %s disconnected (%d KB received, %d KB dropped)",
+                    label, received // 1024, player.dropped // 1024)

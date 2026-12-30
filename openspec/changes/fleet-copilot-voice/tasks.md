@@ -24,3 +24,9 @@
 - [x] 4.3 Browser recordings use `stt-rt-v6`; a failed Soniox key fetch is no longer cached.
 - [x] 4.4 Live check in Chromium on the HTTPS Tailscale address with recorded Hungarian speech as the microphone: both sentences came back word for word in one intercepted `dictate/deliver` request, and the bar was looked at while recording and after sending.
 - [ ] 4.5 The operator dictates from a real remote device.
+
+## 5. A meeting on another machine's microphone
+- [x] 5.1 `lib/set_orch/fleet/remote_mic.py` and `WS /ws/fleet/agents/{label}/meeting-mic`; `remote_mic` in `GET /api/fleet/copilot`; tests in `tests/unit/test_fleet_remote_mic.py`.
+- [x] 5.2 `web/src/lib/meetingMic.ts`, `MeetingMic.tsx`, the microphone panel in `BrowserDictationBar`; tests in `web/tests/unit/meetingMic.test.tsx`.
+- [x] 5.3 Browser run (Chromium, recorded speech, real `set-copilot` and Soniox, scratch folder): transcript lines during the meeting; page closed → state `lost` and the capture still on the virtual source; a new page took over and lines went on; `stop` closed the microphone and removed the sink. Screens looked at.
+- [ ] 5.4 The operator holds a real meeting from a remote device.

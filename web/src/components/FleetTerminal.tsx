@@ -25,7 +25,8 @@ import {
   terminalUrl,
 } from '../lib/fleetTerminal'
 import { IconButton } from './TileControls'
-import { HostAudioNote } from './BrowserDictationBar'
+import { startMeetingWithMic } from '../lib/meetingMic'
+import { MeetingMicChoice, MeetingMicNow } from './MeetingMic'
 import { setAgentOff, useHereState } from '../lib/fleetAutoAnswer'
 import {
   formatElapsed,
@@ -318,12 +319,13 @@ function AutoAnswerHere({ label }: { label: string }) {
  *  - `meeting-copilot` popover (`position: fixed`, never pushes layout) for start/stop + clickable Wall link
  */
 function CopilotControlsHere({ label }: { label: string }) {
-  const { available, state } = useAgentCopilot(label)
+  const { available, remoteMicAvailable, state } = useAgentCopilot(label)
   const [busy, setBusy] = useState<'dictate' | 'meeting' | null>(null)
   const [meetingOpen, setMeetingOpen] = useState(false)
   const [mode, setMode] = useState<MeetingMode>('default')
   const [wall, setWall] = useState(true)
   const [mirror, setMirror] = useState(false)
+  const [micHere, setMicHere] = useState(true)
   const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string; kept?: string } | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const dialogRef = useRef<HTMLDivElement | null>(null)
@@ -389,7 +391,8 @@ function CopilotControlsHere({ label }: { label: string }) {
     if (busy || !available) return
     setBusy('meeting')
     setNotice(null)
-    const res = await startAgentMeeting(label, { mode, wall, mirror: wall && mirror })
+    const start = () => startAgentMeeting(label, { mode, wall, mirror: wall && mirror })
+    const res = micHere && remoteMicAvailable && remote ? await startMeetingWithMic(start) : await start()
     setBusy(null)
     if (!res.ok) {
       setNotice({ tone: 'err', text: res.error ?? 'could not start meeting copilot' })
@@ -489,6 +492,7 @@ function CopilotControlsHere({ label }: { label: string }) {
                 <span>Active · {formatElapsed(state?.started_at ?? null, nowMs)}</span>
                 {state?.mirror && <span className="text-fg-muted">(mirror on)</span>}
               </div>
+              <MeetingMicNow label={label} remoteMic={state?.remote_mic} available={remoteMicAvailable} />
               <div className="flex items-center gap-2">
                 {state?.wall_url && (
                   <a
@@ -514,7 +518,7 @@ function CopilotControlsHere({ label }: { label: string }) {
             </div>
           ) : (
             <div className="space-y-2">
-              {remote && <HostAudioNote />}
+              <MeetingMicChoice available={remoteMicAvailable} here={micHere} onChange={setMicHere} />
               <div className="flex items-center gap-2">
                 <label className="text-fg-muted shrink-0">Mode</label>
                 <select

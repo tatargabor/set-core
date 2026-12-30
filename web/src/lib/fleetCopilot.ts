@@ -16,6 +16,8 @@ export interface AgentCopilotState {
   pid: number | null
   project: string | null
   session_id: string | null
+  /** A browser feeds this meeting's microphone (`live`), did and dropped (`lost`), or the host's own is used. */
+  remote_mic?: 'live' | 'lost' | null
 }
 
 export interface CopilotProject {
@@ -25,6 +27,8 @@ export interface CopilotProject {
 
 export interface CopilotSnapshot {
   available: boolean
+  /** Whether the host can take a browser's microphone into a meeting. */
+  remote_mic_available: boolean
   sessions: Record<string, AgentCopilotState>
   active_meetings: AgentCopilotState[]
   projects: CopilotProject[]
@@ -32,6 +36,7 @@ export interface CopilotSnapshot {
 
 const EMPTY: CopilotSnapshot = {
   available: true,
+  remote_mic_available: false,
   sessions: {},
   active_meetings: [],
   projects: [],
@@ -58,6 +63,7 @@ export async function refreshCopilot(): Promise<void> {
       if (!data || typeof data !== 'object') return
       current = {
         available: Boolean(data.available),
+        remote_mic_available: Boolean(data.remote_mic_available),
         sessions: (data.sessions && typeof data.sessions === 'object') ? data.sessions : {},
         active_meetings: Array.isArray(data.active_meetings) ? data.active_meetings : [],
         projects: Array.isArray(data.projects) ? data.projects : [],
@@ -101,13 +107,15 @@ export function useCopilotSnapshot(): CopilotSnapshot {
  * Passive subscriber (used inside `FleetTerminal`): reads the shared snapshot without issuing
  * a network fetch on mount, mirroring `useHereState` in `fleetAutoAnswer.ts`.
  */
-export function useAgentCopilot(label: string): { available: boolean; state: AgentCopilotState | null } {
+export function useAgentCopilot(label: string): {
+  available: boolean; remoteMicAvailable: boolean; state: AgentCopilotState | null
+} {
   const [snap, setSnap] = useState<CopilotSnapshot>(current)
   useEffect(() => {
     setSnap(current)
     return subscribe(() => setSnap(current), false)
   }, [])
-  return { available: snap.available, state: snap.sessions[label] ?? null }
+  return { available: snap.available, remoteMicAvailable: snap.remote_mic_available, state: snap.sessions[label] ?? null }
 }
 
 /** TESTS ONLY: reset module-level cache between unit tests. */
