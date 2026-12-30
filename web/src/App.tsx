@@ -12,6 +12,7 @@ import Now from './pages/Now'
 import ManagerMutes from './pages/ManagerMutes'
 // SentinelPage removed — controls now in StatusHeader, /sentinel redirects to /orch
 import UnifiedSidebar from './components/UnifiedSidebar'
+import BrowserDictationBar from './components/BrowserDictationBar'
 import { SelectedLineageProvider } from './lib/lineage'
 import type { StateData } from './lib/api'
 // Import registry to ensure built-in apps are registered
@@ -269,6 +270,8 @@ export default function App() {
         {/* Catch-all */}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
+      {/* Above every route: a recording must stay visible and stoppable after a page change. */}
+      <BrowserDictationBar />
     </BrowserRouter>
   )
 }

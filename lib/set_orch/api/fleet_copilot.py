@@ -3,6 +3,7 @@
     GET  /api/fleet/copilot                               — live state across all fleet agents
     POST /api/fleet/agents/{label}/copilot/dictate/start  — start mic-only capture (/ds parity)
     POST /api/fleet/agents/{label}/copilot/dictate/stop   — stop capture & type into PTY (/dd parity)
+    POST /api/fleet/agents/{label}/copilot/dictate/deliver — type text dictated on the browser's own mic
     POST /api/fleet/agents/{label}/copilot/meeting/start  — type `/meeting-copilot start ...`
     POST /api/fleet/agents/{label}/copilot/meeting/stop   — type `/meeting-copilot stop`
     POST /api/fleet/copilot/meeting/launch                — start fresh dedicated meeting session
@@ -39,6 +40,12 @@ class DictateStartBody(BaseModel):
 
 class DictateStopBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    submit: bool = True
+
+
+class DictateDeliverBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(max_length=100_000)
     submit: bool = True
 
 
@@ -114,6 +121,60 @@ def _ensure_terminal_ready(
                 "text": text,
             },
         )
+
+
+def _deliver_dictation(label: str, text: str, *, submit: bool) -> Dict[str, Any]:
+    """Write dictated text into the agent PTY, or refuse with the text preserved in `detail.text`."""
+    submitted = False
+    if text:
+        # Re-read the agent state AFTER stop_dictation returns, inside the per-terminal lock:
+        # stopping can block for seconds, during which another writer or a permission dialog could appear.
+        with takeover.terminal_lock(label):
+            try:
+                fresh_row = _find_held_agent(label)
+            except HTTPException as exc:
+                if exc.status_code == 404:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "agent-gone",
+                            "reason": "the agent exited while dictation was stopping — copy your text below",
+                            "text": text,
+                        },
+                    ) from exc
+                raise
+            _ensure_terminal_ready(fresh_row, label, allow_command=False, text=text)
+            try:
+                if submit:
+                    takeover.owner_type(label, text)
+                    if isinstance(fresh_row.get("pid"), int):
+                        capture.terminal_queue.mark_delivered(fresh_row["pid"])
+                    submitted = True
+                else:
+                    payload = " ".join(text.split()).encode("utf-8")
+                    OwnerClient().write(label, payload)
+                    drafts.feed(label, payload)
+            except OwnerClientError as exc:
+                logger.warning("fleet copilot: typing dictation into %s failed (%s)", label, type(exc).__name__)
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "typing-failed",
+                        "reason": "dictation stopped, but writing into the terminal failed",
+                        "text": text,
+                    },
+                ) from exc
+        logger.info("fleet copilot: delivered %d dictated chars into %s (submit=%s)", len(text), label, submit)
+    else:
+        logger.info("fleet copilot: dictation stopped for %s with no captured text", label)
+
+    return {
+        "ok": True,
+        "label": label,
+        "text": text,
+        "empty": not bool(text),
+        "submitted": submitted,
+    }
 
 
 @router.get("/api/fleet/copilot")
@@ -212,57 +273,18 @@ def fleet_agent_dictate_stop(
             ) from exc
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    text = result["text"]
-    submitted = False
-    if text:
-        # Re-read the agent state AFTER stop_dictation returns, inside the per-terminal lock:
-        # stopping can block for seconds, during which another writer or a permission dialog could appear.
-        with takeover.terminal_lock(label):
-            try:
-                fresh_row = _find_held_agent(label)
-            except HTTPException as exc:
-                if exc.status_code == 404:
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "error": "agent-gone",
-                            "reason": "the agent exited while dictation was stopping — copy your text below",
-                            "text": text,
-                        },
-                    ) from exc
-                raise
-            _ensure_terminal_ready(fresh_row, label, allow_command=False, text=text)
-            try:
-                if req.submit:
-                    takeover.owner_type(label, text)
-                    if isinstance(fresh_row.get("pid"), int):
-                        capture.terminal_queue.mark_delivered(fresh_row["pid"])
-                    submitted = True
-                else:
-                    payload = " ".join(text.split()).encode("utf-8")
-                    OwnerClient().write(label, payload)
-                    drafts.feed(label, payload)
-            except OwnerClientError as exc:
-                logger.warning("fleet copilot: typing dictation into %s failed (%s)", label, type(exc).__name__)
-                raise HTTPException(
-                    status_code=503,
-                    detail={
-                        "error": "typing-failed",
-                        "reason": "dictation stopped, but writing into the terminal failed",
-                        "text": text,
-                    },
-                ) from exc
-        logger.info("fleet copilot: delivered %d dictated chars into %s (submit=%s)", len(text), label, req.submit)
-    else:
-        logger.info("fleet copilot: dictation stopped for %s with no captured text", label)
+    return _deliver_dictation(label, result["text"], submit=req.submit)
 
-    return {
-        "ok": True,
-        "label": label,
-        "text": text,
-        "empty": not bool(text),
-        "submitted": submitted,
-    }
+
+@router.post("/api/fleet/agents/{label}/copilot/dictate/deliver")
+def fleet_agent_dictate_deliver(label: str, body: DictateDeliverBody, request: Request) -> Dict[str, Any]:
+    """Write text the BROWSER transcribed into the agent PTY, under the same checks as `/dd`.
+
+    A dashboard opened from another machine records on that machine, so no host capture
+    exists to stop: only the spoken text arrives here.
+    """
+    require_same_origin(request)
+    return _deliver_dictation(label, body.text.strip(), submit=body.submit)
 
 
 @router.post("/api/fleet/agents/{label}/copilot/meeting/start")

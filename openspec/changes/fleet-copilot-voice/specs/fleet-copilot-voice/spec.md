@@ -76,3 +76,33 @@ fresh dedicated meeting session for any registered project via
 #### Scenario: Unsafe wall.url scheme is ignored
 - **WHEN** `wall.url` contains a non-http/https string such as `javascript:alert(1)`
 - **THEN** `inspect_dir` reports `wall_url: null`
+
+### Requirement: A dashboard opened from another machine dictates with that machine's microphone
+When the dashboard's host name is not a loopback name, the dictation toggle of a `FleetTerminal`
+SHALL record with the browser's microphone, transcribe with Soniox in the browser, and deliver only
+the text through `POST /api/fleet/agents/{label}/copilot/dictate/deliver`, which SHALL apply the
+same-origin guard and the same terminal checks as `dictate/stop`. On a loopback name, and while a
+host capture already runs in that session, the toggle SHALL keep driving the host capture. The text
+SHALL be sent only when the person pressed stop; after any other ending it SHALL stay on screen to
+copy. A recording SHALL stay visible and stoppable after its terminal is closed or the page changes,
+and SHALL block the automatic page reload.
+
+#### Scenario: Stop sends the browser's text to the terminal it was started in
+- **WHEN** the operator starts dictation in a terminal from a non-loopback address, speaks, and presses stop
+- **THEN** every finalized sentence is posted once to that terminal's `dictate/deliver`, and no host capture is started
+
+#### Scenario: Recording ends without a stop
+- **WHEN** Soniox reports an error, the microphone ends, or the 30 minute limit is reached
+- **THEN** nothing is sent and the text spoken so far is shown as copyable text
+
+#### Scenario: Delivery is refused
+- **WHEN** a dialog, a standing draft or a leading command mark makes `dictate/deliver` answer HTTP 409
+- **THEN** nothing is written to the PTY and the spoken text is shown as copyable text
+
+#### Scenario: Page opened over plain HTTP
+- **WHEN** the browser offers no microphone because the page is not a secure context
+- **THEN** the reason is shown, with a link to the page's HTTPS address when the host is a Tailscale name
+
+#### Scenario: Meeting controls on another machine
+- **WHEN** a meeting start control is shown on a non-loopback address
+- **THEN** it says that a meeting records the audio of the machine the agents run on

@@ -17,3 +17,10 @@
 - [x] 3.2 Run Sonnet `set-verdict code-reviewer` on the full diff and address all findings (`GO`, 0 CRITICAL, 0 WARNING).
 - [x] 3.3 Restart `set-web`, verify `/api/soniox-key` (200 local / 403 cross-origin) and `/api/fleet/copilot` (200, `available: true`) live, and visually inspect live Chromium screenshots of the fleet header (`tell` + mic + `meeting`), `tell` panel with `VoiceInput`, `meeting` popover, and open `FleetTerminal` tiles (fixing narrow-header icon overlap and re-verifying `overlap: false`).
 - [x] 3.4 Run `set-leakscan --staged`, commit with explicit pathspecs, and push to `origin/main`.
+
+## 4. Dictation from another machine
+- [x] 4.1 `POST .../copilot/dictate/deliver` in `lib/set_orch/api/fleet_copilot.py`, sharing `dictate/stop`'s delivery path, with a unit test.
+- [x] 4.2 `web/src/lib/browserDictation.ts` + `BrowserDictationBar.tsx` (mounted in `App`), wired into the `FleetTerminal` toggle; host-audio note beside the meeting start controls; tests in `web/tests/unit/browserDictation.test.tsx`.
+- [x] 4.3 Browser recordings use `stt-rt-v6`; a failed Soniox key fetch is no longer cached.
+- [x] 4.4 Live check in Chromium on the HTTPS Tailscale address with recorded Hungarian speech as the microphone: both sentences came back word for word in one intercepted `dictate/deliver` request, and the bar was looked at while recording and after sending.
+- [ ] 4.5 The operator dictates from a real remote device.

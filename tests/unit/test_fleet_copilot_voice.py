@@ -452,3 +452,32 @@ def test_dictate_stop_submit_false_marks_draft_standing_w3(tmp_path, monkeypatch
         assert drafts.stands("demo-1") is True
     finally:
         drafts.feed("demo-1", b"\r")
+
+
+def test_api_dictate_deliver_types_browser_text_under_the_same_checks(tmp_path, monkeypatch):
+    """Text dictated on the browser's microphone never touches the host capture."""
+    monkeypatch.setattr(api_fc.fleet_api, "fleet_agents_route", lambda **kw: _listing(tmp_path))
+    monkeypatch.setattr(api_fc.drafts, "stands", lambda _l, **_kw: False)
+    monkeypatch.setattr(api_fc.cb, "stop_dictation", lambda *_a: pytest.fail("no host capture to stop"))
+    typed = []
+    monkeypatch.setattr(api_fc.takeover, "owner_type", lambda label, line: typed.append((label, line)))
+
+    res = api_fc.fleet_agent_dictate_deliver("demo-1", api_fc.DictateDeliverBody(text=" Hello fleet "), _req())
+    assert res == {"ok": True, "label": "demo-1", "text": "Hello fleet", "empty": False, "submitted": True}
+    assert typed == [("demo-1", "Hello fleet")]
+
+    assert api_fc.fleet_agent_dictate_deliver("demo-1", api_fc.DictateDeliverBody(text="  "), _req())["empty"] is True
+
+    for text, over, error in (("Keep it", {"attention": "prompt"}, "dialog-open"), ("/clear", {}, "command-prefix")):
+        monkeypatch.setattr(api_fc.fleet_api, "fleet_agents_route", lambda _o=over, **kw: _listing(tmp_path, **_o))
+        with pytest.raises(HTTPException) as exc:
+            api_fc.fleet_agent_dictate_deliver("demo-1", api_fc.DictateDeliverBody(text=text), _req())
+        assert exc.value.status_code == 409
+        assert exc.value.detail["error"] == error
+        assert exc.value.detail["text"] == text
+
+    with pytest.raises(HTTPException) as foreign:
+        api_fc.fleet_agent_dictate_deliver(
+            "demo-1", api_fc.DictateDeliverBody(text="Hello"), _req(origin="https://evil.example"))
+    assert foreign.value.status_code == 403
+    assert len(typed) == 1

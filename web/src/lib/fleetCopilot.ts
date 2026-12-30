@@ -121,10 +121,13 @@ export function _resetCopilotStoreForTests() {
   current = EMPTY
 }
 
-async function postJson(url: string, body?: unknown): Promise<{ ok: boolean; data: any; error?: string }> {
+async function postJson(
+  url: string, body?: unknown, timeoutMs?: number,
+): Promise<{ ok: boolean; data: any; error?: string; timedOut?: boolean }> {
   try {
     const res = await fetch(url, {
       method: 'POST',
+      signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
       headers: { 'Content-Type': 'application/json' },
       body: body === undefined ? '{}' : JSON.stringify(body),
     })
@@ -138,7 +141,10 @@ async function postJson(url: string, body?: unknown): Promise<{ ok: boolean; dat
     }
     return { ok: true, data }
   } catch (err) {
-    return { ok: false, data: null, error: String((err as Error)?.message ?? err) }
+    return {
+      ok: false, data: null, error: String((err as Error)?.message ?? err),
+      timedOut: (err as Error)?.name === 'TimeoutError',
+    }
   }
 }
 
@@ -154,6 +160,11 @@ export async function stopAgentDictation(label: string, submit = true) {
   const res = await postJson(`/api/fleet/agents/${encodeURIComponent(label)}/copilot/dictate/stop`, { submit })
   void refreshCopilot()
   return res
+}
+
+/** Text dictated on THIS device's microphone, written into the terminal under the same checks as `/dd`. */
+export async function deliverAgentDictation(label: string, text: string, submit = true, timeoutMs?: number) {
+  return postJson(`/api/fleet/agents/${encodeURIComponent(label)}/copilot/dictate/deliver`, { text, submit }, timeoutMs)
 }
 
 export async function startAgentMeeting(

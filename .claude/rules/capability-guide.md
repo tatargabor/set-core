@@ -26,6 +26,7 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 - stuck, or two designs to choose from → `set-advisor "<question>" [paths] [--diff]`
 - start a new fleet terminal agent → `set-fleet-start <label> --kind <kind> --title "<few words>" --goal "<what>"`
 - tell or ask any project from one box → `tell` in the fleet header
+- dictate into an agent's terminal, with the microphone of the device you sit at → the mic button in its header
 - who does what, and what finished → the fleet column's `work` mode / `GET /api/fleet/work`
 - deploy set-core into a project → `set-project init` (`--dry-run` first)
 - bring every local repository level with upstream, clone missing allowlisted ones → `set-sync` (`--dry-run` first; skill `repo-sync`)

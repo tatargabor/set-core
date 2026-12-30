@@ -57,3 +57,17 @@
 - Transient dictation confirmation notices auto-close after 10s; errors stay visible until
   dismissed or retried.
 - Every live Wall URL is rendered as a clickable `<a href={wallUrl} target="_blank" rel="noopener">`.
+
+### 4. Dictation from another machine (`web/src/lib/browserDictation.ts`)
+- The `ds` capture hears the host's microphone, so over Tailscale the toggle recorded an empty room.
+  The browser records instead; the host is not involved until the text arrives.
+- **Which microphone:** decided by the page's host name (loopback = the host's own screen). A browser
+  on the host that uses the Tailscale name records through the browser, on the same machine.
+- **Module-level store, one bar in `App`:** a tile that closes must not cancel a recording.
+- **Stop before the socket opened is held** until it opens: the SDK drops its queued audio otherwise.
+  **A stop with no `finished` within 8 s** ends with the text kept: the SDK never reports a dead link.
+- **HTTPS is required** (`getUserMedia` needs a secure context): `tailscale serve` on 443, not the
+  plain-HTTP port.
+- **Not covered:** a meeting still records on the host. `wait_detect` reads `capture.pid`, so it does
+  not know about a browser recording; a dialog it opens meanwhile makes the delivery refuse with the
+  text kept.

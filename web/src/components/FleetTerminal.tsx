@@ -25,6 +25,7 @@ import {
   terminalUrl,
 } from '../lib/fleetTerminal'
 import { IconButton } from './TileControls'
+import { HostAudioNote } from './BrowserDictationBar'
 import { setAgentOff, useHereState } from '../lib/fleetAutoAnswer'
 import {
   formatElapsed,
@@ -35,6 +36,7 @@ import {
   useAgentCopilot,
   type MeetingMode,
 } from '../lib/fleetCopilot'
+import { isHostBrowser, startBrowserDictation, stopBrowserDictation, useBrowserDictation } from '../lib/browserDictation'
 
 /**
  * One framework-owned terminal, in the browser — task 8.1.
@@ -310,7 +312,9 @@ function AutoAnswerHere({ label }: { label: string }) {
 
 /**
  * Per-window `set-copilot` controls (`fleet-copilot-voice`):
- *  - `ds`/`dd` mic toggle (direct detached capture scoped to `<cwd>/.set/copilot/<sid>`, zero LLM turns on start)
+ *  - `ds`/`dd` mic toggle (direct detached capture scoped to `<cwd>/.set/copilot/<sid>`, zero LLM turns on start).
+ *    That capture hears the HOST's microphone, so a dashboard opened from another machine records in the
+ *    browser instead (`browserDictation`), and only the text travels.
  *  - `meeting-copilot` popover (`position: fixed`, never pushes layout) for start/stop + clickable Wall link
  */
 function CopilotControlsHere({ label }: { label: string }) {
@@ -324,7 +328,15 @@ function CopilotControlsHere({ label }: { label: string }) {
   const [nowMs, setNowMs] = useState(() => Date.now())
   const dialogRef = useRef<HTMLDivElement | null>(null)
 
-  const dictating = Boolean(state?.active && (state.mode === 'dictation' || state.mode === 'unknown'))
+  const hostDictating = Boolean(state?.active && (state.mode === 'dictation' || state.mode === 'unknown'))
+  const remote = !isHostBrowser()
+  const { active: browserActive } = useBrowserDictation()
+  const here = browserActive?.label === label ? browserActive : null
+  const dictating = hostDictating || here !== null
+  // A host capture that is already running is stopped where it runs, whoever looks at it.
+  const browserMic = here !== null || (remote && !hostDictating)
+  const dictateReady = browserMic || available
+  const dictateStartedAt = here ? here.startedAt : (state?.started_at ?? null)
   const inMeeting = Boolean(state?.active && state.mode === 'meeting')
 
   useEffect(() => {
@@ -344,6 +356,11 @@ function CopilotControlsHere({ label }: { label: string }) {
   }, [notice])
 
   const toggleDictate = async () => {
+    if (browserMic) {
+      if (here) stopBrowserDictation()
+      else void startBrowserDictation(label)
+      return
+    }
     if (busy || !available) return
     setBusy('dictate')
     setNotice(null)
@@ -400,16 +417,21 @@ function CopilotControlsHere({ label }: { label: string }) {
     <>
       <button
         type="button"
-        disabled={busy !== null || !available}
+        disabled={busy !== null || !dictateReady || (here !== null && here.phase !== 'recording')}
         onClick={() => void toggleDictate()}
         data-fleet-terminal-dictate={dictating ? 'recording' : 'idle'}
+        data-dictate-mic={browserMic ? 'browser' : 'host'}
         aria-pressed={dictating}
         aria-label={dictating ? 'Stop dictation (/dd) and send to this terminal' : 'Start dictation (/ds) into this terminal'}
-        title={!available
+        title={!dictateReady
           ? 'set-copilot is not installed on PATH'
-          : dictating
-            ? 'Recording (/ds) — click to stop (/dd) and send spoken text to this agent'
-            : 'Dictate into this terminal (/ds → /dd via set-copilot)'}
+          : browserMic
+            ? (dictating
+                ? "Recording on this device's microphone — click to stop and send the text to this agent"
+                : "Dictate into this terminal with this device's microphone (Soniox)")
+            : dictating
+              ? 'Recording (/ds) — click to stop (/dd) and send spoken text to this agent'
+              : 'Dictate into this terminal (/ds → /dd via set-copilot)'}
         className={`inline-flex items-center gap-0.5 rounded p-0.5 leading-none shrink-0 ${
           dictating
             ? 'bg-red-600/90 text-white animate-pulse'
@@ -417,7 +439,7 @@ function CopilotControlsHere({ label }: { label: string }) {
         } disabled:opacity-40`}
       >
         <Mic size={13} strokeWidth={dictating ? 2.25 : 1.75} aria-hidden />
-        {dictating && <span className="text-xs tabular-nums">{formatElapsed(state?.started_at ?? null, nowMs)}</span>}
+        {dictating && <span className="text-xs tabular-nums">{formatElapsed(dictateStartedAt, nowMs)}</span>}
       </button>
 
       <button
@@ -492,6 +514,7 @@ function CopilotControlsHere({ label }: { label: string }) {
             </div>
           ) : (
             <div className="space-y-2">
+              {remote && <HostAudioNote />}
               <div className="flex items-center gap-2">
                 <label className="text-fg-muted shrink-0">Mode</label>
                 <select

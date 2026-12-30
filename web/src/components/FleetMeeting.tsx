@@ -14,6 +14,8 @@ import {
   useCopilotSnapshot,
   type MeetingMode,
 } from '../lib/fleetCopilot'
+import { isHostBrowser } from '../lib/browserDictation'
+import { HostAudioNote } from './BrowserDictationBar'
 
 export default function FleetMeeting({
   onJumpToAgent,
@@ -179,6 +181,7 @@ export default function FleetMeeting({
 
           <div className="space-y-2 border-t border-surface-line pt-2">
             <div className="text-fg-muted font-medium">Start dedicated meeting session</div>
+            {!isHostBrowser() && <HostAudioNote />}
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={project}

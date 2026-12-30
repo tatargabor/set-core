@@ -13,12 +13,22 @@ interface SonioxAvailability {
 
 let cached: Promise<{ apiKey: string | null }> | null = null
 
-function fetchKey(): Promise<{ apiKey: string | null }> {
+/**
+ * The key, fetched once. "Not configured" (404) is an answer and is kept; a dropped request or a
+ * server error is not one, so the next caller asks again (a remote link drops requests).
+ */
+export function fetchSonioxKey(): Promise<{ apiKey: string | null }> {
   if (!cached) {
     cached = fetch('/api/soniox-key')
-      .then(res => (res.ok ? res.json() : Promise.reject(new Error('no key'))))
-      .then(data => ({ apiKey: data.api_key as string }))
-      .catch(() => ({ apiKey: null }))
+      .then(async res => {
+        if (res.status === 404) return { apiKey: null }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return { apiKey: (await res.json()).api_key as string }
+      })
+      .catch(() => {
+        cached = null
+        return { apiKey: null }
+      })
   }
   return cached
 }
@@ -35,7 +45,7 @@ export function useSonioxAvailable(): SonioxAvailability {
 
   useEffect(() => {
     let cancelled = false
-    fetchKey().then(({ apiKey }) => {
+    fetchSonioxKey().then(({ apiKey }) => {
       if (cancelled) return
       setApiKey(apiKey)
       setChecked(true)
