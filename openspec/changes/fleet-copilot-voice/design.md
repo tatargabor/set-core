@@ -91,3 +91,15 @@
   `parec` that names no device followed it onto our sink (measured). A throwaway stream resets that.
 - **"live" needs samples:** the state is read from PulseAudio plus the age of the last sample, so a server
   restart, a locked phone or a muted microphone is not shown as a working one.
+
+### 6. The wall on another device (`lib/set_orch/fleet/wall_share.py`)
+- The wall binds the loopback and asks for `/wall.js`, `/events` and `/api/...` from the root, so a path under
+  the dashboard would need its page rewritten. It also serves project files, and a script in one of them would
+  then run as the dashboard, which can type into every terminal. So each wall gets its own port, its own origin.
+- **Not `tailscale serve`:** it would change the machine's network settings, survive a crash, and check nothing.
+  The wall trusts whoever reaches it, and its input goes to the agent.
+- **Another port is another origin:** the dashboard's guard compared host names only, which would have let the
+  wall's page call the dashboard. It compares ports too now, except between loopback names (the dev server).
+- **Plain HTTP on the tailnet address:** the traffic is inside Tailscale's encryption, and the wall needs no
+  microphone. The address is asked of Tailscale, because carriers use the same `100.64/10` range.
+- **A restart of set-web closes the port.** The next click on the link opens it again, on the same number when free.

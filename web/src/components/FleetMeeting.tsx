@@ -15,7 +15,7 @@ import {
   type MeetingMode,
 } from '../lib/fleetCopilot'
 import { isHostBrowser } from '../lib/browserDictation'
-import { startMeetingWithMic } from '../lib/meetingMic'
+import { startMeetingWithMic, wallHref } from '../lib/meetingMic'
 import { MeetingMicChoice, MeetingMicNow } from './MeetingMic'
 
 export default function FleetMeeting({
@@ -65,8 +65,11 @@ export default function FleetMeeting({
     setBusy(true)
     setError(null)
     setNotice(null)
-    const launch = () => launchMeetingSession({ project, mode, wall, mirror: wall && mirror })
-    const res = micHere && snap.remote_mic_available && !isHostBrowser() ? await startMeetingWithMic(launch) : await launch()
+    const micFromHere = micHere && snap.remote_mic_available && !isHostBrowser()
+    const launch = () => launchMeetingSession({
+      project, mode, wall, mirror: wall && mirror, ...(micFromHere ? { remote_mic: true } : {}),
+    })
+    const res = micFromHere ? await startMeetingWithMic(launch) : await launch()
     setBusy(false)
     if (!res.ok) {
       setError(res.error ?? 'could not launch meeting session')
@@ -149,7 +152,7 @@ export default function FleetMeeting({
                   <span className="ml-auto flex items-center gap-1.5">
                     {m.wall_url && (
                       <a
-                        href={m.wall_url}
+                        href={wallHref(m) ?? undefined}
                         target="_blank"
                         rel="noopener noreferrer"
                         data-fleet-meeting-wall-link={m.label}

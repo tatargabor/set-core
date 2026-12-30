@@ -68,6 +68,20 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-457 — The dashboard's same-origin guard lets every page on the host's own loopback through, whatever its port
+- **state:** open (the tailnet half is fixed with `fleet-copilot-voice` 6.2: away from the loopback, ports are compared too)
+- **reported:** 2026-12-30 by `code-reviewer` for the tailnet address; the loopback half was found while fixing it.
+- **measured:** `check_same_origin("http://localhost:4390", "localhost:7400")` in `lib/set_orch/api/media.py` returns `None` (allowed). A `set-copilot` wall is such a page: it serves project files on `/media` and loads scripts from a CDN. The exemption is needed as it stands, because the Vite dev server (`web/vite.config.ts`, string proxy target) sends the browser's `localhost:5173` origin with a rewritten `Host`.
+- **fail direction:** fail-open — a script on any local port, opened in the host's own browser, can call `/api/fleet/*` and type into terminals.
+- **fixed when:** two loopback names on different ports are refused unless the origin is the declared dev server, held by a unit test beside `test_same_origin_guard_rejects_cross_origin_requests`.
+
+### B-456 — A restart of `set-web` kills a dictation that was started from the dashboard on the host's microphone
+- **state:** open
+- **reported:** 2026-12-30 by this session, before a restart.
+- **measured:** a capture started with the terminal's mic button runs in `set-web`'s own cgroup (`/proc/<pid>/cgroup` ends in `/app.slice/set-web.service`), and `systemctl --user show set-web -p KillMode` says `control-group`, so stopping the unit signals the capture too. `--detach` gives it a new session, not a new cgroup. Read from the two settings, not tried on the running dictation. A meeting is not affected: its capture is started by the agent.
+- **fail direction:** loss — the speech after the restart is not recorded, and the button simply goes back to idle.
+- **fixed when:** `start_dictation` starts the capture outside the service's cgroup (e.g. `systemd-run --user --scope`), and a capture started from the dashboard is shown to survive `systemctl --user restart set-web`.
+
 ### B-455 — `disk-clean apply` fails closed on the whole machine whenever any repo's `list:` command exceeds `set-disk scan`'s 15 s `LIST_TIMEOUT_S`
 - **state:** open
 - **reported:** 2026-12-30 by this session during a live disk-full (`2.6G` free) cleanup.

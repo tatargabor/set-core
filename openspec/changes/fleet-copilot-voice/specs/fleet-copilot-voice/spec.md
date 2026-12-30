@@ -129,3 +129,39 @@ party's sound of an online call on the remote device is not covered. A host with
 #### Scenario: The meeting ends
 - **WHEN** the capture process ends
 - **THEN** the browser closes its microphone without being asked, and the virtual audio device is removed
+
+### Requirement: A session is told that a browser is its meeting's microphone
+When a meeting is started with the microphone of the browser's device, the command typed into the
+terminal and the goal of a freshly launched meeting session SHALL say that the audio arrives through a
+virtual source made by the dashboard, that this is expected, and that the skill's own full meeting
+capture is to be started and no other recording. While a connected browser has waited more than 30
+seconds, the dashboard SHALL say what is missing instead of a plain "waiting".
+
+#### Scenario: Meeting started with this device's microphone
+- **WHEN** `meeting/start` or `meeting/launch` is called with `remote_mic: true`
+- **THEN** the session reads the explanation together with the `/meeting-copilot start ...` command, and without `remote_mic` the command is unchanged
+
+#### Scenario: The session started something other than a meeting capture
+- **WHEN** the browser has been connected for more than 30 seconds and the terminal has no meeting capture
+- **THEN** the microphone bar says that no meeting capture was found and what to ask the session for, and it clears when the capture is connected
+
+### Requirement: The Wall link opens the wall on the device the dashboard is used from
+On a non-loopback address the Wall link SHALL lead to `GET /api/fleet/agents/{label}/copilot/wall`,
+which SHALL open the wall on a port of the host's own Tailscale address and redirect there. The
+listener SHALL forward only to a wall on the host's loopback, SHALL be opened only by that request,
+and SHALL close when the wall ends. It SHALL refuse a request whose `Host` is not its own address or
+whose `Origin` is not its own page. The dashboard SHALL refuse the wall's page as a foreign origin:
+away from the loopback, the same host on another port is not the same origin. On a loopback address
+the link SHALL lead directly to the wall.
+
+#### Scenario: Wall opened from a laptop over Tailscale
+- **WHEN** the operator clicks the Wall link on a device of the tailnet
+- **THEN** the wall's page opens there, updates live, and accepts input
+
+#### Scenario: Another site or a rebound name asks the wall
+- **WHEN** a request reaches the listener with a foreign `Origin` or `Host`
+- **THEN** it is answered with HTTP 403 and never reaches the wall
+
+#### Scenario: The host has no Tailscale address
+- **WHEN** `tailscale ip -4` names no address
+- **THEN** no port is opened and the answer says that the wall opens only on the host

@@ -37,6 +37,8 @@ MIN_RATE, MAX_RATE = 8_000, 48_000
 MAX_LAG_SECONDS = 3.0
 #: No samples for this long: the browser is connected and delivers nothing.
 QUIET_SECONDS = 5.0
+#: A session starts its capture well within this; past it, the person has to be told.
+LATE_SECONDS = 30.0
 
 #: Making, using and removing a sink exclude each other: a sink removed between two of those steps
 #: puts the capture back on the host's microphone.
@@ -286,14 +288,15 @@ async def run_feed(label: str, player: Player, *, find_capture, capture_alive, t
             return "the meeting ended"
         pid = None
     started = clock()
-    said = ""
+    said: Dict[str, str] = {}
     failures = 0
     while True:
         await player.ensure()
+        waited = clock() - started
         if pid is None:
             pid = await asyncio.to_thread(find_capture)
         if pid is None:
-            if clock() - started > wait_seconds:
+            if waited > wait_seconds:
                 return "no meeting is running in this terminal"
             status = "waiting"
         elif not capture_alive(pid):
@@ -311,7 +314,13 @@ async def run_feed(label: str, player: Player, *, find_capture, capture_alive, t
             if there:
                 feeds.attached(label, pid)
             status = "live" if there else "waiting"
-        if status != said:
-            said = status
-            await tell({"event": status})
+        event = {"event": status}
+        if status == "waiting" and waited > LATE_SECONDS:
+            event["reason"] = (
+                "no meeting capture was found in this terminal. If the session started a dictation or another "
+                "recording, ask it to start the meeting capture of its skill" if pid is None else
+                "the meeting's capture runs, but its microphone could not be connected")
+        if event != said:
+            said = event
+            await tell(event)
         await asyncio.sleep(poll_seconds if status == "waiting" else 2.0)

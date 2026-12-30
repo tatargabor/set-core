@@ -67,6 +67,12 @@ def test_same_origin_guard_rejects_cross_origin_requests(tmp_path, monkeypatch):
         api_fc.fleet_copilot_state(_req(origin="https://evil.example", host="127.0.0.1:7400"))
     assert exc2.value.status_code == 403
 
+    # A meeting's wall is served on another port of the dashboard's own address: not the same site.
+    for origin, host in (("http://100.64.0.9:4210", "100.64.0.9:7400"), ("http://box.ts.net:4210", "box.ts.net")):
+        assert api_media.check_same_origin(origin, host)
+    assert api_media.check_same_origin("http://100.64.0.9:7400", "100.64.0.9:7400") is None
+    assert api_media.check_same_origin("http://localhost:5173", "127.0.0.1:7400") is None  # the dev server
+
     # Same-origin tailnet host is allowed
     out = asyncio.run(api_media.get_soniox_key(_req(origin="https://box.tailnet.ts.net", host="box.tailnet.ts.net")))
     assert out == {"api_key": "sk-secret"}
@@ -340,6 +346,13 @@ def test_api_meeting_start_and_stop_check_dialog_and_type_commands(tmp_path, mon
         ("demo-1", "/meeting-copilot stop"),
     ]
 
+    # A session fed by a browser is told so, on the same line.
+    api_fc.fleet_agent_meeting_start("demo-1", _req(), api_fc.MeetingStartBody(wall=False, remote_mic=True))
+    line = typed[-1][1]
+    assert line.startswith("/meeting-copilot start (") and "another device" in line and "\n" not in line
+    # Without a wall the word must not appear: the skill reads it as an option.
+    assert "wall" not in line and "wall" not in cb.remote_mic_hint(True)
+
     # Refuses when dialog is open
     monkeypatch.setattr(api_fc.fleet_api, "fleet_agents_route", lambda **kw: _listing(tmp_path, attention="prompt"))
     with pytest.raises(HTTPException) as exc:
@@ -368,6 +381,38 @@ def test_api_meeting_launch_starts_dedicated_anthropic_agent(tmp_path, monkeypat
     assert body.requested_by == "operator"
     assert body.cwd == str(tmp_path)
     assert "/meeting-copilot start wall" in body.mandate.goal
+    assert "another device" not in body.mandate.goal
+    api_fc.fleet_copilot_meeting_launch(api_fc.MeetingLaunchBody(project="demo", remote_mic=True), _req())
+    assert "another device" in started_bodies[1].mandate.goal
+
+
+def test_the_wall_link_leads_to_the_wall_from_the_host_and_from_another_device(tmp_path, monkeypatch):
+    monkeypatch.setattr(api_fc.fleet_api, "fleet_agents_route", lambda **kw: _listing(tmp_path))
+    walls = {"wall_url": "http://localhost:4210"}
+    monkeypatch.setattr(api_fc.cb, "agent_copilot_state", lambda _c, _s: walls)
+    shared = []
+
+    async def share(key, url, still_there):
+        shared.append((key, url, still_there()))
+        return "http://100.64.0.9:4210/"
+
+    monkeypatch.setattr(api_fc.wall_share, "share", share)
+
+    def go(host, **headers):
+        req = _req(host=host)
+        req.headers.update(headers)
+        return asyncio.run(api_fc.fleet_agent_wall("demo-1", req)).headers["location"]
+
+    assert go("localhost:7400") == "http://localhost:4210" and shared == []
+    assert go("box.example.ts.net") == "http://100.64.0.9:4210/"
+    assert shared == [(str(cb.session_dir(str(tmp_path), "s-1")), "http://localhost:4210", True)]
+    with pytest.raises(HTTPException) as exc:
+        go("box.example.ts.net", **{"sec-fetch-site": "cross-site"})
+    assert exc.value.status_code == 403
+    walls["wall_url"] = None
+    with pytest.raises(HTTPException) as exc:
+        go("box.example.ts.net")
+    assert exc.value.status_code == 404
 
 
 def test_api_dictate_stop_rechecks_state_after_stop_and_preserves_text(tmp_path, monkeypatch):

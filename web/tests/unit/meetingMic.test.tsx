@@ -10,7 +10,7 @@ const host = vi.hoisted(() => ({ local: false }))
 import BrowserDictationBar from '../../src/components/BrowserDictationBar'
 import { MeetingMicChoice, MeetingMicNow } from '../../src/components/MeetingMic'
 import { isPageSafeToAutoReload } from '../../src/lib/buildFreshness'
-import { _resetMeetingMicForTests, feedMeeting, startMeetingWithMic, type OpenMic } from '../../src/lib/meetingMic'
+import { _resetMeetingMicForTests, feedMeeting, startMeetingWithMic, wallHref, type OpenMic } from '../../src/lib/meetingMic'
 
 class FakeSocket {
   static OPEN = 1
@@ -88,6 +88,25 @@ describe('this device as the microphone of a meeting on the host', () => {
     expect(asked[1].get('device')).toBe(asked[0].get('device'))
     act(() => FakeSocket.all[1].say('live'))
     expect(phase()).toBe('live')
+  })
+
+  it('says why a meeting that should have started does not hear this device', () => {
+    render(<BrowserDictationBar />)
+    act(() => feedMeeting('a', fakeMic() as OpenMic))
+    act(() => FakeSocket.all[0].say('waiting'))
+    expect(screen.getByRole('status').textContent).toContain('waiting for the meeting to start')
+    act(() => FakeSocket.all[0].say('waiting', 'no meeting capture was found'))
+    expect(screen.getByRole('alert').textContent).toContain('no meeting capture was found')
+    act(() => FakeSocket.all[0].say('live'))
+    expect(screen.getByRole('status').textContent).toBe('the meeting hears this device')
+  })
+
+  it('opens the wall directly on the host and through the server from another device', () => {
+    const m = { label: 'demo/1', wall_url: 'http://localhost:4210' }
+    expect(wallHref(m)).toBe('/api/fleet/agents/demo%2F1/copilot/wall')
+    expect(wallHref({ ...m, wall_url: null })).toBeNull()
+    host.local = true
+    expect(wallHref(m)).toBe('http://localhost:4210')
   })
 
   it('does not claim the meeting hears a microphone that delivers no sound', () => {

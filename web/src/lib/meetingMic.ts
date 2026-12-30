@@ -10,7 +10,8 @@
  * meeting hears silence, never the host's own microphone, and the bar says so.
  */
 import { useSyncExternalStore } from 'react'
-import { micError } from './browserDictation'
+import { isHostBrowser, micError } from './browserDictation'
+import type { AgentCopilotState } from './fleetCopilot'
 
 export type MeetingMicPhase = 'connecting' | 'waiting' | 'live' | 'reconnecting'
 
@@ -21,6 +22,8 @@ export interface MeetingMicState {
   level: number
   /** Connected, but this microphone delivers nothing: muted, or suspended by a locked screen. */
   silent: boolean
+  /** Why the meeting still does not hear this device, once the wait is longer than a start takes. */
+  waitingFor?: string
 }
 
 interface Snapshot { active: MeetingMicState | null; notice: { label: string; tone: 'ok' | 'err'; text: string } | null }
@@ -164,7 +167,7 @@ export function feedMeeting(label: string, mic: OpenMic): void {
       const msg = JSON.parse(String(e.data)) as { event: string; reason?: string }
       if (msg.event === 'waiting' || msg.event === 'live') {
         was = msg.event
-        patch({ phase: msg.event })
+        patch({ phase: msg.event, waitingFor: msg.reason })
       }
       else end(`microphone closed — ${msg.reason ?? msg.event}`, msg.event === 'ended' ? 'ok' : 'err')
     }
@@ -174,7 +177,7 @@ export function feedMeeting(label: string, mic: OpenMic): void {
   const lost = (socket: WebSocket) => {
     if (over || ws !== socket) return
     ws = null
-    patch({ phase: 'reconnecting', level: 0 })
+    patch({ phase: 'reconnecting', level: 0, waitingFor: undefined })
     retry = setTimeout(connect, RETRY_MS)
   }
 
@@ -223,6 +226,12 @@ export async function startMeetingWithMic(start: () => Promise<StartResult>): Pr
   if (res.ok && res.data?.label) feedMeeting(String(res.data.label), mic)
   else mic.close()
   return res
+}
+
+/** The wall listens on the host's loopback; for another device the server opens a way to it. */
+export function wallHref(meeting: Pick<AgentCopilotState, 'label' | 'wall_url'>): string | null {
+  if (!meeting.wall_url || isHostBrowser()) return meeting.wall_url
+  return `/api/fleet/agents/${encodeURIComponent(meeting.label)}/copilot/wall`
 }
 
 /** TESTS ONLY. */

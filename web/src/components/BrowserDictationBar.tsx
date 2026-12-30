@@ -37,8 +37,10 @@ function MeetingMicPanel() {
   if (active) {
     const text = active.silent && active.phase !== 'reconnecting'
       ? 'this microphone delivers no sound — is it muted, or was the screen locked?'
-      : MIC_TEXT[active.phase]
-    const broken = active.silent || active.phase === 'reconnecting'
+      : active.waitingFor
+        ? `the meeting does not hear this device — ${active.waitingFor}`
+        : MIC_TEXT[active.phase]
+    const broken = active.silent || active.phase === 'reconnecting' || active.waitingFor !== undefined
     return (
       <div data-meeting-mic={active.phase} data-voice-recording="yes" className={PANEL}>
         <div className="flex items-center gap-2">

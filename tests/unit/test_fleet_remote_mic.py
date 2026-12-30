@@ -145,6 +145,30 @@ def test_feed_gives_up_when_no_meeting_starts():
     assert said == ["waiting"] and "no meeting" in reason
 
 
+def test_a_wait_longer_than_a_start_takes_says_what_is_missing(monkeypatch):
+    """The first remote meeting waited 3 minutes for a session that had started a dictation."""
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(rm.asyncio, "sleep", lambda _s: real_sleep(0))
+    now = [0.0]
+    events = []
+
+    async def tell(msg):
+        events.append(msg)
+
+    def find():
+        now[0] += 10.0
+        return 500 if now[0] >= 60.0 else None
+
+    attached = iter([False, True])
+    alive = iter([True, True, False])
+    asyncio.run(rm.run_feed("a", _Player(), tell=tell, find_capture=find, capture_alive=lambda _p: next(alive),
+                            attach=lambda _p, _s: next(attached), clock=lambda: now[0]))
+    assert [e["event"] for e in events] == ["waiting", "waiting", "waiting", "live"]
+    assert "reason" not in events[0]
+    assert "no meeting capture was found" in events[1]["reason"]
+    assert "could not be connected" in events[2]["reason"]
+
+
 def test_a_device_that_comes_back_does_not_take_the_meeting_from_the_one_chosen_since():
     laptop, phone, laptop_again = object(), object(), object()
     assert rm.feeds.claim("a", laptop, "laptop", resumed=False) == (True, None)

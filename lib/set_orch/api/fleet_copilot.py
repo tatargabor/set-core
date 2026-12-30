@@ -6,6 +6,7 @@
     POST /api/fleet/agents/{label}/copilot/dictate/deliver — type text dictated on the browser's own mic
     POST /api/fleet/agents/{label}/copilot/meeting/start  — type `/meeting-copilot start ...`
     POST /api/fleet/agents/{label}/copilot/meeting/stop   — type `/meeting-copilot stop`
+    GET  /api/fleet/agents/{label}/copilot/wall           — open that meeting's wall, from any device of the tailnet
     POST /api/fleet/copilot/meeting/launch                — start fresh dedicated meeting session
     WS   /ws/fleet/agents/{label}/meeting-mic             — feed that meeting from the browser's microphone
 """
@@ -17,13 +18,15 @@ import logging
 import re
 import time
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..fleet import capture, drafts
 from ..fleet import copilot_bridge as cb
-from ..fleet import remote_mic, takeover
+from ..fleet import remote_mic, takeover, wall_share
 from ..fleet.owner_client import OwnerClient, OwnerClientError
 from ..project_registry import load_projects
 from . import fleet as fleet_api
@@ -56,6 +59,8 @@ class MeetingStartBody(BaseModel):
     mode: Literal["default", "lite", "zero"] = "default"
     wall: bool = True
     mirror: bool = False
+    #: The microphone is the one of the browser that asks, not the host's.
+    remote_mic: bool = False
 
 
 class MeetingLaunchBody(BaseModel):
@@ -64,6 +69,7 @@ class MeetingLaunchBody(BaseModel):
     mode: Literal["default", "lite", "zero"] = "default"
     wall: bool = True
     mirror: bool = False
+    remote_mic: bool = False
 
 
 def _iter_agents(listing: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -313,11 +319,12 @@ def fleet_agent_meeting_start(
     require_same_origin(request)
     req = body or MeetingStartBody()
     cmd = cb.meeting_command("start", mode=req.mode, wall=req.wall, mirror=req.mirror)
+    line = f"{cmd} ({cb.remote_mic_hint(req.wall)})" if req.remote_mic else cmd
     with takeover.terminal_lock(label):
         row = _find_held_agent(label)
         _ensure_terminal_ready(row, label, allow_command=True)
         try:
-            takeover.owner_type(label, cmd)
+            takeover.owner_type(label, line)
             if isinstance(row.get("pid"), int):
                 capture.terminal_queue.mark_delivered(row["pid"])
         except OwnerClientError as exc:
@@ -369,6 +376,7 @@ def fleet_copilot_meeting_launch(body: MeetingLaunchBody, request: Request) -> D
                 goal=(
                     f"Run `{cmd}` immediately to start the Meeting Copilot session for {body.project}. "
                     "Follow the meeting-copilot skill through all phases without stopping until the user ends it."
+                    + (f" {cb.remote_mic_hint(body.wall)}" if body.remote_mic else "")
                 )
             ),
         )
@@ -380,6 +388,30 @@ def fleet_copilot_meeting_launch(body: MeetingLaunchBody, request: Request) -> D
         "command": cmd,
         "agent": started,
     }
+
+
+@router.get("/api/fleet/agents/{label}/copilot/wall")
+async def fleet_agent_wall(label: str, request: Request) -> RedirectResponse:
+    """Go to this meeting's wall. Away from the host, that opens a way to it over the tailnet."""
+    require_same_origin(request)
+    # A link on somebody else's page should not open a port here. Browsers send this header only to
+    # HTTPS and localhost; over plain HTTP the listener's own checks are what protects the wall.
+    if (request.headers.get("sec-fetch-site") or "none") not in ("same-origin", "none"):
+        raise HTTPException(status_code=403, detail="open the wall from the dashboard")
+    row = await asyncio.to_thread(_find_held_agent, label)
+    cwd, sid = row.get("cwd"), row.get("session_id")
+    url = cb.agent_copilot_state(cwd, sid)["wall_url"]
+    if not url:
+        raise HTTPException(status_code=404, detail="no wall is running in this terminal")
+    page_host = urlparse(f"//{request.headers.get('host') or ''}").hostname or ""
+    if page_host not in wall_share.LOOPBACK and wall_share.loopback_port(url) is not None:
+        try:
+            url = await wall_share.share(
+                str(cb.session_dir(cwd, sid)), url,
+                lambda wall=url: cb.agent_copilot_state(cwd, sid)["wall_url"] == wall)
+        except wall_share.WallShareError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
 
 
 #: How long one look at the agent listing serves the wait for a capture; the PID file is read every time.

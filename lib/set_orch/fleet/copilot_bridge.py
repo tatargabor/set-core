@@ -371,6 +371,23 @@ def meeting_command(
     return " ".join(parts)
 
 
+def remote_mic_hint(wall: bool) -> str:
+    """What a session must know when a browser on another device is its microphone.
+
+    Without it a session took the virtual source for a fault and started a recording of its own,
+    which counts as a dictation, so the browser was never connected.
+    """
+    hint = (
+        "The person speaks into the microphone of another device: the dashboard feeds it into your capture "
+        "by itself, within a second of its start, through a virtual source named set_remote_mic_*. That is "
+        "expected, not a fault. Start the capture exactly as the skill says, as a full meeting capture, "
+        "never microphone-only, and start no other recording."
+    )
+    if wall:
+        hint += " Over Tailscale they open its page with the link in the dashboard's Meeting panel, without a tunnel."
+    return hint
+
+
 def _short_error(raw: str) -> str:
     lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip()]
     tail = lines[-1] if lines else "unknown error"

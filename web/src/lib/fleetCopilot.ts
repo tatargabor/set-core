@@ -177,7 +177,7 @@ export async function deliverAgentDictation(label: string, text: string, submit 
 
 export async function startAgentMeeting(
   label: string,
-  opts: { mode: MeetingMode; wall: boolean; mirror: boolean },
+  opts: { mode: MeetingMode; wall: boolean; mirror: boolean; remote_mic?: boolean },
 ) {
   const res = await postJson(`/api/fleet/agents/${encodeURIComponent(label)}/copilot/meeting/start`, opts)
   void refreshCopilot()
@@ -195,6 +195,7 @@ export async function launchMeetingSession(opts: {
   mode: MeetingMode
   wall: boolean
   mirror: boolean
+  remote_mic?: boolean
 }) {
   const res = await postJson('/api/fleet/copilot/meeting/launch', opts)
   void refreshCopilot()

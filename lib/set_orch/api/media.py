@@ -58,23 +58,29 @@ def resolve_soniox_key() -> str | None:
 def check_same_origin(origin: str, host: str) -> Optional[str]:
     """Return an error reason if a browser Origin header violates same-origin, else None.
 
-    Empty Origin (headerless local CLI calls) is allowed. Matching hostnames and
-    localhost aliases (`localhost`, `127.0.0.1`, `::1`) are allowed.
+    Empty Origin (headerless local CLI calls) is allowed. So are the same host AND port, and any
+    two localhost aliases (`localhost`, `127.0.0.1`, `::1`) whatever their ports: the dev server
+    proxies from another one. Elsewhere another port is another site: a meeting's wall is served on
+    this machine's own address (`fleet/wall_share.py`) and shows project files.
     """
     origin = (origin or "").strip()
     if not origin:
         return None
     try:
-        origin_host = (urlparse(origin).hostname or "").lower()
+        parsed_origin = urlparse(origin)
+        origin_host, origin_port = (parsed_origin.hostname or "").lower(), parsed_origin.port
     except ValueError:
         return "Invalid Origin header"
     host_hdr = (host or "").strip()
     try:
-        req_host = (urlparse(f"http://{host_hdr}").hostname or "").lower() if host_hdr else ""
+        parsed_host = urlparse(f"http://{host_hdr}")
+        req_host, req_port = (parsed_host.hostname or "").lower(), parsed_host.port
     except ValueError:
         return "Invalid Origin header"
     local_hosts = {"localhost", "127.0.0.1", "::1"}
-    if not origin_host or (origin_host != req_host and not (origin_host in local_hosts and req_host in local_hosts)):
+    if origin_host in local_hosts and req_host in local_hosts:
+        return None
+    if not origin_host or (origin_host, origin_port) != (req_host, req_port):
         return "Cross-origin request refused"
     return None
 

@@ -25,7 +25,7 @@ import {
   terminalUrl,
 } from '../lib/fleetTerminal'
 import { IconButton } from './TileControls'
-import { startMeetingWithMic } from '../lib/meetingMic'
+import { startMeetingWithMic, wallHref } from '../lib/meetingMic'
 import { MeetingMicChoice, MeetingMicNow } from './MeetingMic'
 import { setAgentOff, useHereState } from '../lib/fleetAutoAnswer'
 import {
@@ -391,8 +391,11 @@ function CopilotControlsHere({ label }: { label: string }) {
     if (busy || !available) return
     setBusy('meeting')
     setNotice(null)
-    const start = () => startAgentMeeting(label, { mode, wall, mirror: wall && mirror })
-    const res = micHere && remoteMicAvailable && remote ? await startMeetingWithMic(start) : await start()
+    const micFromHere = micHere && remoteMicAvailable && remote
+    const start = () => startAgentMeeting(label, {
+      mode, wall, mirror: wall && mirror, ...(micFromHere ? { remote_mic: true } : {}),
+    })
+    const res = micFromHere ? await startMeetingWithMic(start) : await start()
     setBusy(null)
     if (!res.ok) {
       setNotice({ tone: 'err', text: res.error ?? 'could not start meeting copilot' })
@@ -496,7 +499,7 @@ function CopilotControlsHere({ label }: { label: string }) {
               <div className="flex items-center gap-2">
                 {state?.wall_url && (
                   <a
-                    href={state.wall_url}
+                    href={wallHref({ label, wall_url: state.wall_url }) ?? undefined}
                     target="_blank"
                     rel="noopener noreferrer"
                     data-fleet-terminal-wall-link={label}
