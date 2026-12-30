@@ -23,10 +23,14 @@
 - [x] 4.2 `web/src/lib/browserDictation.ts` + `BrowserDictationBar.tsx` (mounted in `App`), wired into the `FleetTerminal` toggle; host-audio note beside the meeting start controls; tests in `web/tests/unit/browserDictation.test.tsx`.
 - [x] 4.3 Browser recordings use `stt-rt-v6`; a failed Soniox key fetch is no longer cached.
 - [x] 4.4 Live check in Chromium on the HTTPS Tailscale address with recorded Hungarian speech as the microphone: both sentences came back word for word in one intercepted `dictate/deliver` request, and the bar was looked at while recording and after sending.
-- [ ] 4.5 The operator dictates from a real remote device.
+- [x] 4.5 The operator dictates from a real remote device: 2026-12-30 16:26 and 16:28, two browser dictations delivered into a terminal (server log: `delivered N dictated chars`, with no host capture stopped).
 
 ## 5. A meeting on another machine's microphone
 - [x] 5.1 `lib/set_orch/fleet/remote_mic.py` and `WS /ws/fleet/agents/{label}/meeting-mic`; `remote_mic` in `GET /api/fleet/copilot`; tests in `tests/unit/test_fleet_remote_mic.py`.
 - [x] 5.2 `web/src/lib/meetingMic.ts`, `MeetingMic.tsx`, the microphone panel in `BrowserDictationBar`; tests in `web/tests/unit/meetingMic.test.tsx`.
 - [x] 5.3 Browser run (Chromium, recorded speech, real `set-copilot` and Soniox, scratch folder): transcript lines during the meeting; page closed → state `lost` and the capture still on the virtual source; a new page took over and lines went on; `stop` closed the microphone and removed the sink. Screens looked at.
-- [ ] 5.4 The operator holds a real meeting from a remote device.
+- [x] 5.4 The operator holds a real meeting from a remote device: 2026-12-30 from 16:35, a laptop over Tailscale; moved onto the browser's audio within a second of the capture's start, 350 microphone lines after 29 minutes, 0 on the host's channel.
+
+## 6. Found in the first real remote meeting (2026-12-30)
+- [ ] 6.1 Tell the session that its microphone is a browser. At the first start (16:31) the agent saw the virtual source, did not know what it was, and started its own `capture --mic-only`; `is_meeting_capture` counts that as a dictation, so the browser waited 3 minutes and was never connected. Fixed when: a session started with "this device" is told to run the skill's plain `capture`, and a browser waiting longer than about 30 s says that no meeting capture was found.
+- [ ] 6.2 The Wall link names `localhost` on the host, so it does not open on the remote device; the session worked around it with an SSH tunnel. Fixed when: the link opened from a Tailscale address shows the wall.
