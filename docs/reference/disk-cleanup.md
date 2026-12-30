@@ -34,7 +34,7 @@ keep: ["test-results/golden-*"]
 | `id`, `title` | required |
 | `tier` | `auto`: a command recreates it (needs `rebuild`), removed without asking. `ask`: the owner decides. `look`: sized and listed, never deleted |
 | `paths` | globs, relative to the repository or absolute; no `..`, no `**` |
-| `list` | machine-local only: an argument list run in the repository, printing one absolute path per line (`scan` caps each command at 15 s and marks slow groups not measured; `apply` allows 120 s) |
+| `list` | machine-local only: an argument list run in the repository, printing one absolute path per line (`scan` caps each command at 15 s, or at `--list-timeout S`, and marks slow groups not measured; `apply` allows 120 s) |
 | `older_than_days` | required for `auto` and `ask`; the entry and every file inside must be older |
 | `keep_newest` | keep this many newest matches per parent directory |
 | `exclude` | name patterns left out |

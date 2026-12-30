@@ -366,3 +366,11 @@ def test_b396_tracked_cache_keeps_non_utf8_tracked_files_and_apply_uses_longer_l
     manifest(conf / "disk" / "app.yaml", paths=None, list=["echo", d])
     dc.apply("app", "runs", [d], dry_run=True)
     assert seen_timeouts and all(t == dc.APPLY_LIST_TIMEOUT_S for t in seen_timeouts)
+
+    # B-455: a caller that asks for the pins in order to delete may wait as long as apply does.
+    seen_timeouts.clear()
+    dc.scan()
+    assert set(seen_timeouts) == {dc.LIST_TIMEOUT_S}
+    seen_timeouts.clear()
+    dc.scan(list_timeout=dc.APPLY_LIST_TIMEOUT_S)
+    assert set(seen_timeouts) == {dc.APPLY_LIST_TIMEOUT_S}

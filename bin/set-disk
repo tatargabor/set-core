@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """set-disk — the per-repository disk-cleanup contract. See docs/reference/disk-cleanup.md.
 
-  set-disk scan [--project P] [--json]   what the registered projects' manifests select now
+  set-disk scan [--project P] [--json] [--list-timeout S]   what the registered projects' manifests select now
   set-disk apply [--dry-run]             JSON {project, group, paths} on stdin
   set-disk validate [dir]                check a repository's set/disk-cleanup.yaml
   set-disk init [dir]                    write an empty set/disk-cleanup.yaml
@@ -25,6 +25,9 @@ def main() -> int:
     s = sub.add_parser("scan")
     s.add_argument("--project")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--list-timeout", type=int, default=dc.LIST_TIMEOUT_S, metavar="S",
+                   help="seconds each `list:` command may take (default %(default)s; apply allows "
+                        f"{dc.APPLY_LIST_TIMEOUT_S})")
     sub.add_parser("apply").add_argument("--dry-run", action="store_true")
     for name in ("validate", "init"):
         sub.add_parser(name).add_argument("dir", nargs="?", default=".")
@@ -43,7 +46,7 @@ def main() -> int:
         return 1 if res["error"] or res["failed"] else 0
 
     if args.cmd == "scan":
-        data = dc.scan(args.project)
+        data = dc.scan(args.project, args.list_timeout)
         if args.json:
             print(json.dumps(data))
             return 0

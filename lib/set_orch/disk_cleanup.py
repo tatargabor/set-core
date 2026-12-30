@@ -630,11 +630,12 @@ def contracts(repos: dict, list_cache: Optional[dict] = None,
     return res
 
 
-def scan(project: Optional[str] = None) -> dict:
+def scan(project: Optional[str] = None, list_timeout: int = LIST_TIMEOUT_S) -> dict:
+    """`list_timeout`: a caller about to delete can wait longer for the pins than one that only looks."""
     repos = registry()
     list_cache: dict = {}
     tracked_cache: dict = {}
-    shared = contracts(repos, list_cache=list_cache)
+    shared = contracts(repos, list_cache=list_cache, list_timeout=list_timeout)
     live = Live()
     groups, problems, seen = [], [], set()
     for name, repo in sorted(repos.items()):
@@ -645,7 +646,8 @@ def scan(project: Optional[str] = None) -> dict:
         problems += [f"{name}: {m}" for m in spec["problems"]]
         for g in spec["groups"]:
             paths, kept, error = select(g, repo, repos, live, shared["keep"],
-                                        list_cache=list_cache, tracked_cache=tracked_cache)
+                                        list_cache=list_cache, tracked_cache=tracked_cache,
+                                        list_timeout=list_timeout)
             if error:
                 problems.append(f"{name}: {g['id']}: {error}")
                 continue
