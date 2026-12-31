@@ -441,14 +441,67 @@ def _messaging_registry(tmp_path: Path, agents: dict) -> str:
 def test_a_project_only_the_messaging_registry_knows_is_in_the_union(tmp_path):
     """The case the union existed for and could not answer."""
     path = _messaging_registry(tmp_path, {
-        "only-here": {"agent": "only-here", "project": "/somewhere/only-here"},
+        "only-here": {"agent": "only-here", "project": str(tmp_path / "only-here")},
     })
+    (tmp_path / "only-here").mkdir()
     entries = discovery.read_messaging_projects(path)
     projects = discovery.discover_projects([], registered=[], messaging=entries)
     assert [p.name for p in projects] == ["only-here"]
     assert projects[0].sources == ["messaging"], (
         "a project reached the union without naming the source that supplied it"
     )
+
+
+def test_a_messaging_only_project_whose_folder_is_gone_is_not_listed(tmp_path):
+    """The messaging registry never forgets a seat, so a removed worktree stayed a row.
+
+    Measured 2026-12-31: 270 of the 398 listed projects were folders that no
+    longer existed, every one known to the messaging registry alone.
+    """
+    (tmp_path / "alive").mkdir()
+    projects = discovery.discover_projects([], registered=[], messaging=[
+        {"root": str(tmp_path / "alive"), "name": "alive"},
+        {"root": str(tmp_path / "removed-worktree"), "name": "removed-worktree"},
+    ])
+    assert [p.name for p in projects] == ["alive"]
+
+
+def test_a_missing_folder_does_not_hide_a_registered_or_a_running_project(tmp_path):
+    """Only the messaging registry's word alone is dropped.
+
+    A person registered the first, and a live process sits in the second (its
+    folder was removed under it); hiding either would be a false absence.
+    """
+    registered, running = tmp_path / "registered", tmp_path / "running"
+
+    class _Running:
+        pid, project_name, branch = 78, "running", "main"
+        project_root = cwd = str(running)
+
+    projects = discovery.discover_projects(
+        [_Running()],
+        registered=[{"path": str(registered), "name": "registered"}],
+        messaging=[{"root": str(registered), "name": "a"}, {"root": str(running), "name": "b"}],
+    )
+    assert {p.root: p.sources for p in projects} == {
+        str(registered): ["registry", "messaging"],
+        str(running): ["messaging", "process"],
+    }
+
+
+def test_a_folder_that_cannot_be_examined_is_not_called_gone(tmp_path, monkeypatch):
+    """A permission or I/O error is no answer about existence."""
+    root = str(tmp_path / "unreadable")
+    real_stat = os.stat
+
+    def _stat(path, *args, **kwargs):
+        if str(path) == root:
+            raise PermissionError(13, "denied")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(discovery.os, "stat", _stat)
+    projects = discovery.discover_projects([], registered=[], messaging=[{"root": root, "name": "x"}])
+    assert [p.root for p in projects] == [root]
 
 
 def test_a_project_both_sources_know_keeps_the_registrys_facts_and_gains_the_source(tmp_path):

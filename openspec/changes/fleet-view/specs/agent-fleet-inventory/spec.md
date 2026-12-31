@@ -62,7 +62,10 @@ surface has value, and its failure direction is the costly one: not a missing lo
 
 The project list SHALL contain every project known to any source — the project registry, the
 messaging registry, and the working directory of any live agent process — and each entry SHALL
-report which sources knew about it.
+report which sources knew about it. A project that only the messaging registry names SHALL be left
+out when its folder no longer exists: that registry never forgets a seat, so a removed worktree
+would stay on the screen for good (measured 2026-12-31: 270 of 398 entries). A folder that cannot
+be examined is not a missing one.
 
 Measured on one machine, the project registry and the messaging registry overlapped on 4 of 20
 projects; 8 projects held a discovered agent while being absent from the project registry. A list
@@ -76,6 +79,14 @@ absence this whole change exists to remove.
 #### Scenario: A registered project with no agent is listed
 - **WHEN** a registered project has no live agent
 - **THEN** it is listed as holding no agents, and is not dropped from the list
+
+#### Scenario: A removed worktree leaves the list
+- **WHEN** a project is known only to the messaging registry and its folder no longer exists
+- **THEN** it is not listed
+
+#### Scenario: A missing folder does not hide a registered or a running project
+- **WHEN** a project's folder is missing and the project registry or a live process names it
+- **THEN** it is listed
 
 #### Scenario: Sources are reported rather than merged away
 - **WHEN** a project is known to more than one source

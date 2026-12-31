@@ -952,6 +952,21 @@ def read_messaging_projects(path: Optional[str] = None) -> List[Dict[str, Any]]:
     return list(found.values())
 
 
+def _folder_is_gone(root: str) -> bool:
+    """True only when the filesystem says the folder is not there.
+
+    Any other failure (no permission, an I/O error, a stale mount) is not an
+    answer about existence, and must not take a project off the screen.
+    """
+    try:
+        os.stat(root)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 def discover_projects(
     agents: Sequence[Agent],
     *,
@@ -972,6 +987,13 @@ def discover_projects(
     registry entry and said "no running agent" while three were running. The
     displayed `root` stays the first source's spelling (the registry's, when it
     has one), so nothing a person registered changes under them.
+
+    An entry ONLY the messaging registry names is left out once its folder is
+    gone. That registry keeps every seat it ever saw, so each removed worktree
+    and each temporary folder stayed a row for good: measured 2026-12-31, 270 of
+    398 entries. A registered project whose folder is missing stays, because a
+    person put it there and its absence is news; so does one a live process
+    runs in.
     """
     by_root: Dict[str, ProjectEntry] = {}
 
@@ -1025,5 +1047,12 @@ def discover_projects(
         if "process" not in found.sources:
             found.sources.append("process")
         found.agent_pids.append(agent.pid)
+
+    gone = [key for key, entry in by_root.items()
+            if entry.sources == ["messaging"] and _folder_is_gone(entry.root)]
+    for key in gone:
+        del by_root[key]
+    if gone:
+        logger.debug("fleet: %d messaging-only project(s) left out, folder gone", len(gone))
 
     return sorted(by_root.values(), key=lambda p: p.name.lower())
