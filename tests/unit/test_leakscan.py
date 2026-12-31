@@ -2002,3 +2002,105 @@ def test_a_placeholder_number_does_not_hide_the_real_one_after_it(identity_repo)
     real = "+36 70 " + "829 " + "4613"            # assembled: the gate reads this file
     stage(identity_repo, "p.md", f'"+36301234567" or {real}\n')
     assert "phone" in _categories(_staged(identity_repo))
+
+
+class TestAMergeAddsOnlyWhatNoParentHolds:
+    """B-460: a lane that merged `main` was charged with everything `main` had gained."""
+
+    @pytest.fixture
+    def lane(self, identity_repo):
+        """`main` gained a token and a private-looking file after the lane left it; the lane
+        is about to merge it. Everything on `main` is already published."""
+        r = identity_repo
+        git("checkout", "-q", "-B", "main", cwd=r)
+        (r / ".gitattributes").write_text("*.dat -diff\n")
+        git("add", ".gitattributes", cwd=r)
+        commit(r, "shared.md", "one\ntwo\n")
+        git("checkout", "-q", "-b", "lane", cwd=r)
+        commit(r, "lane.md", "lane\n")
+        git("checkout", "-q", "main", cwd=r)
+        commit(r, "shared.md", f"k={FAKE_TOKEN}\none\ntwo\n")
+        commit(r, ".env", "A=1\n")
+        # main dropped both again, so only the history holds them
+        git("rm", "-q", ".env", cwd=r)
+        commit(r, "shared.md", "one\ntwo\nthree\n")
+        git("checkout", "-q", "lane", cwd=r)
+        return r
+
+    def _merge(self, repo, target, extra=None):
+        git("merge", "-q", "--no-ff", "--no-commit", target, cwd=repo)
+        for name, body in (extra or {}).items():
+            (repo / name).write_bytes(body)
+            git("add", "-f", name, cwd=repo)
+        git("commit", "-q", "-m", "merge main", cwd=repo)
+
+    def _scan(self, repo):
+        return run_scan(repo, "--range", "main..HEAD", "--json")
+
+    def _with_published_token(self, lane):
+        """Merge the commit of `main` that still holds the token and the .env file."""
+        self._merge(lane, "main~1")
+
+    def test_what_main_brought_in_is_not_a_finding(self, lane):
+        self._with_published_token(lane)
+        self._merge(lane, "main")
+        r = self._scan(lane)
+        assert r.returncode == 0 and not _categories(r), r.stdout
+
+    @pytest.mark.parametrize("name", ["typed.md", "shared.md", "typed.dat"])
+    def test_a_token_typed_into_the_merge_and_removed_later_is_found(self, lane, name):
+        self._merge(lane, "main", {name: f"one\nk={FAKE_TOKEN}\n".encode()})
+        commit(lane, name, "one\ntwo\nthree\n")
+        r = self._scan(lane)
+        assert r.returncode == 1 and "secret:github token" in _categories(r), r.stdout
+
+    def test_a_private_file_that_only_the_merge_adds_is_found(self, lane):
+        self._merge(lane, "main", {".env.local": b"A=1\n"})
+        git("rm", "-q", ".env.local", cwd=lane)
+        git("commit", "-q", "-m", "remove", cwd=lane)
+        assert "env-file" in _categories(self._scan(lane))
+
+    def test_a_token_of_a_merged_side_branch_is_found(self, lane):
+        """The other parent is not published: its own commit is in the range and is read."""
+        git("checkout", "-q", "-b", "side", cwd=lane)
+        commit(lane, "s.md", f"k={FAKE_TOKEN}\n")
+        commit(lane, "s.md", "gone\n")
+        git("checkout", "-q", "lane", cwd=lane)
+        self._merge(lane, "side")
+        assert "secret:github token" in _categories(self._scan(lane))
+
+    def test_gits_own_merge_setting_does_not_blind_the_scan(self, lane):
+        git("config", "log.diffMerges", "first-parent", cwd=lane)
+        self._merge(lane, "main", {"typed.md": f"k={FAKE_TOKEN}\n".encode()})
+        commit(lane, "typed.md", "gone\n")
+        assert "secret:github token" in _categories(self._scan(lane))
+
+    def test_a_merge_of_three_parents_counts_what_none_of_them_holds(self, lane):
+        for name in ("s1", "s2"):
+            git("checkout", "-q", "-b", name, "lane", cwd=lane)
+            commit(lane, f"{name}.md", "side\n")
+        git("checkout", "-q", "lane", cwd=lane)
+        git("merge", "-q", "--no-ff", "--no-commit", "s1", "s2", cwd=lane)
+        (lane / "typed.md").write_text(f"k={FAKE_TOKEN}\n")
+        git("add", "typed.md", cwd=lane)
+        git("commit", "-q", "-m", "octopus", cwd=lane)
+        assert len(git("log", "-1", "--format=%P", cwd=lane).stdout.split()) == 3
+        commit(lane, "typed.md", "gone\n")
+        assert "secret:github token" in _categories(self._scan(lane))
+
+    def test_a_file_of_the_first_commit_is_named_whatever_showroot_says(self, identity_repo):
+        r = identity_repo
+        git("config", "log.showRoot", "false", cwd=r)
+        (r / ".env").write_text("A=1\n")
+        git("add", "-f", ".env", cwd=r)
+        git("commit", "-q", "-m", "root", cwd=r)
+        git("rm", "-q", ".env", cwd=r)
+        git("commit", "-q", "--allow-empty", "-m", "gone", cwd=r)
+        empty = git("hash-object", "-t", "tree", os.devnull, cwd=r).stdout.strip()
+        assert "env-file" in _categories(run_scan(r, "--range", f"{empty}..HEAD", "--json"))
+
+    @pytest.mark.parametrize("output", [None, b"gpg: Good signature\nA\0.env\0", b"A\0"])
+    def test_a_name_list_that_cannot_be_read_is_not_an_empty_one(self, monkeypatch, output):
+        mod = _scanner_module()
+        monkeypatch.setattr(mod, "git_bytes", lambda cwd, args: output)
+        assert mod.history_added_names("/x", "a..b") is None

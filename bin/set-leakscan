@@ -962,6 +962,16 @@ def _header_path(raw):
     return os.fsdecode(raw[2:]) if raw.startswith(b"b/") else None
 
 
+def _diff_bytes(cwd, diff_args, command):
+    """One git diff or log -p with every setting that changes its shape pinned."""
+    return git_bytes(cwd, ["-c", "core.quotePath=false", "-c", "diff.noprefix=false",
+                           "-c", "diff.mnemonicPrefix=false",
+                           "-c", "diff.suppressBlankEmpty=false", "-c", "log.showRoot=true",
+                           *command, "--no-color", "--no-ext-diff", "--no-textconv",
+                           "--text", "--src-prefix=a/", "--dst-prefix=b/",
+                           "--inter-hunk-context=0", *diff_args, "-U0"])
+
+
 def diff_added_lines(cwd, diff_args, command=("diff",)):
     """Added lines per path as (FILE line number, text), from ONE diff run.
 
@@ -980,17 +990,14 @@ def diff_added_lines(cwd, diff_args, command=("diff",)):
     name, a `-diff` attribute, a textconv) a changed file yielded no added line
     at all and passed as clean (2026-12-24). Returns None when git fails.
     """
-    out = git_bytes(cwd, ["-c", "core.quotePath=false", "-c", "diff.noprefix=false",
-                          "-c", "diff.mnemonicPrefix=false",
-                          "-c", "diff.suppressBlankEmpty=false",
-                          *command, "--no-color", "--no-ext-diff", "--no-textconv",
-                          "--text", "--src-prefix=a/", "--dst-prefix=b/",
-                          "--inter-hunk-context=0", *diff_args, "-U0"])
-    if out is None:
-        return None
-    result, current, lineno, in_hunk = {}, None, 0, False
+    out = _diff_bytes(cwd, diff_args, command)
     # split on LF only: a CR or U+2028 inside an added line is part of it
-    for line in out.split(b"\n"):
+    return None if out is None else _parse_added(out.split(b"\n"))
+
+
+def _parse_added(lines):
+    result, current, lineno, in_hunk = {}, None, 0, False
+    for line in lines:
         if line.startswith(b"diff --git "):
             current, in_hunk = None, False
         elif line.startswith(b"@@"):
@@ -1004,6 +1011,69 @@ def diff_added_lines(cwd, diff_args, command=("diff",)):
                 (lineno, line[1:].decode("utf-8", errors="replace")))
             lineno += 1
     return result
+
+
+def history_added_lines(cwd, rng):
+    """What each commit of a range adds, per path, as (line number, text). None when git fails.
+
+    A merge counts only what NO parent holds: its conflict resolutions and whatever was typed
+    into the merge itself. Compared with one parent alone, a lane that merged `main` "added"
+    the whole of `main` (B-460, 2026-12-31: 77 of 80 findings). What a parent does hold is not
+    lost: that parent is a commit of this range, read by itself, or reachable from the range's
+    base. A push takes its base from the target's own refs, so there "reachable" means
+    published; a range typed by hand from an unpushed local branch does not measure that branch.
+
+    Not git's own combined diff (`-c`): it prints "Binary files differ" for a file with a
+    `-diff` attribute or a NUL byte, `--text` or not. Not `-m` either: `log.diffMerges` can
+    make it mean the first parent only.
+    """
+    out = _diff_bytes(cwd, [rng], ("log", "-p", "--diff-merges=separate", "--no-show-signature",
+                                    "--format=%x01%H %P"))
+    if out is None:
+        return None
+    # No diff line can start with 0x01: a content line starts with + - or a backslash.
+    sections, sha = {}, None
+    for line in out.split(b"\n"):
+        if line.startswith(b"\x01"):
+            sha, *parents = line[1:].split()
+            sections.setdefault(sha, (len(parents), []))[1].append([])
+        elif sha is not None:
+            sections[sha][1][-1].append(line)
+    result = {}
+    for parents, diffs in sections.values():
+        # git prints no section for a parent the merge does not differ from: nothing is new.
+        if len(diffs) < parents:
+            continue
+        added = [_parse_added(d) for d in diffs]
+        for path, pairs in added[0].items():
+            others = [set(a.get(path, ())) for a in added[1:]]
+            new = [p for p in pairs if all(p in o for o in others)]
+            if new:
+                result.setdefault(path, []).extend(new)
+    return result
+
+
+def history_added_names(cwd, rng):
+    """Paths some commit of a range brings into the tree; for a merge, new to every parent.
+
+    None when git fails or prints a field that is not a status: a skipped name is a missed one.
+    """
+    out = git_bytes(cwd, ["-c", "log.showRoot=true", "log", "-c", "--no-show-signature",
+                          "--name-status", "--format=", "-z", rng])
+    if out is None:
+        return None
+    fields = [os.fsdecode(f) for f in out.split(b"\0") if f]
+    names, i = [], 0
+    while i < len(fields):
+        status = fields[i]
+        pair = re.fullmatch(r"[RC]\d+", status) is not None      # <old> <new>
+        width = 3 if pair else 2
+        if i + width > len(fields) or not (pair or re.fullmatch(r"[ACDMRTUX]+\d*", status)):
+            return None
+        if pair or set(status) <= set("ACR"):
+            names.append(fields[i + width - 1])
+        i += width
+    return names
 
 
 def staged_entries(cwd):
@@ -1594,7 +1664,7 @@ def main():
                     continue
                 _scan_pairs(pairs, path, [("env-marker", env_check)], findings)
         if rng and ".." in rng:
-            history = diff_added_lines(cwd, [rng], command=("log", "-p", "-m", "--format="))
+            history = history_added_lines(cwd, rng)
             if history is None:
                 print(f"set-leakscan: the history of {rng} could not be read — refusing blind",
                       file=sys.stderr)
@@ -1650,9 +1720,12 @@ def main():
             if rng and ".." in rng:
                 # added by some commit of the range, even if a later one removed it;
                 # a pure deletion adds nothing and stays the repair
-                present = sorted(set(present) | set(git_names(
-                    cwd, ["log", "-m", "--diff-filter=ACR", "--name-only", "--format=",
-                          "-z", rng])))
+                past = history_added_names(cwd, rng)
+                if past is None:
+                    print(f"set-leakscan: the file names in the history of {rng} could not be "
+                          "read — refusing blind", file=sys.stderr)
+                    return 2
+                present = sorted(set(present) | set(past))
         for f in present:
             for label, rx in name_checks:
                 m = rx.search(f)
