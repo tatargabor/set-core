@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-460 — the leak scan of a lane that merged `main` reports everything that merge brought in as newly published
+- **state:** open. On a private remote these findings are advisory, so nothing is blocked by them; on a public one they would block the first push of every lane that merged `main`.
+- **reported:** 2026-12-31 by this session, pushing lanes that existed only on this machine.
+- **measured:** `set-leakscan --range origin/main..HEAD --json` in a lane with merge commits: 80 findings, of which 77 (price, deny-term, consumer-name) stand on lines `git show origin/main:<file>` already holds. The history pass runs `git log -p -m` over the range (`bin/set-leakscan`, `diff_added_lines(... command=("log", "-p", "-m", "--format="))`), and `-m` compares a merge with each parent, so against the lane's own parent the whole of `main` is added.
+- **fail direction:** loud, not silent: a true finding sits among dozens of false ones and is read past.
+- **fixed when:** a lane that merged `main` and adds nothing sensitive scans with no finding, while a secret typed only into the merge commit itself, and one added and removed inside the range, are both still found. Three tests in `tests/unit/test_leakscan.py`.
+
 ### B-459 — a session restored after the Claude login changed waits at an account question nobody sees, and a line typed into it answers "Exit"
 - **state:** open. Worked around by hand on 2026-12-31 for three sessions.
 - **reported:** 2026-12-31 by this session, restoring three fleet agents after a reboot at the owner's word.
