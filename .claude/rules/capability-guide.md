@@ -33,6 +33,8 @@ before archiving · `/opsx:archive` close · `/opsx:sync` specs to main without 
 - write the project role rules → `set-project roles`
 - hide a project nobody develops → `set-project archive <name>`
 - declare what of a repository's caches and run folders may be cleaned → `set-disk scan` / `set-disk validate` / `set-disk init`
+- remove a worktree whose branch is merged → `set-worktree close <path>` (an hourly sweep does it by itself; keep one
+  with `git worktree lock`)
 - tell every session which of this machine's tools to use → `~/.config/set-core/capabilities.yaml`,
   then `set-project roles`; `set-recall candidates` / `accept` / `audit`
 - bound the desks the fleet starts by itself → `set-config set fleet_desk_autostart bounded` is the

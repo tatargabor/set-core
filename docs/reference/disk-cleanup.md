@@ -68,3 +68,26 @@ declared group as one plan line.
   `list:` command that knows the citation form, or leave the group `look`.
 - A cache outside the repository and `~/.cache` (for example on a second disk) goes into the
   machine-local file.
+
+## Merged worktrees (`set-worktree`)
+
+A manifest never deletes a git checkout. Linked worktrees have their own rule, because "done" can
+be measured for them: the work is in the default branch.
+
+```bash
+set-worktree sweep                 # every linked worktree of the registered projects, with the reason it stays
+set-worktree close <path>          # one tree now, e.g. from a project's merge step; --dry-run only judges
+set-worktree install-timer         # `sweep --apply` every hour
+systemctl --user disable --now set-worktree-sweep.timer    # turn it off
+```
+
+- **Merged** means that no commit on HEAD is missing from the remote's default branch, directly or
+  as an equivalent commit after a rebase. Merged only in the local `main` does not count.
+- **Quiet** for 1 hour when something was committed in the tree, for 24 hours when nothing was: a
+  new worktree looks the same as a merged one.
+- **Kept on purpose:** `git worktree lock <path>`, a line in `~/.cache/disk-cleanup/keep.txt`, or a
+  user systemd unit that names the path.
+- **Ignored files** that no command rebuilds are moved to
+  `~/.local/share/set-core/worktree-kept/<project>/`, with `kept.json` naming the old path, the
+  branch and the commit. Across two disks this is limited to 300 MB; above it the tree stays.
+- The branch is never deleted, and git is never forced.

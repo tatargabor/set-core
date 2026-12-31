@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""set-worktree — remove a linked worktree once its work is merged.
+
+  set-worktree close [path] [--dry-run]            judge one worktree, remove it when its work is merged
+  set-worktree sweep [--project P] [--apply] [--json]   the same over every registered project; read-only without --apply
+  set-worktree install-timer                       run `sweep --apply` every hour (systemd --user)
+
+Kept on purpose: `git worktree lock <path>`. Ignored files no command rebuilds are moved to
+~/.local/share/set-core/worktree-kept/ first. The branch is never deleted.
+"""
+import argparse
+import json
+import logging
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+
+from set_orch import worktree_close as wc  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="set-worktree", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("close")
+    c.add_argument("path", nargs="?", default=".")
+    c.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("sweep")
+    s.add_argument("--project")
+    s.add_argument("--apply", action="store_true")
+    s.add_argument("--json", action="store_true")
+    sub.add_parser("install-timer")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO if getattr(args, "apply", False) else logging.WARNING,
+                        format="set-worktree: %(levelname)s %(message)s", stream=sys.stderr)
+
+    if args.cmd == "install-timer":
+        print(f"installed in {wc.install_timer(os.path.realpath(__file__) + ' sweep --apply')}")
+        return 0
+
+    if args.cmd == "close":
+        top = wc.git(args.path, "rev-parse", "--show-toplevel")[1].strip()
+        if not top:
+            print(f"not a git checkout: {args.path}", file=sys.stderr)
+            return 2
+        res = wc.sweep(apply=not args.dry_run, only=os.path.realpath(top))
+        if not res["trees"]:
+            print(f"kept: {top} is not a linked worktree of a registered project", file=sys.stderr)
+            return 1
+    else:
+        res = wc.sweep(args.project, apply=args.apply)
+
+    if getattr(args, "json", False):
+        print(json.dumps(res))
+        return 1 if res["error"] else 0
+    for t in sorted(res["trees"], key=lambda t: (t["why"] is not None, t["project"])):
+        word = "removed" if t["removed"] else "kept" if t["why"] else "would remove"
+        kept = f" — its own files: {t['kept_files']}" if t.get("kept_files") else ""
+        print(f"{word:<13}{t['project']}: {t['path']}" + (f" — {t['why']}" if t["why"] else "") + kept)
+    if res["error"]:
+        print(f"nothing removed: {res['error']}", file=sys.stderr)
+        return 1
+    if args.cmd == "close":
+        return 1 if res["trees"][0]["why"] else 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
