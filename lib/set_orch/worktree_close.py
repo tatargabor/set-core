@@ -488,10 +488,14 @@ def _sweep(project: Optional[str], apply: bool, only: Optional[str], ctx: Contex
 
 def install_timer(command: str, directory: Optional[Path] = None,
                   systemctl: Callable[..., Any] = subprocess.run) -> Path:
+    """The unit gets the PATH of the shell that installs it: with systemd's own short one a project's
+    `list:` command does not start, and a pin that cannot be read keeps every tree."""
     base = directory or unit_dir()
+    path = os.environ.get("PATH", os.defpath).replace("%", "%%")
     base.mkdir(parents=True, exist_ok=True)
     (base / f"{UNIT_NAME}.service").write_text(
         "[Unit]\nDescription=Remove worktrees whose work is merged\n\n[Service]\nType=oneshot\n"
+        f'Environment="PATH={path}"\n'
         f"ExecStart={command}\n", encoding="utf-8")
     (base / f"{UNIT_NAME}.timer").write_text(
         "[Unit]\nDescription=Remove merged worktrees every hour\n\n[Timer]\nOnBootSec=900\nOnUnitActiveSec=3600\n"

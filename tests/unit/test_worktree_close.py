@@ -472,9 +472,11 @@ def test_the_command_closes_one_tree_and_leaves_the_other(env, tmp_path):
     assert run("close", str(repo)).returncode == 1
 
 
-def test_the_timer_runs_the_sweep_every_hour(tmp_path):
+def test_the_timer_runs_the_sweep_every_hour(tmp_path, monkeypatch):
     calls = []
+    monkeypatch.setenv("PATH", "/opt/node/bin:/usr/bin")
     wc.install_timer("/x/set-worktree sweep --apply", tmp_path, systemctl=lambda cmd, check: calls.append(cmd))
     assert "ExecStart=/x/set-worktree sweep --apply" in (tmp_path / "set-worktree-sweep.service").read_text()
+    assert 'Environment="PATH=/opt/node/bin:/usr/bin"' in (tmp_path / "set-worktree-sweep.service").read_text()
     assert "OnUnitActiveSec=3600" in (tmp_path / "set-worktree-sweep.timer").read_text()
     assert calls[-1][-1] == "set-worktree-sweep.timer"
