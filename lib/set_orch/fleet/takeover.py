@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -51,7 +52,8 @@ from .. import local_config
 from . import drafts
 from . import engagement as engagement_mod
 from .desk import DeskRefused, takeover_may_start
-from .state import attended_seconds
+from .owner_client import OwnerClientError
+from .state import STATUS_WAITING, attended_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +93,7 @@ SUBMIT_PAUSE_SECONDS = 0.8
 
 __all__ = [
     "NONE", "INTERRUPT", "REPLACE", "BOUND", "PENDING", "Bounds", "bounds", "decide", "CpuSampler",
-    "interrupt_line", "TakeoverWatch", "owner_interrupt", "owner_type", "terminal_lock", "release_held",
+    "interrupt_line", "TakeoverWatch", "owner_interrupt", "owner_type", "TerminalAtDialog", "terminal_lock", "release_held",
 ]
 
 _TERMINAL_LOCKS_GUARD = threading.Lock()
@@ -310,6 +312,60 @@ def interrupt_line(engagement: Dict[str, Any], why: str, *, now: float) -> str:
             "you have and what is left.")
 
 
+#: The footer of a runtime dialog where Esc, and the preselected answer, END the process: the
+#: "belongs to another account" question after a login change (B-459) and the folder-trust one.
+#: The words may be painted with cursor moves between them, which leaves no space here.
+_EXIT_DIALOG_RE = re.compile(r"esc\s*to\s*exit\b", re.IGNORECASE)
+#: After the footer only a moved highlight is repainted (one menu line). A dialog that was
+#: answered is followed by the whole conversation.
+_EXIT_DIALOG_TRAILING_CHARS = 300
+
+
+class TerminalAtDialog(OwnerClientError):
+    """The terminal shows a question, so a typed line would be taken as its answer."""
+
+
+def _terminal_status(client: Any, label: str) -> Optional[str]:
+    """The runtime's own status of the session in this terminal, or None when not measured."""
+    from .auto_answer import SESSION_RECORDS, _read_session_record_for_pid
+    try:
+        pid = next((a.get("pid") for a in client.list_agents() if a.get("label") == label), None)
+        record = _read_session_record_for_pid(pid, SESSION_RECORDS) if pid else None
+    except Exception as exc:  # noqa: BLE001 — not measured is an answer; the write reports an outage
+        logger.debug("fleet type: status of %s not measured (%s)", label, type(exc).__name__)
+        return None
+    status = (record or {}).get("status")
+    return status if isinstance(status, str) else None
+
+
+def _exit_dialog_on_screen(client: Any, label: str) -> bool:
+    from .trust_prompt import strip_ansi
+    try:
+        raw = client.tail(label, max_bytes=8192)["data"]
+        text = " ".join(strip_ansi(raw.decode("utf-8", errors="ignore")).split())
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("fleet type: screen of %s not read (%s)", label, type(exc).__name__)
+        return False
+    found = list(_EXIT_DIALOG_RE.finditer(text))
+    return bool(found) and len(text) - found[-1].end() <= _EXIT_DIALOG_TRAILING_CHARS
+
+
+def _refuse_at_dialog(client: Any, label: str, *, any_question: bool) -> None:
+    """Raise before the first byte when a line would answer a dialog instead of being read.
+
+    Measured 2026-12-31 (B-459): three restored agents stood at "This session belongs to
+    another account" with "Exit Claude Code" preselected; the typed wake line's Enter ended all
+    three and the caller was told nothing. `any_question` is for the writer that sends no Esc.
+    An interrupt dismisses an ordinary question on purpose, so only an exit dialog stops it.
+    """
+    status = _terminal_status(client, label)
+    if status not in (None, STATUS_WAITING):
+        return
+    if (any_question and status == STATUS_WAITING) or _exit_dialog_on_screen(client, label):
+        logger.warning("fleet type: %s stands at a dialog; nothing typed", label)
+        raise TerminalAtDialog(f"{label} stands at a question in its terminal; nothing was typed")
+
+
 def owner_interrupt(label: str, line: str, *, client: Any = None,
                     sleep: Callable[[float], None] = time.sleep) -> None:
     """Esc, the line, Enter — written into a framework-held terminal through the owner."""
@@ -317,6 +373,7 @@ def owner_interrupt(label: str, line: str, *, client: Any = None,
         from .owner_client import OwnerClient
         client = OwnerClient()
     with terminal_lock(label):
+        _refuse_at_dialog(client, label, any_question=False)
         client.write(label, b"\x1b")
         sleep(ESC_PAUSE_SECONDS)
         client.write(label, " ".join(line.split()).encode("utf-8"))
@@ -445,6 +502,7 @@ def owner_type(label: str, line: str, *, client: Any = None,
         from .owner_client import OwnerClient
         client = OwnerClient()
     with terminal_lock(label):
+        _refuse_at_dialog(client, label, any_question=True)
         client.write(label, " ".join(line.split()).encode("utf-8"))
         sleep(SUBMIT_PAUSE_SECONDS)
         client.write(label, b"\r")
@@ -685,7 +743,12 @@ class TakeoverWatch:
                     f"{cpu:.1f}%" if isinstance(cpu, float) else (cpu or "unmeasured"),
                     record.get("handovers"))
         if decision == INTERRUPT:
-            self.interrupt(row["terminal_label"], interrupt_line(record, why, now=now))
+            try:
+                self.interrupt(row["terminal_label"], interrupt_line(record, why, now=now))
+            except TerminalAtDialog:
+                # Counted as the nudge: the desk cannot read one, and retrying it every round
+                # would keep the replace step out of reach for as long as the dialog stands.
+                result["why"] = f"{why} (at a dialog, nothing typed)"
             self.engagements.mark_nudged(record["id"])
         elif decision == REPLACE:
             if not takeover_may_start():

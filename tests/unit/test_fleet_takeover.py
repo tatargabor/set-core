@@ -439,3 +439,99 @@ def test_terminal_lock_serializes_owner_type_and_is_reentrant():
         (label, b"second"),
         (label, b"\r"),
     ]
+
+
+# --------------------------------------------------------------------------- #
+# B-459 — a line typed at a dialog is taken as its answer
+# --------------------------------------------------------------------------- #
+
+#: The dialog as captured from a held terminal on 2026-12-31 (addresses replaced). The menu is
+#: painted word by word with cursor moves between the words.
+_ACCOUNT_DIALOG = (
+    "Worked for 3m 12s\r\n\x1b[1mThis session belongs to another account\x1b[22m\r\n"
+    "Started as    a@example.com\r\nLogged in as  b@example.com\r\n"
+    "\u276f\x1b[1CExit\x1b[1CClaude\x1b[1CCode\r\nChange\x1b[1Clogin\r\n"
+    "Copy\x1b[1Cto\x1b[1Cb@example.com\x1b[1Cand\x1b[1Ccontinue\r\n"
+    "enter to confirm \u00b7 esc to exit")
+
+
+class _Terminal:
+    def __init__(self, screen):
+        self.screen, self.writes = screen, []
+
+    def list_agents(self):
+        return [{"label": "a-1", "pid": 4242}]
+
+    def tail(self, label, max_bytes=None):
+        return {"data": self.screen.encode("utf-8")}
+
+    def write(self, label, data):
+        self.writes.append(data)
+
+
+def _with_status(monkeypatch, status):
+    from set_orch.fleet import auto_answer
+    monkeypatch.setattr(auto_answer, "_read_session_record_for_pid",
+                        lambda pid, records: {"status": status} if status else None)
+
+
+@pytest.mark.parametrize("status", ["waiting", None])
+@pytest.mark.parametrize("typed", [tk.owner_type, tk.owner_interrupt])
+@pytest.mark.parametrize("moved", ["", "\x1b[4A  Exit Claude Code\r\n\u276f Change login"])
+def test_nothing_is_typed_at_a_dialog_that_ends_the_session(monkeypatch, status, typed, moved):
+    _with_status(monkeypatch, status)
+    terminal = _Terminal(_ACCOUNT_DIALOG + moved)
+    with pytest.raises(tk.TerminalAtDialog):
+        typed("a-1", "[fleet] go on", client=terminal, sleep=lambda _s: None)
+    assert terminal.writes == [], "a byte reached the dialog"
+
+
+def test_an_ordinary_question_stops_the_line_but_not_the_interrupt(monkeypatch):
+    """The interrupt's Esc dismisses a question on purpose; the plain line would answer it."""
+    _with_status(monkeypatch, "waiting")
+    terminal = _Terminal("Which one?\r\n\u276f 1. This\r\n  2. That\r\nEnter to select \u00b7 Esc to cancel")
+    with pytest.raises(tk.TerminalAtDialog):
+        tk.owner_type("a-1", "go on", client=terminal, sleep=lambda _s: None)
+    assert terminal.writes == []
+    tk.owner_interrupt("a-1", "go on", client=terminal, sleep=lambda _s: None)
+    assert terminal.writes == [b"\x1b", b"go on", b"\r"]
+
+
+@pytest.mark.parametrize("status, screen", [
+    ("idle", _ACCOUNT_DIALOG),                               # the record outranks an old screen
+    ("busy", "working"),
+    (None, _ACCOUNT_DIALOG + "\r\n" + "the conversation again " * 30),   # answered, then repainted
+    (None, "a free prompt"),
+])
+def test_a_line_is_typed_where_no_dialog_stands(monkeypatch, status, screen):
+    _with_status(monkeypatch, status)
+    terminal = _Terminal(screen)
+    tk.owner_type("a-1", "go on", client=terminal, sleep=lambda _s: None)
+    assert terminal.writes == [b"go on", b"\r"]
+
+
+def test_the_footer_is_known_when_its_words_are_painted_apart(monkeypatch):
+    _with_status(monkeypatch, None)
+    screen = _ACCOUNT_DIALOG.replace("esc to exit", "esc\x1b[1Cto\x1b[1Cexit")
+    with pytest.raises(tk.TerminalAtDialog):
+        tk.owner_type("a-1", "go on", client=_Terminal(screen), sleep=lambda _s: None)
+
+
+def test_a_decided_answer_is_held_until_the_dialog_is_gone():
+    """The answer files are consumed before the typing, so a refusal must not drop the answer."""
+    from set_orch.fleet import relay_backfill as rb
+    typed, refusals = [], [1, 1]
+
+    def type_line(label, line):
+        if refusals:
+            refusals.pop()
+            raise tk.TerminalAtDialog("at a dialog")
+        typed.append(line)
+
+    now = [0.0]
+    args = dict(clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s), deadline=1e6)
+    assert rb._type_when_free(type_line, "a-1", "the answer", label_live=lambda _l: True, **args)
+    assert typed == ["the answer"]
+    refusals[:] = [1]
+    assert not rb._type_when_free(type_line, "a-1", "x", label_live=lambda _l: False, **args)
+    assert typed == ["the answer"]

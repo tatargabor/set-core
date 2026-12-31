@@ -336,6 +336,24 @@ def _type(label: str, line: str) -> None:
     owner_interrupt(label, line)
 
 
+def _type_when_free(type_line: Callable[[str, str], None], label: str, line: str, *,
+                    label_live: Callable[[str], bool], clock: Callable[[], float],
+                    sleep: Callable[[float], None], deadline: float) -> bool:
+    """Type a decided answer, holding it while the terminal stands at an exit dialog (B-459).
+
+    The answer files are consumed by now, so this process is the only place that still has it.
+    """
+    from .takeover import TerminalAtDialog
+    while True:
+        try:
+            type_line(label, line)
+            return True
+        except TerminalAtDialog:
+            if clock() >= deadline or (label and not label_live(label)):
+                return False
+            sleep(POLL_S)
+
+
 def carry(record: Dict[str, Any], *, get: Getter = local_config.get, base: Optional[Path] = None,
           clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
           read: Callable[[Any], List[Dict[str, Any]]] = qr.transcript_entries,
@@ -391,7 +409,12 @@ def carry(record: Dict[str, Any], *, get: Getter = local_config.get, base: Optio
                 if ti is None:
                     found = [c for c in open_calls(read(transcript)) if c["tool_use_id"] == tool_use_id]
                     ti = found[0]["input"] if found else {"questions": [{}] * count}
-                type_line(label, answer_line(ti, [t for t in texts if t is not None], sources))
+                line = answer_line(ti, [t for t in texts if t is not None], sources)
+                if not _type_when_free(type_line, label, line, label_live=label_live, clock=clock,
+                                       sleep=sleep, deadline=deadline):
+                    logger.warning("relay backfill [%s]: the answer could not be typed; %s stood at a "
+                                   "dialog until it ended", sid, label or "?")
+                    return "at-a-dialog"
                 logger.info("relay backfill [%s]: answered on the channel; typed into %s", sid, label or "?")
                 outcome = "typed"
                 return outcome
@@ -643,7 +666,11 @@ def run_continuation(job: Dict[str, Any], w: Optional[World] = None, *,
         qr.clear_own(record, base)
     if answer is None:
         return "released"
-    type_line(label, ct.instruction(answer, note.get("by")))
+    if not _type_when_free(type_line, label, ct.instruction(answer, note.get("by")), label_live=label_live,
+                           clock=clock, sleep=sleep, deadline=clock() + CARRY_MAX_S):
+        logger.warning("relay backfill [%s]: the next step could not be typed; %s stood at a dialog "
+                       "until it ended", sid, label or "?")
+        return "at-a-dialog"
     logger.info("relay backfill [%s]: next step answered on the channel; typed into %s", sid, label or "?")
     return "typed"
 

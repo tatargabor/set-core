@@ -64,6 +64,8 @@ def _type_into_terminal(row: Dict[str, Any], text: str) -> Dict[str, Any]:
     label = str(row["terminal_label"])
     try:
         takeover.owner_type(label, text)
+    except takeover.TerminalAtDialog:
+        raise _refuse("a question is open in this terminal — answer or close it first") from None
     except OwnerClientError as exc:
         # The text and the Enter are two writes, and either can be the one that failed.
         logger.warning("fleet capture: typing into %s failed (%s)", label, type(exc).__name__)

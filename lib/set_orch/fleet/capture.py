@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..threads.links import about_projects, fold
 from . import drafts
-from .takeover import terminal_lock
+from .takeover import TerminalAtDialog, terminal_lock
 
 logger = logging.getLogger(__name__)
 
@@ -304,6 +304,8 @@ class TerminalQueue:
                         continue
                     try:
                         type_line(item.terminal_label, item.text)
+                    except TerminalAtDialog:
+                        continue        # nothing was typed: it stays queued, bounded by its age
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("fleet capture queue: typing into %s failed (%s); dropping to avoid double-send",
                                        item.terminal_label, type(exc).__name__)
