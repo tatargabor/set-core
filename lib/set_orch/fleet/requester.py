@@ -222,12 +222,18 @@ class Directory:
         return {"state": LIVE, "pid": agent.pid, "label": agent.label}
 
     def sessions_of(self, ref: str, since: Optional[float] = None) -> List[str]:
-        """Session ids of a requester named by LABEL, the running one first, then newest first.
+        """Session ids of a recorded requester, the running one first, then newest first.
 
         More than one, because the bus registry keeps a seat under the session id it was
         enrolled with: after a `/clear` the newest session may hold no seat while an
         earlier one of the same process still does (B-393).
+
+        A runtime id (`claude:<prefix>`, B-461) names one session: that session, and the
+        agent running it today. It never falls back to whoever else has had the label.
         """
+        match = _SESSION_REF.search(ref)
+        if match is not None:
+            return self._sessions_of_prefix(ref, match.group(1), since)
         out: List[str] = []
         names = {ref}
         agent = self._by_name(ref, since)
@@ -245,6 +251,37 @@ class Directory:
             if record.get("label") in names and not (
                     late and (record.get("declared_at") or 0) > since + _SLACK_SECONDS):
                 out += [str(s) for s in reversed(record.get("session_ids") or [])]
+        return list(dict.fromkeys(out))
+
+    def _ran_session(self, agent: LiveAgent, prefix: str) -> bool:
+        """Is this process the one that ran the session, and not just the label's next holder?
+
+        `resolve` may arrive at an agent through the label alone. Good enough to show, not to
+        address: a done line sent there reaches somebody who asked for nothing.
+        """
+        if (agent.session_id or "").startswith(prefix):
+            return True
+        if agent.mandate_id and any(
+                r.get("id") == agent.mandate_id
+                and any(str(s).startswith(prefix) for s in r.get("session_ids") or [])
+                for r in self._mandates):
+            return True
+        return agent.started_at is not None and any(
+            s.session_id.startswith(prefix) and s.last_seen >= agent.started_at
+            for s in self._sessions)
+
+    def _sessions_of_prefix(self, ref: str, prefix: str, since: Optional[float]) -> List[str]:
+        found = self.resolve(ref, since)
+        agent = next((a for a in self._live if a.pid == found["pid"]), None) \
+            if found["state"] == LIVE else None
+        out = [agent.session_id] if agent is not None and agent.session_id \
+            and self._ran_session(agent, prefix) else []
+        out += [s.session_id for s in self._sessions if s.session_id.startswith(prefix)]
+        for record in self._mandates:
+            own = [str(s) for s in reversed(record.get("session_ids") or [])]
+            # One mandate is one agent, so its other sessions are the same requester after a clear.
+            if any(s.startswith(prefix) for s in own):
+                out += own
         return list(dict.fromkeys(out))
 
 

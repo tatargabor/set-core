@@ -154,7 +154,8 @@ def _requester_seat(requester: str, records: Dict[str, Dict[str, Any]],
 
     B-402: `set-fleet-start` records the starter's fleet LABEL, and the bus delivers to a
     seat. Sent to the bare label, the done line went out without a room and was refused, so
-    an agent that had finished could not end itself. A requester that is not running keeps
+    an agent that had finished could not end itself. The same held for a starter outside the
+    fleet, recorded by its runtime id `claude:<prefix>` (B-461). A requester that is not running keeps
     its seat in the registry: the line then waits in the room, which is a delivery.
     """
     if "#" in requester:
@@ -164,7 +165,7 @@ def _requester_seat(requester: str, records: Dict[str, Dict[str, Any]],
     for session_id in directory.sessions_of(requester, since):
         seats = bus_addressed.seats_of_sessions([session_id])
         if seats:
-            logger.info("set-fleet-mandate done: requester label resolved to a seat")
+            logger.info("set-fleet-mandate done: requester resolved to a seat")
             return seats[0]
     return requester
 

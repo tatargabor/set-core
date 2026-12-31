@@ -322,3 +322,53 @@ def test_a_seat_is_used_as_it_is_and_an_unknown_name_is_not_invented(monkeypatch
     monkeypatch.setattr(mandate_cli, "_live_listing", lambda: {})
     monkeypatch.setattr(R, "recorded_sessions", lambda path=None: [])
     assert mandate_cli._requester_seat("some-project", {}) == "some-project"
+
+
+# --------------------------------------------------------------------------- #
+# B-461 — a requester recorded by its runtime id, `claude:<prefix>`
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("listing, recorded, seat_under", [
+    # running, and never cleared
+    ({"projects": [{"agents": [{"pid": 1, "session_id": OLD}]}]}, [], OLD),
+    # cleared since: the seat may be under the new id or still under the old one
+    ({"projects": [{"agents": [{"pid": 1, "terminal_label": "lead", "session_id": NEW,
+                                "unit": unit_name("lead"), "process_started_at": 2.0}]}]},
+     [R.RecordedSession(OLD, "lead", 5.0)], NEW),
+    ({"projects": [{"agents": [{"pid": 1, "terminal_label": "lead", "session_id": NEW,
+                                "unit": unit_name("lead"), "process_started_at": 2.0}]}]},
+     [R.RecordedSession(OLD, "lead", 5.0)], OLD),
+    # gone: its seat stays in the registry and the line waits there
+    ({}, [R.RecordedSession(OLD, "lead", 5.0)], OLD),
+])
+def test_a_runtime_id_requester_is_told_at_its_seat(monkeypatch, listing, recorded, seat_under):
+    monkeypatch.setattr(mandate_cli, "_live_listing", lambda: listing)
+    monkeypatch.setattr(R, "recorded_sessions", lambda path=None: recorded)
+    monkeypatch.setattr(mandate_cli.bus_addressed, "seats_of_sessions",
+                        lambda ids: ["proj#724ede33"] if ids == [seat_under] else [])
+    assert mandate_cli._requester_seat(f"claude:{OLD[:8]}", {}) == "proj#724ede33"
+
+
+@pytest.mark.parametrize("label", ["lead", "proj-desk"])
+@pytest.mark.parametrize("started", [50.0, 9000.0, None])
+def test_a_runtime_id_never_reaches_somebody_else_with_the_same_label(monkeypatch, label, started):
+    """The label was given again, before or after the request; its new holder asked for nothing."""
+    monkeypatch.setattr(mandate_cli, "_live_listing", lambda: {"projects": [{"agents": [
+        {"pid": 2, "terminal_label": label, "session_id": NEW, "unit": unit_name(label),
+         "process_started_at": started}]}]})
+    monkeypatch.setattr(R, "recorded_sessions", lambda path=None: [
+        R.RecordedSession(NEW, label, 9500.0, 50.0), R.RecordedSession(OLD, label, 5.0, 1.0)])
+    monkeypatch.setattr(mandate_cli.bus_addressed, "seats_of_sessions",
+                        lambda ids: ["other#1"] if ids == [NEW] else [])
+    ref = f"claude:{OLD[:8]}"
+    assert mandate_cli._requester_seat(ref, {}, 100.0) == ref
+
+
+def test_a_runtime_id_follows_its_agent_through_the_mandate(monkeypatch):
+    monkeypatch.setattr(mandate_cli, "_live_listing", lambda: {"projects": [{"agents": [
+        {"pid": 3, "terminal_label": "lead", "session_id": NEW, "mandate": {"id": "m-1"}}]}]})
+    monkeypatch.setattr(R, "recorded_sessions", lambda path=None: [])
+    monkeypatch.setattr(mandate_cli.bus_addressed, "seats_of_sessions",
+                        lambda ids: ["proj#724ede33"] if ids == [NEW] else [])
+    records = {"m-1": {"id": "m-1", "label": "lead", "session_ids": [OLD, NEW], "declared_at": 1.0}}
+    assert mandate_cli._requester_seat(f"claude:{OLD[:8]}", records, 100.0) == "proj#724ede33"
