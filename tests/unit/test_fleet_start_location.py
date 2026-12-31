@@ -58,6 +58,11 @@ class _Owner:
     def __init__(self):
         self.started = []
 
+    def has_feature(self, name):
+        # The tests' route ends on `agy`; whether that is a harness of its own is read from the
+        # machine, so an owner that could not carry one failed only where `agy` is declared (B-463).
+        return name == "harness-selection"
+
     def start(self, **kwargs):
         self.started.append(kwargs)
         return {"label": kwargs["label"], "pid": 4242, "cwd": kwargs["cwd"]}

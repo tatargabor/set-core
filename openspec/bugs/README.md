@@ -68,15 +68,36 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-463 — three start tests read the harness from the machine they run on, so they fail here and pass on the rented host
+- **state:** fixed 2026-12-31 (this entry's commit), in the tests. No product defect.
+- **reported:** 2026-12-31 by this session; a run the runner kept on this machine after ten minutes of waiting was red, the same tests on the rented host were green.
+- **measured:** `test_an_owner_that_refuses_is_409_not_503` (`test_fleet_api.py`), `test_starting_in_a_worktree_asks_the_owner_for_that_directory` and `test_starting_in_the_root_still_works` (`test_fleet_start_location.py`) answered 503 "cannot launch harness 'agy'". `routable_machine` pins the route, which ends on `agy`, but `_resolved_harness_for` reads the machine's own `providers.json`: where it declares `agy`, the tests' fake owner is refused for not carrying a harness.
+- **fail direction:** loud, a false alarm, and only on some machines.
+- **fixed when:** the three tests pass on a machine that declares `agy` and on one that does not.
+
+### B-462 — the fleet lists every folder the message bus ever saw, removed worktrees included
+- **state:** fixed 2026-12-31 (this entry's commit). Reported to this repository as fleet engagement `e-d37ebdb50377`.
+- **reported:** 2026-12-30 by a peer project, from the owner's screenshot: he read the rows as leftover worktrees that take disk space.
+- **measured:** `GET /api/fleet/agents` on 2026-12-31: 398 projects, 271 with no folder on disk, 270 of them named by the message bus registry alone, which never forgets a seat. The same listing with the fix: 128. The hourly removal of merged worktrees (B-377) would have added a row for each tree it removes.
+- **fail direction:** a false value: a row stands for something that does not exist.
+- **fixed when:** a project only the bus registry names is not listed once its folder is gone, while a registered project and one with a live process stay. Three tests in `tests/unit/test_fleet_discovery.py`.
+
+### B-461 — a work agent started from outside the fleet cannot end itself: its requester is recorded as `claude:<id>`, which is no bus seat
+- **state:** fixed 2026-12-31 (this entry's commit). Reported to this repository as fleet engagement `e-c3cb76e32628`. Same family as B-402, which fixed the label form.
+- **reported:** 2026-12-31 by a peer project whose finished agent was refused twice.
+- **measured:** `set-fleet-mandate done` answered "not done: the line did not reach claude:<id>", although the seat `<project>#<id>` was live. Of 1139 stored mandates 10 carry such a requester; with the fix 5 of them resolve to a seat, the other 5 name sessions the bus has no seat for and are still refused.
+- **fail direction:** loud to the agent, invisible to the person: the finished agent stays open, and its open mandate also keeps its worktree.
+- **fixed when:** a requester recorded by its runtime id is told at its seat, live, cleared or ended, and never at the seat of somebody who was given the same label. Tests in `tests/unit/test_fleet_requester.py`.
+
 ### B-460 — the leak scan of a lane that merged `main` reports everything that merge brought in as newly published
-- **state:** open. On a private remote these findings are advisory, so nothing is blocked by them; on a public one they would block the first push of every lane that merged `main`.
+- **state:** fixed 2026-12-31 (this entry's commit): a merge commit counts only the lines and file names that are new to every one of its parents (`history_added_lines`, `history_added_names`). On a private remote the findings were advisory; on a public one they would have blocked the first push of every lane that merged `main`.
 - **reported:** 2026-12-31 by this session, pushing lanes that existed only on this machine.
 - **measured:** `set-leakscan --range origin/main..HEAD --json` in a lane with merge commits: 80 findings, of which 77 (price, deny-term, consumer-name) stand on lines `git show origin/main:<file>` already holds. The history pass runs `git log -p -m` over the range (`bin/set-leakscan`, `diff_added_lines(... command=("log", "-p", "-m", "--format="))`), and `-m` compares a merge with each parent, so against the lane's own parent the whole of `main` is added.
 - **fail direction:** loud, not silent: a true finding sits among dozens of false ones and is read past.
 - **fixed when:** a lane that merged `main` and adds nothing sensitive scans with no finding, while a secret typed only into the merge commit itself, and one added and removed inside the range, are both still found. Three tests in `tests/unit/test_leakscan.py`.
 
 ### B-459 — a session restored after the Claude login changed waits at an account question nobody sees, and a line typed into it answers "Exit"
-- **state:** open. Worked around by hand on 2026-12-31 for three sessions.
+- **state:** open, narrowed 2026-12-31. `owner_type` now refuses a terminal whose session record says `waiting`, and both it and `owner_interrupt` refuse a dialog whose footer says "esc to exit"; nothing is typed and the caller is told. The listing already shows such a session as asking, because the runtime's record says `waiting`. **Still open:** take-over and leave are not offered as answers on the screen, so a person answers in the terminal, and `restore` still reports `started` without naming the question.
 - **reported:** 2026-12-31 by this session, restoring three fleet agents after a reboot at the owner's word.
 - **measured:** `POST /api/fleet/roster/<project>/restore` answered `started`, `complete: true` for all three. `OwnerClient().tail(<label>)` then showed Claude Code's own dialog, "This session belongs to another account", with `Exit Claude Code` preselected, then `Change login`, `Copy to <account> and continue`, `Continue, and don't ask again`. `takeover.owner_type` typed a line and Enter: all three processes ended (`ps -p` empty) and the caller was told nothing. With the cursor moved to `Copy`, a second question follows ("shares its history … with that account"), with `Go Back` preselected. After `Continue` the session runs under a NEW session id, and `~/.claude/sessions/<pid>.json` says `waiting` at both questions, `idle` after them.
 - **fail direction:** silent. The restore reports success while the agent does nothing, and the first message sent to it ends it.

@@ -148,6 +148,9 @@ def test_an_owner_that_refuses_is_409_not_503(monkeypatch, tmp_path):
     monkeypatch.setattr(fleet_api, "_known_roots", lambda: {os.path.realpath(str(tmp_path))})
 
     class _Refusing:
+        def has_feature(self, name):
+            return name == "harness-selection"      # see B-463: the harness is read from the machine
+
         def start(self, **kwargs):
             raise OwnerClientError("x is already owned here")
 
