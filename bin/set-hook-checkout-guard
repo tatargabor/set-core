@@ -67,8 +67,10 @@ SNAPSHOT_VERBS = {"add", "commit", "stash", "reset", "restore", "rm", "mv"}
 PENDING_MAX_AGE_S = 1800.0
 
 HEREDOC_START = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
-CD_RX = re.compile(r"""(?:^|[;&|\n])\s*cd\s+("[^"]+"|'[^']+'|[^;&|\s]+)""")
-SEGMENT_RX = re.compile(r"(?:&&|\|\||[;&|\n])")
+
+# `bash -c "<commands>"` runs its argument here, so it is read as commands too.
+SHELLS = {"bash", "sh", "zsh", "dash"}
+MAX_SHELL_DEPTH = 3
 
 # `git` options that take a separate value, so the subcommand is not the token
 # straight after them. Without this, `git -C dir add` reads as subcommand `dir`.
@@ -109,7 +111,155 @@ def strip_heredocs(cmd):
     return "\n".join(out)
 
 
-def target_repo(payload, cmd):
+def split_segments(cmd):
+    """`(segments, substitutions)`: the command cut where a shell would cut it.
+
+    Cut at `;`, `&`, `|` and newlines that stand OUTSIDE quotes and expansions; comments and line
+    continuations dropped. The cut used to ignore quotes (B-470), so a separator inside a quoted
+    word, such as a multi-line `ssh host "..."`, left two halves with one quote each; neither
+    could be tokenised and the whole command went unchecked.
+
+    `substitutions` holds the text of every `$(...)` and backtick pair. The shell runs those, so
+    the caller reads them as commands of their own.
+    """
+    segments, current, substitutions = [], [], []
+    stack = []  # the open quotes and expansions: ' " ` $( ${ (
+    starts = []  # where each open substitution's text begins
+    i, n = 0, len(cmd)
+    word_start = True  # only here does `#` begin a comment; an escaped space does not count
+    while i < n:
+        ch, top = cmd[i], stack[-1] if stack else None
+        at_start, word_start = word_start, False
+        if top == "'":
+            if ch == "'":
+                stack.pop()
+        elif ch == "\\" and i + 1 < n:
+            if cmd[i + 1] != "\n":
+                current.append(cmd[i:i + 2])
+            else:
+                word_start = at_start
+            i += 2
+            continue
+        elif ch == "`":
+            if top == "`":
+                stack.pop()
+                substitutions.append(cmd[starts.pop():i])
+            else:
+                stack.append("`")
+                starts.append(i + 1)
+                word_start = True
+        elif cmd.startswith(("$(", "${"), i):
+            stack.append(cmd[i:i + 2])
+            if cmd[i + 1] == "(":
+                starts.append(i + 2)
+                word_start = True
+            current.append(cmd[i:i + 2])
+            i += 2
+            continue
+        elif ch == '"':
+            if top == '"':
+                stack.pop()
+            else:
+                stack.append('"')
+        elif top == '"':
+            pass
+        elif ch == "'" and not (top == "${" and '"' in stack):
+            stack.append("'")
+        elif ch == "}" and top == "${":
+            stack.pop()
+        elif ch == "(" and top in ("$(", "("):
+            stack.append("(")
+            word_start = True
+        elif ch == ")" and top in ("$(", "("):
+            if stack.pop() == "$(":
+                substitutions.append(cmd[starts.pop():i])
+        elif ch == "#" and top != "${" and at_start:
+            word_start = True
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        elif ch in ";&|\n" and not stack:
+            segments.append("".join(current))
+            current = []
+            word_start = True
+            i += 1
+            continue
+        elif ch in " \t\n;&|()":
+            word_start = True
+        current.append(ch)
+        i += 1
+    segments.append("".join(current))
+    return segments, substitutions
+
+
+def shell_script(tokens):
+    """The commands in `bash -c "<commands>"`, or None when this is not that."""
+    if not tokens or os.path.basename(tokens[0]) not in SHELLS:
+        return None
+    for k, token in enumerate(tokens[1:], 1):
+        if not token.startswith("-"):
+            return None
+        if not token.startswith("--") and "c" in token:
+            return tokens[k + 1] if k + 1 < len(tokens) else None
+    return None
+
+
+def git_call(tokens):
+    """`(subcommand, args)` when these words run git, else None."""
+    if not tokens or tokens[0] != "git":
+        return None
+    j = 1
+    while j < len(tokens) and tokens[j].startswith("-"):
+        opt = tokens[j].split("=", 1)[0]
+        j += 2 if (opt in GIT_GLOBAL_VALUE_OPTS and "=" not in tokens[j]) else 1
+    return (tokens[j], tokens[j + 1:]) if j < len(tokens) else None
+
+
+def read_command(cmd, depth=0):
+    """`(invocations, cd, unread)` of one command line.
+
+    `invocations`: every `git <subcommand> <args...>` the shell would run here, as parsed tokens,
+    with those in `bash -c "..."` and in substitutions. `cd`: the folder the last `cd` names, or
+    None; the one inside a `bash -c` counts only when git runs nowhere else. `unread`: a part
+    could not be tokenised. It is skipped and said, and the rest is still checked: one bad word
+    must not cancel the check of what stands beside it.
+    """
+    found, cd, inner_cd, outer_git, unread = [], None, None, False, False
+    segments, substitutions = split_segments(cmd)
+    for segment in segments:
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            unread = True
+            continue
+        i = 0
+        while i < len(tokens) and (tokens[i] in WRAPPERS
+                                   or tokens[i].startswith("-")
+                                   or ENV_ASSIGN_RX.match(tokens[i])):
+            i += 1
+        tokens = tokens[i:]
+        if len(tokens) > 1 and tokens[0] == "cd":
+            cd = tokens[1]
+        script = shell_script(tokens)
+        if script and depth < MAX_SHELL_DEPTH:
+            inner, went, missed = read_command(script, depth + 1)
+            found.extend(inner)
+            unread = unread or missed
+            if inner and went:
+                inner_cd = went
+        call = git_call(tokens)
+        if call:
+            outer_git = True
+            found.append(call)
+    for text in substitutions if depth < MAX_SHELL_DEPTH else ():
+        inner, _went, missed = read_command(text, depth + 1)
+        found.extend(inner)
+        unread = unread or missed
+        outer_git = outer_git or bool(inner)
+    return found, (inner_cd if inner_cd and not outer_git else cd), unread
+
+
+def target_repo(payload, cd):
     """Which repository the command will actually run in.
 
     The hook inherits the SESSION's working directory, not the command's, so
@@ -118,41 +268,11 @@ def target_repo(payload, cmd):
     same mistake was measured on a live push.
     """
     target = payload.get("cwd") or os.getcwd()
-    matches = CD_RX.findall(cmd)
-    if matches:
-        last = matches[-1].strip("\"'")
-        if last.startswith("~"):
-            last = os.path.expanduser(last)
-        if os.path.isdir(last):
-            target = last
+    if cd:
+        cd = os.path.expanduser(cd)
+        if os.path.isdir(cd):
+            target = cd
     return target
-
-
-def git_invocations(cmd):
-    """Every `git <subcommand> <args...>` in the command, as parsed tokens.
-
-    Raises ValueError when the command cannot be tokenised; the caller decides
-    what an unparseable command means.
-    """
-    found = []
-    for segment in SEGMENT_RX.split(cmd):
-        segment = segment.strip()
-        if not segment:
-            continue
-        tokens = shlex.split(segment)  # ValueError on unbalanced quotes
-        i = 0
-        while i < len(tokens) and (tokens[i] in WRAPPERS
-                                   or tokens[i].startswith("-")
-                                   or ENV_ASSIGN_RX.match(tokens[i])):
-            i += 1
-        if i < len(tokens) and tokens[i] == "git":
-            j = i + 1
-            while j < len(tokens) and tokens[j].startswith("-"):
-                opt = tokens[j].split("=", 1)[0]
-                j += 2 if (opt in GIT_GLOBAL_VALUE_OPTS and "=" not in tokens[j]) else 1
-            if j < len(tokens):
-                found.append((tokens[j], tokens[j + 1:]))
-    return found
 
 
 def run_git(repo, args):
@@ -630,20 +750,18 @@ def main():
     if not GIT_VERB_RX.search(cmd):
         return 0
 
-    try:
-        invocations = git_invocations(cmd)
-    except ValueError:
-        print("set-hook-checkout-guard: could not tokenise this command, so it was",
+    invocations, cd, unread = read_command(cmd)
+    if unread:
+        print("set-hook-checkout-guard: could not tokenise a part of this command, so that part was",
               file=sys.stderr)
         print("not checked. Allowing it — a guard that cannot run must not block every",
               file=sys.stderr)
-        print("shell command — but this one is unchecked.", file=sys.stderr)
-        return 0
+        print("shell command — but it is unchecked.", file=sys.stderr)
 
     if not invocations:
         return 0
 
-    repo = target_repo(payload, cmd)
+    repo = target_repo(payload, cd)
     if not is_repo(repo):
         return 0
     root = run_git(repo, ["rev-parse", "--show-toplevel"])

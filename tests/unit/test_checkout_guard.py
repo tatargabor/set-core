@@ -510,3 +510,71 @@ def test_b427_tool_use_id_handles_out_of_order_and_duplicate_posts(repo, alice, 
 
     rc, err = alice.check("git commit -m x")
     assert rc == ALLOW, err
+
+
+# --------------------------------------------------------------------------- #
+# B-470 — a separator inside quotes is not the end of a command
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("before", [
+    'ssh host "cd /x\ngit status | head\necho done"',
+    "# it's a comment\ntrue",
+    'git log --format="%h | %s"',
+    "echo 'a; b'",
+])
+def test_a_sweep_after_a_quoted_separator_is_still_refused(repo, state_dir, before):
+    s = Session("a", repo, state_dir)
+    code, err = s.check(before + "\ngit add -A")
+    assert code == REFUSE, err
+    assert "could not tokenise" not in err
+
+
+@pytest.mark.parametrize("cmd", [
+    'echo "$(echo "see #3")"; git add -A',
+    "echo ${x:- #}; git add -A",
+    "git add -A && bash -c 'echo \"x'",
+    'ssh host "x && cd /tmp && y"; git add -A',
+    'bash -c "cd /tmp"; git add -A',
+    "x=$(cd /tmp && pwd); git add -A",
+    'echo "$(git add -A)"',
+    "echo `git add -A`",
+    "git add \\\n  -A",
+    "echo ${v//'\"'/}; git add -A",
+    "echo ${x:-'}'}; git add -A",
+    "echo \"${x:-it's}\"; git add -A",
+    "echo a\\ #b; git add -A",
+    "echo \\;#x; git add -A",
+    "echo a\\\n#b; git add -A",
+])
+def test_a_sweep_is_refused_whatever_stands_beside_it(repo, state_dir, cmd):
+    """Each was let through by the first version of the B-470 fix; found in its review."""
+    assert Session("a", repo, state_dir).check(cmd)[0] == REFUSE
+
+
+def test_a_continued_line_is_no_pathspec(repo, state_dir):
+    (repo / "theirs.txt").write_text("x\n")
+    git(repo, "add", "theirs.txt")
+    assert Session("a", repo, state_dir).check('git commit -m "x" \\\n  --no-edit')[0] == REFUSE
+
+
+def test_git_in_a_shell_string_is_judged_where_that_string_goes(repo, state_dir, tmp_path):
+    outside = tmp_path / "plain"
+    outside.mkdir()
+    s = Session("a", outside, state_dir)
+    assert s.check("git add -A")[0] == ALLOW
+    assert s.check(f'bash -c "cd {repo} && git add -A"')[0] == REFUSE
+
+
+def test_git_inside_a_quoted_remote_command_is_not_run_here(repo, state_dir):
+    code, err = Session("a", repo, state_dir).check('ssh host "cd /tmp\ngit add -A; git stash"')
+    assert (code, err) == (ALLOW, "")
+
+
+@pytest.mark.parametrize("shell", ["bash -c", "bash -lc", "env X=1 sh -c", "/bin/bash -e -c"])
+def test_a_local_shell_string_is_read_as_commands(repo, state_dir, shell):
+    assert Session("a", repo, state_dir).check(f'{shell} "true && git add -A"')[0] == REFUSE
+
+
+def test_an_unbalanced_quote_still_says_it_was_not_checked(repo, state_dir):
+    code, err = Session("a", repo, state_dir).check('git add -A "x')
+    assert code == ALLOW and "could not tokenise" in err
