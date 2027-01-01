@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-464 — a command that only reads another session's handoff arms the reader with it
+- **state:** open (upstream in `set-claude-handoff`, asked of its desk 2026-12-31 and again 2027-01-01; the deployed `.claude/hooks/handoff-arm.mjs` copies need a refresh once it is fixed).
+- **reported:** 2026-12-31 by a peer project's session, over the bus (engagement `e-f2a2cb1fcdb1`).
+- **measured:** `bashHandoffTarget()` in `templates/handoff-arm.mjs` accepts any handoff path a Bash command names when the file changed in the last 15 s, whoever changed it. Reproduced 2027-01-01 on a scratch file: `grep -n foo <fresh sheet>` and `cat <fresh sheet>` both return the sheet. In the reported case the reader was cleared four minutes later, and its successor was given a live session's thread as its own, stopped that session's test run and wrote into its worktree.
+- **fail direction:** permissive: a session is cleared on work it never handed over, and two sessions then act on one thread.
+- **fixed when:** a `grep` or `cat` of a fresh handoff arms nothing, a redirect, `tee`, `sed -i`, `mv` or `cp` onto one still does, and a handoff last written by another live session is never armed; held by tests upstream.
+
 ### B-463 — three start tests read the harness from the machine they run on, so they fail here and pass on the rented host
 - **state:** fixed 2026-12-31 (this entry's commit), in the tests. No product defect.
 - **reported:** 2026-12-31 by this session; a run the runner kept on this machine after ten minutes of waiting was red, the same tests on the rented host were green.
@@ -261,6 +268,7 @@ consumer's name, path, or content.
 - **state:** open (upstream in `set-claude-handoff`; forwarded to its desk; vendored `.claude/hooks/watch-auto-clear.sh` needs refresh once fixed).
 - **reported:** 2026-12-28 by a consumer project's session, over the bus.
 - **measured:** `.claude/hooks/watch-auto-clear.sh:463` (and upstream `set-claude-handoff` `templates/watch-auto-clear.sh:463`): `slug=$(printf '%s' "$cwd" | sed 's/\//-/g')` turns a dotted worktree path (`~/.cache/<lanes>/<wt>`) into `-home-<user>-.cache-...`, whereas Claude Code replaces `.` with `-` too (`-home-<user>--cache-...`). Measured on 3 workers in `~/.cache/...` worktrees: all 3 hit 400k, armed handoffs, and stalled with `idle:transcript missing`.
+- **measured again 2027-01-01:** a second report (engagement `e-14e56a90b03c`) names four more parked workers. For one of them the `/`-only name does not exist under `~/.claude/projects/` and the name with every character outside `[a-zA-Z0-9]` replaced does. The request had been held for a desk that never went live, so nothing had moved since 2026-12-28; it was sent again as a direct one.
 - **fail direction:** silent: auto-clear never fires for Claude sessions running in worktrees under dotted directories.
 - **fixed when:** `transcript_for_record` normalises slugs identically to Claude Code (replacing `/` and `.` with `-`), upstream fix lands in `set-claude-handoff`, and `.claude/hooks/watch-auto-clear.sh` is updated with a test covering dotted paths.
 
