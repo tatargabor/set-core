@@ -19,13 +19,15 @@ followed. The bus rings a Claude window through its inbox socket. An `agy` windo
   the 30-minute park that applies to an unaddressed write. Only entry headers are read for it.
 - `parked_wake` also finds the seat of an `agy` worker that sits on the bus without a session id, when
   exactly one agent can hold that seat.
+- The same pass names a worker that never started because it stands at the folder-trust question, once per
+  process, with the reason the automatic approval refused it (register B-475, 2027-01-02).
 - `POST /api/fleet/silent-worker-round` runs one pass; local config `fleet_silent_worker_notice` = `off`
   switches it off.
 
 ## Capabilities
 
 ### New Capabilities
-- `silent-worker-notice`: a requester is told when a worker it started stopped with the mandate open.
+- `silent-worker-notice`: a requester is told when a worker it started stopped with the mandate open, or never started.
 
 ### Modified Capabilities
 - `parked-worker-wake`: an addressed entry wakes an `agy` worker soon.

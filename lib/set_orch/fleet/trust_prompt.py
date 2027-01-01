@@ -75,6 +75,7 @@ _RUNTIME_CONFIG_RELDIRS = (
     "_agents",
     "_agent",
 )
+_FILE_DIVERGES = "worktree file diverges at "
 _SKIP_LOG_LOCK = threading.Lock()
 _SKIP_LOGGED: Dict[str, str] = {}
 
@@ -149,6 +150,22 @@ def _log_skip_once(label: str, reason: str) -> None:
             return
         _SKIP_LOGGED[label] = reason
     logger.info("fleet trust sweep: skipping %s (%s)", label, reason)
+
+
+def skip_reason(label: str) -> Optional[str]:
+    """Why the sweep last refused to approve this agent's prompt, or None when it did not look.
+
+    Safe to type into another agent's terminal: a file name out of the worktree is the one part of
+    a reason that whoever wrote the worktree chooses, so only the folder it lies in is named.
+    """
+    with _SKIP_LOG_LOCK:
+        reason = _SKIP_LOGGED.get(label)
+    # The marker can stand inside a longer reason: the re-check before an approval adds its own words.
+    head, found, rel = (reason or "").partition(_FILE_DIVERGES)
+    if found:
+        folder = next((d for d in _RUNTIME_CONFIG_RELDIRS if rel.startswith(d + os.sep)), "its runtime config")
+        return f"{head}a file under {folder} differs from the main checkout"
+    return reason
 
 
 def parse_trust_prompt(raw: bytes | str) -> Optional[Dict[str, str]]:
@@ -570,7 +587,7 @@ def _worktree_runtime_configs_match_main(real_folder: str, real_root: str) -> Tu
                     wt_file = os.path.join(cur_root, fname)
                     rel_file = os.path.join(rel_cur, fname)
                     if not _regular_files_identical(wt_file, os.path.join(real_root, rel_file)):
-                        return False, f"worktree file diverges at {rel_file}"
+                        return False, f"{_FILE_DIVERGES}{rel_file}"
         except OSError:
             return False, f"unreadable config dir {rel_dir}"
     return True, ""
@@ -756,6 +773,8 @@ def sweep_worktree_trust(
     """Auto-approve startup folder-trust prompts for verified worktrees of already-trusted projects."""
     policy = auto_trust_policy(get)
     if policy is None:
+        with _SKIP_LOG_LOCK:
+            _SKIP_LOGGED.clear()  # nobody looks any more, so no reason holds for the next prompt
         return {"enabled": False, "approved": [], "skipped": [], "reasons": {}}
     if client is None:
         from .owner_client import OwnerClient

@@ -17,6 +17,13 @@ row says nothing about a running command (measured 2027-01-01: idle, with a heav
 there the process is asked.
 `operator_at` is NOT a reason to stay quiet: the mandate is open, so somebody still expects a result.
 
+## Who never started
+
+A worker at its runtime's folder-trust question has no session yet, so it is not `quiet` and has no
+last movement (B-475, 2027-01-02: the requester guessed for 12 minutes what was wrong). It is named
+once per process, with the reason the automatic approval refused it. The question is a person's to
+answer, and the line says so.
+
 ## Who is told
 
 The requester the listing resolved (`started_by`), when it is live, held by the fleet and at a free
@@ -39,12 +46,15 @@ from .agy_ecosystem import background_commands
 from .mandate_cli import is_inbox_wait
 from .parked_wake import OPERATOR_PRESENT_SECONDS, SLACK_SECONDS
 from .state import attended_seconds
+from .trust_prompt import skip_reason
 from .work_close import is_work_agent
 
 logger = logging.getLogger(__name__)
 
 SILENT_SECONDS = 20 * 60
 WAITING_SECONDS = 60 * 60
+#: The automatic approval looks every 10 s; a prompt older than this was left for a person.
+TRUST_PROMPT_SECONDS = 60
 CONFIG_ENABLED = "fleet_silent_worker_notice"
 
 _IDLE_STATUSES = ("idle", "shell")
@@ -98,6 +108,14 @@ def silent(row: Dict[str, Any], told: Optional[Dict[str, Any]], *, now: float) -
     return "silent"
 
 
+def never_started(row: Dict[str, Any], told: Optional[Dict[str, Any]], *, now: float) -> str:
+    """`silent` for a worker parked at the folder-trust question, or why it is not reported. Pure."""
+    started = _number(row.get("process_started_at"))
+    if started is not None and now - started < TRUST_PROMPT_SECONDS:
+        return "starting"
+    return "already-told" if (told or {}).get("trust_pid") == row.get("pid") else "silent"
+
+
 def requester_of(row: Dict[str, Any], rows: List[Dict[str, Any]], *,
                  off_here: Callable[[Optional[str]], bool]) -> Tuple[str, Optional[Dict[str, Any]]]:
     """`("ready", row)` of the requester to type into, or `(reason, row or None)`. Pure."""
@@ -119,13 +137,31 @@ def requester_of(row: Dict[str, Any], rows: List[Dict[str, Any]], *,
     return "ready", asker
 
 
-def notice_line(workers: List[Dict[str, Any]]) -> str:
-    """The one line typed into the requester. Names and times only."""
+def notice_line(workers: List[Dict[str, Any]], why: Callable[[str], Optional[str]] = skip_reason) -> str:
+    """The one line typed into the requester. Names, times and the sweep's own reason only."""
+    parked = [w for w in workers if w.get("trust_prompt")]
+    stopped = [w for w in workers if not w.get("trust_prompt")]
+    return "[fleet] " + " ".join(([_stopped_text(stopped)] if stopped else [])
+                                 + ([_parked_text(parked, why)] if parked else []))
+
+
+def _parked_text(workers: List[Dict[str, Any]], why: Callable[[str], Optional[str]]) -> str:
+    def one(w: Dict[str, Any]) -> str:
+        reason = why(w["terminal_label"])
+        refused = f", not approved automatically: {reason}" if reason else ""
+        return f"{w['terminal_label']} (mandate {w['mandate']['id']}{refused})"
+
+    return (f"Never started, waiting at the folder-trust question: {', '.join(one(w) for w in workers)}. "
+            f"You started them. Only the owner can answer that question, in the fleet view: do not answer it "
+            f"yourself. If you give the work to another agent, tell the owner to close this one.")
+
+
+def _stopped_text(workers: List[Dict[str, Any]]) -> str:
     named = ", ".join(
         f"{w.get('terminal_label')} ({int(float(w['last_movement_seconds']) // 60)} min, "
         f"{'a command still runs, ' if w.get('command_running') else ''}"
         f"mandate {(w.get('mandate') or {}).get('id')})" for w in workers)
-    return (f"[fleet] Stopped with the mandate still open: {named}. "
+    return (f"Stopped with the mandate still open: {named}. "
             f"You started them. Check what each one left (its last message, its commits), then send it "
             f"the next step on the bus, or ask it to run its done step if the work is finished.")
 
@@ -167,8 +203,12 @@ class SilentWorkers:
         for row in self.rows:
             if not is_work_agent(row):
                 continue
-            row = {**row, "command_running": self.running(row)}
-            outcome = silent(row, state.get(row["mandate"]["id"]), now=now)
+            told = state.get(row["mandate"]["id"])
+            if row.get("trust_prompt"):
+                outcome = never_started(row, told, now=now)
+            else:
+                row = {**row, "command_running": self.running(row)}
+                outcome = silent(row, told, now=now)
             result = {"label": row.get("terminal_label"), "outcome": outcome}
             out.append(result)
             if outcome != "silent":
@@ -193,8 +233,9 @@ class SilentWorkers:
                     result["outcome"] = "type-failed"
                 continue
             for row, result in zip(workers, results):
-                state[row["mandate"]["id"]] = {
-                    "at": now, "stopped_at": now - float(row["last_movement_seconds"])}
+                state[row["mandate"]["id"]] = {"at": now, **(
+                    {"trust_pid": row.get("pid")} if row.get("trust_prompt")
+                    else {"stopped_at": now - float(row["last_movement_seconds"])})}
                 result["outcome"] = "told"
             logger.info("fleet silent worker: told %s about %s", label,
                         ", ".join(str(w.get("terminal_label")) for w in workers))

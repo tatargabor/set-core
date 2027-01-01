@@ -68,12 +68,19 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-476 — `test_b429_agy_statusline_creates_idle_record_for_resumed_session` fails on one of the heavy-run hosts
+- **state:** open, cause not looked for.
+- **reported:** 2027-01-02 by this session.
+- **measured:** failed once, in the one run of that evening that the runner gave to `box2host` (docker); passed in every run on `itldev1` before and after it, with the same test file.
+- **fail direction:** loud, a false alarm on a run that happens to land there.
+- **fixed when:** the test passes on `box2host`, or the entry names what that host lacks.
+
 ### B-475 — a worker that waits at the folder-trust prompt is not reported to the agent that started it
-- **state:** open. The owner is told (`trust-prompt-park`); the requester is not.
+- **state:** fixed 2027-01-02 (this entry's commit; change `silent-worker-notice`). Not yet seen live: the owner approved the one parked worker before the code ran.
 - **reported:** 2027-01-02 by a peer project's session as "stalled on startup, no conversation".
 - **measured:** the worker stood at "Do you trust the contents of this project?". The automatic approval refused it, correctly: `skipping … (worktree config diverges at .mcp.json)`, because the worktree holds an `.mcp.json` that the main checkout does not. `/api/fleet/agents` had `waiting_for: trust prompt`, but `set-fleet-start` had returned success and `silent_worker.silent` asks for a `quiet` row, which a row at a prompt is not. The requester guessed for 12 minutes, then did the work itself.
 - **fail direction:** silent towards the one who waits for the result.
-- **fixed when:** the requester gets one line that names the worker, the prompt and the reason the automatic approval refused it. A test holds it.
+- **fixed when:** the requester gets one line that names the worker, the prompt and the reason the automatic approval refused it. `test_a_worker_at_the_trust_question_*` and the tests after it in `test_fleet_silent_worker.py`.
 
 ### B-474 — an agent that calls `invoke_subagent` is told that it was superseded, and stops
 - **state:** fixed 2027-01-02 (this entry's commit).

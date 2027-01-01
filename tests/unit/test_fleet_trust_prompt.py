@@ -704,7 +704,8 @@ def test_worktree_trust_owner_and_sweep_guards(tmp_path):
         trusted=lambda r, harness="claude": harness == "agy",
         runner=_track_run,
     ) == "demo"
-    assert git_calls == [str(repo.resolve())]
+    # A git older than 2.36 is asked twice: it refuses `-z` first.
+    assert set(git_calls) == {str(repo.resolve())}
 
     # Lock-time _verify TOCTOU branches: ALL 9 refusal branches tested with explicit reason assertions (Issue 5).
     def _run_toctou(expected_substr: str, *, get_fn=None, off_fn=None, owner_obj=None, disc_fn=None, state_fn=None, trusted_fn=None):
