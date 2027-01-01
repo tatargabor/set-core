@@ -2252,3 +2252,115 @@ def test_b467_every_headless_form_is_recognised(tmp_path: Path, flag):
     mod = _load_script("set_hook_agy_session_b467b", "bin/set-hook-agy-session")
     proc = _fake_proc(tmp_path / "proc", {7: ("agy", 1, ["agy", flag]), 8: ("agy", 1, ["agy", "-i", "x", "--project=p"])})
     assert mod._is_oneshot_pid(7, str(proc)) and not mod._is_oneshot_pid(8, str(proc))
+
+
+# --------------------------------------------------------------------------- #
+# B-474 — a native subagent is not a /clear of its parent
+# --------------------------------------------------------------------------- #
+
+def test_b474_a_native_subagent_leaves_its_parents_record_mandate_and_seat_alone(tmp_path: Path, monkeypatch):
+    """Measured 2027-01-02: an agent called `invoke_subagent`. The subagent runs in the same process,
+    so its SessionStart was read as a /clear and the parent was told to cancel its work and stop."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-cfg"))
+    monkeypatch.setenv("SET_AGY_HOOK_PID", "100")
+    monkeypatch.setenv("SET_FLEET_LABEL", "worker")
+    monkeypatch.setenv("SET_FLEET_MANDATE", "m-1")
+    monkeypatch.setattr(mandate, "default_store_path", lambda: str(tmp_path / "mandates.json"))
+    store = mandate.MandateStore(path=str(tmp_path / "mandates.json"))
+    store.create(mandate_id="m-1", kind="work", goal="THE PARENT'S GOAL", project="p", cwd=str(tmp_path), label="worker")
+    mod = _load_script("set_hook_agy_session_b474", "bin/set-hook-agy-session")
+    from set_orch.fleet import agy_ecosystem as eco
+    bus: list[tuple] = []
+    monkeypatch.setattr(eco, "run_sac_hook", lambda name, **k: bus.append((name, k["session_id"])))
+    monkeypatch.setattr(eco, "run_sac_stop", lambda **k: bus.append(("stop", k["session_id"])))
+    monkeypatch.setattr(eco, "run_handoff_arm", lambda p, **k: bus.append(("arm", p["conversationId"])))
+    monkeypatch.setattr(eco, "collect_claude_messages", lambda cwd: ["THE PROJECT'S RULES"])
+    monkeypatch.setattr(mod, "_detect_wait", lambda p, **k: bus.append(("wait", p["conversationId"])))
+    monkeypatch.setattr(mod, "_maybe_launch_agy_relay", lambda p, **k: bus.append(("relay", p["conversationId"])))
+    proc = _fake_proc(tmp_path / "proc", {100: ("agy", 1, ["agy", "-i", "begin"])})
+    record_file = tmp_path / "xdg" / "set-core" / "agy-sessions" / "100.json"
+
+    def event(name, sid, **more):
+        return mod.handle({"hookEventName": name, "conversationId": sid, "rootConversationId": "parent-sid",
+                           "cwd": str(tmp_path), **more}, proc_root=str(proc))
+
+    def record():
+        return json.loads(record_file.read_text())
+
+    assert "THE PARENT'S GOAL" in json.dumps(event("SessionStart", "parent-sid"))
+    event("PreInvocation", "parent-sid")
+    before = record()
+    bus.clear()
+
+    started = json.dumps(event("SessionStart", "child-sid"))
+    assert "THE PROJECT'S RULES" in started and "THE PARENT'S GOAL" not in started
+    assert record() == before
+    # The parent's next step, the one that was told to stop.
+    assert event("PreInvocation", "parent-sid") == {}
+    warning = tmp_path / "xdg" / "set-core" / "agy-sessions" / ".arm-warn-100.txt"
+    warning.write_text("FOR THE PARENT")
+    assert event("PreInvocation", "child-sid") == {} and warning.exists()
+    warning.unlink()
+    event("PostToolUse", "child-sid")
+    assert event("PreToolUse", "child-sid", toolCall={"name": "run_command"}) == {"decision": "allow"}
+    assert event("Stop", "child-sid", terminationReason="NO_TOOL_CALL") == {}
+    assert bus == []
+    assert store.get("m-1")["session_ids"] == ["parent-sid"]
+    after = record()
+    assert after["sessionId"] == "parent-sid" and after["status"] == "busy" and after["name"] == "worker"
+    assert "supersededSessions" not in after
+
+
+def test_b474_a_parent_that_waits_for_its_subagent_reads_as_busy(tmp_path: Path):
+    db_path = tmp_path / "s.db"
+    db = sqlite3.connect(db_path)
+    db.execute("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, status text, killed numeric,"
+               " has_waiting_steps numeric, last_modified_time datetime, spawner_conversation_id text)")
+    running, idle = "CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_IDLE"
+    at = "2027-01-02 00:28:00.5+00:00"
+    db.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,0,?,?)", [
+        ("waits", idle, 0, at, ""), ("c1", idle, 0, at, "waits"), ("c2", running, 0, at, "waits"),
+        ("done", idle, 0, at, ""), ("c3", idle, 0, at, "done"), ("c4", running, 1, at, "done"),
+        ("deep", idle, 0, at, ""), ("c5", idle, 0, at, "deep"), ("c6", running, 0, at, "c5"),
+        ("own", running, 0, at, "")])
+    db.commit()
+    db.close()
+
+    def status(sid, started="2027-01-02T00:20:00+00:00"):
+        rec = {"harness": "agy", "sessionId": sid, "status": "idle", "startedAt": _ms(started),
+               "statusUpdatedAt": _ms("2027-01-02T00:29:00+00:00")}
+        return discovery._with_agy_runtime_status(rec, db_path)["status"]
+
+    assert status("waits") == "busy"   # one child ended, the other is at work
+    assert status("done") == "idle"    # ended, and killed
+    assert status("deep") == "busy"    # the subagent waits for a subagent of its own
+    # A killed process leaves the row at RUNNING; the parent resumed in a new one is not busy.
+    assert status("waits", started="2027-01-02T00:28:30+00:00") == "idle"
+    assert status("own") == "idle"     # no subagent: its own row does not make it one
+    claude = {"harness": "claude", "sessionId": "waits", "status": "idle"}
+    assert discovery._with_agy_runtime_status(claude, db_path) is claude
+
+
+def test_b474_a_real_clear_still_supersedes_and_an_old_subagent_cannot_touch_the_new_record(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-cfg"))
+    monkeypatch.setenv("SET_AGY_HOOK_PID", "100")
+    monkeypatch.delenv("SET_FLEET_MANDATE", raising=False)
+    mod = _load_script("set_hook_agy_session_b474b", "bin/set-hook-agy-session")
+    from set_orch.fleet import agy_ecosystem as eco
+    monkeypatch.setattr(eco, "run_sac_hook", lambda name, **k: None)
+    proc = _fake_proc(tmp_path / "proc", {100: ("agy", 1, ["agy", "-i", "begin"])})
+    record_file = tmp_path / "xdg" / "set-core" / "agy-sessions" / "100.json"
+
+    def event(name, sid, root):
+        return mod.handle({"hookEventName": name, "conversationId": sid, "rootConversationId": root,
+                           "cwd": str(tmp_path)}, proc_root=str(proc))
+
+    event("SessionStart", "first", "first")
+    event("SessionStart", "second", "second")
+    record = json.loads(record_file.read_text())
+    assert record["sessionId"] == "second" and record["supersededSessions"] == ["first"]
+    assert "superseded by /clear" in json.dumps(event("PreInvocation", "first", "first"))
+    event("PostToolUse", "child-of-first", "first")
+    assert json.loads(record_file.read_text()) == record

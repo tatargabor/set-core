@@ -523,6 +523,57 @@ def _should_check_sac_stop(
     )
 
 
+def _is_subagent(payload: Dict[str, Any]) -> bool:
+    """Was this conversation started by another one with `invoke_subagent`?
+
+    A native subagent runs inside the SAME process, so only the payload tells it from a `/clear`.
+    Measured 2027-01-02 (agy 1.6.4): `rootConversationId` is the parent's id in every event of a
+    subagent, and the conversation's own id at a fresh start and after a real `/clear`.
+    """
+    root = payload.get("rootConversationId")
+    session_id = payload.get("conversationId")
+    return bool(isinstance(root, str) and root and session_id and root != session_id)
+
+
+def _rule_steps(cwd: Optional[str]) -> list:
+    try:
+        from set_orch.fleet import agy_ecosystem as eco
+        return [{"systemMessage": {"systemMessage": msg}} for msg in eco.collect_claude_messages(cwd)]
+    except Exception as exc:  # noqa: BLE001 — rule bridge must not block bus registration
+        print(f"set-hook-agy-session: claude messages failed ({type(exc).__name__})", file=sys.stderr)
+        return []
+
+
+def _route_steps(cwd: Optional[str]) -> list:
+    try:
+        from set_orch import routing
+        return [{"systemMessage": {"systemMessage": routing.brief(cwd)}}]
+    except Exception as exc:  # noqa: BLE001 — a session start must not fail for it
+        print(f"set-hook-agy-session: no routes ({type(exc).__name__})", file=sys.stderr)
+        return []
+
+
+def _handle_subagent(payload: Dict[str, Any], *, oneshot: bool) -> Dict[str, Any]:
+    """Events of a native subagent (B-474): it gets the project's rules and the guards' notices.
+
+    The record, the mandate, the bus seat, the handoff and the end-of-turn checks belong to the
+    agent that started it. A subagent reports to its parent, never to the fleet. That the parent
+    is busy while one runs is read from the runtime (`fleet/discovery.py`), not written here.
+    """
+    event = str(payload.get("hookEventName") or "")
+    cwd = payload.get("cwd") or None
+    if event == "SessionStart":
+        steps = _rule_steps(cwd) + _route_steps(cwd)
+        return {"injectSteps": steps} if steps else {}
+    if event == "PreInvocation":
+        notice = _take_guard_notice(_record_dir(), str(payload.get("conversationId") or ""))
+        return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]} if notice else {}
+    if event == "PreToolUse":
+        asks = (payload.get("toolCall") or {}).get("name") == "ask_question"
+        return (_answer_question(payload, cwd=cwd) if asks and not oneshot else None) or {"decision": "allow"}
+    return {}
+
+
 def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, Any]:
     if os.environ.get("SET_AUTO_ANSWER_WORKER") or os.environ.get("SET_WAIT_DETECT_CLASSIFIER"):
         return {"decision": "allow"} if str(payload.get("hookEventName") or "") == "PreToolUse" else {}
@@ -531,6 +582,8 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
     # A headless call inherits the environment of the agent that ran it. The label, the mandate
     # and the bus seat are that agent's, never the call's (B-467).
     oneshot = pid is not None and _is_oneshot_pid(pid, proc_root)
+    if _is_subagent(payload):
+        return _handle_subagent(payload, oneshot=oneshot)
     cwd = payload.get("cwd") or None
     now_ms = int(time.time() * 1000)
     record_dir = _record_dir()
@@ -732,13 +785,7 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
             _prune_dead_records(record_dir, proc_root=proc_root, current_pid=pid)
         except Exception as exc:  # noqa: BLE001 — pruning must never block session start
             print(f"set-hook-agy-session: prune failed ({type(exc).__name__})", file=sys.stderr)
-        steps = []
-        try:
-            from set_orch.fleet import agy_ecosystem as eco
-            for msg in eco.collect_claude_messages(cwd):
-                steps.append({"systemMessage": {"systemMessage": msg}})
-        except Exception as exc:  # noqa: BLE001 — rule bridge must not block bus registration
-            print(f"set-hook-agy-session: claude messages failed ({type(exc).__name__})", file=sys.stderr)
+        steps = _rule_steps(cwd)
         try:
             from set_orch.fleet import agy_ecosystem as eco
             sac_ctx = None if oneshot else eco.run_sac_hook(
@@ -766,11 +813,7 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
         context = None if oneshot else _mandate_context(session_id=session_id)
         if context:
             steps.append({"systemMessage": {"systemMessage": context}})
-        try:
-            from set_orch import routing
-            steps.append({"systemMessage": {"systemMessage": routing.brief(cwd)}})
-        except Exception as exc:  # noqa: BLE001 — a session start must not fail for it
-            print(f"set-hook-agy-session: no routes ({type(exc).__name__})", file=sys.stderr)
+        steps += _route_steps(cwd)
         if steps:
             return {"injectSteps": steps}
     return {}

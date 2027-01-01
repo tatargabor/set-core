@@ -109,6 +109,17 @@ def test_a_busy_session_refuses_the_restart(monkeypatch, tmp_path, capsys):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_an_agy_parent_whose_subagent_works_refuses_the_restart(monkeypatch, tmp_path, capsys):
+    """B-474: its own record says idle while it waits, and the restart would kill the subagent."""
+    launched = []
+    _plan_env(monkeypatch, ["idle", "idle"], launched=launched)
+    monkeypatch.setattr(orr, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(orr.discovery, "_with_agy_runtime_status",
+                        lambda rec: {**rec, "status": "busy"} if rec["sessionId"] == "S1" else rec)
+    assert orr.main([]) == 4
+    assert launched == [] and "s1" in capsys.readouterr().err
+
+
 def test_force_proceeds_past_a_busy_session(monkeypatch, tmp_path):
     launched = []
     _plan_env(monkeypatch, ["busy"], launched=launched)

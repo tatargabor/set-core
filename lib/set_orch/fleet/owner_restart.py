@@ -471,8 +471,10 @@ def plan_main(args: argparse.Namespace) -> int:
                        "read from its terminals", pid, type(exc).__name__, len(agents))
         print(f"the agent owner does not answer ({exc}); read what pid {pid} holds from its "
               f"terminals instead")
-    rows = snapshot(agents, discovery._load_session_records(discovery.SESSION_RECORD_DIR),
-                    project_registry.load_projects())
+    # An `agy` parent's own record says idle while its subagent works (B-474).
+    records = {pid: discovery._with_agy_runtime_status(rec)
+               for pid, rec in discovery._load_session_records(discovery.SESSION_RECORD_DIR).items()}
+    rows = snapshot(agents, records, project_registry.load_projects())
     print(f"{len(rows)} session(s) held by the owner:")
     _print_rows(rows)
     sys.stdout.flush()

@@ -29,7 +29,7 @@ import sqlite3
 import subprocess
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -317,7 +317,52 @@ def _resumed_session_from_argv(argv: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _agy_subagent_running(session_id: str, started_ms: Any, db_path: Path) -> bool:
+    """Is a subagent that this `agy` conversation started still working?
+
+    B-474. A parent ends its own turn while it waits for its subagent, so its record and its own
+    row both say idle. The runtime keeps the subagent's row: measured 2027-01-02 (agy 1.6.4), of
+    240 such rows only the one at work said RUNNING, and every killed one said IDLE. A subagent can
+    start its own (5 such rows), and then waits idle itself, so every level below is asked.
+
+    A process that is killed leaves its subagent's row at RUNNING for good (measured the same day),
+    and a resumed parent would read busy for ever. So a row counts only when it changed after this
+    process started.
+    """
+    since = ""
+    if isinstance(started_ms, (int, float)):
+        # The runtime writes `2027-01-01 23:34:16.118089972+00:00`, always in UTC: text order is time order.
+        since = datetime.fromtimestamp(started_ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=0.2)) as db:
+            return db.execute(
+                "WITH RECURSIVE below(id, status, killed, at) AS ("
+                " SELECT conversation_id, status, killed, last_modified_time FROM conversation_summaries"
+                " WHERE spawner_conversation_id = ? AND spawner_conversation_id != ''"
+                " UNION SELECT c.conversation_id, c.status, c.killed, c.last_modified_time FROM conversation_summaries c"
+                " JOIN below ON c.spawner_conversation_id = below.id AND c.spawner_conversation_id != '')"
+                " SELECT 1 FROM below WHERE killed = 0 AND status = 'CASCADE_RUN_STATUS_RUNNING'"
+                " AND at >= ? LIMIT 1",
+                (session_id, since),
+            ).fetchone() is not None
+    except (sqlite3.Error, ValueError) as exc:
+        logger.debug("fleet discovery: agy subagents not readable: %s", type(exc).__name__)
+        return False
+
+
 def _with_agy_runtime_status(record: Optional[dict], db_path: Optional[Path] = None) -> Optional[dict]:
+    """The `agy` hook's record, corrected by the runtime; busy while its subagent works."""
+    corrected = _with_agy_own_status(record, db_path)
+    if not corrected or corrected.get("harness") != "agy" or corrected.get("status") != "idle":
+        return corrected
+    path = AGY_SUMMARY_DB if db_path is None else db_path
+    if not corrected.get("sessionId") or not path.is_file():
+        return corrected
+    running = _agy_subagent_running(corrected["sessionId"], corrected.get("startedAt"), path)
+    return {**corrected, "status": "busy"} if running else corrected
+
+
+def _with_agy_own_status(record: Optional[dict], db_path: Optional[Path] = None) -> Optional[dict]:
     """The `agy` hook's record, corrected by what the runtime says about the same conversation.
 
     B-407. No hook tells of a permission prompt or a question, and none runs when a person refuses

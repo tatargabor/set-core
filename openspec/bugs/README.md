@@ -68,6 +68,21 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-475 — a worker that waits at the folder-trust prompt is not reported to the agent that started it
+- **state:** open. The owner is told (`trust-prompt-park`); the requester is not.
+- **reported:** 2027-01-02 by a peer project's session as "stalled on startup, no conversation".
+- **measured:** the worker stood at "Do you trust the contents of this project?". The automatic approval refused it, correctly: `skipping … (worktree config diverges at .mcp.json)`, because the worktree holds an `.mcp.json` that the main checkout does not. `/api/fleet/agents` had `waiting_for: trust prompt`, but `set-fleet-start` had returned success and `silent_worker.silent` asks for a `quiet` row, which a row at a prompt is not. The requester guessed for 12 minutes, then did the work itself.
+- **fail direction:** silent towards the one who waits for the result.
+- **fixed when:** the requester gets one line that names the worker, the prompt and the reason the automatic approval refused it. A test holds it.
+
+### B-474 — an agent that calls `invoke_subagent` is told that it was superseded, and stops
+- **state:** fixed 2027-01-02 (this entry's commit).
+- **reported:** 2027-01-02 by a peer project's session, with the two conversation ids.
+- **measured:** a native subagent runs in its parent's process, so B-467's nearest-`agy` walk finds the parent. `find_clear_predecessor` read the subagent's SessionStart (same PID, same folder, other id) as a `/clear`; the parent's next step got the STOP text. A probe hook on agy 1.6.4 showed `rootConversationId` in every payload: the parent's id for a subagent, the conversation's own id at a fresh start and after a real `/clear`. The summary database has the parent too, but not yet at SessionStart.
+- **fail direction:** silent, and it looks like obedience. The subagent also took the parent's mandate and bus seat.
+- **not covered:** a question or a permission prompt of the subagent itself is not shown as waiting on the parent's row, which reads busy. Whether the runtime marks the subagent's row then is not measured.
+- **fixed when:** `test_b474_*`: a subagent leaves the record, the mandate and the seat alone, a parent that waits for it reads as busy (`set-fleet-owner-restart` included), and a real `/clear` still supersedes. Live: a real parent and subagent ran to the end with no STOP text. A killed process leaves its subagent's row at RUNNING, so only rows changed since the process started count.
+
 ### B-473 — the bus reports a wake for an `agy` window that nothing can ring
 - **state:** fixed on the bus's side 2027-01-01 (`set-agent-comm` `0dd9bc6`: such a seat is in `notRung` as "NOT WOKEN"). On our side the fleet can wake the worker itself, two minutes after an entry addressed to it (change `silent-worker-notice`), but that is part of the parked-worker wake, which is `off` on the owner's machine since 2026-12-07 (B-352). Turning it on is the owner's decision; until then the sender is told and nobody is woken.
 - **reported:** 2027-01-01 by a peer project's session, over the bus, on the owner's instruction.
