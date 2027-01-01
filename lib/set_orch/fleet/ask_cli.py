@@ -49,6 +49,8 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import bus_addressed
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_API = "http://127.0.0.1:7400"
@@ -106,7 +108,9 @@ def own_seat(session_id: Optional[str], *, run: Run = subprocess.run,
     if isinstance(self_seat, str) and "#" in self_seat:
         return self_seat
     if not session_id:
-        return None
+        # B-469: an `agy` caller has no session id in its environment, so the bus knows it by
+        # the bare name. That seat reads and answers; only a name the bus really holds counts.
+        return bus_addressed.sessionless_seat(name=self_seat) if isinstance(self_seat, str) else None
     for agent in data.get("agents") or []:
         for seat in agent.get("seats") or []:
             if seat.get("session") == session_id and seat.get("seat"):
@@ -464,7 +468,9 @@ def main(argv: Optional[List[str]] = None, *, http: Http = _http, run: Run = sub
                         help="this session's bus seat (default: looked up). A caller with no "
                              "session (a timer, a script) passes its own name here; when "
                              "SET_AGENT_NAME is unset it also becomes the bus identity of the sends")
-    args = parser.parse_args(argv)
+    # Intermixed: with plain parse_args an option between the project and the text made argparse
+    # give the text up as "unrecognized arguments" (B-471).
+    args = parser.parse_intermixed_args(argv)
     if args.seat and not os.environ.get("SET_AGENT_NAME"):
         # Measured 2026-12-05: a systemd timer inside the asker's own project passed --from,
         # but sac took it for the project itself, so the send to that project's desk needed a

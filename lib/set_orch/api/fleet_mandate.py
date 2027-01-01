@@ -615,8 +615,24 @@ def parked_wake_round() -> Dict[str, Any]:
     return {"enabled": True, "measured": True, "results": results}
 
 
+def silent_worker_round() -> Dict[str, Any]:
+    """Tell every requester which of its workers stopped with the mandate still open."""
+    from ..fleet import silent_worker
+
+    if not silent_worker.enabled():
+        return {"enabled": False, "results": []}
+    rows = _live_rows()
+    if rows is None:
+        logger.warning("fleet silent worker: the inventory could not be read; nobody was told")
+        return {"enabled": True, "measured": False, "results": []}
+    results = silent_worker.SilentWorkers(
+        rows=rows, type_line=fleet_takeover.owner_type, off_here=_auto_answer_off_here).run()
+    return {"enabled": True, "measured": True, "results": results}
+
+
 async def parked_wake_loop(interval: Optional[float] = None) -> None:
-    """The periodic carrier of `parked_wake_round`. A failed round is logged; the loop goes on."""
+    """The periodic carrier of `parked_wake_round` and `silent_worker_round`. A failed round is
+    logged; the loop goes on."""
     from ..fleet import parked_wake as fleet_parked_wake
 
     interval = interval or fleet_parked_wake.LOOP_INTERVAL_SECONDS
@@ -628,12 +644,24 @@ async def parked_wake_loop(interval: Optional[float] = None) -> None:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("fleet parked wake: a round failed (%s)", type(exc).__name__)
+        try:
+            await asyncio.to_thread(silent_worker_round)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("fleet silent worker: a round failed (%s)", type(exc).__name__)
 
 
 @router.post("/api/fleet/parked-wake-round")
 def fleet_parked_wake_round() -> Dict[str, Any]:
     """Run one parked-wake round now — what the loop does every five minutes."""
     return parked_wake_round()
+
+
+@router.post("/api/fleet/silent-worker-round")
+def fleet_silent_worker_round() -> Dict[str, Any]:
+    """Run one silent-worker round now — what the loop does every five minutes."""
+    return silent_worker_round()
 
 
 @router.post("/api/fleet/engagements/takeover-round")

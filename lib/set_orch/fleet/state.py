@@ -695,6 +695,8 @@ _ASK_ANSWER_PAIR = re.compile(r'"=\s*"(.*?)"(?=\s*(?:,\s*"|\.\s+[A-Z]|\.?\s*$))'
 #: tells the two apart, so they are not evidence of a person. `/handoff` counts as the
 #: watcher's only without an argument: that is the form it types.
 _WATCHER_COMMAND_RE = re.compile(r"<command-name>/(clear|compact|handoff)</command-name>")
+#: The same commands as `agy` records them: the bare text, no wrapper (B-468).
+_WATCHER_COMMAND_TEXTS = ("/clear", "/compact", "/handoff")
 _COMMAND_ARGS_RE = re.compile(r"<command-args>\s*[^\s<]")
 #: A long typed text is recorded inside this wrapper.
 _PASTED_RE = re.compile(r"^<pasted_content[^>]*>\s*(.*?)\s*(?:</pasted_content[^>]*>\s*(.*))?$", re.DOTALL)
@@ -710,6 +712,8 @@ def _is_human_backfill_answer(text: str) -> bool:
 def _is_injected(text: str) -> bool:
     """True when the framework, not a person, wrote this turn."""
     text = text.strip()
+    if text in _WATCHER_COMMAND_TEXTS:
+        return True
     command = _WATCHER_COMMAND_RE.search(text) if text.startswith("<command-") else None
     if command is not None:
         return command.group(1) != "handoff" or _COMMAND_ARGS_RE.search(text) is None

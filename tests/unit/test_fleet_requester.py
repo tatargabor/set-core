@@ -55,6 +55,16 @@ INJECTED = [
 ]
 
 
+@pytest.mark.parametrize("text,person", [
+    ("/handoff", False), ("/clear", False), ("/compact", False),
+    ("/handoff 0101-a43d", True), ("/handoff kész vagy?", True), ("haladunk?", True)])
+def test_a_watcher_command_in_an_agy_transcript_is_not_a_person(text, person):
+    """B-468: `agy` records the command as bare text, without Claude's <command-name> wrapper."""
+    line = json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": T1,
+                       "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"})
+    assert (S._human_entry_epoch(line) is not None) is person
+
+
 @pytest.mark.parametrize("text", INJECTED)
 def test_text_the_framework_typed_is_not_a_person(tmp_path, text):
     assert _state(tmp_path, _typed(text), _answer()).last_human_input_age is None
@@ -372,3 +382,74 @@ def test_a_runtime_id_follows_its_agent_through_the_mandate(monkeypatch):
                         lambda ids: ["proj#724ede33"] if ids == [NEW] else [])
     records = {"m-1": {"id": "m-1", "label": "lead", "session_ids": [OLD, NEW], "declared_at": 1.0}}
     assert mandate_cli._requester_seat(f"claude:{OLD[:8]}", records, 100.0) == "proj#724ede33"
+
+
+# --------------------------------------------------------------------------- #
+# B-469 — a requester that sits on the bus without a session id (an `agy` agent)
+# --------------------------------------------------------------------------- #
+
+@pytest.fixture
+def sessionless_bus(tmp_path, monkeypatch):
+    root = tmp_path / "bus"
+    root.mkdir()
+    (root / "registry.json").write_text(json.dumps({"agents": {
+        "proj": {"agent": "proj", "project": "/w/proj",
+                 "seats": {"proj": {"session": None}, "proj#bdc5f8ea": {"session": "bdc5"}}},
+        "other": {"agent": "other", "project": "/w/other", "seats": {"other#1": {"session": "1"}}}}}))
+    monkeypatch.setenv("SET_AGENT_COMM_DIR", str(root))
+    monkeypatch.setattr(R, "recorded_sessions", lambda path=None: [])
+    return root
+
+
+@pytest.mark.parametrize("over,second,seat", [
+    ({}, None, "proj"),
+    ({"cwd": "/w/other"}, None, "proj-lead"),
+    ({"cwd": None}, None, "proj-lead"),
+    # A Claude agent never sits there: the seat is somebody else's, and a send to it would count as told.
+    ({"provider": {"provider": "anthropic"}}, None, "proj-lead"),
+    # Two `agy` agents in one folder: the seat does not say which.
+    ({}, {"pid": 2, "cwd": "/w/proj", "provider": {"provider": "agy"}}, "proj-lead"),
+    ({}, {"pid": 2, "cwd": "/w/proj", "provider": {"provider": "anthropic"}}, "proj"),
+])
+def test_a_live_requester_without_a_session_seat_is_told_at_its_folders_seat(
+        monkeypatch, sessionless_bus, over, second, seat):
+    lead = {"pid": 1, "terminal_label": "proj-lead", "session_id": NEW, "cwd": "/w/proj", "seat": None,
+            "provider": {"provider": "agy"}, "unit": unit_name("proj-lead"), **over}
+    listing = {"projects": [{"agents": [lead] + ([second] if second else [])}]}
+    monkeypatch.setattr(mandate_cli, "_live_listing", lambda: listing)
+    assert mandate_cli._requester_seat("proj-lead", {}) == seat
+
+
+def test_a_requester_that_has_ended_is_not_guessed_from_a_folder(monkeypatch, sessionless_bus):
+    monkeypatch.setattr(mandate_cli, "_live_listing", lambda: {})
+    assert mandate_cli._requester_seat("proj-lead", {}) == "proj-lead"
+
+
+@pytest.mark.parametrize("name,opens", [("proj", True), ("other", False), ("unknown", False)])
+def test_only_a_seat_without_a_session_opens_a_room_by_its_bare_name(monkeypatch, sessionless_bus, name, opens):
+    asked = []
+
+    def fake_run(argv, **kw):
+        asked.append(argv)
+        return type("P", (), {"returncode": 0, "stdout": '{"room": "dm-a--proj"}', "stderr": ""})()
+    monkeypatch.setattr(mandate_cli.subprocess, "run", fake_run)
+    assert mandate_cli._pair_room("sac", name) == ("dm-a--proj" if opens else None)
+    assert bool(asked) is opens
+
+
+def test_an_ended_session_is_not_told_through_whoever_has_its_label_now(monkeypatch, sessionless_bus):
+    """`claude:<prefix>` names one session; the label went to an `agy` agent since."""
+    monkeypatch.setattr(R, "recorded_sessions", lambda path=None: [R.RecordedSession(OLD, "proj-lead", 5.0)])
+    monkeypatch.setattr(mandate_cli, "_live_listing", lambda: {"projects": [{"agents": [
+        {"pid": 1, "terminal_label": "proj-lead", "session_id": NEW, "cwd": "/w/proj", "seat": None,
+         "provider": {"provider": "agy"}, "unit": unit_name("proj-lead")}]}]})
+    ref = f"claude:{OLD[:8]}"
+    assert mandate_cli._requester_seat(ref, {}) == ref
+
+
+def test_the_report_of_a_worker_without_a_session_seat_is_seen(sessionless_bus):
+    room = sessionless_bus / "channels" / "dm-a--proj"
+    room.mkdir(parents=True)
+    (room / "proj.md").write_text("## 2027-01-01T22:00:00.000+01:00 — ANSWER → lead#abcd1234\nbody\n")
+    record = {"declared_at": 1000.0, "cwd": "/w/proj", "session_ids": [NEW]}
+    assert mandate_cli._check_already_reported(record, "lead#abcd1234", {}) == ("2027-01-01T22:00:00.000+01:00", True)

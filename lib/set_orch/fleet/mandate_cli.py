@@ -160,13 +160,25 @@ def _requester_seat(requester: str, records: Dict[str, Dict[str, Any]],
     """
     if "#" in requester:
         return requester
-    directory = requester_mod.Directory(requester_mod.live_from_listing(_live_listing()),
+    listing = _live_listing()
+    directory = requester_mod.Directory(requester_mod.live_from_listing(listing),
                                         records, requester_mod.recorded_sessions())
     for session_id in directory.sessions_of(requester, since):
         seats = bus_addressed.seats_of_sessions([session_id])
         if seats:
             logger.info("set-fleet-mandate done: requester resolved to a seat")
             return seats[0]
+    if requester_mod.names_a_session(requester):
+        # `resolve` may arrive at whoever has the label today: fine to show, not to address.
+        return requester
+    # B-469: an `agy` requester may be on the bus without a session id.
+    found = directory.resolve(requester, since)
+    rows = [row for group in listing.get("projects") or [] for row in group.get("agents") or []]
+    asker = next((r for r in rows if found["pid"] is not None and r.get("pid") == found["pid"]), None)
+    seat = bus_addressed.sole_sessionless_seat(asker, rows) if asker else None
+    if seat:
+        logger.info("set-fleet-mandate done: requester resolved to a seat without a session")
+        return seat
     return requester
 
 
@@ -177,10 +189,11 @@ def _pair_room(sac: str, requester: str) -> Optional[str]:
     seats share more than one room — and two seats of ONE project share every default
     room, so the commonest requester (a sibling session) was never told. The room is
     NOT chosen here: `sac dm` derives it from the two seat names, the same way both sides
-    would, which keeps this layer free of any room convention. Only a seat (`name#id`) has
-    a room of two; anything else returns None and the caller sends without a room.
+    would, which keeps this layer free of any room convention. Only a seat has one: a
+    `name#id`, or a bare name the registry holds as a seat without a session (B-469).
+    Anything else returns None and the caller sends without a room.
     """
-    if "#" not in requester:
+    if "#" not in requester and bus_addressed.sessionless_seat(name=requester) is None:
         return None
     try:
         proc = subprocess.run([sac, "dm", requester], capture_output=True, text=True, timeout=60)
@@ -297,6 +310,9 @@ def _check_already_reported(record: Dict[str, Any], requester: str,
         sessions.append(own)
     try:
         seats = bus_addressed.seats_of_sessions(sessions, strict=True)
+        own_seat = bus_addressed.sessionless_seat(record.get("cwd"))  # B-469
+        if own_seat and own_seat != requester:
+            seats.append(own_seat)
         return bus_addressed.addressed_since(seats, requester, float(since), strict=True), True
     except Exception as exc:  # noqa: BLE001 — a failed measurement keeps the line waking
         logger.warning("set-fleet-mandate done: could not tell whether the requester was "
@@ -433,6 +449,11 @@ def _is_inbox_waiter(cmd: str) -> bool:
     if inner is None:
         return _INBOX_WAITER_ANYWHERE.search(cmd) is not None
     return INBOX_WAITER.match(inner) is not None
+
+
+def is_inbox_wait(cmd: str) -> bool:
+    """Is this bare command line (no tool-shell wrapper) the framework's own inbox waiter?"""
+    return INBOX_WAITER.match(cmd) is not None
 
 
 def measure_running_commands(

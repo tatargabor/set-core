@@ -68,6 +68,55 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-473 — the bus reports a wake for an `agy` window that nothing can ring
+- **state:** fixed on the bus's side 2027-01-01 (`set-agent-comm` `0dd9bc6`: such a seat is in `notRung` as "NOT WOKEN"). On our side the fleet wakes the worker itself, two minutes after an entry addressed to it (change `silent-worker-notice`).
+- **reported:** 2027-01-01 by a peer project's session, over the bus, on the owner's instruction.
+- **measured:** a REQUEST `--to` an idle `agy` worker answered `wakes: [...]` with its seat in it; the worker took no turn in the next two minutes. The seat has `session: null` and no inbox socket, and the bus says nothing about a seat without one.
+- **fail direction:** reassuring: the sender believes the worker was woken.
+- **fixed when:** such a send names the seat as not rung, and the fleet's log shows the wake of an idle `agy` worker after an addressed entry.
+
+### B-472 — a worker that stops with its mandate open tells nobody
+- **state:** in change `silent-worker-notice`.
+- **reported:** 2027-01-01 by a peer project's session, over the bus, on the owner's instruction.
+- **measured:** the worker's last entry is from 20:53, its mandate was open, and its requester learned of it at 23:34, from the owner. Why it stopped is B-467.
+- **fail direction:** silent.
+- **fixed when:** the web service's log shows the requester of a silent worker being told.
+
+### B-471 — `set-fleet-ask` rejects the request text when an option stands before it
+- **state:** fixed 2027-01-01 (this entry's commit).
+- **reported:** 2027-01-01 by this session; its own request was not sent.
+- **measured:** `set-fleet-ask <project> --subject "s" "<text>"` ends in `unrecognized arguments: <text>`. argparse fills both optional positionals at the first one it meets.
+- **fail direction:** loud.
+- **fixed when:** `test_options_may_stand_between_the_project_and_the_text`.
+
+### B-470 — the checkout guard cuts a command inside its quotes and then checks none of it
+- **state:** fixed 2027-01-01 (this entry's commit): the cut respects quotes, comments are dropped, and the text of `bash -c "…"` and of substitutions is read as commands. A part that cannot be read no longer cancels the check of the rest. Compared with what bash ran on 5287 random commands: none ran unseen; the old guard had left 4124 of them unchecked.
+- **reported:** 2027-01-01 by a peer project's session, over the bus; three of its workers had named it in their last message.
+- **measured:** a multi-line `ssh host "…"`, `git log --format="%h | %s"`, a two-line commit message or an apostrophe in a comment: each was cut at the newline, `|` or `;` inside the quotes, `shlex` refused the halves, and the guard let the whole command through with a note.
+- **fail direction:** open. A `git add -A` after such a word was not refused.
+- **fixed when:** `test_a_sweep_after_a_quoted_separator_is_still_refused` and its neighbours.
+
+### B-469 — an `agy` agent in a project without the bus hooks has no session on the bus
+- **state:** partly fixed 2027-01-01 (this entry's commit): `set-fleet-mandate done` and `set-fleet-ask` find the seat without a session by its folder or name. The cause was in the bus client, which read only `CLAUDE_CODE_SESSION_ID`; fixed there the same day (`0dd9bc6`, from our `agy-sessions` record). Open until an `agy` worker was seen ending itself with `done` towards an `agy` requester. An `agy` window started before the fix keeps the old MCP server until it is restarted.
+- **reported:** 2027-01-01 by two peer sessions, over the bus.
+- **measured:** 8 of 8 live `agy` sessions of one project had no entry with their session id in the bus registry, only the bare folder name with `session: null`. So `done` was refused for a requester of that kind and its finished workers stayed open (none of the three reported as "done" had an ended mandate), `set-fleet-ask` said "no seat on the bus", and the parked-worker wake skipped them as `no-seat`.
+- **fail direction:** loud to the agent, invisible to the person.
+- **fixed when:** an `agy` session appears in the registry with its session id, also after a `/clear`, and a worker of an `agy` requester ends itself with `done`.
+
+### B-468 — the auto-clear's `/handoff` counts as a person in an `agy` session
+- **state:** fixed 2027-01-01 (this entry's commit). A mandate marked before the fix keeps its mark.
+- **reported:** 2027-01-01 by this session, while measuring why finished workers stay open.
+- **measured:** `operator_at` of two live mandates is the second of a bare `/handoff`. B-400 recognises Claude's `<command-name>` form; `agy` records the plain text.
+- **fail direction:** keeps every such worker: the work sweep skips it for good.
+- **fixed when:** `test_a_watcher_command_in_an_agy_transcript_is_not_a_person`.
+
+### B-467 — a worker that runs `agy -p` is told that it was superseded, and stops
+- **state:** fixed 2027-01-01 (this entry's commit). Live the same evening: the replacement worker ran the same calls, each got a record of its own, and the worker kept its session with nothing superseded.
+- **reported:** 2027-01-01 by a peer project's session as "a worker went silent"; cause found by this session.
+- **measured:** the worker ran about 20 `agy -p` picture calls. `_find_agy_pid` took the OUTERMOST `agy` ancestor, so each call wrote its session into the worker's record, and the worker's own went onto the superseded list. Its next step got "STOP: … was already superseded by /clear"; it cancelled its tasks and ended at 20:53. Its mandate had collected 23 session ids, and the prompt of a picture call was recorded as the operator.
+- **fail direction:** silent, and it looks like obedience.
+- **fixed when:** `test_b467_*`: a nested call leaves its caller's record, mandate and seat alone.
+
 ### B-466 — the commit gate charges a merge with everything the other branch had gained
 - **state:** fixed 2027-01-01 (this entry's commit). While `MERGE_HEAD` exists, `--staged` counts only the lines and file names no parent holds, as the range scan does since B-460. A `MERGE_HEAD` that cannot be used refuses the commit. Found in the review and fixed with it: a failed `git diff --name-status` was read as "nothing is staged".
 - **reported:** 2027-01-01 by a peer project's session, over the bus; it blocked a lane.

@@ -576,3 +576,27 @@ def test_b338_populated_dm_room_missing_target_does_not_drop_to():
     code, _out, err = _ask(api, bus)
     assert code == 1 and "refused the send" in err
     assert all("--to" in c for c in bus.calls if c[1] == "send")
+
+
+def test_an_agy_caller_asks_from_its_seat_without_a_session(tmp_path, monkeypatch):
+    """B-469: `agy` puts no session id into its commands, so the bus knows the caller by its bare name."""
+    (tmp_path / "registry.json").write_text(json.dumps({"agents": {
+        "alpha": {"agent": "alpha", "project": "/w/alpha", "seats": {"alpha": {"session": None}}},
+        "gamma": {"agent": "gamma", "project": "/w/gamma", "seats": {"gamma#1": {"session": "1"}}}}}))
+    monkeypatch.setenv("SET_AGENT_COMM_DIR", str(tmp_path))
+
+    def bus(name):
+        return lambda argv, **kw: SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+            {"self": name, "agents": []}))
+    assert ask_cli.own_seat(None, run=bus("alpha")) == "alpha"
+    assert ask_cli.own_seat(None, run=bus("gamma")) is None
+    # A session that is known and has no seat is still refused: the bare seat is somebody else's.
+    assert ask_cli.own_seat(SESSION, run=bus("alpha")) is None
+
+
+def test_options_may_stand_between_the_project_and_the_text(monkeypatch):
+    """B-471: argparse gave the text up as "unrecognized arguments"."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", SESSION)
+    api = Api()
+    assert ask_cli.main(["beta", "--subject", "s", "please do it", "--question"], http=api, run=Bus()) == 0
+    assert api.calls[0][2]["kind"] == "QUESTION" and api.calls[0][2]["subject"] == "s"

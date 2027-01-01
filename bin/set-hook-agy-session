@@ -52,8 +52,10 @@ def _find_agy_pid(proc_root: str = "/proc", max_depth: int = 24) -> Optional[int
     override = os.environ.get("SET_AGY_HOOK_PID")
     if override and override.isdigit():
         return int(override)
+    # The NEAREST `agy` ancestor is the one whose turn this is. The outermost was taken until
+    # B-467: a worker that ran `agy -p` in a command had its own record overwritten by each such
+    # call, was told "superseded by /clear", cancelled its work and went silent.
     pid = os.getppid()
-    best: Optional[int] = None
     for _ in range(max_depth):
         if pid <= 1:
             break
@@ -62,7 +64,7 @@ def _find_agy_pid(proc_root: str = "/proc", max_depth: int = 24) -> Optional[int
         except OSError:
             break
         if comm == "agy":
-            best = pid
+            return pid
         try:
             stat_text = Path(proc_root, str(pid), "stat").read_text(errors="replace")
             after_comm = stat_text.rsplit(")", 1)[1].split()
@@ -72,7 +74,7 @@ def _find_agy_pid(proc_root: str = "/proc", max_depth: int = 24) -> Optional[int
         if ppid == pid:
             break
         pid = ppid
-    return best
+    return None
 
 
 def _derive_status(payload: Dict[str, Any]) -> tuple[str, Optional[str]]:
@@ -252,7 +254,7 @@ def _is_oneshot_pid(pid: int, proc_root: str = "/proc") -> bool:
     except OSError:
         return False
     argv = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
-    return any(flag in argv[1:] for flag in ("-p", "--print", "--prompt"))
+    return any(a.partition("=")[0] in ("-p", "--print", "--prompt") for a in argv[1:])
 
 
 def _compact_transcript(path: Optional[str]) -> Optional[str]:
@@ -399,11 +401,6 @@ def _answer_question(payload: Dict[str, Any], *, cwd: Optional[str]) -> Optional
         return None
 
 
-#: Children of `agy` younger than it by this much are commands it started; the MCP servers come up
-#: with it (measured 2026-12-28 on ten live sessions: within one second).
-_STARTUP_S = 30.0
-
-
 def _background_tasks(payload: Dict[str, Any], pid: Optional[int], proc_root: str) -> list:
     """The running commands of this session, in the shape the wait detector filters.
 
@@ -413,26 +410,9 @@ def _background_tasks(payload: Dict[str, Any], pid: Optional[int], proc_root: st
     """
     if payload.get("fullyIdle") is not False:
         return []
-    tasks = []
-    try:
-        def stat(p: str) -> list:
-            return Path(proc_root, p, "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+    from set_orch.fleet.agy_ecosystem import background_commands
 
-        born = int(stat(str(pid))[19])
-        hz = os.sysconf("SC_CLK_TCK")
-        for entry in os.listdir(proc_root) if pid else []:
-            if not entry.isdigit():
-                continue
-            try:
-                fields = stat(entry)
-                if int(fields[1]) != pid or (int(fields[19]) - born) / hz < _STARTUP_S:
-                    continue
-                argv = Path(proc_root, entry, "cmdline").read_bytes().replace(b"\0", b" ")
-            except (OSError, IndexError, ValueError):
-                continue
-            tasks.append({"type": "shell", "command": argv.decode("utf-8", "replace").strip()})
-    except (OSError, IndexError, ValueError):
-        pass
+    tasks = [{"type": "shell", "command": c} for c in (background_commands(pid, proc_root) if pid else None) or []]
     return tasks or [{"type": "agy"}]
 
 
@@ -548,6 +528,9 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
         return {"decision": "allow"} if str(payload.get("hookEventName") or "") == "PreToolUse" else {}
     event = str(payload.get("hookEventName") or "")
     pid = _find_agy_pid(proc_root=proc_root)
+    # A headless call inherits the environment of the agent that ran it. The label, the mandate
+    # and the bus seat are that agent's, never the call's (B-467).
+    oneshot = pid is not None and _is_oneshot_pid(pid, proc_root)
     cwd = payload.get("cwd") or None
     now_ms = int(time.time() * 1000)
     record_dir = _record_dir()
@@ -650,7 +633,7 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
             record["supersededSessions"] = superseded
         if waiting_for:
             record["waitingFor"] = waiting_for
-        if os.environ.get("SET_FLEET_LABEL"):
+        if os.environ.get("SET_FLEET_LABEL") and not oneshot:
             record["name"] = os.environ["SET_FLEET_LABEL"]
         try:
             _write_record(record_dir, pid, record)
@@ -677,7 +660,7 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
         if pid is not None and cwd:
             try:
                 from set_orch.fleet import agy_ecosystem as eco
-                if eco.should_send_heartbeat(record_dir, pid):
+                if not oneshot and eco.should_send_heartbeat(record_dir, pid):
                     eco.run_sac_hook(
                         "heartbeat",
                         session_id=payload.get("conversationId"),
@@ -758,7 +741,7 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
             print(f"set-hook-agy-session: claude messages failed ({type(exc).__name__})", file=sys.stderr)
         try:
             from set_orch.fleet import agy_ecosystem as eco
-            sac_ctx = eco.run_sac_hook(
+            sac_ctx = None if oneshot else eco.run_sac_hook(
                 "session-start",
                 session_id=payload.get("conversationId"),
                 cwd=cwd,
@@ -780,7 +763,7 @@ def handle(payload: Dict[str, Any], *, proc_root: str = "/proc") -> Dict[str, An
                     steps.append({"systemMessage": {"systemMessage": reinject}})
             except Exception as exc:  # noqa: BLE001
                 print(f"set-hook-agy-session: handoff reinject failed ({type(exc).__name__})", file=sys.stderr)
-        context = _mandate_context(session_id=session_id)
+        context = None if oneshot else _mandate_context(session_id=session_id)
         if context:
             steps.append({"systemMessage": {"systemMessage": context}})
         try:

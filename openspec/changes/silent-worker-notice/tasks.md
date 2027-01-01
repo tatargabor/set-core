@@ -1,0 +1,12 @@
+## 1. Implementation
+
+- [x] 1.1 `lib/set_orch/fleet/silent_worker.py`: who is silent, who is told, the line, the pass with its state file [REQ: a-requester-is-told-once-when-its-worker-stops-with-the-mandate-open] [REQ: a-requester-that-cannot-be-told-now-is-told-at-a-later-pass]
+- [x] 1.2 The round, its place in the five-minute loop, the switch and the endpoint in `lib/set_orch/api/fleet_mandate.py` [REQ: the-notice-carries-names-and-times-only]
+- [x] 1.3 `bus_addressed.addressed_after` and `sessionless_seat`; the addressed wake and the single-holder rule in `parked_wake` [REQ: an-entry-addressed-to-an-idle-agy-worker-wakes-it-soon] [REQ: a-seat-without-a-session-is-used-only-when-one-agent-can-hold-it]
+- [x] 1.4 Tests: `test_fleet_silent_worker.py`, and the `agy` part of `test_fleet_parked_wake.py`
+
+## 2. Verification
+
+- [x] 2.1 Dry pass over the live fleet on 2027-01-01 with the lines recorded instead of typed: the silent worker is reported, and the pass found the shared seat behind D4
+- [ ] 2.2 Live: the web service's log shows `fleet silent worker: told …` for a real stop, and the requester acts on it. Leave open until it happens
+- [ ] 2.3 Verify through `set-verdict openspec-verifier`, then archive

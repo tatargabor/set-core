@@ -707,6 +707,39 @@ def _invoke_sac_hook(
     return data if isinstance(data, dict) else None
 
 
+#: Children of `agy` younger than it by this much are commands it started; the MCP servers come up
+#: with it (measured 2026-12-28 on ten live sessions: within one second).
+_STARTUP_S = 30.0
+
+
+def background_commands(pid: int, proc_root: str = "/proc") -> Optional[List[str]]:
+    """The command lines an `agy` process is running now, or None when it cannot be read.
+
+    Its session record has no word for it: a turn that ended on a running command reads `idle`.
+    """
+    def stat(p: str) -> List[str]:
+        return Path(proc_root, p, "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+
+    found: List[str] = []
+    try:
+        born = int(stat(str(pid))[19])
+        hz = os.sysconf("SC_CLK_TCK")
+        for entry in os.listdir(proc_root):
+            if not entry.isdigit():
+                continue
+            try:
+                fields = stat(entry)
+                if int(fields[1]) != pid or (int(fields[19]) - born) / hz < _STARTUP_S:
+                    continue
+                argv = Path(proc_root, entry, "cmdline").read_bytes().replace(b"\0", b" ")
+            except (OSError, IndexError, ValueError):
+                continue
+            found.append(argv.decode("utf-8", "replace").strip())
+    except (OSError, IndexError, ValueError):
+        return None
+    return found
+
+
 def run_sac_hook(
     hook_name: str,
     *,

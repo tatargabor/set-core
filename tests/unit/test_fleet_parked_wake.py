@@ -141,3 +141,79 @@ def test_gone_sessions_are_dropped_from_the_state(tmp_path):
 def test_switched_off_in_local_config():
     assert pw.enabled(get=lambda key: None) is True
     assert pw.enabled(get=lambda key: "off") is False
+
+
+# -- an `agy` agent: the bus has no doorbell for it (silent-worker-notice) --------------------
+
+QUIET = "<!-- sac:quiet -->"
+AGY = {"provider": {"provider": "agy"}, "cwd": "/w/proj", "last_movement_seconds": 600.0}
+
+
+def agy_bus(tmp_path, head, *, age=300.0, seats=None, body="SECRET BODY TEXT"):
+    from datetime import datetime, timezone
+    root = bus(tmp_path, [], [("dm-x--proj", "x", NOW - age)])
+    ts = datetime.fromtimestamp(NOW - age, timezone.utc).isoformat()
+    f = root / "channels" / "dm-x--proj" / "x.md"
+    f.write_text(f"## {ts} — REQUEST{head}\n{body} → {SEAT}\n" if body != QUIET else f"## {ts} — FACT{head}\n{QUIET}\nthanks\n")
+    os.utime(f, (NOW - age, NOW - age))
+    (root / "registry.json").write_text(json.dumps({"agents": {"proj": {
+        "agent": "proj", "project": "/w/proj", "seats": seats or {"proj": {"session": None}}}}}))
+    return root
+
+
+@pytest.mark.parametrize("head", [f" → {SEAT}", " → proj", f" → other#1, {SEAT} (re: 2027-01-01T00:00:00+01:00)"])
+def test_an_entry_addressed_to_an_idle_agy_agent_wakes_it_soon(tmp_path, head):
+    out, typed = run(tmp_path, [row(**AGY)], agy_bus(tmp_path, head))
+    assert out[0]["outcome"] == "wake"
+    assert "addressed to you" in typed[0][1] and "dm-x--proj" in typed[0][1] and "SECRET" not in typed[0][1]
+
+
+def test_an_unaddressed_entry_keeps_the_long_bounds(tmp_path):
+    assert run(tmp_path, [row(**AGY)], agy_bus(tmp_path, ""))[1] == []
+
+
+def test_a_claude_agent_is_left_to_the_bus_doorbell(tmp_path):
+    claude = {**AGY, "provider": {"provider": "anthropic"}}
+    assert run(tmp_path, [row(**claude)], agy_bus(tmp_path, f" → {SEAT}"))[1] == []
+
+
+def test_an_entry_sent_to_wake_nobody_wakes_nobody(tmp_path):
+    """A `--quiet` closer. Waking on it let two `agy` agents answer each other's thanks for ever."""
+    assert run(tmp_path, [row(**AGY)], agy_bus(tmp_path, f" → {SEAT}", body=QUIET))[1] == []
+
+
+@pytest.mark.parametrize("theirs", [{"cwd": "/w/proj", "seat": None}, {"cwd": "/w/tree", "seat": "proj#bbbbbbbb"}])
+def test_the_bare_project_name_is_not_this_agent_when_others_answer_to_it(tmp_path, theirs):
+    other = row(**{**AGY, "session_id": "bbbb", "terminal_label": "b", "mandate": None,
+                   "provider": {"provider": "anthropic"}, **theirs})
+    assert run(tmp_path, [row(**AGY), other], agy_bus(tmp_path, " → proj"))[1] == []
+
+
+def test_a_seat_that_is_the_bare_name_is_woken_by_it_beside_a_sibling(tmp_path):
+    other = row(**{**AGY, "session_id": "bbbb", "terminal_label": "b", "mandate": None,
+                   "provider": {"provider": "anthropic"}, "seat": None})
+    assert len(run(tmp_path, [row(**{**AGY, "seat": None}), other], agy_bus(tmp_path, " → proj"))[1]) == 1
+
+
+@pytest.mark.parametrize("position,woken", [(None, True), (700.0, True), (300.0, False)])
+def test_an_unread_entry_from_before_the_park_wakes_and_a_read_one_does_not(tmp_path, position, woken):
+    """It arrived during the last turn: written 300 s ago, parked 200 s ago."""
+    from datetime import datetime, timezone
+    root = agy_bus(tmp_path, f" → {SEAT}")
+    at = {} if position is None else {"x": datetime.fromtimestamp(NOW - position, timezone.utc).isoformat()}
+    (root / "cursors.json").write_text(json.dumps({f"dm-x--proj::{SEAT}": at, "dm-x--proj::other": {"x": "2099-01-01"}}))
+    mine = row(**{**AGY, "last_movement_seconds": 200.0,
+                  "mandate": {"id": "m-1", "kind": "work", "declared_at": NOW - 5000}})
+    assert bool(run(tmp_path, [mine], root)[1]) is woken
+
+
+def test_a_seat_without_a_session_is_found_by_its_folder(tmp_path):
+    out, typed = run(tmp_path, [row(seat=None, **AGY)], agy_bus(tmp_path, " → proj"))
+    assert out[0]["outcome"] == "wake" and len(typed) == 1
+
+
+def test_two_agents_that_share_a_sessionless_seat_are_both_left_alone(tmp_path):
+    """The old worker must not go back to work beside the one that replaced it."""
+    rows = [row(seat=None, **AGY), row(seat=None, session_id="bbbb", terminal_label="b", **AGY)]
+    out, typed = run(tmp_path, rows, agy_bus(tmp_path, " → proj"))
+    assert typed == [] and {r["outcome"] for r in out} == {"no-seat"}

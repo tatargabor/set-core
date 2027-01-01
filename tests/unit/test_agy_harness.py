@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -2175,3 +2176,79 @@ def test_b438_superseded_agy_conversation_is_isolated_and_told_to_stop(tmp_path:
     rec_after_late = json.loads(rec_file.read_text())
     assert rec_after_late["sessionId"] == "4444dddd-0000-4000-8000-000000000004"
     assert third_sid in rec_after_late["supersededSessions"]
+
+
+# --------------------------------------------------------------------------- #
+# B-467 — a headless `agy -p` a worker runs is not the worker
+# --------------------------------------------------------------------------- #
+
+def _fake_proc(root: Path, tree: dict[int, tuple[str, int, list[str]]]) -> Path:
+    for pid, (comm, ppid, argv) in tree.items():
+        d = root / str(pid)
+        d.mkdir(parents=True)
+        (d / "comm").write_text(comm + "\n")
+        (d / "stat").write_text(f"{pid} ({comm}) S {ppid} 1 1 0 -1 0\n")
+        (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+    (root / "self").mkdir()
+    return root
+
+
+def test_b467_a_nested_headless_call_leaves_its_callers_record_and_mandate_alone(tmp_path: Path, monkeypatch):
+    """Measured 2027-01-01: a worker ran 20 `agy -p` picture calls. Each wrote the WORKER's record,
+    so the worker was told it was superseded by /clear, cancelled its tasks and went silent."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-cfg"))
+    monkeypatch.delenv("SET_AGY_HOOK_PID", raising=False)
+    monkeypatch.setenv("SET_FLEET_LABEL", "worker")
+    monkeypatch.setenv("SET_FLEET_MANDATE", "m-1")
+    monkeypatch.setattr(mandate, "default_store_path", lambda: str(tmp_path / "mandates.json"))
+    store = mandate.MandateStore(path=str(tmp_path / "mandates.json"))
+    store.create(mandate_id="m-1", kind="work", goal="THE WORKER'S GOAL", project="p", cwd=str(tmp_path), label="worker")
+    mod = _load_script("set_hook_agy_session_b467", "bin/set-hook-agy-session")
+    from set_orch.fleet import agy_ecosystem as eco
+    hooks: list[tuple] = []
+    monkeypatch.setattr(eco, "run_sac_hook", lambda name, **k: hooks.append((name, k["session_id"])))
+
+    def event(proc, name, sid, parent):
+        monkeypatch.setattr(mod.os, "getppid", lambda: parent)
+        return mod.handle({"hookEventName": name, "conversationId": sid, "cwd": str(tmp_path)}, proc_root=str(proc))
+
+    worker_argv = ["agy", "--model", "m", "-i", "begin"]
+    alone = _fake_proc(tmp_path / "p1", {100: ("agy", 1, worker_argv), 101: ("bash", 100, ["bash"])})
+    assert "THE WORKER'S GOAL" in json.dumps(event(alone, "SessionStart", "worker-sid", 101))
+    nested = _fake_proc(tmp_path / "p2", {
+        100: ("agy", 1, worker_argv), 101: ("bash", 100, ["bash"]),
+        200: ("agy", 101, ["agy", "-p", "look"]), 201: ("bash", 200, ["bash"])})
+    out = event(nested, "SessionStart", "child-sid", 201)
+    event(nested, "PostToolUse", "child-sid", 201)
+
+    records = tmp_path / "xdg" / "set-core" / "agy-sessions"
+    worker = json.loads((records / "100.json").read_text())
+    child = json.loads((records / "200.json").read_text())
+    assert worker["sessionId"] == "worker-sid" and "supersededSessions" not in worker
+    assert child["sessionId"] == "child-sid" and "name" not in child
+    assert "THE WORKER'S GOAL" not in json.dumps(out)
+    assert store.get("m-1")["session_ids"] == ["worker-sid"]
+    assert [sid for _, sid in hooks] == ["worker-sid"]
+    # The worker's next step is not told to stop.
+    assert "superseded" not in json.dumps(event(nested, "PreInvocation", "worker-sid", 101))
+
+
+def test_b467_the_statusline_of_a_nested_agy_writes_its_own_record(tmp_path: Path):
+    """The walk is bash, so it is run as it stands on a made-up process tree."""
+    text = (ROOT / "bin" / "set-agy-statusline").read_text()
+    walk = text[text.index('if [ -z "$agy_pid" ]; then'):text.index('resumed_sid=""')]
+    proc = tmp_path / "proc"
+    script = f'proc_root="{proc}"\nagy_pid=""\nmkdir -p "$proc_root/$$"\n' \
+             'echo bash > "$proc_root/$$/comm"; echo "$$ (bash) S 200 1" > "$proc_root/$$/stat"\n' \
+             f'{walk}\necho "$agy_pid"\n'
+    _fake_proc(proc, {100: ("agy", 1, ["agy"]), 200: ("agy", 100, ["agy"])})
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "200"
+
+
+@pytest.mark.parametrize("flag", ["-p", "--print", "--prompt", "-p=look", "--prompt=look"])
+def test_b467_every_headless_form_is_recognised(tmp_path: Path, flag):
+    mod = _load_script("set_hook_agy_session_b467b", "bin/set-hook-agy-session")
+    proc = _fake_proc(tmp_path / "proc", {7: ("agy", 1, ["agy", flag]), 8: ("agy", 1, ["agy", "-i", "x", "--project=p"])})
+    assert mod._is_oneshot_pid(7, str(proc)) and not mod._is_oneshot_pid(8, str(proc))

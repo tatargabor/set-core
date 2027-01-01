@@ -106,7 +106,8 @@ if [ -z "$agy_pid" ]; then
         else
             read -r ppid comm < <(ps -o ppid=,comm= -p "$p" 2>/dev/null || true)
         fi
-        [ "$comm" = "agy" ] && agy_pid="$p"
+        # The nearest one: a nested `agy` must not write its caller's record (B-467).
+        if [ "$comm" = "agy" ]; then agy_pid="$p"; break; fi
         [ -n "$ppid" ] && [ "$ppid" != "$p" ] || break
         p="$ppid"
         depth=$((depth + 1))

@@ -27,7 +27,7 @@ import logging
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .channels import resolve_store_root
 
@@ -73,6 +73,105 @@ def seats_of_sessions(session_ids: Iterable[str], store_root: Optional[Path] = N
             if isinstance(seat, dict) and seat.get("session") in wanted and name not in found:
                 found.append(name)
     return found
+
+
+def sessionless_seat(cwd: Optional[str] = None, *, name: Optional[str] = None,
+                     store_root: Optional[Path] = None) -> Optional[str]:
+    """The bus seat that carries no session id, by its folder or by its name, or None.
+
+    An `agy` agent in a project without the bus hooks is enrolled by its MCP server or by the
+    `sac` command, and neither knows its session: the seat is the bare folder name with
+    `session: null` (B-469). It can be addressed, but no session id leads to it.
+    """
+    if not cwd and not name:
+        return None
+    root = store_root or resolve_store_root()
+    try:
+        registry = json.loads((root / "registry.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("bus addressed: registry unreadable (%s)", type(exc).__name__)
+        return None
+    agents = registry.get("agents") if isinstance(registry, dict) else None
+    for agent in (agents.values() if isinstance(agents, dict) else ()):
+        if not isinstance(agent, dict) or not isinstance(agent.get("agent"), str):
+            continue
+        if (cwd and agent.get("project") != cwd) or (name and agent["agent"] != name):
+            continue
+        seat = (agent.get("seats") or {}).get(agent["agent"])
+        if isinstance(seat, dict) and seat.get("session") is None:
+            return agent["agent"]
+    return None
+
+
+def sole_sessionless_seat(row: Dict[str, Any], rows: Iterable[Dict[str, Any]],
+                          store_root: Optional[Path] = None) -> Optional[str]:
+    """The seat without a session of a live listing row, when this agent alone can hold it.
+
+    Only an `agy` agent sits on the bus that way, and two of them in one folder share the seat.
+    Waking both for one entry would put an old worker back to work beside the one that replaced
+    it; a seat left there by something else belongs to no agent at all.
+    """
+    def seatless(r: Dict[str, Any]) -> bool:
+        provider = r.get("provider")
+        return isinstance(provider, dict) and provider.get("provider") == "agy" and not r.get("seat")
+
+    cwd = row.get("cwd")
+    if not cwd or not seatless(row) or sum(1 for r in rows if r.get("cwd") == cwd and seatless(r)) != 1:
+        return None
+    return sessionless_seat(cwd, store_root=store_root)
+
+
+#: The bus writes this as the first body line of an entry sent to wake nobody.
+_QUIET_MARK = "<!-- sac:quiet -->"
+
+
+def read_positions(seat: str, store_root: Optional[Path] = None) -> Optional[Dict[str, Dict[str, str]]]:
+    """`{room: {writer: ts}}`: how far this seat has read, or None when the bus cannot say."""
+    try:
+        data = json.loads(((store_root or resolve_store_root()) / "cursors.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.debug("bus addressed: read positions unreadable (%s)", type(exc).__name__)
+        return None
+    if not isinstance(data, dict):
+        return None
+    suffix = f"::{seat}"
+    return {k[:-len(suffix)]: v for k, v in data.items() if k.endswith(suffix) and isinstance(v, dict)}
+
+
+def addressed_after(names: Iterable[str], since: float, *, own: str,
+                    read: Optional[Dict[str, Dict[str, str]]] = None,
+                    store_root: Optional[Path] = None) -> Optional[Tuple[float, str]]:
+    """`(when, room)` of the newest entry after `since` that addresses one of `names`, or None.
+
+    In any room: an addressed entry is for its addressee whatever the membership list says.
+    `own` is the writer whose entries do not count, and an entry sent `--quiet` does not count
+    either: its sender asked that it wake nobody. With `read` (`read_positions`), nor does an entry
+    the seat has already read. Headers and that mark only, never a body.
+    """
+    wanted = set(names)
+    latest: Optional[Tuple[float, str]] = None
+    for path in ((store_root or resolve_store_root()) / "channels").glob("*/*.md"):
+        if path.stem == own:
+            continue
+        seen = _epoch(str(((read or {}).get(path.parent.name) or {}).get(path.stem) or "")) or 0.0
+        try:
+            if path.stat().st_mtime < since:
+                continue
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                lines = handle.read().splitlines()
+            if lines:
+                for line, after in zip(lines, lines[1:] + [""]):
+                    match = _ENTRY_HEAD.match(line) if line.startswith("## ") else None
+                    if not match or not match.group(2) or after.strip() == _QUIET_MARK:
+                        continue
+                    when = _epoch(match.group(1))
+                    if when is None or when <= max(since, seen) or (latest is not None and when <= latest[0]):
+                        continue
+                    if wanted & {n.strip() for n in match.group(2).split(",")}:
+                        latest = (when, path.parent.name)
+        except OSError as exc:
+            logger.debug("bus addressed: %s unreadable (%s)", path.parent.name, type(exc).__name__)
+    return latest
 
 
 def _epoch(ts: str) -> Optional[float]:

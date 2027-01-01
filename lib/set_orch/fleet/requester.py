@@ -41,6 +41,11 @@ UNRESOLVED = "unresolved"
 _SESSION_REF = re.compile(r"[#:]([0-9a-f]{8,})$")
 
 
+def names_a_session(ref: str) -> bool:
+    """Does this recorded requester name one session, and not a label?"""
+    return _SESSION_REF.search(ref) is not None
+
+
 @dataclass(frozen=True)
 class LiveAgent:
     """What the join needs of one running agent."""
