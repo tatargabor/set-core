@@ -1077,8 +1077,11 @@ def history_added_names(cwd, rng):
 
 
 def staged_entries(cwd):
-    """(path, status-letter) pairs for the staged diff, NUL-safe."""
-    fields = git_names(cwd, ["diff", "--cached", "--name-status", "-z"])
+    """(path, status-letter) pairs for the staged diff, NUL-safe. None when git fails."""
+    out = git_bytes(cwd, ["diff", "--cached", "--name-status", "-z"])
+    if out is None:
+        return None
+    fields = [os.fsdecode(f) for f in out.split(b"\0") if f]
     entries, i = [], 0
     while i < len(fields):
         f = fields[i]
@@ -1091,6 +1094,36 @@ def staged_entries(cwd):
                 entries.append((fields[i + 1], f[0]))
             i += 2
     return entries
+
+
+def merge_heads(cwd):
+    """The other parents of the merge being committed; [] outside a merge, None when unreadable."""
+    raw = git_bytes(cwd, ["rev-parse", "--git-path", "MERGE_HEAD"])
+    if raw is None:
+        return None
+    path = os.path.join(cwd, os.fsdecode(raw.rstrip(b"\n")))
+    try:
+        with open(path, encoding="ascii") as fh:
+            heads = fh.read().split()
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return None
+    return heads if heads and all(re.fullmatch(r"[0-9a-f]{40,64}", h) for h in heads) else None
+
+
+def staged_against(cwd, parent):
+    """What the index changes against one merge parent: ({path: status}, added lines per path).
+
+    Renames are off: a path is new to this parent or it is not. None when git fails."""
+    out = git_bytes(cwd, ["diff", "--cached", "--no-renames", "--name-status", "-z", parent])
+    added = diff_added_lines(cwd, ["--cached", "--no-renames", parent])
+    if out is None or added is None:
+        return None
+    fields = [os.fsdecode(f) for f in out.split(b"\0") if f]
+    if len(fields) % 2 or not all(re.fullmatch(r"[ADMTUX]", st) for st in fields[::2]):
+        return None
+    return dict(zip(fields[1::2], fields[::2])), added
 
 
 # ─── the hook installer ──────────────────────────────────────────────
@@ -1575,16 +1608,31 @@ def main():
     elif mode == "staged":
         entries = staged_entries(cwd)
         added = diff_added_lines(cwd, ["--cached"])
-        if added is None:
+        if added is None or entries is None:
             print("set-leakscan: the staged diff could not be read — refusing blind",
                   file=sys.stderr)
             return 2
+        # A merge commit adds only what NO parent holds, as in a range (B-460). Against HEAD
+        # alone, a lane that merged `main` was charged with the whole of `main` (2027-01-01).
+        heads = merge_heads(cwd)
+        others = None if heads is None else [staged_against(cwd, h) for h in heads]
+        if others is None or None in others:
+            print("set-leakscan: the merge being committed could not be compared with its "
+                  "parents — refusing blind", file=sys.stderr)
+            return 2
+        if others:
+            # A path one parent has unchanged is that parent's; it is in no diff against it.
+            entries = [(p, st) for p, st in entries if all(p in names for names, _ in others)]
+            for p, pairs in added.items():
+                held = [set(theirs.get(p, ())) for _, theirs in others]
+                added[p] = [x for x in pairs if all(x in h for h in held)]
         # What is committed is the INDEX, never the working copy: a token staged
         # and then removed from the file passed as clean (2026-12-24).
         for f, status in entries:
             if status == "D" or f in self_paths:
                 continue
-            if status not in "AC":
+            # New to HEAD but not to another parent: only the lines no parent holds are new.
+            if status not in "AC" or any(names[f] != "A" for names, _ in others):
                 data = read_content(cwd, f, ":0")
                 if data is not None and not _is_utf16(data) and b"\0" not in data:
                     _scan_pairs(added.get(f, []), f, checks_for(f), findings)
@@ -1714,6 +1762,9 @@ def main():
             present = files
         elif mode == "staged":
             present = [p for p, st in entries if st != "D"]
+            if others:          # a name some parent holds is not new
+                present = [p for p, st in entries if st in "ACR"
+                           and all(names[p] == "A" for names, _ in others)]
         else:
             tracked = at_tip if at_tip is not None else set(tracked_files(cwd))
             present = [f for f in files if f in tracked]

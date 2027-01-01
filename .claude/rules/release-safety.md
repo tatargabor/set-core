@@ -94,7 +94,7 @@ repo that coordinates its clients must be able to name them.
 **What is read** (B-398, 2026-12-23): the content that will be published, not the working copy (the
 index for a commit, the pushed commit for a range); every commit in a pushed range and its message,
 not only the net difference; every category on a line. A merge commit counts only what is new to
-EVERY parent (B-460): what `main` brought into a lane is `main`'s, a line typed into the merge is not. A binary file is searched for credentials
+EVERY parent (B-460), in the range scan and, while `MERGE_HEAD` exists, in `--staged` (B-466): what `main` brought into a lane is `main`'s, a line typed into the merge is not. A binary file is searched for credentials
 only, and the output names it (`info_notes` in `--json`; `gate_notes` holds only faults of the
 gate itself, and a release scan may refuse on any of them — B-404). The pre-push base comes from the TARGET remote's refs; with none, the
 whole history is the base. A change to the hook text reaches a repository only when

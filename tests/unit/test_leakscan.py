@@ -2069,6 +2069,81 @@ class TestAMergeAddsOnlyWhatNoParentHolds:
         self._merge(lane, "side")
         assert "secret:github token" in _categories(self._scan(lane))
 
+    # --- the same rule at the commit itself, `--staged` with MERGE_HEAD present ---
+
+    def _open_merge(self, repo, target="main~1", extra=None):
+        """A merge that waits to be committed; `main~1` still holds the token and the .env."""
+        git("merge", "-q", "--no-ff", "--no-commit", target, cwd=repo)
+        for name, body in (extra or {}).items():
+            (repo / name).write_bytes(body)
+            git("add", "-f", name, cwd=repo)
+        path = git("rev-parse", "--git-path", "MERGE_HEAD", cwd=repo).stdout.strip()
+        assert (repo / path).exists()
+
+    def test_a_staged_merge_is_not_charged_with_main(self, lane):
+        self._open_merge(lane)
+        assert FAKE_TOKEN in git("diff", "--cached", cwd=lane).stdout    # it is there vs HEAD
+        r = _staged(lane)
+        assert r.returncode == 0 and not _categories(r), r.stdout
+
+    def test_a_staged_conflict_resolution_keeps_mains_lines_out_of_it(self, lane):
+        commit(lane, "shared.md", "one\nlane\n")
+        self._open_merge(lane, extra={"shared.md": f"k={FAKE_TOKEN}\none\nlane\ntwo\n".encode()})
+        assert _staged(lane).returncode == 0
+
+    @pytest.mark.parametrize("name", ["typed.md", "shared.md", "lane.md", "typed.dat"])
+    def test_a_token_typed_into_a_staged_merge_is_found(self, lane, name):
+        other = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0" + "P9o8N7m6L5k4J3h2"
+        self._open_merge(lane, extra={name: f"one\nk={other}\ntwo\n".encode()})
+        r = _staged(lane)
+        assert r.returncode == 1 and "secret:github token" in _categories(r), r.stdout
+
+    def test_a_token_typed_into_a_file_only_main_had_is_found(self, lane):
+        """New to HEAD, known to the other parent: its added lines are read, not skipped."""
+        git("checkout", "-q", "main", cwd=lane)
+        commit(lane, "fresh.md", "a\nb\n")
+        git("checkout", "-q", "lane", cwd=lane)
+        self._open_merge(lane, "main", {"fresh.md": f"a\nk={FAKE_TOKEN}\nb\n".encode()})
+        assert "secret:github token" in _categories(_staged(lane))
+
+    def test_a_private_file_only_the_staged_merge_adds_is_found(self, lane):
+        self._open_merge(lane, extra={".env.local": b"A=1\n"})
+        r = _staged(lane)
+        assert [f["file"] for f in json.loads(r.stdout)["blocking"]] == [".env.local"]
+
+    def test_a_staged_merge_in_a_linked_worktree_finds_its_own_merge_head(self, lane):
+        wt = lane.parent / "wt"
+        git("worktree", "add", "-q", "-b", "lane2", str(wt), "lane", cwd=lane)
+        self._open_merge(wt)
+        assert _staged(wt).returncode == 0
+
+    def test_a_staged_octopus_merge_counts_what_none_of_them_holds(self, lane):
+        for name in ("s1", "s2"):
+            git("checkout", "-q", "-b", name, "lane", cwd=lane)
+            commit(lane, f"{name}.md", f"{name} k={FAKE_TOKEN}\n")
+        git("checkout", "-q", "lane", cwd=lane)
+        git("merge", "-q", "--no-ff", "--no-commit", "s1", "s2", cwd=lane)
+        assert len((lane / ".git" / "MERGE_HEAD").read_text().split()) == 2
+        assert _staged(lane).returncode == 0
+        stage(lane, "typed.md", f"k={FAKE_TOKEN}\n")
+        assert _staged(lane).returncode == 1
+
+    def test_a_squash_merge_is_one_commit_and_adds_it_all(self, lane):
+        git("merge", "-q", "--squash", "main~1", cwd=lane)
+        assert "secret:github token" in _categories(_staged(lane))
+
+    @pytest.mark.parametrize("content", ["", "main\n", "0" * 40 + "\n"])
+    def test_a_merge_head_that_cannot_be_used_refuses(self, lane, content):
+        (lane / ".git" / "MERGE_HEAD").write_text(content)
+        stage(lane, "n.md", "harmless\n")
+        r = _staged(lane)
+        assert r.returncode == 2 and "refusing blind" in r.stderr
+
+    def test_a_staged_list_git_could_not_give_is_not_an_empty_one(self, monkeypatch):
+        mod = _scanner_module()
+        monkeypatch.setattr(mod, "git_bytes", lambda cwd, args: None)
+        assert mod.staged_entries("/x") is None
+
     def test_gits_own_merge_setting_does_not_blind_the_scan(self, lane):
         git("config", "log.diffMerges", "first-parent", cwd=lane)
         self._merge(lane, "main", {"typed.md": f"k={FAKE_TOKEN}\n".encode()})

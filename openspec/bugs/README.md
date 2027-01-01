@@ -68,6 +68,13 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-466 — the commit gate charges a merge with everything the other branch had gained
+- **state:** fixed 2027-01-01 (this entry's commit). While `MERGE_HEAD` exists, `--staged` counts only the lines and file names no parent holds, as the range scan does since B-460. A `MERGE_HEAD` that cannot be used refuses the commit. Found in the review and fixed with it: a failed `git diff --name-status` was read as "nothing is staged".
+- **reported:** 2027-01-01 by a peer project's session, over the bus; it blocked a lane.
+- **measured:** a lane merging `origin/main` with conflicts: 13 consumer-name findings from `set-leakscan --staged`, every one on a line `origin/main` already holds. The scan compared the index with `HEAD` alone.
+- **fail direction:** loud, a false block. It pushes people towards `--no-verify`.
+- **fixed when:** such a merge passes, and a token or private file typed into the merge itself is still found, in a conflicted file, a file only the other parent had, a binary one, a linked worktree and an octopus merge. Tests in `TestAMergeAddsOnlyWhatNoParentHolds`.
+
 ### B-465 — a run's temporary files stay on the host after it, so the host's disk fills up
 - **state:** open. The host was cleaned by hand on 2027-01-01 and its `min_free_gb` raised to 10; neither stops the growth.
 - **reported:** 2027-01-01 by three peer sessions over the bus, after heavy runs failed there with ENOSPC.
