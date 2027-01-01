@@ -68,6 +68,14 @@ consumer's name, path, or content.
 
 ## Open
 
+### B-465 — a run's temporary files stay on the host after it, so the host's disk fills up
+- **state:** open. The host was cleaned by hand on 2027-01-01 and its `min_free_gb` raised to 10; neither stops the growth.
+- **reported:** 2027-01-01 by three peer sessions over the bus, after heavy runs failed there with ENOSPC.
+- **measured:** `find /tmp` on the rented host: 547 781 top-level entries, 530 587 of them with nothing newer than a day, 42.6 GB, in 656 name groups, nearly all `mkdtemp` leftovers of tests. The runner exports no `TMPDIR` (`grouped_command` in `lib/set_orch/heavy_runs.py`), so nothing ties such a file to the run that made it. Beside them 263 project copies of worktrees that are gone here, 84 GB: only 30 copies had a record (`synced/`), and without one neither `sweep_gone_copies` nor `make_room` touches a copy.
+- **careful:** 72 of those copies hold content git does not know; they were kept. A run's temporary folder needs a short path: a unix socket path is limited to about 104 bytes.
+- **fail direction:** loud but misleading: a full disk shows up as failing tests of whichever project runs next.
+- **fixed when:** a run gets its own `TMPDIR`, removed when it ends, when it is stopped, and by the next run's sweep when the runner was killed; a copy with no record whose tree is gone and whose content git holds is removed too; `--status` prints each host's free space. Each held by a test.
+
 ### B-464 — a command that only reads another session's handoff arms the reader with it
 - **state:** open (upstream in `set-claude-handoff`, asked of its desk 2026-12-31 and again 2027-01-01; the deployed `.claude/hooks/handoff-arm.mjs` copies need a refresh once it is fixed).
 - **reported:** 2026-12-31 by a peer project's session, over the bus (engagement `e-f2a2cb1fcdb1`).
