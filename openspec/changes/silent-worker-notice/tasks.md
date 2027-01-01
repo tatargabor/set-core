@@ -8,5 +8,6 @@
 ## 2. Verification
 
 - [x] 2.1 Dry pass over the live fleet on 2027-01-01 with the lines recorded instead of typed: the silent worker is reported, and the pass found the shared seat behind D4
-- [ ] 2.2 Live: the web service's log shows `fleet silent worker: told …` for a real stop, and the requester acts on it. Leave open until it happens
+- [ ] 2.2 Live: the web service's log shows `fleet silent worker: told …` for a real stop (seen 2027-01-01 23:57, two workers of one desk), and the requester acts on it. Leave open until the second half is seen
+- [ ] 2.2b Live: an addressed entry wakes an idle `agy` worker. Not possible on the owner's machine while `fleet_parked_wake` is `off`
 - [ ] 2.3 Verify through `set-verdict openspec-verifier`, then archive

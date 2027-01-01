@@ -69,7 +69,7 @@ consumer's name, path, or content.
 ## Open
 
 ### B-473 — the bus reports a wake for an `agy` window that nothing can ring
-- **state:** fixed on the bus's side 2027-01-01 (`set-agent-comm` `0dd9bc6`: such a seat is in `notRung` as "NOT WOKEN"). On our side the fleet wakes the worker itself, two minutes after an entry addressed to it (change `silent-worker-notice`).
+- **state:** fixed on the bus's side 2027-01-01 (`set-agent-comm` `0dd9bc6`: such a seat is in `notRung` as "NOT WOKEN"). On our side the fleet can wake the worker itself, two minutes after an entry addressed to it (change `silent-worker-notice`), but that is part of the parked-worker wake, which is `off` on the owner's machine since 2026-12-07 (B-352). Turning it on is the owner's decision; until then the sender is told and nobody is woken.
 - **reported:** 2027-01-01 by a peer project's session, over the bus, on the owner's instruction.
 - **measured:** a REQUEST `--to` an idle `agy` worker answered `wakes: [...]` with its seat in it; the worker took no turn in the next two minutes. The seat has `session: null` and no inbox socket, and the bus says nothing about a seat without one.
 - **fail direction:** reassuring: the sender believes the worker was woken.
