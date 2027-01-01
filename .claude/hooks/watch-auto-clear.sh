@@ -305,7 +305,12 @@ no_log_due() { # $1 = sid, $2 = shape
       return 1
     fi
   fi
-  if printf '%s %s\n' "$now" "$2" > "$f" 2>/dev/null && [ -s "$f" ]; then return 0; fi
+  # The dir can disappear under a running watcher (a temp cleaner; measured 2026-12-22: 41 of 46
+  # watchers had lost it, and every verdict plus this warning was logged on every pass — set-core
+  # B-426). So it is recreated here, not only at startup. 2>/dev/null comes BEFORE the file
+  # redirect: redirects apply left to right, and after it bash's own "No such file" still escaped.
+  [ -d "$NO_DEDUPE_DIR" ] || mkdir -p "$NO_DEDUPE_DIR" 2>/dev/null
+  if printf '%s %s\n' "$now" "$2" 2>/dev/null > "$f" && [ -s "$f" ]; then return 0; fi
   # A failed memory write degrades to the old behavior (repeat per pass) — announced, not silent.
   log "warn  no-dedupe: cannot write $f — the verdict line repeats until this works"
   return 0
@@ -447,21 +452,42 @@ session_record_for_pid() { # $1 = pid → path or empty
   fi
 }
 
-# Resolve a session record's transcript path across Claude Code and Antigravity (`agy`).
-transcript_for_record() { # $1 = record json path, $2 = sid, $3 = cwd → path
-  local rec="$1" sid="$2" cwd="$3" harness tp slug
-  harness=$(jq -r '.harness // "claude"' "$rec" 2>/dev/null)
-  if [ "$harness" = "agy" ]; then
-    tp=$(jq -r '.transcriptPath // empty' "$rec" 2>/dev/null)
+# Every session record as one line: harness, pid, sessionId, cwd, startedAt, transcriptPath, slug, file —
+# separated by \x1f, which `read` does not collapse the way it collapses tabs around an empty field.
+# ONE jq for all files: one process per field per record was most of the watchers' CPU (measured
+# 2026-12-22: 113 of 115 agy records dead, 2 jq each, every pass — set-core B-388). jq stops at the
+# first file it cannot parse, so a half-written record would hide every session after it: then, and
+# only then, each file is read on its own.
+# The slug is the cwd as Claude Code names its project folder: EVERY character outside [a-zA-Z0-9]
+# becomes '-', not only '/'. With '/' alone a worktree under ~/.cache/ read "idle:transcript missing"
+# for ever and was never cleared (measured 2026-12-28, three workers at 400k — set-core B-436). Made
+# in jq, by code point: sed would give two dashes for one accented letter in a C locale.
+RECORD_JQ='select(type == "object") | [.harness // "claude", .pid, .sessionId, .cwd, .startedAt // .updatedAt // 0, .transcriptPath, (.cwd // "" | tostring | explode | map(if (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122) then . else 45 end) | implode), input_filename] | map(. // "" | tostring) | join("\u001f")'
+read_records() { # $@ = record files → lines
+  local out f
+  [ $# -gt 0 ] || return 0
+  if out=$(jq -r "$RECORD_JQ" "$@" 2>/dev/null); then printf '%s\n' "$out"; return 0; fi
+  for f in "$@"; do jq -r "$RECORD_JQ" "$f" 2>/dev/null; done
+  return 0
+}
+
+# The transcript path of a session across Claude Code and Antigravity (`agy`).
+transcript_path() { # $1 = harness, $2 = sid, $3 = slug, $4 = the record's transcriptPath → path
+  local sid="$2" tp="$4" base
+  if [ "$1" = "agy" ]; then
     if [ -n "$tp" ] && [ -f "$tp" ]; then printf '%s' "$tp"; return 0; fi
-    local base="$HOME/.gemini/antigravity-cli/brain/$sid/.system_generated/logs"
+    base="$HOME/.gemini/antigravity-cli/brain/$sid/.system_generated/logs"
     if [ -f "$base/transcript_full.jsonl" ]; then printf '%s' "$base/transcript_full.jsonl"; return 0; fi
     if [ -f "$base/transcript.jsonl" ]; then printf '%s' "$base/transcript.jsonl"; return 0; fi
     printf '%s' "${tp:-$base/transcript_full.jsonl}"
     return 0
   fi
-  slug=$(printf '%s' "$cwd" | sed 's/\//-/g')
-  printf '%s' "$HOME/.claude/projects/$slug/$sid.jsonl"
+  printf '%s' "$HOME/.claude/projects/$3/$sid.jsonl"
+}
+transcript_for_record() { # $1 = record json path, $2 = sid → path
+  local harness _pid _sid _cwd _started tp slug _file
+  IFS=$'\x1f' read -r harness _pid _sid _cwd _started tp slug _file <<< "$(read_records "$1")"
+  transcript_path "${harness:-claude}" "$2" "$slug" "$tp"
 }
 
 # Antigravity (`agy`) does not remove its PID record on exit (measured 2026-12-10), so dead PIDs
@@ -698,7 +724,7 @@ cost_log() { # $1 = tree, $2 = cleared sid, $3 = its transcript, $4 = pid
   printf '%s %s %s %s\n' "$4" "$(printf '%s' "$j" | jq -r '.contextBefore // 0')" "$eq" "$(date +%s)" > "$1/.set/handoff/.cost-$s8" 2>/dev/null
 }
 payback_check() { # every pass: a recorded clear whose fresh session has made PAYBACK_REQUESTS requests
-  local t f s8 pid ctx eq at now rec fresh cwd tr j
+  local t f s8 pid ctx eq at now rec fresh tr j
   [ -f "$COST" ] || return 0
   now=$(date +%s)
   while IFS= read -r t; do
@@ -713,8 +739,7 @@ payback_check() { # every pass: a recorded clear whose fresh session has made PA
         log "payback  $s8  not measured: the fresh session ended or did not reach $PAYBACK_REQUESTS requests within 24 h (handoff cost ≈ $eq)"
         rm -f "$f"; continue
       fi
-      cwd=$(jq -r '.cwd // empty' "$rec" 2>/dev/null)
-      tr=$(transcript_for_record "$rec" "$fresh" "$cwd")
+      tr=$(transcript_for_record "$rec" "$fresh")
       [ -f "$tr" ] || continue
       j=$(node "$COST" payback "$tr" "$ctx" "$PAYBACK_REQUESTS" 2>/dev/null)
       [ "$(printf '%s' "$j" | jq -r '.savedEquiv // empty' 2>/dev/null)" ] || continue
@@ -775,13 +800,12 @@ PY
 # hand. So: text first, Enter separately, then VERIFY from the pid's own fresh transcript
 # (the runtime record rewrites sessionId on a clear) and re-press Enter up to 3× if needed.
 verify_submitted() { # $1 = pid, $2 = fragment expected in a USER entry of the fresh transcript
-  local rec sid cwd t
+  local rec sid t
   rec=$(session_record_for_pid "$1")
   [ -n "$rec" ] || return 1
   sid=$(jq -r '.sessionId // empty' "$rec" 2>/dev/null)
   [ -n "$sid" ] || return 1
-  cwd=$(jq -r '.cwd // empty' "$rec" 2>/dev/null)
-  t=$(transcript_for_record "$rec" "$sid" "$cwd")
+  t=$(transcript_for_record "$rec" "$sid")
   # A whole-file grep confirmed nothing (the 21:25:16Z false confirm matched "auto-continue" in a
   # skill_listing attachment present from birth): only a user STRING entry counts (probe M2 — a
   # queued message leaves no user entry, so a user-string hit is real submission evidence).
@@ -1013,17 +1037,22 @@ while :; do
   list_worktrees
   heartbeat
   payback_check
-  for rec in "$HOME"/.claude/sessions/*.json "$AGY_SESSIONS_DIR"/*.json; do
-    [ -f "$rec" ] || continue
-    harness=$(jq -r '.harness // "claude"' "$rec" 2>/dev/null)
-    rec_pid=$(jq -r '.pid // empty' "$rec" 2>/dev/null)
+  record_files=()
+  for rec in "$HOME"/.claude/sessions/*.json "$AGY_SESSIONS_DIR"/*.json; do [ -f "$rec" ] && record_files+=("$rec"); done
+  records=""
+  [ "${#record_files[@]}" -gt 0 ] && records=$(read_records "${record_files[@]}")
+  # The list comes in on fd 3: the loop's own commands (tmux, node, python3) must not eat it as stdin.
+  while IFS=$'\x1f' read -r harness rec_pid sid cwd started rec_tp slug rec <&3; do
+    [ -n "$rec" ] || continue
+    tree=$(tree_of "$cwd")
+    [ -n "$tree" ] || continue
     if [ "$harness" = "agy" ]; then
       agy_pid_alive "$rec_pid" || continue
     fi
-    sid=$(jq -r '.sessionId // empty' "$rec" 2>/dev/null) || continue
-    cwd=$(jq -r '.cwd // empty' "$rec" 2>/dev/null)
-    tree=$(tree_of "$cwd")
-    [ -n "$tree" ] || continue
+    # A watched session's record is read again right before its turn: the gates of the sessions before
+    # it take seconds, and a /clear in that time gives the same pid a new session id.
+    IFS=$'\x1f' read -r harness rec_pid sid cwd started rec_tp slug rec <<< "$(read_records "$rec")"
+    [ "$(tree_of "$cwd")" = "$tree" ] || continue
     [ -n "$sid" ] || continue
     # The start filter, OFF unless asked: an explicit --started-after moment, or with `wired` the
     # session's own tree's wiring stamp (worktrees each have their own .set/handoff), falling back
@@ -1043,14 +1072,13 @@ while :; do
       fi
     fi
     if [ -n "$EFF_AFTER" ]; then
-      started=$(jq -r '.startedAt // .updatedAt // 0' "$rec" 2>/dev/null)
       if [ "${started:-0}" -ge "$EFF_AFTER" ] 2>/dev/null; then :; else
         excluded_record "$tree" "$sid" "$started" "$EFF_AFTER" "$harness"
         continue
       fi
     fi
     included_cleanup "$tree" "$sid" "$EFF_AFTER"
-    transcript=$(transcript_for_record "$rec" "$sid" "$cwd")
+    transcript=$(transcript_path "$harness" "$sid" "$slug" "$rec_tp")
     gate_args=(--session "$sid" --transcript "$transcript" --dir "$tree/.set/handoff" --json --background-work-blocks "$BG" --harness "$harness")
     [ -n "$THRESHOLD" ] && gate_args+=(--threshold "$THRESHOLD")
     [ -n "$INTERACTIVE" ] && gate_args+=(--interactive-threshold "$INTERACTIVE")
@@ -1075,14 +1103,14 @@ while :; do
         log "warm-idle missed  $sid  $(printf '%s' "$verdict" | jq -r '.idle.reason')"
       fi
       if [ "$(printf '%s' "$verdict" | jq -r '.nudge.due // false')" = "true" ]; then
-        nudge_session "$tree" "$sid" "$(jq -r '.pid // empty' "$rec" 2>/dev/null)" "$verdict"
+        nudge_session "$tree" "$sid" "$rec_pid" "$verdict"
       fi
       continue
     fi
     CMD="/clear"; [ "$action" = "compact" ] && CMD="/compact"
     [ "$action" = "compact" ] && log "compact  $sid  only background work refuses the clear ($failed) — /compact keeps the session and its agents"
     # Eligible — find the tmux pane hosting this session's process.
-    pane=""; pane_pid=$(jq -r '.pid // empty' "$rec" 2>/dev/null)
+    pane=""; pane_pid="$rec_pid"
     while IFS=$'\t' read -r pp loc; do
       if is_descendant "$pane_pid" "$pp"; then pane="$loc"; break; fi
     done < <(tmux list-panes -a -F $'#{pane_pid}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null)
@@ -1188,7 +1216,7 @@ while :; do
       cost_log "$tree" "$sid" "$transcript" "$pane_pid"
       continue_tmux "$pane" "$pane_pid" "$sid" "$tree"
     fi
-  done
+  done 3<<< "$records"
   sleep "$INTERVAL" </dev/null >/dev/null 2>&1 & SLEEP_PID=$!
   wait "$SLEEP_PID"; SLEEP_PID=""
 done
