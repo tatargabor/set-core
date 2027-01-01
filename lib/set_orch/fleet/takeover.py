@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import local_config
-from . import drafts
+from . import bus_addressed, drafts
 from . import engagement as engagement_mod
 from .desk import DeskRefused, takeover_may_start
 from .owner_client import OwnerClientError
@@ -455,6 +455,11 @@ def _asker_row(asker: Optional[str], rows: List[Dict[str, Any]], *,
         for row in rows:
             # The project check guards against a reused pid naming another tree's process.
             if row.get("pid") == pid and (not row.get("project") or row.get("project") == project):
+                return row
+    if "#" not in asker:
+        # B-469: an `agy` asker whose seat carries no session id, when only one agent can hold it.
+        for row in rows:
+            if bus_addressed.sole_sessionless_seat(row, rows) == asker:
                 return row
     return None
 

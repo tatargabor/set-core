@@ -453,3 +453,15 @@ def test_the_report_of_a_worker_without_a_session_seat_is_seen(sessionless_bus):
     (room / "proj.md").write_text("## 2027-01-01T22:00:00.000+01:00 — ANSWER → lead#abcd1234\nbody\n")
     record = {"declared_at": 1000.0, "cwd": "/w/proj", "session_ids": [NEW]}
     assert mandate_cli._check_already_reported(record, "lead#abcd1234", {}) == ("2027-01-01T22:00:00.000+01:00", True)
+
+
+@pytest.mark.parametrize("second,found", [(None, True), ("agy", False), ("anthropic", True)])
+def test_the_reply_wake_finds_an_asker_without_a_session_seat(sessionless_bus, second, found):
+    """Measured 2027-01-01: two answers to `agy` askers were recorded as "asker gone" while both ran."""
+    from set_orch.fleet import takeover
+    lead = {"pid": 1, "session_id": NEW, "cwd": "/w/proj", "seat": None, "provider": {"provider": "agy"}}
+    rows = [lead] + ([{"pid": 2, "session_id": "x", "cwd": "/w/proj", "seat": None,
+                       "provider": {"provider": second}}] if second else [])
+    got = takeover._asker_row("proj", rows, owner_pid=lambda seat: None)
+    assert got is (lead if found else None)
+    assert takeover._asker_row("proj#bdc5f8ea", rows, owner_pid=lambda seat: None) is None
